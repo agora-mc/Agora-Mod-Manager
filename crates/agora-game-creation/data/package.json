@@ -57,6 +57,9 @@
       ],
       "declared_writes": [
         "d3dx9_42.log"
+      ],
+      "excluded_paths": [
+        "Data/SSEEdit Backups/**"
       ]
     }
   ],
