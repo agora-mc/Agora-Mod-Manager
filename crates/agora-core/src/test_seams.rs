@@ -54,6 +54,7 @@ struct Seams {
     base_build_pauses: Mutex<Vec<Arc<BaseBuildPause>>>,
     #[cfg(debug_assertions)]
     create_pin_pause: PauseSlot,
+    #[cfg(debug_assertions)]
     /// Between a create's build and the base lock it holds to publish its pin: the window where a
     /// removal can finish in between, leaving a record with no folder behind.
     create_lock_pause: PauseSlot,
