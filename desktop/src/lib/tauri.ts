@@ -3783,6 +3783,28 @@ export interface MemoryRecommendation {
 export const recommendInstanceMemory = (instanceId: string) =>
   invoke<MemoryRecommendation>('recommend_instance_memory', { instanceId });
 
+/** A record of an interrupted change left in an instance folder (MASTER_SPEC §32.11). */
+export interface InstanceRecoveryPending {
+  kind: 'staged-apply' | 'new-instance';
+  path: string;
+}
+
+/** What settling an instance's interrupted change did. */
+export interface InstanceRecoveryResolution {
+  settled: string[];
+  unresolved: { kind: 'staged-apply' | 'new-instance'; reason: string }[];
+  keptAt: string[];
+  busy: string | null;
+}
+
+/** The interrupted changes left in an instance; while there is one, the instance refuses changes. */
+export const instanceRecoveryStatus = (instanceId: string) =>
+  invoke<InstanceRecoveryPending[]>('instance_recovery_status', { instanceId });
+
+/** Settle again; with `keepAside`, move what is still unsettled into `.agora/moved-aside/`. */
+export const instanceRecoveryResolve = (instanceId: string, keepAside: boolean) =>
+  invoke<InstanceRecoveryResolution>('instance_recovery_resolve', { instanceId, keepAside });
+
 /**
  * Structured error details for JavaRuntimeMissing.
  * Available when the LauncherError code is 'ERR_JAVA_RUNTIME_MISSING'.

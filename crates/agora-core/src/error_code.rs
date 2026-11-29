@@ -827,6 +827,7 @@ error_codes! {
     VersionNotFound = "ERR_VERSION_NOT_FOUND", Games, 61;
     // ---- Recovery ----
     ImportJournal = "ERR_IMPORT_JOURNAL", Recovery, 1;
+    InstanceNeedsAttention = "ERR_INSTANCE_NEEDS_ATTENTION", Recovery, 1;
     MigrationConflict = "ERR_MIGRATION_CONFLICT", Recovery, 71;
     MigrationDuplicateTarget = "ERR_MIGRATION_DUPLICATE_TARGET", Recovery, 1;
     MigrationFailed = "ERR_MIGRATION_FAILED", Recovery, 72;

@@ -1091,23 +1091,28 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
 /// is about to undo. Applies with a receipt are judged by the local database, so they settle
 /// mid-session too, not only at the next start.
 ///
-/// Best effort: an apply that cannot be settled is left as it is (and [`Stage::begin`] refuses
-/// to start another), so taking the guard never fails because of it.
-pub(crate) fn settle_under_new_guard(ctx: &crate::ctx::Ctx, guard: &InstanceGuard) {
+/// An apply that cannot be settled refuses the guard: every writer, staged or not, would otherwise
+/// change an instance that may hold half of an earlier change. The refusal names the way out
+/// ([`crate::instance_recovery::resolve`]), which takes the lock itself, never this guard.
+pub(crate) fn settle_under_new_guard(
+    ctx: &crate::ctx::Ctx,
+    guard: &InstanceGuard,
+) -> LauncherResult<()> {
     let Ok(root) = ctx.paths.instance_dir(guard.instance_id()) else {
-        return;
+        return Ok(());
     };
     if !has_stage(&root) {
-        return;
+        return Ok(());
     }
     let conn = match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
         Ok(conn) => Some(conn),
-        // Without it, an apply with a receipt is left alone, never guessed.
+        // Without it, an apply with a receipt is left alone, never guessed (and refuses below).
         Err(error) => {
             eprintln!("[staged-apply] the local database could not be opened to settle: {error}");
             None
         }
     };
+    let mut left = Vec::new();
     for outcome in settle(
         guard.lock(),
         guard.instance_id(),
@@ -1120,8 +1125,33 @@ pub(crate) fn settle_under_new_guard(ctx: &crate::ctx::Ctx, guard: &InstanceGuar
                 "[staged-apply] an interrupted change to instance '{}' was left: {reason}",
                 guard.instance_id()
             );
+            left.push(reason);
         }
     }
+    if left.is_empty() && has_stage(&root) {
+        left.push(format!(
+            "{} could not be cleared",
+            stage_root(&root).display()
+        ));
+    }
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(crate::instance_recovery::needs_attention(
+            guard.instance_id(),
+            &left,
+        ))
+    }
+}
+
+/// Settle the instance at `root` under the instance lock the caller holds (the way out's entry).
+pub(crate) fn settle_holding(
+    lock: &LockGuard,
+    instance_id: &str,
+    root: &Path,
+    receipts: Option<&rusqlite::Connection>,
+) -> Vec<StagedRecovery> {
+    settle(lock, instance_id, root, None, receipts)
 }
 
 /// [`recover`] cut off after `moves` of its rollback moves, as a second crash would (test seam).
@@ -1180,7 +1210,7 @@ fn settle(
     settle_inner(lock, instance_id, root, None, cleanup_crash, receipts)
 }
 
-fn has_stage(root: &Path) -> bool {
+pub(crate) fn has_stage(root: &Path) -> bool {
     !matches!(
         std::fs::symlink_metadata(stage_root(root)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -1805,7 +1835,7 @@ fn plain_or_absent(path: &Path) -> LauncherResult<()> {
     }
 }
 
-fn plain_directory(path: &Path) -> LauncherResult<()> {
+pub(crate) fn plain_directory(path: &Path) -> LauncherResult<()> {
     match std::fs::symlink_metadata(path) {
         Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => Ok(()),
         Ok(_) => Err(refused(format!("{} is not a plain folder", path.display()))),

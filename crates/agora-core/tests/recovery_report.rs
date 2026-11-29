@@ -1097,6 +1097,7 @@ fn asking_for_the_report_changes_nothing_in_the_data_root() {
     interrupted_install(&paths, InstallCrashPoint::Extracted);
     import_job(&paths, "job-one", "imported-one", "staging");
     trash_entry(&paths, "entry-1", Some(("deleted-one", "A Deleted World")));
+    stuck_instance(&paths, "half-changed");
 
     let before = snapshot(paths.root());
     let report = report(&paths);
@@ -1197,4 +1198,66 @@ fn changed(before: &[(String, u64, Vec<u8>)], after: &[(String, u64, Vec<u8>)]) 
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Records inside instance folders (staged applies, new-instance publications)
+// ---------------------------------------------------------------------------
+
+/// An instance folder holding a stage recovery cannot judge, and a publication record.
+fn stuck_instance(paths: &AppPaths, id: &str) -> PathBuf {
+    let root = paths.instances_root().join(id);
+    let stage = agora_core::staged_apply::stage_root(&root).join("op");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("half.jar"), b"half").unwrap();
+    std::fs::write(
+        root.join(agora_core::staged_apply::new_instance::JOURNAL),
+        b"{}",
+    )
+    .unwrap();
+    root
+}
+
+#[test]
+fn an_instance_holding_a_stage_or_a_publication_record_is_listed_with_its_command() {
+    let (_dir, paths) = data_root();
+    init_database(&paths);
+    stuck_instance(&paths, "half-changed");
+    std::fs::write(
+        paths.instances_root().join("a-file.txt"),
+        b"not an instance",
+    )
+    .unwrap();
+
+    let report = report(&paths);
+
+    for kind in [JournalKind::StagedApply, JournalKind::NewInstance] {
+        let found = entries_of(&report, kind);
+        assert_eq!(found.len(), 1, "{kind:?}: {found:?}");
+        assert_eq!(found[0].resource, "half-changed");
+        assert_eq!(found[0].outcome, RecoveryOutcome::Undecided);
+        assert_eq!(
+            found[0].command.as_deref(),
+            Some("agora instance recover half-changed")
+        );
+    }
+    assert_eq!(JournalKind::StagedApply.as_str(), "staged-apply");
+    assert_eq!(JournalKind::NewInstance.as_str(), "new-instance");
+}
+
+#[test]
+fn an_instance_whose_lock_is_held_is_busy_with_no_command() {
+    let (_dir, paths) = data_root();
+    init_database(&paths);
+    stuck_instance(&paths, "half-changed");
+    let locks = LockManager::new(paths.locks_root());
+    let _held = locks
+        .acquire(LockResource::Instance("half-changed".into()), "test")
+        .unwrap();
+
+    let report = report(&paths);
+
+    let found = entries_of(&report, JournalKind::StagedApply);
+    assert_eq!(found[0].outcome, RecoveryOutcome::Busy, "{found:?}");
+    assert!(found[0].command.is_none());
 }

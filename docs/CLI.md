@@ -203,7 +203,9 @@ Every command that needs launcher state opens `local_state.db` under the data ro
 | `needsHand` | It cannot be decided safely; the reason says why, and the command that resolves or overrides it |
 | `undecided` | This build does not decide that kind yet; the next start settles it with that kind's own rules |
 
-The kinds are `plugin-install` (a plugin package being installed, updated, rolled back or removed), `instance-import` (an instance being imported from another launcher), `tool-swap` (a tool running on a real install's `Data` folder), `user-files` (game files swapped in for a run), `database-recovery` (a damaged database moved aside with its restore unfinished), `recently-deleted` (a delete or a restore into, or out of, Recently deleted) and `snapshot-object-migration` (the old `snapshot-objects` store being moved into the content store). Plugin installs and imports live in the local database; the rest are markers or files under the data root.
+The kinds are `plugin-install` (a plugin package being installed, updated, rolled back or removed), `instance-import` (an instance being imported from another launcher), `tool-swap` (a tool running on a real install's `Data` folder), `user-files` (game files swapped in for a run), `database-recovery` (a damaged database moved aside with its restore unfinished), `recently-deleted` (a delete or a restore into, or out of, Recently deleted), `snapshot-object-migration` (the old `snapshot-objects` store being moved into the content store), `staged-apply` (a change to an instance's files, recorded in its `.agora_stage` folder) and `new-instance` (an instance being created, cloned or imported, recorded in its `.agora-new-instance.json`). Plugin installs and imports live in the local database; the rest are markers or files under the data root.
+
+`staged-apply` and `new-instance` entries are listed per instance folder with `undecided` and the command `agora instance recover <INSTANCE_ID>`: their decision needs the instance lock and the receipts in the local database, so the next start, or the next change to that instance, settles them. A held instance lock makes them `busy`, with no command.
 
 Doctor reports `snapshot-object-migration` as `wouldFinish` when legacy objects await a first migration or a reopen, or when a running migration can safely resume. For a running migration, a held store lock or a live writer gives `busy`. An unproven writer or changed legacy directory gives `needsHand`. Doctor probes the lock, reads the journal and lists the old store without taking the lock, hashing objects, or writing files. It includes one informational line for mismatches kept by the finished migration. An unusable journal is `needsHand` with `agora games content migrate --restart`. If a link blocks migration, doctor names the path and tells you to remove or replace it before running `agora games content migrate`.
 
@@ -465,6 +467,7 @@ agora instance lock
 agora instance unlock
 agora instance repair-loader
 agora instance recommend-memory
+agora instance recover <INSTANCE_ID> [--keep-aside --yes]
 agora instance delete
 agora instance deleted
 agora instance restore
@@ -503,6 +506,13 @@ Fabric and Quilt instance creation checks the generated client profile and verif
 Clone flags can omit saves (`--no-saves`), mods (`--no-mods`), resource packs (`--no-resource-packs`), shader packs (`--no-shader-packs`), screenshots (`--no-screenshots`), configuration (`--no-config`), `servers.dat` (`--no-servers`), or options (`--no-options`). `--hard-links` and `--sym-links` change filesystem behavior and should be used only when the destination and source relationship is understood.
 
 Locking prevents ordinary content mutation. Unlock explicitly before applying intended changes.
+
+`instance recover` settles an interrupted change Agora could not finish or undo on its own: a change to the instance's files cut off by a crash (its record is the instance's `.agora_stage` folder), or a new instance whose creation was cut off (`.agora-new-instance.json`). Startup, and every change to the instance, settle these whenever the evidence decides. When it does not — the record is damaged, holds files it does not explain, or was copied from elsewhere — the instance refuses every change with `ERR_INSTANCE_NEEDS_ATTENTION` until you decide. With no flag, `instance recover` tries again (the evidence may decide now, for example once the local database can be read) and prints why when it still cannot; it exits nonzero while anything is left. `--keep-aside --yes` moves what is left into the instance's `.agora/moved-aside/` folder and makes the instance usable as it stands. Nothing is deleted. The risk is that the change was cut off partway, so the instance may hold some of the new files and some of the old; Agora's copies of both are in that folder, and a snapshot from before the change can put the instance back. An instance another Agora is changing is left alone and the command says so. The desktop app offers the same two actions on the instance's page.
+
+```bash
+agora instance recover <INSTANCE_ID>
+agora instance recover <INSTANCE_ID> --keep-aside --yes
+```
 
 Deleted instances wait in Recently deleted for 30 days, or for the time set in the desktop app's Settings > General > Storage (the `games_recently_deleted_days` setting, shared by every game). `instance deleted` lists them with their entry ID (the ID to pass to `restore` and `purge`, which is not the instance ID), name, deletion time, and size. `instance restore` brings one back with its files and records; if its original ID has been taken, it returns under a new one and says so. `instance purge` sends one to the OS trash now and asks first unless you pass `--yes`; Agora cannot restore it afterwards, though the OS trash may still hold the files. Agora also runs the same cleanup when an instance command starts, so expired entries reach the trash without the desktop app open.
 

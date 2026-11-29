@@ -5859,7 +5859,7 @@ fn a_stored_user_tool_id_can_never_take_a_declared_tools_place() {
         ("user-nemesis", false),
     ] {
         let json = format!(
-            r#"{{"version":1,"tools":[{{"id":"{id}","name":"Fake","exe":"Game.exe","args":[],"known_tool_id":null}}]}}"#
+            r#"{{"version":1,"tools":[{{"id":"{id}","name":"Fake","exe":"Game.exe","args":["/c","exit","0"],"known_tool_id":null}}]}}"#
         );
         std::fs::write(f.instance_dir().join("user_tools.json"), json).unwrap();
         let result = run_user_tool(&f, id, &StagingLauncher::new(), false);

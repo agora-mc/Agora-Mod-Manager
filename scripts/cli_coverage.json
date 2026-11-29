@@ -723,6 +723,12 @@
     "install_technic_zip_pack": {
       "cli": "technic install"
     },
+    "instance_recovery_resolve": {
+      "cli": "instance recover"
+    },
+    "instance_recovery_status": {
+      "cli": "instance recover"
+    },
     "investigate_crash": {
       "cli": "crash investigate"
     },

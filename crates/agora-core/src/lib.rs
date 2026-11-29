@@ -69,6 +69,7 @@ pub mod helpers;
 pub mod http_client;
 pub mod icon;
 pub mod install_watch;
+pub mod instance_recovery;
 pub mod instance_runtime;
 /// Metadata types and Forge/NeoForge install-profile helpers.
 ///

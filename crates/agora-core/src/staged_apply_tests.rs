@@ -1017,12 +1017,12 @@ fn a_stage_folder_that_is_a_link_is_refused_and_what_it_points_at_is_untouched()
         "this process cannot create a folder link, so the check must not be skipped silently"
     );
 
-    let guard = guard(&ctx);
-    assert!(
-        Stage::begin(&guard, &root).is_err(),
-        "an apply never starts in a stage folder that leads out of the instance"
+    let refused = InstanceGuard::for_mutation(&ctx, ID, "staged apply test").unwrap_err();
+    assert_eq!(
+        refused.code(),
+        "ERR_INSTANCE_NEEDS_ATTENTION",
+        "no writer starts in an instance whose stage folder leads out of it: {refused}"
     );
-    drop(guard);
     let outcomes = staged_apply::recover(&ctx.lock_manager, ID, &root);
     assert!(
         matches!(outcomes.as_slice(), [StagedRecovery::NeedsHand(_)]),
@@ -1069,7 +1069,8 @@ fn recovery_through_a_linked_instance_folder_touches_nothing() {
         "this process cannot create a folder link, so the check must not be skipped silently"
     );
 
-    drop(guard(&ctx));
+    let refused = InstanceGuard::for_mutation(&ctx, ID, "staged apply test").unwrap_err();
+    assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
     let outcomes = staged_apply::recover(&ctx.lock_manager, ID, &root);
 
     assert!(

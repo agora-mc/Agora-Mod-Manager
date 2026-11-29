@@ -29,7 +29,9 @@
 //! * **plugin installs** and **launcher imports** live in the local database;
 //! * **tool swaps** and **user-files sessions** are files under the data root;
 //! * **a pending database recovery** and **Recently deleted restores** are markers rather than
-//!   journals, and they are startup blockers all the same.
+//!   journals, and they are startup blockers all the same;
+//! * **staged applies** and **new-instance publications** are records inside instance folders
+//!   (`.agora_stage`, `.agora-new-instance.json`), settled by `agora instance recover <id>`.
 //!
 //! The plugin install decides through the one recovery decision
 //! ([`crate::recovery::decide_readonly`]) *and* its own refusal checks
@@ -71,6 +73,10 @@ pub enum JournalKind {
     RecentlyDeleted,
     /// Moving the pre-B3a `snapshot-objects` store into the content store.
     SnapshotObjectMigration,
+    /// A change to an instance's files, staged and applied in one step.
+    StagedApply,
+    /// A new instance (created, cloned or imported) being put in place.
+    NewInstance,
 }
 
 impl JournalKind {
@@ -84,6 +90,8 @@ impl JournalKind {
             JournalKind::DatabaseRecovery => "database-recovery",
             JournalKind::RecentlyDeleted => "recently-deleted",
             JournalKind::SnapshotObjectMigration => "snapshot-object-migration",
+            JournalKind::StagedApply => "staged-apply",
+            JournalKind::NewInstance => "new-instance",
         }
     }
 }
@@ -171,7 +179,89 @@ pub fn report_with(paths: &AppPaths, view: &dyn ProcessView) -> RecoveryReport {
     file_journals(paths, &mut report);
     recently_deleted(paths, &mut report);
     snapshot_object_migration(paths, view, &mut report);
+    instance_journals(paths, &mut report);
     report
+}
+
+// ---------------------------------------------------------------------------
+// Records inside instance folders
+// ---------------------------------------------------------------------------
+
+/// A staged apply's stage and a new instance's publication record, one entry per instance folder
+/// that holds one. Their decisions need the instance lock and the receipts, so they are `undecided`
+/// unless the lock is held (`busy`), and each names the command that settles it, or keeps it aside.
+fn instance_journals(paths: &AppPaths, report: &mut RecoveryReport) {
+    let locks = LockManager::new(paths.locks_root());
+    let folders = match read_children(paths.instances_root(), None) {
+        Ok(folders) => folders,
+        Err(reason) => {
+            for kind in [JournalKind::StagedApply, JournalKind::NewInstance] {
+                report.not_searched.push(KindNotSearched {
+                    kind,
+                    reason: reason.clone(),
+                    blocking: true,
+                });
+            }
+            return;
+        }
+    };
+    for folder in folders {
+        // A file beside the instance folders holds no record; anything else (a folder, a link,
+        // something unreadable) is asked about.
+        if std::fs::symlink_metadata(&folder).is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = name_of(&folder);
+        for (kind, record) in [
+            (
+                JournalKind::NewInstance,
+                folder.join(crate::staged_apply::new_instance::JOURNAL),
+            ),
+            (
+                JournalKind::StagedApply,
+                crate::staged_apply::stage_root(&folder),
+            ),
+        ] {
+            if matches!(probe(&record), Probe::Absent) {
+                continue;
+            }
+            let mut entry = JournalEntry {
+                kind,
+                resource: name.clone(),
+                path: record.display().to_string(),
+                state: None,
+                outcome: RecoveryOutcome::Undecided,
+                reason:
+                    "An interrupted change is recorded here. The next start, or the next change \
+                         to this instance, settles it when the evidence decides; until then the \
+                         instance refuses changes. The command tries again, and with \
+                         `--keep-aside --yes` moves the record into the instance's \
+                         `.agora/moved-aside/` folder, deleting nothing."
+                        .into(),
+                command: Some(crate::instance_recovery::command(&name)),
+            };
+            match locks.probe(&LockResource::Instance(name.clone())) {
+                LockProbe::Free => {}
+                LockProbe::Held(_) => {
+                    entry.outcome = RecoveryOutcome::Busy;
+                    entry.reason = "Another Agora holds this instance's lock right now, so the \
+                                    change may still be running. Nothing would be done; the next \
+                                    start retries."
+                        .into();
+                    entry.command = None;
+                }
+                LockProbe::CantTell(why) => {
+                    entry.outcome = RecoveryOutcome::Busy;
+                    entry.reason = format!(
+                        "Agora could not tell whether another Agora holds this instance's lock \
+                         ({why}), so the change may still be running. Nothing was changed."
+                    );
+                    entry.command = None;
+                }
+            }
+            report.entries.push(entry);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

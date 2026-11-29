@@ -277,6 +277,7 @@ const NESTED_COMMANDS: &[&[&str]] = &[
     &["instance", "unlock"],
     &["instance", "repair-loader"],
     &["instance", "recommend-memory"],
+    &["instance", "recover"],
     &["instance", "delete"],
     &["instance", "deleted"],
     &["instance", "restore"],
@@ -8982,4 +8983,60 @@ fn a_migration_that_refuses_says_which_rows_in_the_error_the_user_reads() {
         stderr.contains("Minecraft one") && stderr.contains("Skyrim one"),
         "both rows the report names reach the user: {stderr}"
     );
+}
+
+/// An instance holding an interrupted change recovery cannot settle refuses changes; `instance
+/// recover` says why, refuses `--keep-aside` without `--yes`, and with both keeps the record aside,
+/// deleting nothing (MASTER_SPEC §32.11).
+#[test]
+fn instance_recover_explains_then_keeps_an_unsettled_change_aside() {
+    let (_tmp, data_dir) = temp_data_dir();
+    run_agora(&data_dir, &["paths"]);
+    create_vanilla_instance(&data_dir, "stuck-cli", "1.21");
+    let instance = data_dir.join("instances").join("stuck-cli");
+    let stage = instance.join(".agora_stage").join("op-without-journal");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("half.jar"), b"half").unwrap();
+
+    let asked = run_agora(&data_dir, &["instance", "recover", "stuck-cli"]);
+    assert!(
+        !asked.status.success(),
+        "an unsettled change is not success"
+    );
+    let said = String::from_utf8_lossy(&asked.stdout);
+    assert!(said.contains("no journal"), "the reason is shown: {said}");
+    assert!(stage.join("half.jar").exists());
+
+    let unconfirmed = run_agora(
+        &data_dir,
+        &["instance", "recover", "stuck-cli", "--keep-aside"],
+    );
+    assert!(!unconfirmed.status.success());
+    assert!(
+        stage.join("half.jar").exists(),
+        "nothing moves without --yes"
+    );
+
+    let kept = run_agora_json(
+        &data_dir,
+        &["instance", "recover", "stuck-cli", "--keep-aside", "--yes"],
+    );
+    assert!(
+        kept.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&kept.stdout).unwrap();
+    let at = value["resolution"]["keptAt"][0].as_str().unwrap();
+    assert!(
+        std::path::Path::new(at)
+            .join("op-without-journal/half.jar")
+            .exists(),
+        "kept, not deleted: {at}"
+    );
+    assert!(!instance.join(".agora_stage").exists());
+
+    let again = run_agora(&data_dir, &["instance", "recover", "stuck-cli"]);
+    assert!(again.status.success());
+    assert!(String::from_utf8_lossy(&again.stdout).contains("no interrupted change"));
 }
