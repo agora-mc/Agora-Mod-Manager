@@ -1320,3 +1320,44 @@ fn a_recovery_that_changes_the_instance_marks_it_changed() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. A file changed between the plan and its move
+// ---------------------------------------------------------------------------
+
+/// The plan judged `mods/agora.jar` Agora's (its hash matched); another program then rewrites it
+/// before the move. It is not moved into the stage to be deleted: the apply is refused, the
+/// rewrite is kept, and nothing else changed.
+#[test]
+fn a_file_rewritten_between_the_plan_and_its_move_is_kept() {
+    let (_dir, ctx, root) = fixture();
+    put(&root, "mods/agora.jar", b"agora-v1");
+    put(&root, "mods/other.jar", b"other");
+    let guard = guard(&ctx);
+    let mut stage = Stage::begin(&guard, &root).unwrap();
+    stage
+        .write(&rel("mods/new.jar"), b"new", Expect::Absent)
+        .unwrap();
+    stage
+        .write(
+            &rel("mods/agora.jar"),
+            b"agora-v2",
+            Expect::Agora(sha(b"agora-v1")),
+        )
+        .unwrap();
+    let live = root.join("mods/agora.jar");
+    stage.before_moves(move || fs::write(&live, b"rewritten by another program").unwrap());
+
+    let failure = stage.commit().unwrap_err();
+
+    assert_ne!(failure.state, NotApplied::RecoveryPending, "{failure}");
+    assert_eq!(
+        fs::read(root.join("mods/agora.jar")).unwrap(),
+        b"rewritten by another program"
+    );
+    assert!(
+        !root.join("mods/new.jar").exists(),
+        "nothing else was applied either"
+    );
+    no_stage_left(&root);
+}
