@@ -760,6 +760,7 @@ function bulkBatchPlanHashBlocking(intent: unknown) {
     blockingErrors: [{
       code: 'ERR_HASH_UNAVAILABLE',
       message: 'bulk-mod-a has no acceptable published hash for Curated source.',
+      itemId: 'bulk-mod-a',
     }],
   };
 }
