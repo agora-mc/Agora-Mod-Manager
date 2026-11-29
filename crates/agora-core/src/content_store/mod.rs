@@ -795,10 +795,7 @@ fn open_archive(archive_path: &Path) -> Result<SafeArchive, ContentError> {
 /// what changed is which code decides, not what a person is told.
 fn archive_error(error: ArchiveError) -> ContentError {
     match error {
-        ArchiveError::Unreadable {
-            path,
-            error: reason,
-        } if reason == "it is missing" => ContentError::Io(std::io::Error::new(
+        ArchiveError::Missing { path } => ContentError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("archive not found: {path}"),
         )),
