@@ -135,6 +135,23 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo check --release -p agora-desktop -p agora-cli -p agora-core -p agora-game-minecraft -p agora-game-creation -p agora-plugin-host
 
+  release-check-linux:
+    # The same on Linux, where the unix-only code (no-replace renames, the Linux game view) is
+    # compiled. The desktop app needs system libraries here, so it stays with the Windows job, as
+    # in clippy.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: release-check
+      - name: Release check of the CLI and the packages it ships
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --release -p agora-cli -p agora-core -p agora-game-api -p agora-game-minecraft -p agora-game-creation -p agora-plugin-host
+
   rust-tests:
     strategy:
       fail-fast: false
