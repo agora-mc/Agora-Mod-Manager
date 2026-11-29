@@ -1142,6 +1142,13 @@ fn settle_inner(
     cleanup_crash: Option<usize>,
     receipts: Option<&rusqlite::Connection>,
 ) -> Vec<StagedRecovery> {
+    // The instance folder itself first, whoever asked for this settle (startup, a stage, a guard
+    // being taken): a folder that is a link leads somewhere else, and nothing is settled through it.
+    if let Err(error) = plain_directory(root) {
+        return vec![StagedRecovery::NeedsHand(format!(
+            "the instance folder is not a plain folder, so nothing in it was settled: {error}"
+        ))];
+    }
     let base = stage_root(root);
     match std::fs::symlink_metadata(&base) {
         Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => {}
@@ -1232,15 +1239,22 @@ fn settle_inner(
             continue;
         }
         let dir = base.join(&folder);
-        let only_marker = std::fs::read_dir(&dir).and_then(|entries| {
-            let mut only = true;
+        let listing = std::fs::read_dir(&dir).and_then(|entries| {
+            let (mut only, mut empty) = (true, true);
             for entry in entries {
+                empty = false;
                 only &= entry?.file_name() == MARKER;
             }
-            Ok(only)
+            Ok((only, empty))
         });
-        let only_marker = match only_marker {
-            Ok(only) => only,
+        let only_marker = match listing {
+            // Nothing in it: a crash before `begin` wrote the marker, or after the cleanup removed
+            // it. Nothing there is anyone's, so it goes.
+            Ok((_, true)) => {
+                let _ = std::fs::remove_dir(&dir);
+                continue;
+            }
+            Ok((only, false)) => only,
             Err(error) => {
                 outcomes.push(StagedRecovery::NeedsHand(format!(
                     "{} could not be read: {error}. Nothing was changed.",
