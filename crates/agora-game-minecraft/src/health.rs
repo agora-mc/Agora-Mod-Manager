@@ -7,6 +7,7 @@ use crate::loader_compatibility::{
     LoaderCompatibilityRequest, LoaderConflict, LoaderRequirementResult, RequirementVerdict,
 };
 use crate::loader_manifests;
+#[cfg(debug_assertions)]
 use agora_core::db;
 use agora_core::dependency_ops::{
     AliasMap, DependencyDecl, DependencyImportance, IncompatibilityDecl, JarDeps, ProvidedMod,
@@ -1106,9 +1107,8 @@ fn compatibility_bridge_present(
 /// (the test fixtures) is allowed; a release build never opens an unsigned one.
 fn open_health_registry(path: &std::path::Path) -> Option<rusqlite::Connection> {
     let root = path.parent()?;
-    let bundle = root.join("registry.bundle");
     #[cfg(debug_assertions)]
-    if !bundle.exists() && !root.join("registry.db.sig").exists() {
+    if !root.join("registry.bundle").exists() && !root.join("registry.db.sig").exists() {
         return db::registry_connection(path).ok();
     }
     open_verified_registry_with_trust(root, &RegistryTrust::production())

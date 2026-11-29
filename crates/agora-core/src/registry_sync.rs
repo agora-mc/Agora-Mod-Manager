@@ -2931,6 +2931,8 @@ pub fn open_verified_registry_with_trust(
     app_data_dir: &Path,
     compiled: &RegistryTrust,
 ) -> LauncherResult<VerifiedRegistry> {
+    // Read only by the debug-only unsigned-database path below.
+    #[cfg(debug_assertions)]
     let trust = compiled;
     let bundle_path =
         paths::registry_bundle_path(app_data_dir).map_err(|_| LauncherError::RegistryMissing)?;
