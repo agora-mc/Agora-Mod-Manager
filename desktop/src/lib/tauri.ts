@@ -3795,14 +3795,14 @@ export const recommendInstanceMemory = (instanceId: string) =>
 
 /** A record of an interrupted change left in an instance folder (MASTER_SPEC §32.11). */
 export interface InstanceRecoveryPending {
-  kind: 'staged-apply' | 'new-instance' | 'content-convert';
+  kind: 'staged-apply' | 'new-instance' | 'content-convert' | 'snapshot-restore';
   path: string;
 }
 
 /** What settling an instance's interrupted change did. */
 export interface InstanceRecoveryResolution {
   settled: string[];
-  unresolved: { kind: 'staged-apply' | 'new-instance' | 'content-convert'; reason: string }[];
+  unresolved: { kind: 'staged-apply' | 'new-instance' | 'content-convert' | 'snapshot-restore'; reason: string }[];
   keptAt: string[];
   busy: string | null;
 }

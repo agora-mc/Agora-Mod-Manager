@@ -79,6 +79,8 @@ pub enum JournalKind {
     NewInstance,
     /// An instance's content being converted to shared links or separate copies.
     ContentConvert,
+    /// A snapshot being restored into an instance.
+    SnapshotRestore,
 }
 
 impl JournalKind {
@@ -95,6 +97,7 @@ impl JournalKind {
             JournalKind::StagedApply => "staged-apply",
             JournalKind::NewInstance => "new-instance",
             JournalKind::ContentConvert => "content-convert",
+            JournalKind::SnapshotRestore => "snapshot-restore",
         }
     }
 }
@@ -228,8 +231,19 @@ fn instance_journals(paths: &AppPaths, report: &mut RecoveryReport) {
                 JournalKind::ContentConvert,
                 crate::content_store::convert::journal_path(&folder),
             ),
+            (
+                JournalKind::SnapshotRestore,
+                crate::snapshot::restore_journal_path(&folder),
+            ),
         ] {
-            if matches!(probe(&record), Probe::Absent) {
+            // A restore may have left only its marker or its backup folder (an older build, or
+            // a journal already cleared): any of the three is the record.
+            let present = if kind == JournalKind::SnapshotRestore {
+                crate::snapshot::has_interrupted_restore(&folder)
+            } else {
+                !matches!(probe(&record), Probe::Absent)
+            };
+            if !present {
                 continue;
             }
             let mut entry = JournalEntry {

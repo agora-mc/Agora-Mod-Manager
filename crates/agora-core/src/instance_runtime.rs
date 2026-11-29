@@ -544,6 +544,19 @@ pub fn may_mutate_while_running(ctx: &Ctx, instance_id: &str, operation: &str) -
     })
 }
 
+/// [`may_mutate`] without waiting for the lock: startup settles an instance only when nothing holds
+/// it, and reports one that is held rather than queueing behind it.
+pub(crate) fn may_mutate_now(ctx: &Ctx, instance_id: &str, operation: &str) -> MayMutate {
+    decide(ctx, instance_id, operation, false, |resource, operation| {
+        ctx.lock_manager.acquire_with_timeout_typed(
+            resource,
+            operation,
+            std::time::Duration::ZERO,
+            None,
+        )
+    })
+}
+
 /// [`may_mutate`] with a bounded lock wait. Test-only: the production entry points use the lock
 /// manager's default wait, and a test must not spend thirty seconds proving it.
 #[cfg(test)]
