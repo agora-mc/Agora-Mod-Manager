@@ -367,6 +367,10 @@ pub fn classify_entry_name(name: &str) -> EntryName {
 /// An archive that could not be read, could not be held to its preset, or could not be extracted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArchiveError {
+    /// There is no file at the path (the same words as [`ArchiveError::Unreadable`], so a person
+    /// reads what they always did; a caller branches on the variant).
+    #[error("cannot read archive '{path}': it is missing")]
+    Missing { path: String },
     /// The file could not be opened or read at all.
     #[error("cannot read archive '{path}': {error}")]
     Unreadable { path: String, error: String },
@@ -569,9 +573,8 @@ impl Source {
         match std::fs::metadata(path) {
             Ok(_) => Ok(Self::Path(path.to_path_buf())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(ArchiveError::Unreadable {
+                Err(ArchiveError::Missing {
                     path: path.display().to_string(),
-                    error: "it is missing".to_string(),
                 })
             }
             Err(error) => Err(ArchiveError::Unreadable {
@@ -662,9 +665,8 @@ impl SafeArchive {
         let stored = match stored {
             Some(Ok(len)) => len,
             Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ArchiveError::Unreadable {
+                return Err(ArchiveError::Missing {
                     path: source.label(),
-                    error: "it is missing".to_string(),
                 })
             }
             Some(Err(error)) => {

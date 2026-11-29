@@ -1094,12 +1094,10 @@ fn archive_error(error: ArchiveError, archive_path: &Path) -> LauncherError {
         | ArchiveError::TooLarge { .. }
         | ArchiveError::RatioExceeded { .. }
         | ArchiveError::EntrySizeLies { .. } => LauncherError::ZipBomb,
-        ArchiveError::Unreadable { error: reason, .. } if reason.contains("missing") => {
-            LauncherError::Generic {
-                code: "ERR_ARCHIVE_OPEN".into(),
-                message: format!("Failed to open {}: {reason}", archive_path.display()),
-            }
-        }
+        ArchiveError::Missing { .. } => LauncherError::Generic {
+            code: "ERR_ARCHIVE_OPEN".into(),
+            message: format!("Failed to open {}: it is missing", archive_path.display()),
+        },
         ArchiveError::Escapes { .. }
         | ArchiveError::LinkEntry { .. }
         | ArchiveError::UnsafeNames { .. }
