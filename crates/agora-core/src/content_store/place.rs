@@ -143,7 +143,10 @@ fn copy_new(source: &Path, dest: &Path) -> std::io::Result<u64> {
         .write(true)
         .create_new(true)
         .open(dest)?;
-    match std::io::copy(&mut input, &mut output) {
+    // Synced before it is reported placed: a staged apply commits on the strength of it, and a
+    // copy still in the page cache at a power cut would leave the committed change with a torn file.
+    match std::io::copy(&mut input, &mut output).and_then(|bytes| output.sync_all().map(|()| bytes))
+    {
         Ok(bytes) => Ok(bytes),
         Err(e) => {
             // `create_new` proved this file is ours; remove it rather than leave a partial copy.
