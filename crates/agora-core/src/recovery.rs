@@ -111,6 +111,20 @@ impl OperationKind {
 pub trait JournalState: Serialize + DeserializeOwned {
     /// The kind this state belongs to.
     const KIND: OperationKind;
+
+    /// Whether the writer still holds the operation's lock in this state, so that a live writer
+    /// means the operation may still be going ([`Decision::Busy`]). The default, for operations
+    /// that hold their lock from the first journal write to the last.
+    ///
+    /// A state the writer *handed over* returns `false`: it released the lock and the operation
+    /// now lasts as long as something the kind records in its payload (a game session that swapped
+    /// files in, which outlives the swap by hours while the desktop that wrote it stays open).
+    /// [`decide`] then does not treat a live writer as busy, and the kind's own liveness rules,
+    /// behind the capability, decide. The writer is still recorded, and a journal with none still
+    /// needs a hand.
+    fn writer_holds_lock(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,8 +1201,12 @@ fn examine<S: JournalState>(
         }
     }
 
-    // The writer holding the lock can authorize actions for its own operation.
+    // The writer holding the lock can authorize actions for its own operation; a state the writer
+    // handed over is decided by the kind's own liveness rules, not by the writer's. A journal with
+    // no writer at all is still unknown liveness.
     let liveness = if writer_operation == Some(envelope.operation_id.as_str()) {
+        WriterLiveness::Gone
+    } else if !envelope.state.writer_holds_lock() && envelope.writer.is_some() {
         WriterLiveness::Gone
     } else {
         writer_liveness(envelope.writer.as_ref(), view)
@@ -1774,10 +1792,16 @@ mod tests {
     enum TestState {
         Starting,
         Done,
+        /// The writer released the lock: liveness is the kind's own (a game session).
+        HandedOver,
     }
 
     impl JournalState for TestState {
         const KIND: OperationKind = OperationKind::PluginInstall;
+
+        fn writer_holds_lock(&self) -> bool {
+            !matches!(self, TestState::HandedOver)
+        }
     }
 
     fn envelope() -> Envelope<TestState> {
@@ -2111,6 +2135,34 @@ mod tests {
             Decision::Busy(why) => assert!(why.contains("still running"), "{why}"),
             other => panic!("a live writer is busy, got {other:?}"),
         }
+    }
+
+    /// A state the writer handed over (it released the lock; the operation now lasts as long as
+    /// something the kind records, a game session) is not busy because its writer is alive: the
+    /// desktop that swapped a game's files in stays open for hours after the game exits.
+    #[test]
+    fn a_handed_over_state_is_not_busy_because_its_writer_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = LockManager::new(dir.path().join("locks"));
+        let path = dir.path().join("journal.json");
+        let mut envelope = envelope();
+        envelope.writer = process_identity::capture_self();
+        envelope.state = TestState::HandedOver;
+        write(&path, &envelope).unwrap();
+
+        assert!(
+            matches!(
+                decide::<TestState>(
+                    &locks,
+                    &LockResource::PluginInstall,
+                    &path,
+                    &NoContentProof,
+                    &process_identity::OsProcesses,
+                ),
+                Decision::Act(_)
+            ),
+            "the kind's own liveness rules decide a handed-over state"
+        );
     }
 
     #[test]
