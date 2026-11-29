@@ -778,6 +778,41 @@ pub enum ConflictResolution {
 
 /// Result of applying a merge, mirroring the honesty of the install pipeline's
 /// outcome but scoped to what this module owns.
+/// A merge that did not apply: why, whether the instance is as it was, and the snapshot taken
+/// before it (when one was). Reads as its message.
+#[derive(Debug)]
+pub struct MergeFailed {
+    pub message: String,
+    /// The instance is as it was: nothing moved, or every move was undone. False when putting it
+    /// back did not finish (the apply's journal finishes it at the next start).
+    pub rolled_back: bool,
+    pub snapshot_id: Option<String>,
+}
+
+/// A failure before anything changed (and before the snapshot).
+impl From<String> for MergeFailed {
+    fn from(message: String) -> Self {
+        MergeFailed {
+            message,
+            rolled_back: true,
+            snapshot_id: None,
+        }
+    }
+}
+
+impl std::fmt::Display for MergeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::ops::Deref for MergeFailed {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
 #[derive(Debug)]
 pub struct MergeOutcome {
     /// Snapshot taken before any mutation; restorable if the caller needs to.
@@ -1453,12 +1488,13 @@ pub fn apply_merge(
     plan: &PackMergePlan,
     resolutions: &BTreeMap<String, ConflictResolution>,
     reconciled_manifest: &agora_core::models::InstanceManifest,
-) -> Result<MergeOutcome, String> {
+) -> Result<MergeOutcome, MergeFailed> {
     if !staged_dir.is_dir() {
         return Err(format!(
             "staged THEIRS tree is not a directory: {}",
             staged_dir.display()
-        ));
+        )
+        .into());
     }
     // The new baseline is read back out of the staged tree, so an empty stage
     // would record an empty baseline — and an empty baseline is precisely what
@@ -1470,14 +1506,15 @@ pub fn apply_merge(
         return Err(format!(
             "staged THEIRS tree is empty: {}; refusing to apply a merge that would erase the pack baseline",
             staged_dir.display()
-        ));
+        ).into());
     }
     for conflict in &plan.conflicts {
         if !resolutions.contains_key(&conflict.key) {
             return Err(format!(
                 "conflict '{}' is unresolved; provide a resolution before applying",
                 conflict.key
-            ));
+            )
+            .into());
         }
     }
 
@@ -1496,13 +1533,15 @@ pub fn apply_merge(
                     return Err(format!(
                         "staged file missing for resolved conflict '{}': {}",
                         conflict.key, theirs_path
-                    ));
+                    )
+                    .into());
                 }
             } else {
                 return Err(format!(
                     "cannot TakeTheirs for '{}': the new pack does not ship this file",
                     conflict.key
-                ));
+                )
+                .into());
             }
         }
     }
@@ -1512,7 +1551,8 @@ pub fn apply_merge(
             return Err(format!(
                 "staged file missing for '{}': {}",
                 action.key, action.logical_path
-            ));
+            )
+            .into());
         }
     }
 
@@ -1534,7 +1574,8 @@ pub fn apply_merge(
         return Err(format!(
             "refusing to apply: these paths would be written but could not be rolled back: {}",
             uncovered.join(", ")
-        ));
+        )
+        .into());
     }
     let snapshot = snapshot::create_snapshot_scoped(instance_dir, Some("pack-merge"), &scope_refs)?;
 
@@ -1597,7 +1638,11 @@ pub fn apply_merge(
         Ok(staged) => staged,
         Err(error) => {
             drop(stage);
-            return Err(restored(error));
+            return Err(MergeFailed {
+                message: restored(error),
+                rolled_back: true,
+                snapshot_id: Some(snapshot.id.clone()),
+            });
         }
     };
     #[cfg(test)]
@@ -1620,7 +1665,8 @@ pub fn apply_merge(
     let report = match committed {
         Ok(report) => report,
         Err(failure) => {
-            return Err(match failure.state {
+            let rolled_back = failure.state != NotApplied::RecoveryPending;
+            let message = match failure.state {
                 NotApplied::Unchanged | NotApplied::RolledBack => restored(failure.to_string()),
                 NotApplied::RecoveryPending => format!(
                     "merge apply failed and putting the instance back did not finish; it is \
@@ -1628,7 +1674,12 @@ pub fn apply_merge(
                      pre-merge snapshot {} can restore it: {failure}",
                     snapshot.id
                 ),
-            })
+            };
+            return Err(MergeFailed {
+                message,
+                rolled_back,
+                snapshot_id: Some(snapshot.id.clone()),
+            });
         }
     };
 
@@ -2098,14 +2149,14 @@ pub fn update_pack<F: PackFileFetcher>(
         &reconciled,
     ) {
         Ok(outcome) => outcome,
-        Err(error) => {
-            // apply_merge leaves the instance as it was on failure and says so in the
-            // message; an undo it could not finish is flagged there.
+        Err(failure) => {
+            // Whether the instance is as it was, and which snapshot holds it, come from the
+            // merge itself: an undo still pending is not reported as done.
             return PackUpdateOutcome::Failed {
                 phase: "apply".into(),
-                error,
-                rolled_back: true,
-                snapshot_id: None,
+                error: failure.message,
+                rolled_back: failure.rolled_back,
+                snapshot_id: failure.snapshot_id,
             };
         }
     };
@@ -4782,7 +4833,11 @@ mod tests {
                 &reconciled,
             );
             PACK_UPDATE_TEST_CRASH.with(|slot| slot.set(None));
-            assert!(result.is_err(), "{boundary:?}: the seam stops the commit");
+            let failure = result.err().expect("the seam stops the commit");
+            assert!(
+                !failure.rolled_back && failure.snapshot_id.is_some(),
+                "{boundary:?}: a cut-off merge is not reported as put back, and names its snapshot"
+            );
             drop(guard);
 
             // The next start (or the next change to the instance) settles it.
@@ -5105,6 +5160,7 @@ mod tests {
             &resolutions,
             &reconciled,
         )
+        .map_err(|failure| failure.message)
     }
 
     #[test]
