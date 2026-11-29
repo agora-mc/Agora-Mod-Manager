@@ -7962,6 +7962,38 @@ pub async fn recommend_instance_memory(
         .memory_recommendation(&instance_id)
 }
 
+/// The interrupted changes left in an instance folder, read-only (MASTER_SPEC §32.11). An
+/// instance with one refuses changes until it is settled.
+#[tauri::command]
+pub async fn instance_recovery_status(
+    app: tauri::AppHandle,
+    instance_id: String,
+) -> LauncherResult<Vec<agora_core::instance_recovery::Pending>> {
+    let ctx = crate::core_context(&app)?;
+    agora_core::instance_recovery::pending(&ctx, &instance_id)
+}
+
+/// Settle an instance's interrupted change again, and with `keep_aside`, move what is still
+/// unsettled into the instance's `.agora/moved-aside/` folder (deleting nothing).
+#[tauri::command]
+pub async fn instance_recovery_resolve(
+    app: tauri::AppHandle,
+    instance_id: String,
+    keep_aside: bool,
+) -> LauncherResult<agora_core::instance_recovery::Resolution> {
+    let ctx = crate::core_context(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        agora_core::instance_recovery::resolve(&ctx, &instance_id, keep_aside)
+    })
+    .await
+    .map_err(|error| {
+        agora_core::error::LauncherError::generic(
+            agora_core::error_code::ErrorCode::RecoveryRefused,
+            format!("resolving the interrupted change stopped: {error}"),
+        )
+    })?
+}
+
 // ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------

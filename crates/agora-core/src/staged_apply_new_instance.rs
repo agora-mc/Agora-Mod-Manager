@@ -33,7 +33,7 @@ use crate::recovery::{
 /// The publication's journal, inside the folder it describes.
 pub const JOURNAL: &str = ".agora-new-instance.json";
 /// The ownership marker, beside it.
-const MARKER: &str = ".agora-new-instance.owner.json";
+pub(crate) const MARKER: &str = ".agora-new-instance.owner.json";
 
 /// Whether `name`, at the top of an instance folder, is one of the names Agora's own crash
 /// records use there (this protocol's journal and marker, staged apply's stage). Nothing an

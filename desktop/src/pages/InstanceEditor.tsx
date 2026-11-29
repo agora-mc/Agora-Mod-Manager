@@ -15,6 +15,7 @@ import { takeRequestedEditorTab } from '../lib/editorDeepLink';
 import { focusSkipTarget } from '../lib/skipLink';
 import { InstallFlow } from '../components/InstallFlow';
 import { LaunchFailedBanner } from '../components/LaunchFailedBanner';
+import { InstanceRecoveryBanner } from '../components/InstanceRecoveryBanner';
 import { LauncherImportWizard } from '../components/LauncherImportWizard';
 import { DependencyPrompt } from '../components/DependencyPrompt';
 import { PackInstallProgressBar, usePackInstall } from '../components/PackInstallProgress';
@@ -2303,6 +2304,11 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
           </div>
 
           {packInstall && <PackInstallProgressBar task={packInstall} />}
+
+          <InstanceRecoveryBanner
+            instanceId={instanceId}
+            onResolved={() => { void reloadInstance().catch((cause) => setError(formatError(cause))); }}
+          />
 
           {launchFailure && !processRunning && !processLaunching && (
             <LaunchFailedBanner

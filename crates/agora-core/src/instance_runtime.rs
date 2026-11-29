@@ -484,7 +484,9 @@ pub enum MayMutate {
     },
     /// A record that answers the question could not be read, or a launch was recorded with no
     /// process identity to verify, or the instance lock could not be taken for a reason other
-    /// than someone holding it. Nothing is known, so nothing may change.
+    /// than someone holding it, or an interrupted change in the instance could not be settled
+    /// (`ERR_INSTANCE_NEEDS_ATTENTION`, resolved by [`crate::instance_recovery::resolve`]).
+    /// Nothing is known, so nothing may change.
     CantTell { error: LauncherError },
 }
 
@@ -599,7 +601,9 @@ fn decide(
         lock,
         allow_while_running,
     };
-    crate::staged_apply::settle_under_new_guard(ctx, &guard);
+    if let Err(error) = crate::staged_apply::settle_under_new_guard(ctx, &guard) {
+        return MayMutate::CantTell { error };
+    }
     MayMutate::Yes(guard)
 }
 
@@ -825,7 +829,9 @@ impl InstanceGuard {
             lock,
             allow_while_running,
         };
-        crate::staged_apply::settle_under_new_guard(ctx, &guard);
+        if let Err(error) = crate::staged_apply::settle_under_new_guard(ctx, &guard) {
+            return MayMutate::CantTell { error };
+        }
         MayMutate::Yes(guard)
     }
 

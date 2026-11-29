@@ -1526,6 +1526,24 @@ enum InstanceCmd {
     },
     /// Explain the current automatic memory estimate without changing settings.
     RecommendMemory { id: String },
+    /// Settle an interrupted change Agora could not finish or undo on its own (MASTER_SPEC §32.11).
+    ///
+    /// An instance holding one refuses every change until it is settled. With no flag, recovery
+    /// tries again (the evidence may decide now) and says why when it still cannot. `--keep-aside`
+    /// moves what is left into the instance's `.agora/moved-aside/` folder and deletes nothing; the
+    /// risk is that the instance may hold part of the change, with Agora's copies of the old and new
+    /// files in that folder (a snapshot from before the change can put it back).
+    Recover {
+        /// Instance ID (the instance's folder name).
+        id: String,
+        #[arg(
+            long,
+            help = "Keep what recovery cannot settle aside, deleting nothing"
+        )]
+        keep_aside: bool,
+        #[arg(long, requires = "keep_aside", help = "Confirm --keep-aside")]
+        yes: bool,
+    },
     #[command(flatten)]
     Parity(cli_content_parity::InstanceParityCmd),
     /// Check installed content for newer versions. With --apply, plan the updates
@@ -3699,7 +3717,8 @@ fn offline_keygen(out: &Path, key_id: &str, json: bool) -> anyhow::Result<()> {
     } else {
         println!("Private key written to {}.", out.display());
         println!(
-            "Keep it safe and out of your repository. If you lose it you cannot ship              updates to existing installs, and nothing can restore that."
+            "Keep it safe and out of your repository. If you lose it you cannot ship \
+             updates to existing installs, and nothing can restore that."
         );
         println!();
         println!("Put this in your package as agora-plugin-update.json:");
@@ -5231,6 +5250,59 @@ async fn run_instance_command(
                 );
             }
         }
+        InstanceCmd::Recover {
+            id,
+            keep_aside,
+            yes,
+        } => {
+            use agora_core::error::LauncherError;
+            use agora_core::error_code::ErrorCode;
+            if keep_aside && !yes {
+                anyhow::bail!(
+                    "--keep-aside moves what recovery cannot settle into {id}'s .agora/moved-aside/ \
+                     folder and leaves the instance as it stands, which may hold part of the \
+                     interrupted change. Nothing is deleted. Pass --yes to confirm."
+                );
+            }
+            let resolution = agora_core::instance_recovery::resolve(ctx, &id, keep_aside)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"instanceId": id, "resolution": resolution})
+                );
+            } else {
+                for line in &resolution.settled {
+                    println!("{line}");
+                }
+                for kept in &resolution.kept_at {
+                    println!("Kept aside, nothing deleted: {kept}");
+                }
+                for left in &resolution.unresolved {
+                    println!("Still needs a hand: {}", left.reason);
+                }
+                if resolution.settled.is_empty()
+                    && resolution.kept_at.is_empty()
+                    && resolution.unresolved.is_empty()
+                    && resolution.busy.is_none()
+                {
+                    println!("Instance '{id}' has no interrupted change.");
+                }
+            }
+            if let Some(busy) = resolution.busy {
+                return Err(LauncherError::generic(ErrorCode::LockContested, busy).into());
+            }
+            if !resolution.unresolved.is_empty() {
+                return Err(LauncherError::generic(
+                    ErrorCode::InstanceNeedsAttention,
+                    format!(
+                        "Instance '{id}' still holds an interrupted change. Run \
+                         `agora instance recover {id} --keep-aside --yes` to keep it aside and use \
+                         the instance as it stands."
+                    ),
+                )
+                .into());
+            }
+        }
         InstanceCmd::RecommendMemory { id } => {
             let recommendation = InstanceService::new(ctx.clone()).memory_recommendation(&id)?;
             if json {
@@ -5811,10 +5883,12 @@ async fn run_auth_command(
             } else {
                 match open_url_in_browser(&flow.verification_uri) {
                     Ok(()) => eprintln!(
-                        "Opened your browser. Waiting for you to finish signing in…                              (Ctrl-C to cancel)"
+                        "Opened your browser. Waiting for you to finish signing in… \
+                             (Ctrl-C to cancel)"
                     ),
                     Err(error) => eprintln!(
-                        "Could not open a browser ({error}). Open the link above manually.                              Waiting… (Ctrl-C to cancel)"
+                        "Could not open a browser ({error}). Open the link above manually. \
+                             Waiting… (Ctrl-C to cancel)"
                     ),
                 }
             }

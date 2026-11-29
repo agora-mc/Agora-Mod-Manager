@@ -649,6 +649,8 @@ pub fn run() {
             commands::update_instance_java,
             commands::update_instance_jvm,
             commands::recommend_instance_memory,
+            commands::instance_recovery_status,
+            commands::instance_recovery_resolve,
             commands::cancel_java_runtime,
             commands::open_instance_folder,
             commands::open_data_folder,
