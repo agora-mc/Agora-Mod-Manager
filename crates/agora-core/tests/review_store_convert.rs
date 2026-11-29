@@ -14,6 +14,9 @@ use tempfile::TempDir;
 fn test_ctx() -> (TempDir, Ctx) {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = Ctx::for_testing(tmp.path().to_path_buf());
+    // A conversion takes the instance guard, which reads the game-session records in the local
+    // database: a data root without one could not tell whether a game is running.
+    agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
     (tmp, ctx)
 }
 
