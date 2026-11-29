@@ -719,47 +719,19 @@ impl ImportService {
             }
         };
 
-        // The commit point: the row and the publication's receipt in one transaction. Before it a
-        // crash leaves the published folder for the next start to remove; after it, the instance.
-        let mut conn = conn;
-        let registered = match self.ctx.paths.instance_dir(&result.instance_id) {
-            Ok(instance_dir) => new_instance::commit_with_receipt(&instance_dir, &mut conn, |tx| {
-                agora_core::db::upsert_instance(tx, crate::GAME_ID, &row).map_err(|error| {
-                    LauncherError::Generic {
-                        code: "ERR_LOCAL_STATE_FAILED".into(),
-                        message: error.to_string(),
-                    }
-                })
-            }),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = registered {
-            let _ = rollback();
-            op.fail(error.to_string());
-            return Err(LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: format!("Failed to register imported instance: {error}"),
-            });
-        }
-
-        if let Err(error) = check(&op, &cancel) {
-            let _ = rollback();
-            let _ = agora_core::db::delete_instance(&conn, &result.instance_id);
-            return Err(error);
-        }
-
-        // A pack imported from a file on disk remembers which file, so the
-        // instance list can say where it came from. Cosmetic: a failure to
-        // write it must not undo an import that otherwise worked.
-        if let ImportSource::Mrpack {
-            path,
-            origin_url: None,
-            ..
-        } = &request.source
-        {
-            if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+        // Everything the registration records is decided here, while the folder is published but
+        // not registered (a crash still removes it), so it commits with the row below.
+        //
+        // A pack imported from a file on disk remembers which file, so the instance list can say
+        // where it came from.
+        let file_record = match &request.source {
+            ImportSource::Mrpack {
+                path,
+                origin_url: None,
+                ..
+            } => path.file_name().and_then(|n| n.to_str()).map(|file_name| {
                 let now = chrono::Utc::now().to_rfc3339();
-                let record = agora_core::db::InstanceImportRecord {
+                agora_core::db::InstanceImportRecord {
                     instance_id: result.instance_id.clone(),
                     launcher_kind: mrpack_origin_kind(file_name),
                     installation_key: "file".into(),
@@ -771,17 +743,13 @@ impl ImportService {
                     imported_at: now.clone(),
                     updated_at: now,
                     last_result: "imported".into(),
-                };
-                let _ = agora_core::db::replace_instance_import(&conn, &record, &[]);
-            }
-        }
-
-        // ── Pack file inventory for any pack-like import (M1c).
-        // Full per-file list lives in `instance_pack_files`; only the hash
-        // lives in the manifest. `import.rs` already stamped the hash for
-        // direct `import_mrpack` calls, but the service is the durable DB
-        // writer — collect from the promoted dir and persist.
-        if matches!(
+                }
+            }),
+            _ => None,
+        };
+        // A pack-like import's inventory (M1c): the full per-file list goes to
+        // `instance_pack_files`, its hash to the manifest, which is put right here if it disagrees.
+        let pack_like = matches!(
             request.source,
             ImportSource::Mrpack { .. }
                 | ImportSource::PrismZip(_)
@@ -789,44 +757,65 @@ impl ImportService {
                 | ImportSource::TechnicSolder(_)
                 | ImportSource::TechnicZip(_)
                 | ImportSource::ProviderPack(_)
-        ) {
-            if let Ok(instance_dir) = self.ctx.paths.instance_dir(&result.instance_id) {
-                if instance_dir.exists() {
-                    if let Ok(files) = crate::pack_inventory::collect_pack_inventory(&instance_dir)
-                    {
-                        let computed_hash = if files.is_empty() {
-                            None
-                        } else {
-                            Some(crate::pack_inventory::pack_content_hash(&files))
-                        };
-                        // Best-effort DB write; do not fail import on DB error.
-                        let _ = agora_core::db::replace_instance_pack_files(
-                            &conn,
-                            &result.instance_id,
-                            &files,
-                        );
-                        // Ensure manifest hash matches computed hash (defense in depth
-                        // for older import paths or empty inventory).
-                        let manifest_path = instance_dir.join("instance_manifest.json");
-                        if let Ok(mut manifest) = agora_core::helpers::read_manifest(&manifest_path)
-                        {
-                            let needs_patch = match &manifest.pack_origin {
-                                Some(o) => o.pack_content_hash != computed_hash,
-                                None => computed_hash.is_some(),
-                            };
-                            if needs_patch {
-                                if let Some(origin) = manifest.pack_origin.as_mut() {
-                                    origin.pack_content_hash = computed_hash;
-                                    agora_core::helpers::atomic_write_manifest(
-                                        &manifest_path,
-                                        &manifest,
-                                    )?;
-                                }
-                            }
-                        }
+        );
+        let instance_dir = match self.ctx.paths.instance_dir(&result.instance_id) {
+            Ok(dir) => dir,
+            Err(error) => {
+                let _ = rollback();
+                op.fail(error.to_string());
+                return Err(error);
+            }
+        };
+        let pack_files = if pack_like {
+            match crate::pack_inventory::collect_pack_inventory(&instance_dir) {
+                Ok(files) => {
+                    if let Err(error) = stamp_pack_content_hash(&instance_dir, &files) {
+                        let _ = rollback();
+                        op.fail(error.to_string());
+                        return Err(error);
                     }
+                    Some(files)
+                }
+                // The import stands without it; the next pack merge then has no baseline and
+                // treats the files as the user's, which is the safe reading.
+                Err(error) => {
+                    eprintln!(
+                        "[import] no pack inventory for {}: {error}",
+                        result.instance_id
+                    );
+                    None
                 }
             }
+        } else {
+            None
+        };
+
+        // The commit point: the row, the record, the inventory and the publication's receipt in one
+        // transaction. Before it a crash leaves the published folder for the next start to remove;
+        // after it, the instance, whole.
+        let mut conn = conn;
+        let registered = new_instance::commit_with_receipt(&instance_dir, &mut conn, |tx| {
+            let failed = |error: anyhow::Error| LauncherError::Generic {
+                code: "ERR_LOCAL_STATE_FAILED".into(),
+                message: error.to_string(),
+            };
+            agora_core::db::upsert_instance(tx, crate::GAME_ID, &row).map_err(failed)?;
+            if let Some(record) = &file_record {
+                agora_core::db::replace_instance_import(tx, record, &[]).map_err(failed)?;
+            }
+            if let Some(files) = &pack_files {
+                agora_core::db::replace_instance_pack_files(tx, &result.instance_id, files)
+                    .map_err(failed)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = registered {
+            let _ = rollback();
+            op.fail(error.to_string());
+            return Err(LauncherError::Generic {
+                code: "ERR_LOCAL_STATE_FAILED".into(),
+                message: format!("Failed to register imported instance: {error}"),
+            });
         }
 
         // ── Phase 6: Health validation ──────────────────────────────────
@@ -837,12 +826,8 @@ impl ImportService {
                     ProgressPhase::HealthScan,
                     "Running health scan…",
                 ));
-                if let Err(error) = check(&op, &cancel) {
-                    let _ = rollback();
-                    let _ = agora_core::db::delete_instance(&conn, &result.instance_id);
-                    return Err(error);
-                }
-
+                // Past the commit point the instance is registered: a cancel now skips the
+                // advisory scan, it does not take the import back.
                 let manifest_path = instance_dir.join("instance_manifest.json");
                 {
                     if let Ok(manifest) = agora_core::helpers::read_manifest(&manifest_path) {
@@ -1066,6 +1051,27 @@ impl ImportService {
 
 /// Remove a promoted instance directory so no filesystem-only unregistered
 /// instance remains after a registration failure.
+/// Put the manifest's pack content hash right for `files`, before the instance is registered
+/// (defense in depth for import paths that stamp it differently).
+fn stamp_pack_content_hash(
+    instance_dir: &std::path::Path,
+    files: &[agora_core::db::InstancePackFile],
+) -> LauncherResult<()> {
+    let computed_hash =
+        (!files.is_empty()).then(|| crate::pack_inventory::pack_content_hash(files));
+    let manifest_path = instance_dir.join("instance_manifest.json");
+    let Ok(mut manifest) = agora_core::helpers::read_manifest(&manifest_path) else {
+        return Ok(());
+    };
+    if let Some(origin) = manifest.pack_origin.as_mut() {
+        if origin.pack_content_hash != computed_hash {
+            origin.pack_content_hash = computed_hash;
+            agora_core::helpers::atomic_write_manifest(&manifest_path, &manifest)?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_promoted(
     paths: &agora_core::app_paths::AppPaths,
     instance_id: &str,
@@ -1221,6 +1227,39 @@ mod tests {
             .filter(|name| name.starts_with(".agora-new-instance"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let conn = db::local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        assert!(db::get_instance(&conn, &result.instance_id)
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A folder being imported may hold files named like Agora's own crash records (one exported
+    /// mid-change, or crafted): they are never brought in, so they cannot overwrite the import's
+    /// own record, and the import registers as usual.
+    #[tokio::test]
+    async fn an_imported_folder_never_brings_in_agoras_record_names() {
+        let ctx = test_ctx();
+        let svc = ImportService::new(ctx.clone());
+        let tmp = test_tmp("reserved");
+        let src = tmp.join("reserved-src");
+        std::fs::create_dir_all(src.join("mods")).unwrap();
+        std::fs::write(src.join("mods").join("a.jar"), b"mod").unwrap();
+        std::fs::write(src.join(new_instance::JOURNAL), b"not a record").unwrap();
+        std::fs::create_dir_all(src.join(".agora_stage").join("junk")).unwrap();
+
+        let result = svc
+            .run_import(ImportRequest {
+                source: ImportSource::Directory(src),
+                symlink_saves: false,
+            })
+            .await
+            .unwrap();
+
+        let dir = ctx.paths.instance_dir(&result.instance_id).unwrap();
+        assert!(dir.join("mods").join("a.jar").exists());
+        assert!(!dir.join(new_instance::JOURNAL).exists());
+        assert!(!dir.join(".agora_stage").exists());
         let conn = db::local_state_connection(&ctx.paths.local_state_db()).unwrap();
         assert!(db::get_instance(&conn, &result.instance_id)
             .unwrap()

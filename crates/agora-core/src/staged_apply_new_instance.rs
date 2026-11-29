@@ -35,6 +35,15 @@ pub const JOURNAL: &str = ".agora-new-instance.json";
 /// The ownership marker, beside it.
 const MARKER: &str = ".agora-new-instance.owner.json";
 
+/// Whether `name`, at the top of an instance folder, is one of the names Agora's own crash
+/// records use there (this protocol's journal and marker, staged apply's stage). Nothing an
+/// importer or a clone brings in may take one: it would overwrite, or impersonate, the record
+/// that decides what recovery does with the folder.
+pub fn is_reserved_name(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    name == JOURNAL || name == MARKER || name == super::STAGE_DIR
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum State {
@@ -63,16 +72,6 @@ pub fn begin(staging: &Path, instance_id: &str, final_dir: &Path) -> LauncherRes
     side_by_side(staging, final_dir)?;
     std::fs::create_dir(staging).map_err(|error| io(staging, error))?;
     recovery::sync_parent(staging).map_err(|error| io(staging, error))?;
-    record(staging, instance_id, final_dir)
-}
-
-/// [`begin`] for a staging folder a writer has just built itself in one step (a clone makes its
-/// copy aside and renames it into place): the record is written into it straight away. Prefer
-/// [`begin`], which covers the build too; between the build and this call the folder is not yet
-/// the publication's.
-pub fn adopt(staging: &Path, instance_id: &str, final_dir: &Path) -> LauncherResult<String> {
-    side_by_side(staging, final_dir)?;
-    plain_directory(staging)?;
     record(staging, instance_id, final_dir)
 }
 
@@ -116,6 +115,30 @@ fn record(staging: &Path, instance_id: &str, final_dir: &Path) -> LauncherResult
     };
     recovery::write(&staging.join(JOURNAL), &journal)?;
     Ok(operation)
+}
+
+/// Move what a writer built in `built` (a folder inside the begun `staging`, so covered by its
+/// record) up into `staging` itself, then remove `built`. A writer that builds a whole tree in one
+/// step of its own (a clone) uses it; nothing it brings takes a name the record uses
+/// ([`is_reserved_name`]).
+pub fn take_built_contents(staging: &Path, built: &Path) -> LauncherResult<()> {
+    if built.parent() != Some(staging) || !staging.join(JOURNAL).is_file() {
+        return Err(refused(format!(
+            "{} is not a folder inside a begun new instance",
+            built.display()
+        )));
+    }
+    plain_directory(built)?;
+    for entry in std::fs::read_dir(built).map_err(|error| io(built, error))? {
+        let entry = entry.map_err(|error| io(built, error))?;
+        let name = entry.file_name();
+        if name.to_str().is_none_or(is_reserved_name) {
+            continue;
+        }
+        let to = staging.join(&name);
+        std::fs::rename(entry.path(), &to).map_err(|error| io(&to, error))?;
+    }
+    std::fs::remove_dir_all(built).map_err(|error| io(built, error))
 }
 
 /// Give the built folder its final name. Refused, and nothing changed, when that name is taken.
@@ -573,31 +596,6 @@ mod tests {
     }
 
     #[test]
-    fn an_adopted_folder_is_published_and_recovered_like_a_begun_one() {
-        let (_dir, ctx, mut conn) = fixture();
-        let (staging, final_dir) = names(&ctx);
-        std::fs::create_dir_all(staging.join("mods")).unwrap();
-        std::fs::write(staging.join("mods/a.jar"), b"a").unwrap();
-
-        adopt(&staging, "new", &final_dir).unwrap();
-        publish(&staging, &final_dir).unwrap();
-        commit_with_receipt(&final_dir, &mut conn, register).unwrap();
-
-        assert_eq!(std::fs::read(final_dir.join("mods/a.jar")).unwrap(), b"a");
-        assert!(!final_dir.join(JOURNAL).exists());
-        assert!(registered(&conn));
-        assert!(adopt(
-            &final_dir.join("mods/a.jar"),
-            "x",
-            &final_dir.join("mods/b")
-        )
-        .is_err());
-    }
-
-    /// A power cut after the receipt was dropped but before the record's removal reached the disk:
-    /// the record is back, the receipt is gone, and the instance is registered. The evidence
-    /// disagrees, so the folder is kept and the disagreement reported; never deleted.
-    #[test]
     fn a_registered_instance_whose_receipt_is_gone_is_never_removed() {
         let (_dir, ctx, mut conn) = fixture();
         let (staging, final_dir) = built(&ctx);
@@ -641,6 +639,27 @@ mod tests {
             launch_mode_override: "auto".into(),
             import_source: None,
             total_play_ms: 0,
+        }
+    }
+
+    #[test]
+    fn the_names_of_agoras_own_records_are_reserved() {
+        for name in [
+            JOURNAL,
+            MARKER,
+            ".agora_stage",
+            ".AGORA_STAGE",
+            ".agora-new-instance.json.",
+        ] {
+            assert!(is_reserved_name(name), "{name}");
+        }
+        for name in [
+            "mods",
+            ".agora",
+            "options.txt",
+            ".agora-new-instance.json.bak",
+        ] {
+            assert!(!is_reserved_name(name), "{name}");
         }
     }
 
