@@ -189,6 +189,9 @@ pub(crate) fn commit_receipt(
 fn clear(final_dir: &Path, conn: &rusqlite::Connection, operation: &str) -> LauncherResult<()> {
     remove_if_there(&final_dir.join(JOURNAL))?;
     remove_if_there(&final_dir.join(MARKER))?;
+    // The removals are on disk before the receipt goes: a power cut must not bring the record
+    // back without the receipt that says the instance is registered.
+    recovery::sync_parent(&final_dir.join(JOURNAL)).map_err(|error| io(final_dir, error))?;
     forget_receipt(conn, operation)
 }
 
@@ -349,6 +352,25 @@ pub(crate) fn settle(
             }
         }
         return StagedRecovery::Finished { operation };
+    }
+    // No receipt. A row for the instance means the evidence disagrees (the receipt was dropped,
+    // and a power cut brought the record back): the instance may be in use, so it is kept.
+    match conn.map(|conn| crate::db::instance_id_exists(conn, &journal.instance_id)) {
+        Some(Ok(false)) => {}
+        Some(Ok(true)) => {
+            return StagedRecovery::NeedsHand(format!(
+                "{} has a record of being created but no proof it finished, while instance '{}' is                  registered. The folder was kept as it is.",
+                folder.display(),
+                journal.instance_id
+            ))
+        }
+        Some(Err(error)) => {
+            return StagedRecovery::NeedsHand(format!(
+                "whether instance '{}' is registered could not be read: {error}. Nothing was changed.",
+                journal.instance_id
+            ))
+        }
+        None => return StagedRecovery::NeedsHand("the local database was not given".into()),
     }
     // Never registered: no row names it, so nothing has used it. Remove it, whichever name it has.
     if let Err(error) = capability.remove_dir(folder) {
@@ -570,6 +592,56 @@ mod tests {
             &final_dir.join("mods/b")
         )
         .is_err());
+    }
+
+    /// A power cut after the receipt was dropped but before the record's removal reached the disk:
+    /// the record is back, the receipt is gone, and the instance is registered. The evidence
+    /// disagrees, so the folder is kept and the disagreement reported; never deleted.
+    #[test]
+    fn a_registered_instance_whose_receipt_is_gone_is_never_removed() {
+        let (_dir, ctx, mut conn) = fixture();
+        let (staging, final_dir) = built(&ctx);
+        publish(&staging, &final_dir).unwrap();
+        let operation = commit_receipt(&final_dir, &mut conn, |tx| {
+            crate::db::upsert_instance(tx, "minecraft", &registered_row())
+                .map_err(|error| refused(error.to_string()))
+        })
+        .unwrap();
+        forget_receipt(&conn, &operation).unwrap();
+
+        let (_actions, warnings) = startup(&ctx);
+
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the disagreement is reported: {warnings:?}"
+        );
+        assert_eq!(std::fs::read(final_dir.join("mods/a.jar")).unwrap(), b"a");
+    }
+
+    fn registered_row() -> crate::models::InstanceRow {
+        crate::models::InstanceRow {
+            instance_id: "new".into(),
+            name: "New".into(),
+            minecraft_version: "1.21".into(),
+            loader: "vanilla".into(),
+            loader_version: String::new(),
+            is_modpack: false,
+            is_locked: false,
+            last_launched_at: None,
+            jvm_memory_mb: 4096,
+            jvm_memory_mode: "auto".into(),
+            jvm_gc: "auto".into(),
+            jvm_custom_args: String::new(),
+            jvm_always_pre_touch: false,
+            created_at: "2026-11-28T00:00:00Z".into(),
+            java_path: None,
+            java_incompatible_override: false,
+            icon_path: None,
+            launch_mode_override: "auto".into(),
+            import_source: None,
+            total_play_ms: 0,
+        }
     }
 
     #[test]
