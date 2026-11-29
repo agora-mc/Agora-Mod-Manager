@@ -17,7 +17,6 @@ use super::place::same_file;
 use super::{add_file, place_object_at, PlacementMode};
 use crate::ctx::Ctx;
 use crate::helpers::{atomic_write_manifest, content_subdir, hash_file_sha256, read_manifest};
-use crate::lock_manager::LockResource;
 use crate::models::{InstalledMod, InstanceManifest};
 use crate::paths::sanitize_id;
 
@@ -254,7 +253,10 @@ fn convert_instance_dir(
     manifest_path: &Path,
     mode: PlacementMode,
 ) -> Result<ConversionSummary, crate::content_store::ContentError> {
-    // A running game has the files open; replacing them under it is neither safe nor useful.
+    // A running game has the files open; replacing them under it is neither safe nor useful. This
+    // process's own sessions first, then the instance guard: the runtime lease a launch from any
+    // Agora process writes, and the instance lock. Taking the guard also settles what an earlier
+    // run left (this conversion's own journal included).
     if ctx
         .process_session_manager
         .list()
@@ -265,10 +267,21 @@ fn convert_instance_dir(
             lock_id.to_string(),
         ));
     }
-    let _lock = ctx.lock_manager.acquire(
-        LockResource::Instance(lock_id.to_string()),
-        "content-convert",
-    )?;
+    let _guard = match crate::instance_runtime::may_mutate(ctx, lock_id, "content-convert") {
+        crate::instance_runtime::MayMutate::Yes(guard) => guard,
+        crate::instance_runtime::MayMutate::Busy {
+            cause: crate::instance_runtime::BusyCause::Game,
+            ..
+        } => {
+            return Err(crate::content_store::ContentError::InstanceBusy(
+                lock_id.to_string(),
+            ))
+        }
+        crate::instance_runtime::MayMutate::Busy { error, .. }
+        | crate::instance_runtime::MayMutate::CantTell { error } => {
+            return Err(crate::content_store::ContentError::Lock(error))
+        }
+    };
 
     // Read the manifest under the lock: anything installed while we waited is in this copy and
     // will be written back, never overwritten by a stale one.
@@ -290,7 +303,11 @@ fn convert_instance_dir(
     let journal_root = instance_dir.join(JOURNAL_DIR);
     let expected = expected_hashes(&manifest);
     let mut summary = ConversionSummary::default();
-    // Finish whatever an earlier run left half-done before touching anything new.
+    // Finish whatever an earlier run left half-done before touching anything new. Taking the guard
+    // settled it already; what that kept aside is reported with this conversion.
+    summary
+        .skipped
+        .extend(_guard.settled_conversion().iter().cloned());
     summary
         .skipped
         .extend(recover_journal(instance_dir, &journal_root, &expected)?);
@@ -318,8 +335,7 @@ fn convert_instance_dir(
             });
         }
     }
-    prune_empty_dirs(&journal_root, &journal_root);
-    let _ = std::fs::remove_dir(&journal_root);
+    remove_empty_tree(&journal_root);
     match failure {
         Some(error) => Err(error),
         None => Ok(summary),
@@ -691,14 +707,56 @@ fn move_to_journal(
 ///
 /// A target that does not match the hash the manifest recorded is a half-written replacement, not
 /// the file: it is moved aside (never deleted) and the intact original is put back.
+/// Whether the instance at `instance_dir` holds a conversion journal (anything at its place,
+/// including something that cannot be examined: that is settled, or refused, not skipped).
+pub fn has_journal(instance_dir: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(instance_dir.join(JOURNAL_DIR)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Where a conversion journal is, for reports.
+pub fn journal_path(instance_dir: &Path) -> PathBuf {
+    instance_dir.join(JOURNAL_DIR)
+}
+
+/// Settle a conversion an earlier run left half-done, under the instance lock the caller holds:
+/// each file journaled aside is put back, or kept aside, by the manifest's recorded hash, and
+/// nothing is deleted unless it is the recorded file. A manifest that cannot be read is an error,
+/// never "nothing to compare against".
+pub(crate) fn settle_journal(
+    instance_dir: &Path,
+    manifest_path: &Path,
+) -> Result<Vec<ConvertSkip>, crate::content_store::ContentError> {
+    let journal_root = instance_dir.join(JOURNAL_DIR);
+    if !has_journal(instance_dir) {
+        return Ok(Vec::new());
+    }
+    let manifest = read_manifest(manifest_path)
+        .map_err(|error| crate::content_store::ContentError::Other(error.to_string()))?;
+    let skipped = recover_journal(instance_dir, &journal_root, &expected_hashes(&manifest))?;
+    remove_empty_tree(&journal_root);
+    Ok(skipped)
+}
+
 fn recover_journal(
     instance_dir: &Path,
     journal_root: &Path,
     expected: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<ConvertSkip>, crate::content_store::ContentError> {
     let mut skipped = Vec::new();
-    if !journal_root.is_dir() {
-        return Ok(skipped);
+    // Only "not found" is "no journal" (§32.13); a link or a file in its place is refused.
+    match std::fs::symlink_metadata(journal_root) {
+        Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => {}
+        Ok(_) => {
+            return Err(crate::content_store::ContentError::Other(format!(
+                "{} is not a plain folder, so the conversion journal was not read",
+                journal_root.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(skipped),
+        Err(error) => return Err(error.into()),
     }
     // A journal left by an older build may hold links in a folder that lacks delete-child.
     super::place::ensure_delete_child(journal_root)?;
@@ -809,6 +867,22 @@ fn unique_moved_aside(instance_dir: &Path, relative: &str) -> PathBuf {
         }
     }
     base
+}
+
+/// Remove `dir` and every folder below it that is empty, deepest first; a folder that still holds
+/// a file (or that cannot be read) is kept, and links are never followed.
+fn remove_empty_tree(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+            {
+                remove_empty_tree(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 fn prune_empty_dirs(start: &Path, stop: &Path) {

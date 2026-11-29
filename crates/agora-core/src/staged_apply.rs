@@ -1018,10 +1018,17 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
         }
         let staged = has_stage(&instance);
         let publication = new_instance::has_journal(&instance);
-        if !staged && !publication {
+        let converting = crate::content_store::convert::has_journal(&instance);
+        if !staged && !publication && !converting {
             continue;
         }
         let id = entry.file_name().to_string_lossy().to_string();
+        if converting && !publication {
+            settle_conversion_at_startup(ctx, &id, &instance, &mut actions, &mut warnings);
+        }
+        if !staged && !publication {
+            continue;
+        }
         if !conn_tried {
             conn_tried = true;
             match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
@@ -1086,6 +1093,70 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
     (actions, warnings)
 }
 
+/// A content conversion a crash cut off in instance `id`, finished at startup under its lock taken
+/// without waiting (an instance another Agora holds is left for it, and reported).
+fn settle_conversion_at_startup(
+    ctx: &crate::ctx::Ctx,
+    id: &str,
+    instance: &Path,
+    actions: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let _lock = match ctx.lock_manager.acquire_with_timeout_typed(
+        LockResource::Instance(id.to_string()),
+        "settling an interrupted content conversion",
+        Duration::ZERO,
+        None,
+    ) {
+        Ok(lock) => lock,
+        Err(LockRefusal::Held(error)) => {
+            warnings.push(format!(
+                "An interrupted content conversion in instance '{id}' was left alone: another Agora \
+                 is changing it ({error})."
+            ));
+            return;
+        }
+        Err(LockRefusal::Unavailable(error)) => {
+            warnings.push(format!(
+                "An interrupted content conversion in instance '{id}' needs a hand: the instance \
+                 lock could not be checked ({error}). Run `{}`.",
+                crate::instance_recovery::command(id)
+            ));
+            return;
+        }
+    };
+    let settled = ctx
+        .paths
+        .instance_manifest(id)
+        .map_err(|error| error.to_string())
+        .and_then(|manifest| {
+            crate::content_store::convert::settle_journal(instance, &manifest)
+                .map_err(|error| error.to_string())
+        });
+    match settled {
+        Ok(skipped) => {
+            actions.push(format!(
+                "Finished an interrupted content conversion in instance '{id}'."
+            ));
+            let aside: Vec<String> = skipped
+                .iter()
+                .filter_map(|skip| skip.moved_to.clone())
+                .collect();
+            if !aside.is_empty() {
+                warnings.push(format!(
+                    "Some files of instance '{id}' did not match their records and were kept aside, \
+                     not deleted: {}",
+                    aside.join(", ")
+                ));
+            }
+        }
+        Err(error) => warnings.push(format!(
+            "An interrupted content conversion in instance '{id}' needs a hand: {error}. Run `{}`.",
+            crate::instance_recovery::command(id)
+        )),
+    }
+}
+
 /// Settle what a crash left in an instance as soon as a writer takes its guard, before the writer
 /// reads anything: a writer that read first would build its change on a half-made one this settle
 /// is about to undo. Applies with a receipt are judged by the local database, so they settle
@@ -1097,12 +1168,39 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
 pub(crate) fn settle_under_new_guard(
     ctx: &crate::ctx::Ctx,
     guard: &InstanceGuard,
-) -> LauncherResult<()> {
+) -> LauncherResult<Vec<crate::content_store::convert::ConvertSkip>> {
     let Ok(root) = ctx.paths.instance_dir(guard.instance_id()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let mut left = Vec::new();
+    let mut settled_conversion = Vec::new();
+    // A conversion cut off between moving a file out and putting its replacement in left a mod
+    // missing: it is put back before any writer reads the instance.
+    if crate::content_store::convert::has_journal(&root) {
+        let settled = ctx
+            .paths
+            .instance_manifest(guard.instance_id())
+            .map_err(|error| error.to_string())
+            .and_then(|manifest| {
+                crate::content_store::convert::settle_journal(&root, &manifest)
+                    .map_err(|error| error.to_string())
+            });
+        match settled {
+            Ok(skipped) => settled_conversion = skipped,
+            Err(error) => left.push(format!(
+                "an interrupted content conversion could not be finished: {error}"
+            )),
+        }
+    }
     if !has_stage(&root) {
-        return Ok(());
+        return if left.is_empty() {
+            Ok(settled_conversion)
+        } else {
+            Err(crate::instance_recovery::needs_attention(
+                guard.instance_id(),
+                &left,
+            ))
+        };
     }
     let conn = match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
         Ok(conn) => Some(conn),
@@ -1112,7 +1210,6 @@ pub(crate) fn settle_under_new_guard(
             None
         }
     };
-    let mut left = Vec::new();
     for outcome in settle(
         guard.lock(),
         guard.instance_id(),
@@ -1135,7 +1232,7 @@ pub(crate) fn settle_under_new_guard(
         ));
     }
     if left.is_empty() {
-        Ok(())
+        Ok(settled_conversion)
     } else {
         Err(crate::instance_recovery::needs_attention(
             guard.instance_id(),
