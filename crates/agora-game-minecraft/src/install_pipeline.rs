@@ -1824,45 +1824,27 @@ impl InstallPipeline {
             moved_aside = moved;
         });
         if let Err(apply_error) = apply_result {
-            let fast_rollback_performed = apply_error.instance_unchanged;
-            let restore_dir = instance_dir.to_path_buf();
-            let restore_id = snapshot.id.clone();
-            let restore = run_blocking_phase(scheduler, "install rollback", move || {
-                agora_core::snapshot::restore_snapshot(
-                    &restore_dir,
-                    &restore_id,
-                    crate::snapshot_scope::tracked_entries(),
-                )
-            })
-            .await;
             cleanup_staging_dir(scheduler, &staging_dir).await;
-            return match restore {
-                Ok(outcome) => fail(
-                    match outcome.coverage {
-                        agora_core::snapshot::RestoreCoverageKind::Exact => format!(
-                            "Apply failed; the recovery snapshot was restored: {apply_error}"
-                        ),
-                        // The rollback point predates scoped snapshots, so it
-                        // cannot establish that every root was returned to its
-                        // pre-apply state. Say so rather than claiming a clean
-                        // rollback.
-                        agora_core::snapshot::RestoreCoverageKind::LegacyPartial => format!(
-                            "Apply failed; the recovery snapshot was restored, but it predates scoped snapshots so \
-                             roots outside {:?} were left as they are: {apply_error}",
-                            outcome.restored_roots
-                        ),
-                    },
+            // Staged apply says what it left. Nothing moved, or every move was undone: the instance
+            // is as it is now, and restoring the pre-install snapshot over it would undo whatever
+            // the user changed since that snapshot was taken.
+            if apply_error.instance_unchanged {
+                return fail(
+                    format!("Apply failed; nothing in the instance was changed: {apply_error}"),
                     Some(snapshot.id),
                     true,
+                );
+            }
+            // The undo did not finish: the apply's own journal finishes it at the next start or
+            // the next change to the instance. The snapshot stays as the user's recovery point.
+            return fail(
+                format!(
+                    "Apply failed and putting the instance back did not finish; it is tried again                      the next time Agora starts or changes this instance, and recovery snapshot {}                      can restore it: {apply_error}",
+                    snapshot.id
                 ),
-                Err(restore_error) => fail(
-                    format!(
-                        "Apply failed and automatic restore could not complete. Original state remains protected in recovery storage. Apply error: {apply_error}; restore error: {restore_error}"
-                    ),
-                    Some(snapshot.id),
-                    fast_rollback_performed,
-                ),
-            };
+                Some(snapshot.id),
+                false,
+            );
         }
 
         reporter.report(ProgressEvent {
@@ -2125,6 +2107,9 @@ fn apply_optional_policy(
 #[cfg(test)]
 thread_local! {
     static INSTALL_TEST_FAILPOINT: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+    /// Run as the failpoint fires: a test stands in for something that happens just before the
+    /// failure (the user editing a file after the install's snapshot, say).
+    static INSTALL_TEST_FAILPOINT_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn check_test_failpoint(name: &'static str) -> Result<(), String> {
@@ -2132,6 +2117,11 @@ fn check_test_failpoint(name: &'static str) -> Result<(), String> {
     {
         let should_fail = INSTALL_TEST_FAILPOINT.with(|slot| *slot.borrow() == Some(name));
         if should_fail {
+            INSTALL_TEST_FAILPOINT_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow().as_ref() {
+                    hook();
+                }
+            });
             return Err(format!("injected install failpoint: {name}"));
         }
     }
@@ -6581,6 +6571,49 @@ mod tests {
     #[test]
     fn test_manifest_rename_failure_restores_original_state() {
         assert_apply_failpoint_restores_original_state("manifest-rename");
+    }
+
+    /// An install refused before anything moved leaves the instance as it is now, not as the
+    /// pre-install snapshot had it: a config the user edited after the snapshot keeps the edit.
+    #[test]
+    fn an_install_refused_before_any_move_keeps_an_edit_made_after_its_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let instance_dir = make_instance(&tmp);
+        std::fs::create_dir_all(instance_dir.join("config")).unwrap();
+        std::fs::write(instance_dir.join("config/user.toml"), b"before the install").unwrap();
+        let source_path = tmp.path().join("source.jar");
+        std::fs::write(&source_path, b"verified local artifact").unwrap();
+        let plan = resolve_local_plan(&instance_dir, &source_path, "manual.jar", None);
+        let edited = instance_dir.join("config/user.toml");
+        INSTALL_TEST_FAILPOINT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&edited, b"edited after the snapshot").unwrap();
+            }));
+        });
+        set_install_failpoint(Some("artifact-rename"));
+        let outcome =
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(InstallPipeline.execute_plan(
+                    &plan,
+                    &instance_dir,
+                    "registry-rev",
+                    &NoopReporter,
+                    &CancellationToken::new(),
+                ));
+        set_install_failpoint(None);
+        INSTALL_TEST_FAILPOINT_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(
+            matches!(outcome, InstallOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(instance_dir.join("config/user.toml")).unwrap(),
+            b"edited after the snapshot",
+            "nothing was changed by the install, so nothing is put back over the edit"
+        );
+        assert!(!instance_dir.join("mods/manual.jar").exists());
     }
 
     #[test]
