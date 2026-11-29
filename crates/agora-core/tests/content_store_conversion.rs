@@ -515,3 +515,22 @@ fn a_game_running_from_another_agora_refuses_a_conversion() {
         "{refused:?}"
     );
 }
+
+/// Startup never finishes a conversion under a game another Agora is running.
+#[test]
+fn startup_leaves_a_conversion_alone_while_its_game_runs() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, _bytes) = interrupted_with_a_missing_mod(&ctx);
+    let generation = agora_core::instance_runtime::publish_starting(&ctx.paths, "inst").unwrap();
+    let me = agora_core::process_identity::capture_self().expect("this process");
+    agora_core::instance_runtime::publish_running(&ctx.paths, "inst", &generation, me).unwrap();
+
+    let report = agora_core::startup_recovery::run_at_startup(&ctx);
+
+    assert!(
+        !dir.join("mods/kept.jar").exists(),
+        "nothing moved under the running game"
+    );
+    assert!(dir.join(".agora/content-convert").exists());
+    assert!(!report.warnings.is_empty());
+}

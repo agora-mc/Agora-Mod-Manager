@@ -1019,12 +1019,20 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
         let staged = has_stage(&instance);
         let publication = new_instance::has_journal(&instance);
         let converting = crate::content_store::convert::has_journal(&instance);
-        if !staged && !publication && !converting {
+        let restoring = crate::snapshot::has_interrupted_restore(&instance);
+        if !staged && !publication && !converting && !restoring {
             continue;
         }
         let id = entry.file_name().to_string_lossy().to_string();
-        if converting && !publication {
-            settle_conversion_at_startup(ctx, &id, &instance, &mut actions, &mut warnings);
+        if (converting || restoring) && !publication {
+            settle_through_guard_at_startup(
+                ctx,
+                &id,
+                converting,
+                restoring,
+                &mut actions,
+                &mut warnings,
+            );
         }
         if !staged && !publication {
             continue;
@@ -1093,52 +1101,29 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
     (actions, warnings)
 }
 
-/// A content conversion a crash cut off in instance `id`, finished at startup under its lock taken
-/// without waiting (an instance another Agora holds is left for it, and reported).
-fn settle_conversion_at_startup(
+/// A content conversion or snapshot restore a crash cut off in instance `id`, settled at startup by
+/// taking the instance guard without waiting: the same liveness check every writer passes (a game
+/// another Agora is running refuses it), and the same settle (`settle_under_new_guard`).
+fn settle_through_guard_at_startup(
     ctx: &crate::ctx::Ctx,
     id: &str,
-    instance: &Path,
+    converting: bool,
+    restoring: bool,
     actions: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
-    let _lock = match ctx.lock_manager.acquire_with_timeout_typed(
-        LockResource::Instance(id.to_string()),
-        "settling an interrupted content conversion",
-        Duration::ZERO,
-        None,
-    ) {
-        Ok(lock) => lock,
-        Err(LockRefusal::Held(error)) => {
-            warnings.push(format!(
-                "An interrupted content conversion in instance '{id}' was left alone: another Agora \
-                 is changing it ({error})."
-            ));
-            return;
-        }
-        Err(LockRefusal::Unavailable(error)) => {
-            warnings.push(format!(
-                "An interrupted content conversion in instance '{id}' needs a hand: the instance \
-                 lock could not be checked ({error}). Run `{}`.",
-                crate::instance_recovery::command(id)
-            ));
-            return;
-        }
+    let what = match (converting, restoring) {
+        (true, true) => "content conversion and snapshot restore",
+        (true, false) => "content conversion",
+        _ => "snapshot restore",
     };
-    let settled = ctx
-        .paths
-        .instance_manifest(id)
-        .map_err(|error| error.to_string())
-        .and_then(|manifest| {
-            crate::content_store::convert::settle_journal(instance, &manifest)
-                .map_err(|error| error.to_string())
-        });
-    match settled {
-        Ok(skipped) => {
+    match crate::instance_runtime::may_mutate_now(ctx, id, "settling an interrupted change") {
+        crate::instance_runtime::MayMutate::Yes(guard) => {
             actions.push(format!(
-                "Finished an interrupted content conversion in instance '{id}'."
+                "Finished an interrupted {what} in instance '{id}'."
             ));
-            let aside: Vec<String> = skipped
+            let aside: Vec<String> = guard
+                .settled_conversion()
                 .iter()
                 .filter_map(|skip| skip.moved_to.clone())
                 .collect();
@@ -1150,9 +1135,12 @@ fn settle_conversion_at_startup(
                 ));
             }
         }
-        Err(error) => warnings.push(format!(
-            "An interrupted content conversion in instance '{id}' needs a hand: {error}. Run `{}`.",
-            crate::instance_recovery::command(id)
+        crate::instance_runtime::MayMutate::Busy { error, .. } => warnings.push(format!(
+            "An interrupted {what} in instance '{id}' was left alone while the instance is in use \
+             ({error}); it is settled the next time the instance is changed or Agora starts."
+        )),
+        crate::instance_runtime::MayMutate::CantTell { error } => warnings.push(format!(
+            "An interrupted {what} in instance '{id}' needs a hand: {error}"
         )),
     }
 }
@@ -1174,6 +1162,20 @@ pub(crate) fn settle_under_new_guard(
     };
     let mut left = Vec::new();
     let mut settled_conversion = Vec::new();
+    // A restore cut off before it committed left the instance part snapshot, part its own files
+    // (waiting in `.agora_pre_restore`): it is rolled back, or finished, before any writer reads.
+    if crate::snapshot::has_interrupted_restore(&root) {
+        match crate::snapshot::recover_interrupted_restore(&root) {
+            Ok(None) => {}
+            Ok(Some(preserved)) => eprintln!(
+                "[snapshot] a restore backup no journal explains was kept at {}",
+                preserved.display()
+            ),
+            Err(error) => left.push(format!(
+                "an interrupted snapshot restore could not be settled: {error}"
+            )),
+        }
+    }
     // A conversion cut off between moving a file out and putting its replacement in left a mod
     // missing: it is put back before any writer reads the instance.
     if crate::content_store::convert::has_journal(&root) {

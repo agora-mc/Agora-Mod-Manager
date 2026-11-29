@@ -655,8 +655,31 @@ pub(crate) fn snapshot_zip_path(instance_dir: &Path, id: &str) -> PathBuf {
     snapshots_dir(instance_dir).join(format!("{id}.zip"))
 }
 
+/// Where a restore keeps the instance's own files until it commits.
+pub(crate) const PRE_RESTORE_DIR: &str = ".agora_pre_restore";
+/// A restore's journal, in the instance folder.
+pub(crate) const RESTORE_JOURNAL_FILE: &str = ".agora_restore_journal.json";
+
 pub(crate) fn pre_restore_dir(instance_dir: &Path) -> PathBuf {
-    instance_dir.join(".agora_pre_restore")
+    instance_dir.join(PRE_RESTORE_DIR)
+}
+
+/// Whether the instance at `instance_dir` holds anything an interrupted restore leaves: its
+/// journal, its marker or its backup folder (or something there that cannot be examined, which is
+/// settled or refused, never skipped).
+pub(crate) fn has_interrupted_restore(instance_dir: &Path) -> bool {
+    [
+        restore_journal_path(instance_dir),
+        instance_dir.join(RESTORE_MARKER),
+        pre_restore_dir(instance_dir),
+    ]
+    .iter()
+    .any(|path| {
+        !matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    })
 }
 
 /// Return the file index stored in a snapshot. Modern immutable manifests use
@@ -2273,11 +2296,11 @@ fn finish_committed_restore(instance_dir: &Path, pre_dir: &Path) -> Result<(), S
 /// not yet moved when the process stopped remain untouched.
 /// Returns the path of any recovery material that was preserved rather than
 /// consumed, so the caller can tell the user where it went.
-fn recover_interrupted_restore(instance_dir: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Option<PathBuf>, String> {
     let marker = instance_dir.join(RESTORE_MARKER);
     let pre_dir = pre_restore_dir(instance_dir);
 
-    let Some(journal) = RestoreJournal::read(instance_dir) else {
+    let Some(journal) = RestoreJournal::read(instance_dir)? else {
         // No journal. Either nothing was interrupted, or an older build was
         // interrupted and left a marker we cannot interpret.
         if marker.exists() {
@@ -2913,8 +2936,8 @@ fn resolve_restore_coverage(manifest: &SnapshotManifest) -> Result<RestoreCovera
 /// like a pre-journal marker, instead of being replayed under rules it was not written for.
 const RESTORE_JOURNAL_SCHEMA_VERSION: u32 = 2;
 
-fn restore_journal_path(instance_dir: &Path) -> PathBuf {
-    instance_dir.join(".agora_restore_journal.json")
+pub(crate) fn restore_journal_path(instance_dir: &Path) -> PathBuf {
+    instance_dir.join(RESTORE_JOURNAL_FILE)
 }
 
 /// Everything recovery needs to reconstruct an interrupted restore.
@@ -2945,10 +2968,38 @@ impl RestoreJournal {
         atomic_write(&restore_journal_path(instance_dir), &bytes)
     }
 
-    fn read(instance_dir: &Path) -> Option<Self> {
-        let bytes = fs::read(restore_journal_path(instance_dir)).ok()?;
-        let journal: RestoreJournal = serde_json::from_slice(&bytes).ok()?;
-        (journal.schema_version == RESTORE_JOURNAL_SCHEMA_VERSION).then_some(journal)
+    /// The journal, `None` only when there is none (§32.13): one that cannot be read, parsed or
+    /// that another schema wrote is an error, so recovery refuses and keeps it with the evidence
+    /// rather than reading it as "nothing was interrupted".
+    fn read(instance_dir: &Path) -> Result<Option<Self>, String> {
+        let path = restore_journal_path(instance_dir);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "the restore journal {} could not be read ({error}); it and the restore's \
+                     backup folder were kept",
+                    path.display()
+                ))
+            }
+        };
+        let journal: RestoreJournal = serde_json::from_slice(&bytes).map_err(|error| {
+            format!(
+                "the restore journal {} cannot be used ({error}); it and the restore's backup \
+                 folder were kept",
+                path.display()
+            )
+        })?;
+        if journal.schema_version != RESTORE_JOURNAL_SCHEMA_VERSION {
+            return Err(format!(
+                "the restore journal {} was written by another version (schema {}); it and the \
+                 restore's backup folder were kept",
+                path.display(),
+                journal.schema_version
+            ));
+        }
+        Ok(Some(journal))
     }
 }
 
@@ -4664,6 +4715,132 @@ mod tests {
         .unwrap();
         assert_eq!(states[0].state, RootState::Directory);
         assert_eq!(states[1].state, RootState::Absent);
+    }
+
+    // -- D1c: an interrupted restore does not wait for the next restore ---------------------
+
+    /// A data root with an instance `inst` whose restore was cut off before it committed: the
+    /// instance holds part of the snapshot, its real files wait in `.agora_pre_restore`.
+    fn interrupted_restore_in_ctx() -> (TempDir, crate::ctx::Ctx, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let ctx = crate::ctx::Ctx::for_testing(tmp.path().join("app"));
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let inst = ctx.paths.instance_dir("inst").unwrap();
+        fs::create_dir_all(inst.join("mods")).unwrap();
+        fs::write(
+            inst.join("mods").join("test.jar"),
+            b"protected current state",
+        )
+        .unwrap();
+        let pre = pre_restore_dir(&inst);
+        fs::create_dir_all(&pre).unwrap();
+        fs::rename(inst.join("mods"), pre.join("mods")).unwrap();
+        fs::create_dir_all(inst.join("mods")).unwrap();
+        fs::write(
+            inst.join("mods").join("test.jar"),
+            b"partial snapshot state",
+        )
+        .unwrap();
+        fs::write(inst.join(RESTORE_MARKER), b"interrupted").unwrap();
+        RestoreJournal {
+            schema_version: RESTORE_JOURNAL_SCHEMA_VERSION,
+            restore_id: "interrupted".into(),
+            snapshot_id: "whatever".into(),
+            original: vec![SnapshotRoot {
+                name: "mods".into(),
+                state: RootState::Directory,
+            }],
+            target: vec![SnapshotRoot {
+                name: "mods".into(),
+                state: RootState::Directory,
+            }],
+            committed: false,
+        }
+        .write(&inst)
+        .unwrap();
+        (tmp, ctx, inst)
+    }
+
+    fn rolled_back(inst: &Path) {
+        assert_eq!(
+            fs::read(inst.join("mods").join("test.jar")).unwrap(),
+            b"protected current state"
+        );
+        assert!(!inst.join(RESTORE_MARKER).exists());
+        assert!(!pre_restore_dir(inst).exists());
+        assert!(!restore_journal_path(inst).exists());
+    }
+
+    #[test]
+    fn the_next_writer_rolls_back_an_interrupted_restore() {
+        let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
+        drop(
+            crate::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change").unwrap(),
+        );
+        rolled_back(&inst);
+    }
+
+    #[test]
+    fn startup_rolls_back_an_interrupted_restore() {
+        let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
+        let (actions, warnings) = crate::staged_apply::recover_instances(&ctx);
+        rolled_back(&inst);
+        assert!(
+            actions.iter().any(|line| line.contains("restore")),
+            "{actions:?} {warnings:?}"
+        );
+    }
+
+    /// Startup never rolls a restore back under a game another Agora is running: the instance
+    /// guard's liveness check, not only its lock.
+    #[test]
+    fn startup_leaves_an_interrupted_restore_alone_while_its_game_runs() {
+        let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
+        let generation = crate::instance_runtime::publish_starting(&ctx.paths, "inst").unwrap();
+        let me = crate::process_identity::capture_self().unwrap();
+        crate::instance_runtime::publish_running(&ctx.paths, "inst", &generation, me).unwrap();
+
+        let (_actions, warnings) = crate::staged_apply::recover_instances(&ctx);
+
+        assert_eq!(
+            fs::read(inst.join("mods").join("test.jar")).unwrap(),
+            b"partial snapshot state",
+            "nothing moved under the running game"
+        );
+        assert!(restore_journal_path(&inst).exists());
+        assert!(!warnings.is_empty());
+    }
+
+    /// A journal that cannot be read is kept, with the evidence, and the instance waits for a hand
+    /// (it used to read as "no journal" and be ignored for good).
+    #[test]
+    fn a_damaged_restore_journal_is_kept_and_has_a_way_out() {
+        let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
+        fs::write(restore_journal_path(&inst), b"{ half written").unwrap();
+
+        let refused =
+            crate::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+                .unwrap_err();
+        assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+        assert!(restore_journal_path(&inst).exists());
+        assert!(pre_restore_dir(&inst).exists(), "the evidence is kept");
+        let pending = crate::instance_recovery::pending(&ctx, "inst").unwrap();
+        assert!(pending
+            .iter()
+            .any(|item| item.kind == crate::instance_recovery::PendingKind::SnapshotRestore));
+
+        let resolution = crate::instance_recovery::resolve(&ctx, "inst", true).unwrap();
+        assert_eq!(resolution.kept_at.len(), 1, "{resolution:?}");
+        let kept = PathBuf::from(&resolution.kept_at[0]);
+        assert!(kept.join(RESTORE_JOURNAL_FILE).exists());
+        assert!(kept
+            .join(PRE_RESTORE_DIR)
+            .join("mods")
+            .join("test.jar")
+            .exists());
+        assert!(
+            crate::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change").is_ok()
+        );
     }
 
     #[test]

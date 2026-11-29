@@ -41,6 +41,8 @@ pub enum PendingKind {
     NewInstance,
     /// A content conversion (shared links or separate copies) cut off before it was settled.
     ContentConvert,
+    /// A snapshot restore cut off before it was settled.
+    SnapshotRestore,
 }
 
 /// One record left in an instance folder.
@@ -82,6 +84,14 @@ pub fn pending(ctx: &Ctx, folder: &str) -> LauncherResult<Vec<Pending>> {
         found.push(Pending {
             kind: PendingKind::NewInstance,
             path: root.join(new_instance::JOURNAL).display().to_string(),
+        });
+    }
+    if crate::snapshot::has_interrupted_restore(&root) {
+        found.push(Pending {
+            kind: PendingKind::SnapshotRestore,
+            path: crate::snapshot::restore_journal_path(&root)
+                .display()
+                .to_string(),
         });
     }
     if crate::content_store::convert::has_journal(&root) {
@@ -143,7 +153,8 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
     }
 
     let converting = crate::content_store::convert::has_journal(&root);
-    if !staged_apply::has_stage(&root) && !converting {
+    let restoring = crate::snapshot::has_interrupted_restore(&root);
+    if !staged_apply::has_stage(&root) && !converting && !restoring {
         return Ok(done);
     }
     let lock = match ctx.lock_manager.acquire_with_timeout_typed(
@@ -159,6 +170,23 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
         }
         Err(LockRefusal::Unavailable(error)) => return Err(error),
     };
+    if restoring {
+        match crate::snapshot::recover_interrupted_restore(&root) {
+            Ok(_) => done.settled.push(format!(
+                "Settled an interrupted snapshot restore in instance '{folder}'."
+            )),
+            Err(_) if keep_aside => done
+                .kept_at
+                .push(keep_restore_aside(&lock, &root)?.display().to_string()),
+            Err(reason) => done.unresolved.push(Unresolved {
+                kind: PendingKind::SnapshotRestore,
+                reason,
+            }),
+        }
+        if !staged_apply::has_stage(&root) && !converting {
+            return Ok(done);
+        }
+    }
     if converting {
         let settled = ctx
             .paths
@@ -346,6 +374,43 @@ fn keep_aside_folder(
     crate::recovery::sync_parent(&to).map_err(|error| io(&to, error))?;
     // The instance may hold part of the change now and for good: a recovery snapshot taken before
     // it no longer describes it.
+    let _ = crate::snapshot::mark_instance_mutated(root);
+    Ok(to)
+}
+
+/// Move what an interrupted restore left (its journal, its marker and its backup folder) aside
+/// together, under the instance lock the caller holds. Renames inside the instance: nothing is
+/// copied or deleted, and the backup folder keeps the instance's own files.
+fn keep_restore_aside(_lock: &LockGuard, root: &Path) -> LauncherResult<PathBuf> {
+    staged_apply::plain_directory(root)?;
+    let to = aside_folder(root, "snapshot-restore")?;
+    std::fs::create_dir_all(&to).map_err(|error| io(&to, error))?;
+    for name in [
+        crate::snapshot::RESTORE_JOURNAL_FILE,
+        crate::snapshot::RESTORE_MARKER,
+    ] {
+        let from = root.join(name);
+        if std::fs::symlink_metadata(&from).is_err() {
+            continue;
+        }
+        crate::recovery::move_file_below(root, &from, &to.join(name))?;
+    }
+    let pre = crate::snapshot::pre_restore_dir(root);
+    match std::fs::symlink_metadata(&pre) {
+        Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => {
+            let into = to.join(crate::snapshot::PRE_RESTORE_DIR);
+            crate::recovery::rename_directory(&pre, &into).map_err(|error| io(&pre, error))?;
+            crate::recovery::sync_parent(&into).map_err(|error| io(&into, error))?;
+        }
+        Ok(_) => {
+            return Err(refused(format!(
+                "{} is not a plain folder, so it was not moved",
+                pre.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(&pre, error)),
+    }
     let _ = crate::snapshot::mark_instance_mutated(root);
     Ok(to)
 }
