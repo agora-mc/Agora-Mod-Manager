@@ -537,15 +537,15 @@ impl<'g> Stage<'g> {
         Ok(())
     }
 
-    /// Stop the next commit at `boundary`, as a crash would: nothing is rolled back and the stage
-    /// is left for recovery (test seam).
-    #[cfg(any(test, feature = "test-support"))]
     /// Run `hook` after the plan is journaled, before the first move (test seam).
     #[cfg(test)]
     pub(crate) fn before_moves(&mut self, hook: impl FnOnce() + 'static) {
         self.before_moves = Some(Box::new(hook));
     }
 
+    /// Stop the next commit at `boundary`, as a crash would: nothing is rolled back and the stage
+    /// is left for recovery (test seam).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn crash_at(&mut self, boundary: Boundary) {
         self.crash = Some(boundary);
     }
@@ -805,17 +805,20 @@ impl<'g> Stage<'g> {
         report: &mut ApplyReport,
     ) -> LauncherResult<Previous> {
         let live = self.root.join(path.as_str());
-        let agoras = match expect {
+        // The stamp before and after the hash: only a file that held still while it was read is
+        // the file the hash describes. One that changed in between is the user's, and kept aside.
+        let judged = match expect {
             Expect::Agora(recorded) => {
+                let before = stamp(&live)?;
                 let actual = hash_file(&live)?;
-                actual.eq_ignore_ascii_case(recorded.trim())
+                let after = stamp(&live)?;
+                (before == after && actual.eq_ignore_ascii_case(recorded.trim())).then_some(after)
             }
-            Expect::Absent | Expect::Unknown => false,
+            Expect::Absent | Expect::Unknown => None,
         };
-        if agoras {
-            // Its stamp now, with the hash just checked: a file changed after this is not the
-            // file judged Agora's, and is never moved into the stage to be deleted.
-            let stamp = stamp(&live)?;
+        if let Some(stamp) = judged {
+            // A file changed after this is not the file judged Agora's: it is never moved into
+            // the stage to be deleted (checked again before the move, and before the deletion).
             return Ok(Previous::Backup {
                 name: self.new_name("old"),
                 stamp: Some(stamp),
@@ -1435,7 +1438,7 @@ fn settle_one(
     };
     let mut left_at = Vec::new();
     let result = if committed {
-        finish_cleanup(&mut capability, &dir, &journal, cleanup_crash)
+        finish_cleanup(&mut capability, root, &dir, &journal, cleanup_crash)
     } else {
         roll_back(&mut capability, root, &dir, &journal, undo_crash).and_then(|left| {
             left_at = left;
@@ -1596,24 +1599,38 @@ fn leave_aside(
 /// below the instance root, not in the stage, and are never touched.
 fn finish_cleanup(
     capability: &mut RecoveryCapability<'_, State>,
+    root: &Path,
     dir: &Path,
     journal: &StagedJournal,
     crash_after: Option<usize>,
 ) -> LauncherResult<()> {
     let mut removed = 0usize;
+    let mut aside_taken = Vec::<String>::new();
     for op in &journal.ops {
-        let backup = match op {
+        let (path, backup, stamp) = match op {
             Op::Write {
-                previous: Some(Previous::Backup { name, .. }),
+                path,
+                previous: Some(Previous::Backup { name, stamp }),
                 ..
             }
             | Op::Remove {
-                previous: Previous::Backup { name, .. },
-                ..
-            } => dir.join(name),
+                path,
+                previous: Previous::Backup { name, stamp },
+            } => (path, dir.join(name), stamp),
             _ => continue,
         };
         if present(&backup)? {
+            // Deleted only while it is still the file the plan judged Agora's: one changed in the
+            // moment between the last check and its move is kept aside, never deleted.
+            if stamp.is_some() && !still_made(&backup, stamp)? {
+                let aside = free_aside(root, path, &aside_taken)?;
+                capability.rename_file_below(root, &backup, &root.join(&aside))?;
+                eprintln!(
+                    "[staged-apply] {path} changed as it was replaced; the changed file was kept at {aside}"
+                );
+                aside_taken.push(aside);
+                continue;
+            }
             capability.remove_file(dir, &backup)?;
             removed += 1;
             if crash_after == Some(removed) {

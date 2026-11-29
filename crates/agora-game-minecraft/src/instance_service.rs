@@ -4699,7 +4699,8 @@ fn register_new_instance_with(
 /// clone builds its copy in a folder of its own (inside `staging`, so it is covered too), whose
 /// contents then take their place at the top; none takes a name Agora's records use there.
 fn clone_into(src: &Path, staging: &Path, prefs: &crate::clone::ClonePrefs) -> Result<(), String> {
-    let built = staging.join(".agora-clone-build");
+    // Its own unique name, so no folder the source holds can take its place.
+    let built = staging.join(format!(".agora-clone-build-{}", uuid::Uuid::new_v4()));
     crate::clone::clone_instance(src, &built, prefs)?;
     new_instance::take_built_contents(staging, &built).map_err(|error| error.to_string())
 }

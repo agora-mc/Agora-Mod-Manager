@@ -132,7 +132,7 @@ pub fn take_built_contents(staging: &Path, built: &Path) -> LauncherResult<()> {
     for entry in std::fs::read_dir(built).map_err(|error| io(built, error))? {
         let entry = entry.map_err(|error| io(built, error))?;
         let name = entry.file_name();
-        if name.to_str().is_none_or(is_reserved_name) {
+        if name.to_str().is_some_and(is_reserved_name) {
             continue;
         }
         let to = staging.join(&name);
