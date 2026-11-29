@@ -208,14 +208,19 @@ pub fn write_journal(ctx: &Ctx, journal: &SwapJournal) -> Result<(), SwapError> 
         file.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
+    // The rename is durable only once its folder entry is: a power cut must not bring back no
+    // journal for a swap whose Data folder is already moved.
+    crate::recovery::sync_parent(&path)?;
     Ok(())
 }
 
-/// Remove a journal, the last step of a swap.
+/// Remove a journal, the last step of a swap. Only "not found" is already removed.
 pub fn remove_journal(ctx: &Ctx, journal: &SwapJournal) -> Result<(), SwapError> {
     let path = journal_path(ctx, &journal.game, &journal.store);
-    if path.exists() {
-        std::fs::remove_file(&path)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => crate::recovery::sync_parent(&path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
@@ -689,7 +694,7 @@ pub fn recover_store_unlocked(
     store: &str,
 ) -> Result<Option<SwapJournal>, SwapError> {
     let path = journal_path(ctx, game, store);
-    if !path.exists() {
+    if !may_exist(&path) {
         return Ok(None);
     }
     let journal = read_journal(&path)?;
@@ -798,7 +803,7 @@ fn recover_game_locked(
     let mut out = Vec::new();
     for entry in &definition.stores {
         let store = entry.store.as_str();
-        if !journal_path(ctx, definition.id.as_str(), store).exists() {
+        if !may_exist(&journal_path(ctx, definition.id.as_str(), store)) {
             continue;
         }
         let resource = LockResource::GameUserFiles(definition.id.clone(), entry.store.clone());
@@ -882,7 +887,7 @@ pub fn pending(ctx: &Ctx) -> Vec<PendingSwap> {
         for entry in &definition.stores {
             let store = entry.store.as_str();
             let path = journal_path(ctx, definition.id.as_str(), store);
-            if !path.exists() {
+            if !may_exist(&path) {
                 continue;
             }
             match read_journal(&path) {
@@ -915,6 +920,15 @@ pub fn pending(ctx: &Ctx) -> Vec<PendingSwap> {
 /// The `LockResource` a swap of an instance holds for its own changes, for callers outside a run.
 pub(crate) fn instance_lock(instance_id: &str) -> LockResource {
     LockResource::Instance(instance_id.to_string())
+}
+
+/// Whether something may be at `path`: anything but "the OS said not found" (§32.13). A path that
+/// cannot be examined goes on to the read, which reports it, instead of being skipped as absent.
+fn may_exist(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 #[cfg(test)]

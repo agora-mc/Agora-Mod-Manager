@@ -825,6 +825,9 @@ fn write_journal(
         file.sync_all()?;
     }
     std::fs::rename(&tmp_path, journal_path)?;
+    // Durable with its folder entry: a power cut must not bring back an older journal (or none)
+    // for files already swapped.
+    crate::recovery::sync_parent(journal_path)?;
     Ok(())
 }
 
@@ -1393,7 +1396,7 @@ fn restore_locked_mode(
     let journal_path = ctx
         .paths
         .user_files_journal_path(definition.id.as_str(), store.as_str());
-    if !journal_path.exists() {
+    if !may_exist(&journal_path) {
         return Err(UserFilesError::NoSession {
             game: definition.id.clone(),
             store: store.clone(),
@@ -1744,7 +1747,7 @@ pub fn finish_starting_locked(
     let journal_path = ctx
         .paths
         .user_files_journal_path(game.as_str(), store.as_str());
-    if !journal_path.exists() {
+    if !may_exist(&journal_path) {
         return Ok(());
     }
     let text = std::fs::read_to_string(&journal_path)?;
@@ -1783,7 +1786,7 @@ pub fn finish_starting_launch_locked(
     let journal_path = ctx
         .paths
         .user_files_journal_path(game.as_str(), store.as_str());
-    if !journal_path.exists() {
+    if !may_exist(&journal_path) {
         return Ok(());
     }
     let text = std::fs::read_to_string(&journal_path)?;
@@ -2341,7 +2344,7 @@ pub fn status(
     let journal_path = ctx
         .paths
         .user_files_journal_path(game.as_str(), store.as_str());
-    if !journal_path.exists() {
+    if !may_exist(&journal_path) {
         return Ok(None);
     }
     let text = std::fs::read_to_string(&journal_path).map_err(|e| {
@@ -2462,7 +2465,7 @@ pub fn list_statuses(
             continue;
         }
         let journal_path = path.join("journal.json");
-        if !journal_path.exists() {
+        if !may_exist(&journal_path) {
             continue;
         }
         // An unreadable journal is a session nobody can see the state of: report it rather
@@ -2506,6 +2509,15 @@ fn present(path: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Whether something may be at `path`: anything but "the OS said not found" (§32.13). A path that
+/// cannot be examined goes on to the read, which reports it, instead of being skipped as absent.
+fn may_exist(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 #[cfg(test)]

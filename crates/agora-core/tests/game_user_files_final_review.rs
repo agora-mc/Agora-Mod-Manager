@@ -259,10 +259,14 @@ fn crash_between_overwrite_and_journal_update_loses_the_users_file() {
     assert!(backup_dir_of(&h, &def).join("0").exists());
 
     let _ = restore(&h.ctx, &def, &StoreId::steam());
+    // The original is back in place, or the backup still holds it, byte for byte: a backup file
+    // that merely exists (empty, or the instance's copy) would not be the user's file.
+    let in_place = std::fs::read_to_string(&real).ok();
+    let in_backup = std::fs::read_to_string(backup_dir_of(&h, &def).join("0")).ok();
     assert!(
-        std::fs::read_to_string(&real).unwrap() == "original\n"
-            || backup_dir_of(&h, &def).join("0").exists(),
-        "the user's original Plugins.txt is gone from both its place and the backup"
+        in_place.as_deref() == Some("original\n") || in_backup.as_deref() == Some("original\n"),
+        "the user's original Plugins.txt is gone from both its place and the backup \
+         (in place: {in_place:?}, backup: {in_backup:?})"
     );
 }
 
