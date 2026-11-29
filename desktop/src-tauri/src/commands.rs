@@ -2806,12 +2806,13 @@ pub async fn execute_launcher_imports(
     app: tauri::AppHandle,
     plan: agora_game_minecraft::launcher_import_service::LauncherImportPlan,
 ) -> LauncherResult<agora_game_minecraft::launcher_import_service::LauncherImportBatchResult> {
-    // The wizard listens for "operation-progress"; without a sink the copy runs
-    // silently for minutes behind one spinner.
+    // The wizard listens for "launcher-import-progress"; without a sink the copy runs
+    // silently for minutes behind one spinner. Its own event name, so the wizard never has to
+    // tell its events from another operation's by their words.
     let ctx =
         crate::core_context(&app)?.with_progress_sink(std::sync::Arc::new(TauriCoreProgressSink {
             app,
-            event_name: "operation-progress",
+            event_name: "launcher-import-progress",
         }));
     agora_game_minecraft::launcher_import_service::LauncherImportService::new(ctx)
         .execute(plan)

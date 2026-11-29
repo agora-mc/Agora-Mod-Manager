@@ -519,7 +519,8 @@ fn calling_an_export_a_plugin_does_not_have_names_the_missing_export() {
             Duration::from_secs(2),
         )
         .unwrap_err();
-    assert_eq!(err.code, PluginErrorCode::ScriptError);
+    // Its own code, so a plugin's thrown words never read as a missing export (MASTER_SPEC 32.10).
+    assert_eq!(err.code, PluginErrorCode::MissingExport);
     assert!(err.message.contains("`nope`"), "{}", err.message);
 }
 

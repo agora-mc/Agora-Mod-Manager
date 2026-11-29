@@ -272,6 +272,23 @@ fn a_missing_export_is_its_own_failure() {
     assert_eq!(failure(&parsed).kind, ParserFailureKind::MissingExport);
 }
 
+/// A parser that throws, whatever its message says, threw: only the host's own code says an export
+/// is missing (MASTER_SPEC 32.10), so a thrown sentence that reads like one is not mistaken for it.
+#[test]
+fn a_thrown_message_that_reads_like_a_missing_export_is_a_throw() {
+    let running = start(
+        "export async function parseCrash() { throw new Error('the plugin exports no function named `parseCrash`'); }",
+        ActivationRequest::DEFAULT_MEMORY_LIMIT,
+    );
+    let (parsed, _) = run(
+        &running,
+        &pack_for("parseCrash", serde_json::json!({})),
+        b"x",
+        limits(2_000),
+    );
+    assert_eq!(failure(&parsed).kind, ParserFailureKind::ScriptThrew);
+}
+
 #[test]
 fn an_empty_log_is_parsed_not_failed() {
     let script = format!(

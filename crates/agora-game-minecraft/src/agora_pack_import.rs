@@ -343,6 +343,11 @@ pub struct PackEntryOutcome {
     pub verified_against_pack: bool,
     /// Why it failed or what it needs; for an unverified install, the caveat.
     pub reason: Option<String>,
+    /// Set when the file was already in the instance before this import, saying how it stood
+    /// against the pack. Unless `Verified`, the file is the user's. Callers read this, never the
+    /// words of `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_installed: Option<AlreadyInstalled>,
     pub action: Option<PackNeedsAction>,
     /// The catalog's name for the mod when known; `name` (the filename) otherwise.
     #[serde(default)]
@@ -592,6 +597,7 @@ fn outcome(
     action: Option<PackNeedsAction>,
 ) -> PackEntryOutcome {
     PackEntryOutcome {
+        already_installed: None,
         name: entry.display_name(),
         status,
         verified_against_pack: false,
@@ -760,6 +766,7 @@ pub async fn install_pack_entries(
     for parsed in entries {
         match parsed {
             PackEntryParse::Invalid { name, reason } => outcomes.push(PackEntryOutcome {
+                already_installed: None,
                 name,
                 status: PackEntryStatus::Failed,
                 verified_against_pack: false,
@@ -808,6 +815,18 @@ const INSTALLED_PAST_MALFORMED_NOTE: &str = "Installed anyway: the modpack's has
 const INSTALLED_PAST_PACK_HASH_NOTE: &str = "Installed anyway: this file does not match the \
      hash in the modpack, and you chose to install it.";
 
+/// How a file that was already in the instance stood against the pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlreadyInstalled {
+    /// The pack pinned no hash, so there was nothing to check it against.
+    Unpinned,
+    /// It matched the hash the pack pinned.
+    Verified,
+    /// The pack pinned a hash, but the file could not be read to check it.
+    Unreadable,
+}
+
 /// Reason on an entry that was already in the instance with nothing to check
 /// it against. Such a file is the user's, not the pack's.
 const PRESENT_UNPINNED: &str = "Already installed.";
@@ -832,9 +851,13 @@ async fn settle_entry(
     };
     let mut done = outcome(entry, PackEntryStatus::Installed, None, None);
     match pin {
-        None => done.reason = Some(PRESENT_UNPINNED.into()),
+        None => {
+            done.already_installed = Some(AlreadyInstalled::Unpinned);
+            done.reason = Some(PRESENT_UNPINNED.into());
+        }
         Some(pin) => match backend.installed_sha256(instance_id, filename) {
             Some(actual) if actual == pin => {
+                done.already_installed = Some(AlreadyInstalled::Verified);
                 done.verified_against_pack = true;
                 done.reason = Some("Already installed (verified against the pack).".into());
             }
@@ -846,6 +869,7 @@ async fn settle_entry(
                 )
             }
             None => {
+                done.already_installed = Some(AlreadyInstalled::Unreadable);
                 done.reason = Some(
                     "Already installed, but it could not be read to be checked against the \
                      pack SHA-256."
@@ -1432,13 +1456,7 @@ fn pack_filenames(outcomes: &[PackEntryOutcome]) -> Vec<String> {
         // A same-name file that was already there and not proven to be the
         // pack's is the user's; only fresh installs and hash-verified files
         // count as the pack's.
-        .filter(|o| {
-            o.verified_against_pack
-                || !o
-                    .reason
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("Already installed"))
-        })
+        .filter(|o| o.verified_against_pack || o.already_installed.is_none())
         // `name` is the installed filename for an installed entry.
         .map(|o| o.name.clone())
         .collect()
@@ -2205,6 +2223,18 @@ mod tests {
         assert_eq!(installs.len(), 1, "only the missing one is fetched");
         assert_eq!(installs[0].0, "mod-2.0.jar");
         assert_eq!(*backend.modrinth_lookups.lock().unwrap(), 1);
+        // Which file was already there is a field, never the words of its reason.
+        assert!(out[0].already_installed.is_some(), "{:?}", out[0]);
+        assert_eq!(out[1].already_installed, None);
+    }
+
+    #[test]
+    fn a_file_already_there_with_no_pin_is_marked_unpinned() {
+        let mut backend = fake();
+        backend.present = vec!["have.jar".into()];
+        let out = run(&backend, vec![entry("have.jar", "1.0", None)]);
+        assert_eq!(out[0].already_installed, Some(AlreadyInstalled::Unpinned));
+        assert!(!out[0].verified_against_pack);
     }
 
     #[test]

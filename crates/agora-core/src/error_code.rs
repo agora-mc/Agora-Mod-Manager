@@ -639,6 +639,7 @@ error_codes! {
     PluginRepairStale = "ERR_PLUGIN_REPAIR_STALE", Plugins, 1;
     PluginResourceexhausted = "ERR_PLUGIN_RESOURCEEXHAUSTED", Plugins, 1;
     PluginScripterror = "ERR_PLUGIN_SCRIPTERROR", Plugins, 1;
+    PluginMissingexport = "ERR_PLUGIN_MISSINGEXPORT", Plugins, 1;
     PluginSettingInvalid = "ERR_PLUGIN_SETTING_INVALID", Plugins, 1;
     PluginSettingUnknown = "ERR_PLUGIN_SETTING_UNKNOWN", Plugins, 1;
     PluginStorageIo = "ERR_PLUGIN_STORAGE_IO", Plugins, 1;
@@ -675,6 +676,7 @@ error_codes! {
     ProviderResourceexhausted = "ERR_PROVIDER_RESOURCEEXHAUSTED", Plugins, 1;
     ProviderResponse = "ERR_PROVIDER_RESPONSE", Plugins, 1;
     ProviderScripterror = "ERR_PROVIDER_SCRIPTERROR", Plugins, 1;
+    ProviderMissingexport = "ERR_PROVIDER_MISSINGEXPORT", Plugins, 1;
     ProviderTask = "ERR_PROVIDER_TASK", Plugins, 1;
     ProviderTimeout = "ERR_PROVIDER_TIMEOUT", Plugins, 1;
     ProviderUnavailable = "ERR_PROVIDER_UNAVAILABLE", Plugins, 1;
@@ -916,6 +918,7 @@ impl ErrorCode {
             Kind::InvalidArguments => ErrorCode::PluginInvalidarguments,
             Kind::NotActivated => ErrorCode::PluginNotactivated,
             Kind::ScriptError => ErrorCode::PluginScripterror,
+            Kind::MissingExport => ErrorCode::PluginMissingexport,
             Kind::Timeout => ErrorCode::PluginTimeout,
             Kind::Cancelled => ErrorCode::PluginCancelled,
             Kind::ResourceExhausted => ErrorCode::PluginResourceexhausted,
@@ -943,6 +946,7 @@ impl ErrorCode {
             Kind::InvalidArguments => ErrorCode::ProviderInvalidarguments,
             Kind::NotActivated => ErrorCode::ProviderNotactivated,
             Kind::ScriptError => ErrorCode::ProviderScripterror,
+            Kind::MissingExport => ErrorCode::ProviderMissingexport,
             Kind::Timeout => ErrorCode::ProviderTimeout,
             Kind::Cancelled => ErrorCode::ProviderCancelled,
             Kind::ResourceExhausted => ErrorCode::ProviderResourceexhausted,

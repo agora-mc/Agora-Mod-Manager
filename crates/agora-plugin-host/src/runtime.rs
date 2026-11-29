@@ -845,7 +845,7 @@ fn missing_export(export: &str, optional: bool) -> PluginError {
         PluginError::new(PluginErrorCode::NotActivated, "no such export")
     } else {
         PluginError::new(
-            PluginErrorCode::ScriptError,
+            PluginErrorCode::MissingExport,
             format!("the plugin exports no function named `{export}`"),
         )
     }

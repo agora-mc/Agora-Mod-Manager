@@ -543,8 +543,8 @@ test.describe('Launcher Import — My Instances entry', () => {
     await expect(page.getByRole('heading', { name: 'Importing Instances' })).toBeVisible({ timeout: 5000 });
     await page.evaluate(() => {
       const emit = (payload: unknown) => {
-        const id = (window as any).__tauriEventListeners.get('operation-progress');
-        (window as any).__callbacks.get(id)({ event: 'operation-progress', payload });
+        const id = (window as any).__tauriEventListeners.get('launcher-import-progress');
+        (window as any).__callbacks.get(id)({ event: 'launcher-import-progress', payload });
       };
       const base = { operationId: 'op-1', subLabel: 'My Renamed Pack', progress: null };
       emit({ ...base, phase: 'staging', message: 'Importing My Renamed Pack (1 of 1)', bytesDownloaded: 0, bytesTotal: 1_200_000_000 });

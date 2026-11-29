@@ -261,11 +261,9 @@ export function parseLauncherError(e: unknown): ParsedLauncherError {
             recoverableJavaIssue = {
               major: rawMajor,
             };
+            // The privacy action comes only from core's own suggested actions
+            // (ERR_JAVA_RUNTIME_DOWNLOAD_DISABLED), never from the message's words.
             availableActions = ['choose_java', 'cancel'];
-            // add open_privacy only when message mentions privacy
-            if (message && message.toLowerCase().includes('privacy')) {
-              availableActions.push('open_privacy');
-            }
           }
         }
       }
@@ -1755,6 +1753,11 @@ export interface PackEntryOutcome {
    * `reason` says the modpack's hash was the only check.
    */
   verified_against_pack: boolean;
+  /**
+   * Set when the file was already in the instance before this import: how it stood against the
+   * pack. Read this, never `reason`'s words.
+   */
+  already_installed?: 'unpinned' | 'verified' | 'unreadable' | null;
   /** Why it failed or what it needs; for an unverified install, the caveat. */
   reason: string | null;
   action: PackNeedsAction | null;
