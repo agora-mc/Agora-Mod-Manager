@@ -3045,7 +3045,11 @@ fn assert_copy_matches_plan(f: &Fixture) {
 fn journal_of(f: &Fixture, run: &str, kind: CopyKind) -> SwapJournal {
     let loc = swap::swap_location(&f.ctx, f.id()).unwrap();
     SwapJournal {
-        version: swap::JOURNAL_VERSION,
+        envelope: swap::new_envelope(&agora_core::lock_manager::LockResource::GameUserFiles(
+            GameId::new(GAME).unwrap(),
+            StoreId::steam(),
+        ))
+        .unwrap(),
         game: GAME.into(),
         store: "steam".into(),
         instance_id: f.id().into(),
@@ -3059,7 +3063,6 @@ fn journal_of(f: &Fixture, run: &str, kind: CopyKind) -> SwapJournal {
         copy_dir: game_tool_copy::copy_dir_for(kind, &loc, run),
         swap_dir: loc.swap_dir.clone(),
         processes: Vec::new(),
-        spawning: false,
     }
 }
 
@@ -3514,6 +3517,90 @@ fn a_version_1_junction_journal_is_refused_by_name_and_nothing_is_changed() {
     assert!(path.exists());
 }
 
+/// A swap journal is on the shared envelope (MASTER_SPEC 32.11): its kind, the lock the run holds,
+/// who wrote it and its state are on disk, so one recovery decision reads every journal the same way.
+#[test]
+fn a_swap_journal_carries_the_envelope() {
+    let f = fixture(vec![writes_real_data("nemesis")]);
+    crash_after(&f, 5, CopyKind::Kept, "enveloped");
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(journal_file(&f)).unwrap()).unwrap();
+
+    assert_eq!(value["kind"], "tool-swap", "{value}");
+    assert_eq!(
+        value["lock"],
+        format!("game-user-files-{GAME}-steam"),
+        "{value}"
+    );
+    assert!(value["format"].is_u64(), "{value}");
+    assert!(
+        value["operation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{value}"
+    );
+    assert!(
+        value["writer"].is_object(),
+        "the writer is recorded: {value}"
+    );
+    assert!(value.get("version").is_none(), "{value}");
+    assert!(value.get("spawning").is_none(), "{value}");
+}
+
+/// A journal from before the envelope cannot say who wrote it, so nothing proves its run is over:
+/// it is refused by name and nothing moves (no users had one; a hand decides).
+#[test]
+fn a_version_2_journal_from_before_the_envelope_needs_a_hand() {
+    let f = fixture(vec![writes_real_data("nemesis")]);
+    let journal = crash_after(&f, 5, CopyKind::Kept, "legacy");
+    let before = snapshot(&install_dir(&f));
+    let mut value = serde_json::to_value(&journal).unwrap();
+    let object = value.as_object_mut().unwrap();
+    for field in [
+        "format",
+        "operation_id",
+        "kind",
+        "lock",
+        "writer",
+        "owned",
+        "state",
+    ] {
+        object.remove(field);
+    }
+    object.insert("version".into(), serde_json::json!(2));
+    object.insert("spawning".into(), serde_json::json!(false));
+    std::fs::write(journal_file(&f), serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+    match swap::recover_game(&f.ctx, &f.def) {
+        Err(SwapError::Stuck(message)) => {
+            assert!(message.contains("older Agora"), "{message}")
+        }
+        other => panic!("expected the recovery to stop, got {other:?}"),
+    }
+    assert_eq!(snapshot(&install_dir(&f)), before, "nothing moved");
+    assert!(journal_file(&f).exists());
+}
+
+/// A journal that says it was written under another lock (copied from another store, or edited)
+/// is not this store's operation: it needs a hand and nothing moves.
+#[test]
+fn a_journal_written_under_another_lock_needs_a_hand() {
+    let f = fixture(vec![writes_real_data("nemesis")]);
+    crash_after(&f, 5, CopyKind::Kept, "foreign");
+    let before = snapshot(&install_dir(&f));
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(journal_file(&f)).unwrap()).unwrap();
+    value["lock"] = serde_json::json!(format!("game-user-files-{GAME}-gog"));
+    std::fs::write(journal_file(&f), serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+    match swap::recover_game(&f.ctx, &f.def) {
+        Err(SwapError::Stuck(message)) => assert!(message.contains("needs a hand"), "{message}"),
+        other => panic!("expected the recovery to stop, got {other:?}"),
+    }
+    assert_eq!(snapshot(&install_dir(&f)), before, "nothing moved");
+}
+
 #[test]
 fn remove_copy_refuses_a_folder_without_the_marker_and_removes_a_kept_copy() {
     let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
@@ -3715,8 +3802,8 @@ fn a_swap_journal_from_the_spawn_window_needs_a_hand_not_an_automatic_restore() 
             let text = std::fs::read_to_string(&journal_hook).unwrap();
             let value: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(
-                value["spawning"],
-                serde_json::json!(true),
+                value["state"],
+                serde_json::json!("spawning"),
                 "the writer must durably record the spawning state before the spawn: {text}"
             );
             assert_eq!(

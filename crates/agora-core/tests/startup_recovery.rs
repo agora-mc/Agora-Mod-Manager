@@ -259,7 +259,11 @@ fn journal_file(f: &SwapFixture) -> PathBuf {
 fn journal_of(f: &SwapFixture, run: &str, kind: CopyKind) -> SwapJournal {
     let loc = swap::swap_location(&f.ctx, &f.instance_id).unwrap();
     SwapJournal {
-        version: swap::JOURNAL_VERSION,
+        envelope: swap::new_envelope(&agora_core::lock_manager::LockResource::GameUserFiles(
+            GameId::new(GAME).unwrap(),
+            StoreId::steam(),
+        ))
+        .unwrap(),
         game: GAME.into(),
         store: "steam".into(),
         instance_id: f.instance_id.clone(),
@@ -273,7 +277,6 @@ fn journal_of(f: &SwapFixture, run: &str, kind: CopyKind) -> SwapJournal {
         copy_dir: agora_core::game_tool_copy::copy_dir_for(kind, &loc, run),
         swap_dir: loc.swap_dir.clone(),
         processes: Vec::new(),
-        spawning: false,
     }
 }
 

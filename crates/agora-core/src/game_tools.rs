@@ -3534,14 +3534,20 @@ fn run_under_vfs(
         crate::lock_manager::LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "tool-run",
     )?;
-    let swapped =
-        match game_user_files::swap_in_locked(ctx, instance_id, definition, &store, &game_dir) {
-            Ok(swapped) => swapped,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(e.into());
-            }
-        };
+    let swapped = match game_user_files::swap_in_locked(
+        ctx,
+        &_run_lock,
+        instance_id,
+        definition,
+        &store,
+        &game_dir,
+    ) {
+        Ok(swapped) => swapped,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+    };
     if let Some(configured) = configured {
         if let Err(e) = configured.move_aside() {
             release_session_locked(ctx, definition, &store, &swapped.launch_id)?;
@@ -3719,7 +3725,14 @@ fn run_from_links(
         crate::lock_manager::LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "tool-run",
     )?;
-    let swapped = game_user_files::swap_in_locked(ctx, instance_id, definition, &store, &game_dir)?;
+    let swapped = game_user_files::swap_in_locked(
+        ctx,
+        &_run_lock,
+        instance_id,
+        definition,
+        &store,
+        &game_dir,
+    )?;
     if let Some(configured) = configured {
         if let Err(e) = configured.move_aside() {
             let _ = discard_deployment(&deployment_dir, instance_id);
@@ -3859,18 +3872,29 @@ fn run_by_swap(
     // pass in another Agora process, the explicit restore — takes the same lock with no wait.
     // Holding it from before the first journal write until the swap journal is cleared means a
     // recovery can never act on a live run: it cannot take the lock, so it skips and reports.
-    let _swap_lock = ctx.lock_manager.acquire(
-        crate::lock_manager::LockResource::GameUserFiles(definition.id.clone(), store.clone()),
-        "tool-swap-run",
-    )?;
+    let swap_resource =
+        crate::lock_manager::LockResource::GameUserFiles(definition.id.clone(), store.clone());
+    let swap_lock = ctx
+        .lock_manager
+        .acquire(swap_resource.clone(), "tool-swap-run")?;
 
     // The user files go in before the real Data moves, so the swap journal is the only swap in progress
     // for this game when the recovery check runs. The lock is already held, so this does not take
     // it again.
-    let swapped = game_user_files::swap_in_locked(ctx, instance_id, definition, &store, &install)?;
+    let swapped = game_user_files::swap_in_locked(
+        ctx,
+        &swap_lock,
+        instance_id,
+        definition,
+        &store,
+        &install,
+    )?;
 
     let mut journal = SwapJournal {
-        version: game_tool_swap::JOURNAL_VERSION,
+        envelope: game_tool_swap::new_envelope(&swap_resource).map_err(|e| {
+            let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+            e
+        })?,
         game: definition.id.to_string(),
         store: store.as_str().to_string(),
         instance_id: instance_id.to_string(),
@@ -3884,7 +3908,6 @@ fn run_by_swap(
         copy_dir: copy.copy_dir.clone(),
         swap_dir: copy.location.swap_dir.clone(),
         processes: Vec::new(),
-        spawning: false,
     };
     // The journal is written, and made durable, before the copy or the real Data is touched.
     if let Err(e) = game_tool_swap::write_journal(ctx, &journal) {
@@ -3972,7 +3995,7 @@ fn run_by_swap(
     // Fail closed: without the durable spawning mark, a crash in the spawn window would leave a
     // live tool that no record can see, and recovery could restore real Data under it. Put the
     // swap back and do not launch.
-    journal.spawning = true;
+    journal.envelope.state = game_tool_swap::SwapState::Spawning;
     if let Err(e) = game_tool_swap::write_journal(ctx, &journal) {
         return Err(put_back_after(
             ctx,
@@ -4031,8 +4054,15 @@ fn run_by_swap(
     // when the tool runs from outside the install folder. The spawn is recorded, so the spawning
     // window is over.
     journal.processes.push(launched.identity.clone());
-    journal.spawning = false;
-    let _ = game_tool_swap::write_journal(ctx, &journal);
+    journal.envelope.state = game_tool_swap::SwapState::Running;
+    // The tool is already running, so a failed write cannot stop it: the journal on disk keeps
+    // saying Spawning, which recovery treats as needing a hand rather than restoring under it.
+    if let Err(error) = game_tool_swap::write_journal(ctx, &journal) {
+        eprintln!(
+            "[tool-swap] the running tool of instance {instance_id} could not be recorded in the \
+             swap journal ({error}); it stays marked as spawning, which recovery leaves for a hand"
+        );
+    }
 
     let exit = wait_for_tree(&install, &mut launched, cancel);
     let installed = watch.finish();
@@ -4047,6 +4077,11 @@ fn run_by_swap(
 
     // Put the real Data back before capturing: the copy is moved home, then the aside comes back. If that
     // fails, the copy and the journal are kept for the next check.
+    journal.envelope.state = game_tool_swap::SwapState::Restoring;
+    if let Err(error) = game_tool_swap::write_journal(ctx, &journal) {
+        // Recovery reads the disk positions whatever the state says; the state is the record.
+        eprintln!("[tool-swap] the swap journal could not record the restore ({error})");
+    }
     if let Err(e) = game_tool_swap::disengage(&journal) {
         let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
         return Err(e.into());
