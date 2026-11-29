@@ -1337,7 +1337,13 @@ mod tests {
 
     fn journal(instance_id: &str, tool: &str) -> SwapJournal {
         SwapJournal {
-            version: game_tool_swap::JOURNAL_VERSION,
+            envelope: game_tool_swap::new_envelope(
+                &agora_core::lock_manager::LockResource::GameUserFiles(
+                    agora_game_api::GameId::new("skyrim-se").unwrap(),
+                    agora_game_api::StoreId::steam(),
+                ),
+            )
+            .unwrap(),
             game: "skyrim-se".into(),
             store: "steam".into(),
             instance_id: instance_id.into(),
@@ -1351,7 +1357,6 @@ mod tests {
             copy_dir: PathBuf::from(r"D:\Agora\swap\Data"),
             swap_dir: PathBuf::from(r"D:\Agora\swap"),
             processes: Vec::new(),
-            spawning: false,
         }
     }
 

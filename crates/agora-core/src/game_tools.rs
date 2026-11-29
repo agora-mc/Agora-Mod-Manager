@@ -3891,9 +3891,8 @@ fn run_by_swap(
     )?;
 
     let mut journal = SwapJournal {
-        envelope: game_tool_swap::new_envelope(&swap_resource).map_err(|e| {
+        envelope: game_tool_swap::new_envelope(&swap_resource).inspect_err(|_| {
             let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
-            e
         })?,
         game: definition.id.to_string(),
         store: store.as_str().to_string(),
