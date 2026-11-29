@@ -1612,16 +1612,12 @@ impl InstanceService {
         ));
 
         // Build in staging then atomically rename
-        let staging = new_instance_staging(&new_id, &dest_dir)?;
+        // Journaled from its first moment (MASTER_SPEC §32.4): a clone cut off at any point,
+        // however large, leaves nothing the next start does not remove.
+        let staging = begin_new_instance(&new_id, &dest_dir)?;
         let src_dir = self.ctx.paths.instance_dir(&source_id)?;
 
-        // The clone builds its copy aside and renames it into `staging` itself; the publication
-        // record goes into it at once (MASTER_SPEC §32.4).
-        if let Err(error) = crate::clone::clone_instance(&src_dir, &staging, &request.prefs)
-            .and_then(|_| {
-                new_instance::adopt(&staging, &new_id, &dest_dir).map_err(|error| error.to_string())
-            })
-        {
+        if let Err(error) = clone_into(&src_dir, &staging, &request.prefs) {
             let _ = std::fs::remove_dir_all(&staging);
             op.fail(error.clone());
             return Err(LauncherError::Generic {
@@ -1678,56 +1674,63 @@ impl InstanceService {
                 return Err(error);
             }
         };
-        let mut conn = conn;
-        if let Err(error) = register_new_instance(&dest_dir, &mut conn, &new_row) {
-            let _ = std::fs::remove_dir_all(&dest_dir);
-            op.fail(error.to_string());
-            return Err(LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            });
-        }
-
         // A clone of an import is still "from CurseForge" (or Prism, ...):
         // carry the provenance so the badge survives. The clone gets its own
         // record under a distinct source key, so re-importing the original
         // never matches (and never updates) the clone, and it has no tracked
-        // source files of its own.
-        if let Ok(Some(source_import)) = agora_core::db::get_instance_import(&conn, &source_id) {
-            let record = agora_core::db::InstanceImportRecord {
-                instance_id: new_id.clone(),
-                installation_key: "clone".into(),
-                source_instance_key: format!("clone-of:{source_id}"),
-                source_path: String::new(),
-                source_metadata_json: serde_json::json!({ "cloned_from": source_id }).to_string(),
-                imported_settings_json: "{}".into(),
-                source_fingerprint: String::new(),
-                imported_at: chrono::Utc::now().to_rfc3339(),
-                updated_at: chrono::Utc::now().to_rfc3339(),
-                last_result: "cloned".into(),
-                launcher_kind: source_import.launcher_kind,
-            };
-            // Fail the clone rather than hand back one that quietly lost its
-            // provenance: roll the new instance back completely.
-            if let Err(error) = agora_core::db::replace_instance_import(&conn, &record, &[]) {
-                let _ = agora_core::db::delete_instance(&conn, &new_row.instance_id);
+        // source files of its own. It commits with the clone's row, or not at all.
+        let source_import = match db::get_instance_import(&conn, &source_id) {
+            Ok(found) => found,
+            Err(error) => {
                 let _ = std::fs::remove_dir_all(&dest_dir);
-                let message = format!("Cannot record where the clone came from: {error}");
+                let message = format!("Cannot read where the instance came from: {error}");
                 op.fail(message.clone());
                 return Err(LauncherError::Generic {
                     code: "ERR_CLONE".into(),
                     message,
                 });
             }
-        }
-
-        // Persist pack file inventory for the clone — recomputed from the
-        // cloned directory so ClonePrefs filtering and symlink/hardlink
-        // handling are reflected, not just copied DB rows.
-        if new_manifest.pack_origin.is_some() {
-            if let Ok(pack_files) = crate::pack_inventory::collect_pack_inventory(&dest_dir) {
-                let _ = agora_core::db::replace_instance_pack_files(&conn, &new_id, &pack_files);
+        };
+        let clone_record = source_import.map(|source_import| db::InstanceImportRecord {
+            instance_id: new_id.clone(),
+            installation_key: "clone".into(),
+            source_instance_key: format!("clone-of:{source_id}"),
+            source_path: String::new(),
+            source_metadata_json: serde_json::json!({ "cloned_from": source_id }).to_string(),
+            imported_settings_json: "{}".into(),
+            source_fingerprint: String::new(),
+            imported_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            last_result: "cloned".into(),
+            launcher_kind: source_import.launcher_kind,
+        });
+        // The pack inventory, recomputed from the cloned folder so ClonePrefs filtering and
+        // symlink/hardlink handling are reflected, not just copied DB rows.
+        let pack_files = if new_manifest.pack_origin.is_some() {
+            crate::pack_inventory::collect_pack_inventory(&dest_dir).ok()
+        } else {
+            None
+        };
+        let mut conn = conn;
+        if let Err(error) = register_new_instance_with(&dest_dir, &mut conn, &new_row, |tx| {
+            let failed = |error: anyhow::Error| LauncherError::Generic {
+                code: "ERR_LOCAL_STATE_FAILED".into(),
+                message: error.to_string(),
+            };
+            if let Some(record) = &clone_record {
+                db::replace_instance_import(tx, record, &[]).map_err(failed)?;
             }
+            if let Some(files) = &pack_files {
+                db::replace_instance_pack_files(tx, &new_id, files).map_err(failed)?;
+            }
+            Ok(())
+        }) {
+            let _ = std::fs::remove_dir_all(&dest_dir);
+            op.fail(error.to_string());
+            return Err(LauncherError::Generic {
+                code: "ERR_LOCAL_STATE_FAILED".into(),
+                message: error.to_string(),
+            });
         }
 
         // Launcher profile
@@ -4672,14 +4675,33 @@ fn register_new_instance(
     conn: &mut rusqlite::Connection,
     row: &InstanceRow,
 ) -> LauncherResult<()> {
+    register_new_instance_with(dir, conn, row, |_| Ok(()))
+}
+
+/// [`register_new_instance`], with more of the new instance's records written in the same
+/// transaction (`also`).
+fn register_new_instance_with(
+    dir: &Path,
+    conn: &mut rusqlite::Connection,
+    row: &InstanceRow,
+    also: impl FnOnce(&rusqlite::Transaction<'_>) -> LauncherResult<()>,
+) -> LauncherResult<()> {
     new_instance::commit_with_receipt(dir, conn, |tx| {
-        agora_core::db::upsert_instance(tx, crate::GAME_ID, row).map_err(|error| {
-            LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            }
-        })
+        db::upsert_instance(tx, crate::GAME_ID, row).map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
+        })?;
+        also(tx)
     })
+}
+
+/// Clone the instance at `src` into `staging`, a new instance's journaled staging folder. The
+/// clone builds its copy in a folder of its own (inside `staging`, so it is covered too), whose
+/// contents then take their place at the top; none takes a name Agora's records use there.
+fn clone_into(src: &Path, staging: &Path, prefs: &crate::clone::ClonePrefs) -> Result<(), String> {
+    let built = staging.join(".agora-clone-build");
+    crate::clone::clone_instance(src, &built, prefs)?;
+    new_instance::take_built_contents(staging, &built).map_err(|error| error.to_string())
 }
 
 fn loader_display_name(loader: &str) -> &str {
