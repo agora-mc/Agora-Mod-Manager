@@ -4833,7 +4833,7 @@ mod tests {
                 &reconciled,
             );
             PACK_UPDATE_TEST_CRASH.with(|slot| slot.set(None));
-            let failure = result.err().expect("the seam stops the commit");
+            let failure = result.expect_err("the seam stops the commit");
             assert!(
                 !failure.rolled_back && failure.snapshot_id.is_some(),
                 "{boundary:?}: a cut-off merge is not reported as put back, and names its snapshot"
