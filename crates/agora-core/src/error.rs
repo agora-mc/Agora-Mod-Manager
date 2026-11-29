@@ -65,9 +65,7 @@ pub enum LauncherError {
     /// ERR_NETWORK_OFFLINE — the same failure as [`LauncherError::NetworkOffline`],
     /// with what was being attempted, e.g. "download the catalog". Build it with
     /// [`LauncherError::while_attempting`] so the message says what failed.
-    NetworkUnavailable {
-        action: String,
-    },
+    NetworkUnavailable { action: String },
     /// ERR_REGISTRY_DOWNLOAD_FAILED — Could not download the latest registry.
     RegistryDownloadFailed,
     /// ERR_REGISTRY_SIGNATURE_INVALID — Registry signature check failed.
@@ -142,10 +140,7 @@ pub enum LauncherError {
     /// ERR_JAVA_RUNTIME_MISSING — No Java runtime could be found for the
     /// required major version across all candidate sources (system, Mojang,
     /// managed).
-    JavaRuntimeMissing {
-        major: u32,
-        component: String,
-    },
+    JavaRuntimeMissing { major: u32, component: String },
     /// ERR_JAVA_RUNTIME_CATALOG_MISSING — The runtime catalog has no entry
     /// for the requested (major, os, arch) tuple. The platform is not
     /// supported by the curated catalog.
@@ -176,54 +171,40 @@ pub enum LauncherError {
     /// ERR_NETWORK_JAVA_DISABLED — Java runtime downloads are disabled in Privacy settings.
     NetworkJavaDisabled,
     /// ERR_JAVA_RUNTIME_CANCELLED — The Java runtime provisioning was cancelled by the user.
-    JavaRuntimeCancelled {
-        major: u32,
-        component: String,
-    },
+    JavaRuntimeCancelled { major: u32, component: String },
     /// ERR_JAVA_RUNTIME_DOWNLOAD_DISABLED — Java runtime downloads are disabled,
     /// with structured details for the frontend to show suggested actions.
-    JavaRuntimeDownloadDisabled {
-        major: u32,
-        component: String,
-    },
+    JavaRuntimeDownloadDisabled { major: u32, component: String },
     /// ERR_MAVEN_DESCRIPTOR — A Maven descriptor string is malformed or unsafe.
     MavenDescriptor,
     /// ERR_MIGRATION_CONFLICT — Data migration aborted due to conflicting files or databases.
-    MigrationConflict {
-        message: String,
-    },
+    MigrationConflict { message: String },
     /// ERR_MIGRATION_FAILED — Data migration failed during copy, backup, or promotion.
-    MigrationFailed {
-        message: String,
-    },
+    MigrationFailed { message: String },
     /// ERR_PROCESS_CAPTURE_FAILED — Could not capture OS identity for a just‑spawned
     /// process. The child was killed and the launch aborted.
-    ProcessCaptureFailed {
-        pid: u32,
-        detail: String,
-    },
+    ProcessCaptureFailed { pid: u32, detail: String },
     /// ERR_PROCESS_STALE — The tracked OS process no longer matches its captured
     /// identity (PID was reused, the process died, or the executable changed).
     /// The stale record has been detached and the caller should treat it as idle.
-    ProcessStale {
-        pid: u32,
-        detail: String,
-    },
+    ProcessStale { pid: u32, detail: String },
     /// ERR_USER_DECISION_REQUIRED — Noninteractive CLI has unresolved choices
     /// requiring user input (conflicts, optional dependencies, etc.).
     UserDecisionRequired,
-    /// Catch-all for errors that do not yet have a dedicated code.
     /// ERR_HTTP_STATUS — a server answered with a status that is not success. `status` is the
     /// number a caller branches on (a 404 for a file that may not be published); `message` is what
     /// the user reads ("HTTP 404 Not Found for <url>").
-    HttpStatus {
-        status: u16,
-        message: String,
-    },
-    Generic {
+    HttpStatus { status: u16, message: String },
+    /// A failure that belongs to one item of a batch: the code and words a `Generic` would carry,
+    /// plus the item, so a caller that offers to skip it reads the item here (`itemId` in JSON)
+    /// rather than out of the message.
+    ItemFailed {
         code: String,
         message: String,
+        item_id: String,
     },
+    /// Catch-all for errors that do not yet have a dedicated code.
+    Generic { code: String, message: String },
 }
 
 impl LauncherError {
@@ -232,6 +213,14 @@ impl LauncherError {
     /// `NetworkOffline` is only the category of failure; the message a user
     /// needs names the thing that did not download. Any other error passes
     /// through untouched, so this is safe to apply to a whole fallible step.
+    /// The batch item this error belongs to, when it belongs to one.
+    pub fn item_id(&self) -> Option<&str> {
+        match self {
+            LauncherError::ItemFailed { item_id, .. } => Some(item_id),
+            _ => None,
+        }
+    }
+
     /// The HTTP status a server answered with, when that is what this error is.
     pub fn http_status(&self) -> Option<u16> {
         match self {
@@ -259,7 +248,9 @@ impl LauncherError {
         let code = match self {
             // `Generic` keeps free text until D1 gives its call sites a
             // typed variant; it is the one code no declaration holds.
-            LauncherError::Generic { code, .. } => return code.clone(),
+            LauncherError::Generic { code, .. } | LauncherError::ItemFailed { code, .. } => {
+                return code.clone()
+            }
             LauncherError::AuthExpired => ErrorCode::AuthExpired,
             LauncherError::AuthRequired => ErrorCode::AuthRequired,
             LauncherError::DependencyMissing => ErrorCode::DependencyMissing,
@@ -599,6 +590,7 @@ impl std::fmt::Display for LauncherError {
             }
             LauncherError::HashConfirmationRequired(confirmation) => write!(f, "{confirmation}"),
             LauncherError::HttpStatus { message, .. } => write!(f, "{message}"),
+            LauncherError::ItemFailed { message, .. } => write!(f, "{message}"),
             LauncherError::Generic { message, .. } => write!(f, "{}", message),
         }
     }
@@ -736,6 +728,9 @@ impl serde::Serialize for LauncherError {
             }
         }
 
+        if let LauncherError::ItemFailed { item_id, .. } = self {
+            map.serialize_entry("itemId", item_id)?;
+        }
         map.serialize_entry("suggested_action", &suggested_action)?;
         map.end()
     }
@@ -940,6 +935,14 @@ mod tests {
                     action: "download the catalog".into(),
                 },
                 "ERR_NETWORK_OFFLINE",
+            ),
+            LauncherError::ItemFailed { .. } => (
+                LauncherError::ItemFailed {
+                    code: "ERR_VERSION_NOT_FOUND".into(),
+                    message: "No compatible version found for provider item 'x'.".into(),
+                    item_id: "x".into(),
+                },
+                "ERR_VERSION_NOT_FOUND",
             ),
             LauncherError::HttpStatus { .. } => (
                 LauncherError::HttpStatus {
@@ -1403,5 +1406,26 @@ mod network_message_tests {
             let err = LauncherError::NetworkOffline.while_attempting(blank);
             assert!(matches!(err, LauncherError::NetworkOffline), "{blank:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod item_failed_tests {
+    use super::LauncherError;
+
+    /// A batch item's failure names the item in a field, so the desktop never parses it out of the
+    /// sentence (which, for a provider item, its pattern did not even match).
+    #[test]
+    fn an_item_failure_serializes_its_item_with_generic_code_and_words() {
+        let error = LauncherError::ItemFailed {
+            code: "ERR_VERSION_NOT_FOUND".into(),
+            message: "No compatible version found for provider item 'p:mod'.".into(),
+            item_id: "p:mod".into(),
+        };
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["code"], "ERR_VERSION_NOT_FOUND");
+        assert_eq!(json["message"], error.to_string());
+        assert_eq!(json["itemId"], "p:mod");
+        assert_eq!(error.item_id(), Some("p:mod"));
     }
 }

@@ -67,7 +67,7 @@ type PackInstallContextValue = {
   /** Set (or with null, remove) the kept result of an import. */
   updateImportReport: (instanceId: string, report: PackImportReport | null) => void;
   getTaskForInstance: (instanceId: string) => PackInstallTask | null;
-  startPlan: (plan: ResolvedInstallPlan, label: string, instanceName?: string, onFailed?: (error: string, plan: ResolvedInstallPlan) => void) => void;
+  startPlan: (plan: ResolvedInstallPlan, label: string, instanceName?: string, onFailed?: (error: string, plan: ResolvedInstallPlan, failedItemId?: string) => void) => void;
   startModrinthPack: (downloadUrl: string, label: string, packIconUrl?: string | null) => void;
   /**
    * Import a pack file as a new instance. Both formats are reviewed first:
@@ -79,7 +79,7 @@ type PackInstallContextValue = {
   startResolvingPlan: (label: string, instanceName: string) => {
     taskId: string;
     /** Promote the resolved plan to a running install on the same task. */
-    apply: (plan: ResolvedInstallPlan, onFailed?: (error: string, plan: ResolvedInstallPlan) => void) => void;
+    apply: (plan: ResolvedInstallPlan, onFailed?: (error: string, plan: ResolvedInstallPlan, failedItemId?: string) => void) => void;
     /** Remove the corner task (e.g. the flow moved to a focused dialog). */
     dismiss: () => void;
   };
@@ -334,7 +334,7 @@ export function PackInstallProvider({ children }: { children: ReactNode }) {
     }, 8000);
   };
 
-  const startPlan = (plan: ResolvedInstallPlan, label: string, instanceName?: string, onFailed?: (error: string, plan: ResolvedInstallPlan) => void) => {
+  const startPlan = (plan: ResolvedInstallPlan, label: string, instanceName?: string, onFailed?: (error: string, plan: ResolvedInstallPlan, failedItemId?: string) => void) => {
     const id = `pack-plan-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const action = describePlanAction(plan);
     const task = {
@@ -348,7 +348,7 @@ export function PackInstallProvider({ children }: { children: ReactNode }) {
     setTaskMap((current) => ({ ...current, [id]: task }));
     void applyInstallPlan(plan)
       .then((outcome) => {
-        if (outcome.type === 'failed') onFailed?.(outcome.error, plan);
+        if (outcome.type === 'failed') onFailed?.(outcome.error, plan, outcome.failedItemId);
         completeTask(id, outcome);
       })
       .catch((cause) => failTask(id, formatError(cause)));
@@ -370,7 +370,7 @@ export function PackInstallProvider({ children }: { children: ReactNode }) {
     }));
     return {
       taskId: id,
-      apply: (plan: ResolvedInstallPlan, onFailed?: (error: string, plan: ResolvedInstallPlan) => void) => {
+      apply: (plan: ResolvedInstallPlan, onFailed?: (error: string, plan: ResolvedInstallPlan, failedItemId?: string) => void) => {
         setTaskMap((current) =>
           updateTask(current, id, {
             planId: plan.fingerprint,
@@ -384,7 +384,7 @@ export function PackInstallProvider({ children }: { children: ReactNode }) {
         );
         void applyInstallPlan(plan)
           .then((outcome) => {
-            if (outcome.type === 'failed') onFailed?.(outcome.error, plan);
+            if (outcome.type === 'failed') onFailed?.(outcome.error, plan, outcome.failedItemId);
             completeTask(id, outcome);
           })
           .catch((cause) => failTask(id, formatError(cause)));

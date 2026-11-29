@@ -1159,6 +1159,7 @@ test.describe('E3 — Bulk select and install', () => {
       (window as any).__rejectBulkInstall(index, {
         code: 'ERR_VERSION_NOT_FOUND',
         message: "No compatible version found for Modrinth item 'bulk-mod-a' on Minecraft 1.21.1 / fabric. Closest available: 1.0.0 (bulk-mod-a.jar).",
+        itemId: 'bulk-mod-a',
       });
     }, firstResolve);
 
@@ -1167,6 +1168,7 @@ test.describe('E3 — Bulk select and install', () => {
       (window as any).__rejectBulkInstall(index, {
         code: 'ERR_VERSION_NOT_FOUND',
         message: "No compatible version found for Modrinth item 'bulk-mod-a' on Minecraft 1.21.1 / fabric. Closest available: 1.0.0 (bulk-mod-a.jar).",
+        itemId: 'bulk-mod-a',
       });
     }, retryResolve);
 
@@ -1183,6 +1185,7 @@ test.describe('E3 — Bulk select and install', () => {
       (window as any).__rejectBulkInstall(index, {
         code: 'ERR_VERSION_NOT_FOUND',
         message: "No compatible version found for Modrinth item 'bulk-mod-a' on Minecraft 1.21.1 / fabric. Closest available: 1.0.0 (bulk-mod-a.jar).",
+        itemId: 'bulk-mod-a',
       });
     }, closestResolve);
     await expect(dialog.getByRole('button', { name: 'Skip This Mod' })).toBeVisible();
@@ -1214,6 +1217,7 @@ test.describe('E3 — Bulk select and install', () => {
       error: 'verification failed for bulk-mod-a-1.0.0.jar: Sha256 hash mismatch',
       rollbackPerformed: false,
       snapshotId: null,
+      failedItemId: 'bulk-mod-a',
     });
 
     const dialog = page.getByRole('dialog');

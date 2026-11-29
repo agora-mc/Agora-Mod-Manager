@@ -315,6 +315,13 @@ export function parseLauncherError(e: unknown): ParsedLauncherError {
   return fallback(String(e));
 }
 
+/** The batch item a thrown launcher error belongs to (`itemId`), when it belongs to one. */
+export function errorItemId(e: unknown): string | undefined {
+  if (e == null || typeof e !== 'object') return undefined;
+  const itemId = (e as Record<string, unknown>).itemId;
+  return typeof itemId === 'string' && itemId.length > 0 ? itemId : undefined;
+}
+
 /** Whether a thrown launcher error carries `code`, at the top level or inside a variant. */
 export function hasErrorCode(e: unknown, code: string): boolean {
   if (e == null || typeof e !== 'object') return false;

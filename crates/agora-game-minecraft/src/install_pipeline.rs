@@ -901,6 +901,10 @@ pub enum InstallOutcome {
         /// Set when the failure is a download that needs the user's
         /// confirmation before it can be installed.
         hash_confirmation: Option<HashConfirmation>,
+        /// The batch item whose file failed, when one did, so a caller offering to skip it reads it
+        /// here rather than out of `error`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_item_id: Option<String>,
     },
 }
 
@@ -1580,6 +1584,7 @@ impl InstallPipeline {
                 rollback_performed,
                 snapshot_id,
                 hash_confirmation: None,
+                failed_item_id: None,
             }
         };
 
@@ -1690,11 +1695,19 @@ impl InstallPipeline {
             }
             return match failure {
                 StageFailure::Message(error) => fail(error, None, false),
+                StageFailure::Item { item_id, message } => InstallOutcome::Failed {
+                    error: message,
+                    rollback_performed: false,
+                    snapshot_id: None,
+                    hash_confirmation: None,
+                    failed_item_id: Some(item_id),
+                },
                 StageFailure::Confirmation(confirmation) => InstallOutcome::Failed {
                     error: failure_message(&confirmation),
                     rollback_performed: false,
                     snapshot_id: None,
                     hash_confirmation: Some(confirmation),
+                    failed_item_id: None,
                 },
             };
         }
@@ -3478,13 +3491,18 @@ fn compute_plan_fingerprint(plan: &ResolvedInstallPlan) -> Result<String, String
 #[derive(Debug)]
 enum StageFailure {
     Message(String),
+    /// A file of one item failed: the words, and the item they belong to.
+    Item {
+        item_id: String,
+        message: String,
+    },
     Confirmation(HashConfirmation),
 }
 
 impl StageFailure {
     fn message(&self) -> String {
         match self {
-            StageFailure::Message(message) => message.clone(),
+            StageFailure::Message(message) | StageFailure::Item { message, .. } => message.clone(),
             StageFailure::Confirmation(confirmation) => failure_message(confirmation),
         }
     }
@@ -3552,10 +3570,12 @@ async fn stage_plan_artifacts(
             plan.intent.overrides.accept_hash_confirmation,
         )
         .map_err(|failure| match failure {
-            StageFailure::Message(e) => StageFailure::Message(format!(
-                "verification failed for {}: {e}",
-                file.target_filename
-            )),
+            StageFailure::Message(e) | StageFailure::Item { message: e, .. } => {
+                StageFailure::Item {
+                    item_id: artifact_item_id(&file.artifact).to_string(),
+                    message: format!("verification failed for {}: {e}", file.target_filename),
+                }
+            }
             confirmation @ StageFailure::Confirmation(_) => confirmation,
         })?;
 
@@ -8885,6 +8905,7 @@ mod tests {
         match execute(&plan, &instance_dir) {
             InstallOutcome::Failed {
                 hash_confirmation: Some(detail),
+                failed_item_id: None,
                 rollback_performed: false,
                 ..
             } => {
@@ -9006,6 +9027,7 @@ mod tests {
         match execute(&plan, &instance_dir) {
             InstallOutcome::Failed {
                 hash_confirmation: Some(detail),
+                failed_item_id: None,
                 ..
             } => {
                 assert_eq!(detail.expected, sha256_hex(b"first download"));
@@ -9051,6 +9073,7 @@ mod tests {
             InstallOutcome::Failed {
                 hash_confirmation,
                 error,
+                failed_item_id,
                 ..
             } => {
                 assert!(
@@ -9058,6 +9081,8 @@ mod tests {
                     "a digest mismatch is a plain failure"
                 );
                 assert!(error.contains("verification failed"), "{error}");
+                // The item travels with the failure, so the desktop never parses it out of `error`.
+                assert_eq!(failed_item_id.as_deref(), Some("xaeros-minimap"));
             }
             other => panic!("expected a plain failure, got {other:?}"),
         }

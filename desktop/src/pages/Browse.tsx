@@ -293,30 +293,10 @@ function presentationFields(registryItem: RegistryItem | null, modrinthResult: M
   };
 }
 
-function failedBatchRootItemId(plan: ResolvedInstallPlan, error: string): string | undefined {
-  if (plan.intent.action.type !== 'batch-install') return undefined;
-  const filename = error.match(/verification failed for ([^:]+):/i)?.[1]?.trim();
-  if (!filename) return undefined;
-  const rootIds = new Set(plan.intent.action.items.map((item) => item.itemId));
-  const find = (operation: ResolvedInstallPlan['operation']): string | undefined => {
-    switch (operation.type) {
-      case 'install':
-        return operation.artifact.filename === filename && rootIds.has(operation.artifact.itemId)
-          ? operation.artifact.itemId
-          : undefined;
-      case 'update':
-        return operation.newArtifact.filename === filename && rootIds.has(operation.newArtifact.itemId)
-          ? operation.newArtifact.itemId
-          : undefined;
-      case 'batch-install':
-      case 'batch-update':
-      case 'reconcile':
-        return operation.operations.map(find).find((itemId): itemId is string => Boolean(itemId));
-      default:
-        return undefined;
-    }
-  };
-  return find(plan.operation);
+/** The failed root item of a batch, named by the outcome itself (never parsed from its words). */
+function failedBatchRootItemId(plan: ResolvedInstallPlan, failedItemId: string | undefined): string | undefined {
+  if (plan.intent.action.type !== 'batch-install' || !failedItemId) return undefined;
+  return plan.intent.action.items.some((item) => item.itemId === failedItemId) ? failedItemId : undefined;
 }
 
 /**
@@ -695,7 +675,7 @@ function BrowseContent({
     // the focused review dialog. Clean plans only skip review when the user
     // explicitly enabled auto-confirm in Settings.
     const resolving = startResolvingPlan(label, instanceName);
-    const promoteApplyFailure = (failedPlan: ResolvedInstallPlan, error: string) => {
+    const promoteApplyFailure = (failedPlan: ResolvedInstallPlan, error: string, failedItemId?: string) => {
       resolving.dismiss();
       bulkInstallBusyRef.current = false;
       setInstallTarget({
@@ -705,7 +685,7 @@ function BrowseContent({
         initialError: {
           message: error,
           code: 'ERR_APPLY',
-          skipItemId: failedBatchRootItemId(failedPlan, error),
+          skipItemId: failedBatchRootItemId(failedPlan, failedItemId),
         },
       });
     };
@@ -720,7 +700,7 @@ function BrowseContent({
           setInstallTarget({ intent, instanceName, initialPlan: plan });
         } else {
           clearSelection();
-          resolving.apply(plan, (error, failedPlan) => promoteApplyFailure(failedPlan, error));
+          resolving.apply(plan, (error, failedPlan, failedItemId) => promoteApplyFailure(failedPlan, error, failedItemId));
         }
       })
       .catch(() => {
@@ -1401,7 +1381,7 @@ function BrowseContent({
               plan,
               bulkInstallLabel(count),
               installTarget.instanceName,
-              (error, failedPlan) => {
+              (error, failedPlan, failedItemId) => {
                 bulkInstallBusyRef.current = false;
                 setInstallTarget({
                   intent: installTarget.intent,
@@ -1410,7 +1390,7 @@ function BrowseContent({
                   initialError: {
                     message: error,
                     code: 'ERR_APPLY',
-                    skipItemId: failedBatchRootItemId(failedPlan, error),
+                    skipItemId: failedBatchRootItemId(failedPlan, failedItemId),
                   },
                 });
               },
