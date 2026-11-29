@@ -1704,6 +1704,36 @@ pub struct FinishedRestore {
 /// Put back the user files of this instance's finished swap session, if there is one and its game
 /// is not running. A running game is left alone, and a journal that cannot be read or restored is
 /// reported rather than called success. Game-free: the journal itself names the game and store.
+/// The catch-up's report for a session journal that cannot be read: its game and store come from
+/// its folder's name (`<game>_<store>`), and the error names the way out. `None` when the folder
+/// name is not one Agora makes (then it is not a session folder at all).
+fn unreadable_session(
+    folder: &std::ffi::OsStr,
+    instance_id: &str,
+    journal_path: &Path,
+    error: &str,
+) -> Option<FinishedRestore> {
+    let name = folder.to_str()?;
+    let (game, store) = name.rsplit_once('_')?;
+    let (game, store) = (GameId::new(game).ok()?, StoreId::new(store).ok()?);
+    Some(FinishedRestore {
+        error: Some(format!(
+            "the user-files session journal {} cannot be used ({error}), so Agora cannot tell \
+             whether it is this instance's session and put nothing back. Check it with `agora games \
+             user-files status`, then `agora games user-files restore {} {}` (add --force only if \
+             you are sure no game of it is running).",
+            journal_path.display(),
+            game,
+            store
+        )),
+        game,
+        store,
+        instance_id: instance_id.to_string(),
+        restored: 0,
+        changed: 0,
+    })
+}
+
 pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<FinishedRestore> {
     let root = ctx.paths.user_files_root();
     let entries = std::fs::read_dir(&root).ok()?;
@@ -1712,11 +1742,28 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             continue;
         }
         let journal_path = entry.path().join("journal.json");
-        let Ok(text) = std::fs::read_to_string(&journal_path) else {
-            continue;
-        };
-        let Ok(journal) = parse_journal(&text, &journal_path) else {
-            continue;
+        // A session folder with no journal holds no session. A journal that cannot be read or used
+        // may be this instance's: its files were not put back, and the caller is told so (never
+        // "nothing to do", which would read as a clean catch-up).
+        let read = std::fs::read_to_string(&journal_path)
+            .map_err(|error| {
+                (
+                    error.kind() == std::io::ErrorKind::NotFound,
+                    error.to_string(),
+                )
+            })
+            .and_then(|text| {
+                parse_journal(&text, &journal_path).map_err(|error| (false, error.to_string()))
+            });
+        let journal = match read {
+            Ok(journal) => journal,
+            Err((true, _)) => continue,
+            Err((false, error)) => {
+                match unreadable_session(&entry.file_name(), instance_id, &journal_path, &error) {
+                    Some(report) => return Some(report),
+                    None => continue,
+                }
+            }
         };
         if journal.instance_id != instance_id {
             continue;
