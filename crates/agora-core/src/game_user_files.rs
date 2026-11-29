@@ -1187,7 +1187,7 @@ pub fn swap_in_locked(
             let final_backup = backup_dir.join(format!("{i}"));
             let temp_backup = backup_dir.join(format!("{i}.tmp"));
 
-            if real_path.exists() {
+            if present(&real_path)? {
                 let original_bytes = std::fs::read(&real_path)?;
                 let orig_hash = hash_bytes(&original_bytes);
 
@@ -1231,7 +1231,7 @@ pub fn swap_in_locked(
                 journal.files[i].state = Some(FileState::BackedUp);
                 write_journal(&ctx.test_seams, &journal_path, &journal)?;
 
-                let instance_bytes = if instance_copy_path.exists() {
+                let instance_bytes = if present(&instance_copy_path)? {
                     Some(std::fs::read(&instance_copy_path)?)
                 } else {
                     None
@@ -1252,7 +1252,7 @@ pub fn swap_in_locked(
                     write_user_file(&real_path, &instance_bytes)?;
                 }
             } else {
-                let instance_bytes = if instance_copy_path.exists() {
+                let instance_bytes = if present(&instance_copy_path)? {
                     Some(std::fs::read(&instance_copy_path)?)
                 } else {
                     None
@@ -2316,10 +2316,13 @@ pub fn mark_spawning_locked(
     let journal_path = ctx
         .paths
         .user_files_journal_path(game.as_str(), store.as_str());
-    if !journal_path.exists() {
-        return Ok(());
-    }
-    let text = std::fs::read_to_string(&journal_path)?;
+    // Only "not found" means there is no session to mark (§32.13): a journal that cannot be
+    // examined is an error, never a reason to skip the mark recovery relies on.
+    let text = match std::fs::read_to_string(&journal_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
     let mut journal: Journal = serde_json::from_str(&text)?;
     if !journal.spawning {
         journal.spawning = true;
@@ -2492,6 +2495,17 @@ pub fn list_statuses(
 
     results.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
     Ok(results)
+}
+
+/// Whether `path` is there (following links, as `exists()` does). Only "the OS said not found" is
+/// "no" (§32.13): a path that cannot be examined is an error, so a player's file that could not be
+/// checked is never treated as absent and overwritten without a backup.
+fn present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

@@ -709,7 +709,14 @@ fn recover_journal(
             super::place::ensure_delete_child(parent)?;
         }
         let target = instance_dir.join(&rel);
-        if target.symlink_metadata().is_err() {
+        // Only "not found" means the target is free (§32.13): a target that cannot be examined
+        // may be there, and a rename would replace it.
+        let free = match target.symlink_metadata() {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error.into()),
+        };
+        if free {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
