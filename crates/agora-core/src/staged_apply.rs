@@ -203,8 +203,13 @@ impl JournalState for State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "to", rename_all = "kebab-case")]
 enum Previous {
-    /// Into the stage: Agora's own file, deleted by the cleanup.
-    Backup { name: String },
+    /// Into the stage: Agora's own file, deleted by the cleanup. `stamp` is the file as the plan
+    /// judged it Agora's: it moves only while it is still that file.
+    Backup {
+        name: String,
+        #[serde(default)]
+        stamp: Option<FileStamp>,
+    },
     /// Aside, below the instance root: the user's file, never deleted.
     Aside { path: String },
 }
@@ -288,6 +293,9 @@ pub struct Stage<'g> {
     /// Set by a commit that finished, or stopped by the test seam: nothing for `Drop` to do.
     settled: bool,
     crash: Option<Boundary>,
+    /// Run after the plan is journaled, before the first move (test seam).
+    #[cfg(test)]
+    before_moves: Option<Box<dyn FnOnce()>>,
 }
 
 impl std::fmt::Debug for Stage<'_> {
@@ -377,6 +385,8 @@ impl<'g> Stage<'g> {
             next_name: 0,
             settled: false,
             crash: None,
+            #[cfg(test)]
+            before_moves: None,
         })
     }
 
@@ -530,6 +540,12 @@ impl<'g> Stage<'g> {
     /// Stop the next commit at `boundary`, as a crash would: nothing is rolled back and the stage
     /// is left for recovery (test seam).
     #[cfg(any(test, feature = "test-support"))]
+    /// Run `hook` after the plan is journaled, before the first move (test seam).
+    #[cfg(test)]
+    pub(crate) fn before_moves(&mut self, hook: impl FnOnce() + 'static) {
+        self.before_moves = Some(Box::new(hook));
+    }
+
     pub fn crash_at(&mut self, boundary: Boundary) {
         self.crash = Some(boundary);
     }
@@ -574,8 +590,13 @@ impl<'g> Stage<'g> {
 
         let mut moves = 0usize;
         let mut crashed = false;
+        #[cfg(test)]
+        if let Some(hook) = self.before_moves.take() {
+            hook();
+        }
         let applied = (|| -> LauncherResult<()> {
             for op in self.journal.ops.clone() {
+                changed_since_planned(&self.root, &op)?;
                 for (from, to) in forward_moves(&self.root, &self.dir, &op) {
                     move_file(&self.root, &from, &to)?;
                     moves += 1;
@@ -792,8 +813,12 @@ impl<'g> Stage<'g> {
             Expect::Absent | Expect::Unknown => false,
         };
         if agoras {
+            // Its stamp now, with the hash just checked: a file changed after this is not the
+            // file judged Agora's, and is never moved into the stage to be deleted.
+            let stamp = stamp(&live)?;
             return Ok(Previous::Backup {
                 name: self.new_name("old"),
+                stamp: Some(stamp),
             });
         }
         let aside = free_aside(&self.root, path.as_str(), aside_taken)?;
@@ -870,6 +895,31 @@ fn rolled_back_or_pending(outcomes: &[StagedRecovery]) -> NotApplied {
     }
 }
 
+/// Refuse `op` when the file it would move into the stage (to be deleted at cleanup) is no longer
+/// the one the plan judged Agora's: changed, or replaced, since. Checked right before the move, so
+/// a file another program rewrote in between is kept, and the whole apply is put back.
+fn changed_since_planned(root: &Path, op: &Op) -> LauncherResult<()> {
+    let (path, stamp) = match op {
+        Op::Write {
+            path,
+            previous: Some(Previous::Backup { stamp, .. }),
+            ..
+        }
+        | Op::Remove {
+            path,
+            previous: Previous::Backup { stamp, .. },
+        } => (path, stamp),
+        _ => return Ok(()),
+    };
+    let live = root.join(path);
+    if still_made(&live, stamp)? {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "{path} changed while the change was being made, so it was kept and nothing was replaced"
+    )))
+}
+
 /// The moves that make `op`, in order.
 fn forward_moves(root: &Path, dir: &Path, op: &Op) -> Vec<(PathBuf, PathBuf)> {
     match op {
@@ -896,7 +946,7 @@ fn forward_moves(root: &Path, dir: &Path, op: &Op) -> Vec<(PathBuf, PathBuf)> {
 
 fn previous_location(root: &Path, dir: &Path, previous: &Previous) -> PathBuf {
     match previous {
-        Previous::Backup { name } => dir.join(name),
+        Previous::Backup { name, .. } => dir.join(name),
         Previous::Aside { path } => root.join(path),
     }
 }
@@ -1554,11 +1604,11 @@ fn finish_cleanup(
     for op in &journal.ops {
         let backup = match op {
             Op::Write {
-                previous: Some(Previous::Backup { name }),
+                previous: Some(Previous::Backup { name, .. }),
                 ..
             }
             | Op::Remove {
-                previous: Previous::Backup { name },
+                previous: Previous::Backup { name, .. },
                 ..
             } => dir.join(name),
             _ => continue,
