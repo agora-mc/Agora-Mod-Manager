@@ -1208,9 +1208,9 @@ fn examine<S: JournalState>(
     // The writer holding the lock can authorize actions for its own operation; a state the writer
     // handed over is decided by the kind's own liveness rules, not by the writer's. A journal with
     // no writer at all is still unknown liveness.
-    let liveness = if writer_operation == Some(envelope.operation_id.as_str()) {
-        WriterLiveness::Gone
-    } else if !envelope.state.writer_holds_lock() && envelope.writer.is_some() {
+    let liveness = if writer_operation == Some(envelope.operation_id.as_str())
+        || (!envelope.state.writer_holds_lock() && envelope.writer.is_some())
+    {
         WriterLiveness::Gone
     } else {
         writer_liveness(envelope.writer.as_ref(), view)
