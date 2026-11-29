@@ -392,6 +392,12 @@ fn a_hash_mismatch_names_the_real_file_and_its_backup() {
     std::fs::write(&backup, "torn").unwrap();
     let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
     let journal = Journal {
+        envelope: agora_core::game_user_files::new_envelope(
+            &def.id,
+            &StoreId::steam(),
+            agora_core::game_user_files::SessionState::Swapped,
+        )
+        .unwrap(),
         game: def.id.clone(),
         store: StoreId::steam(),
         instance_id: "mismatch-a".to_string(),

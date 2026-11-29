@@ -84,9 +84,51 @@ pub enum UserFilesError {
 // Data structures
 // ---------------------------------------------------------------------------
 
+/// Where a user-files session had got to, the session journal's state on the envelope
+/// (MASTER_SPEC §32.11). Each file's own write-ahead progress stays in [`FileState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionState {
+    /// The swap is under way, under the user-files lock: files are being backed up and swapped.
+    SwappingIn,
+    /// Every file is swapped in and the swap released the lock. The session now lasts as long as
+    /// its game, which the payload records (processes, the starting launcher, the spawning mark,
+    /// the folder it runs from).
+    Swapped,
+    /// The files are being put back, under the user-files lock.
+    Restoring,
+}
+
+impl crate::recovery::JournalState for SessionState {
+    const KIND: crate::recovery::OperationKind = crate::recovery::OperationKind::UserFiles;
+
+    /// A swapped session is handed over: the writer (usually the desktop, open for hours) released
+    /// the lock when the swap ended, so whether the session is over is the session's own liveness
+    /// rules' question ([`is_session_running`] and the needs-a-hand checks), not the writer's.
+    fn writer_holds_lock(&self) -> bool {
+        !matches!(self, SessionState::Swapped)
+    }
+}
+
+/// A new session journal's envelope, in `state`, under the game and store's user-files lock.
+pub fn new_envelope(
+    game: &GameId,
+    store: &StoreId,
+    state: SessionState,
+) -> Result<crate::recovery::Envelope<SessionState>, UserFilesError> {
+    Ok(crate::recovery::Envelope::new(
+        &LockResource::GameUserFiles(game.clone(), store.clone()),
+        state,
+        Vec::new(),
+    )?)
+}
+
 /// The record of a user file session on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Journal {
+    /// The envelope every crash journal shares: operation id, kind, the lock, the writer, the state.
+    #[serde(flatten)]
+    pub envelope: crate::recovery::Envelope<SessionState>,
     pub game: GameId,
     pub store: StoreId,
     pub instance_id: String,
@@ -103,7 +145,8 @@ pub struct Journal {
     /// may give up its own start (for example when its spawn fails).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<String>,
-    /// Written before a tool is spawned for this session. While this is set and no recorded
+    /// Written before a tool is spawned for this session (a payload flag, not a state: a session
+    /// spawns its tools while it is [`SessionState::Swapped`]). While this is set and no recorded
     /// process is provably dead, automatic recovery cannot tell whether a tool is running — the
     /// writer may have died between the spawn and recording it — so the session needs a hand,
     /// never an automatic restore. Cleared when the spawned process is recorded.
@@ -831,6 +874,169 @@ fn write_journal(
     Ok(())
 }
 
+/// Read a session journal: the one parser every reader of the user-files journal goes through.
+///
+/// The envelope is validated first (MASTER_SPEC §32.11): a journal of another kind, of a newer
+/// format or without the envelope's fields is refused. A journal with no `format` at all was
+/// written by an older Agora, before journals recorded who wrote them: it is refused by name and
+/// never improvised on, because nothing proves its session is over. The explicit forced restore
+/// is the way out ([`restore_forced`]).
+pub fn parse_journal(text: &str, path: &Path) -> Result<Journal, UserFilesError> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        UserFilesError::Other(format!(
+            "the user-files journal {} cannot be read: {e}",
+            path.display()
+        ))
+    })?;
+    if value.get("format").is_none() {
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("(unknown)")
+                .to_string()
+        };
+        return Err(UserFilesError::Other(format!(
+            "the user-files journal {} of instance {} was written by an older Agora before \
+             journals recorded who wrote them; nothing proves the session is over, so Agora left \
+             it and changed nothing. If no game or tool of {} is running, put the files back \
+             with `{}`",
+            path.display(),
+            field("instance_id"),
+            field("game"),
+            restore_instruction_forced(&field("game"), &field("store"))
+        )));
+    }
+    match crate::recovery::read_document::<SessionState>(
+        text.as_bytes(),
+        &path.display().to_string(),
+    ) {
+        crate::recovery::JournalRead::Valid(journal) => journal.payload::<Journal>(),
+        crate::recovery::JournalRead::Unusable(problem) => Err(problem),
+        // `read_document` only reads what it is given; there is always a document here.
+        crate::recovery::JournalRead::Absent => Err(crate::recovery::JournalProblem::Malformed(
+            "it is empty".into(),
+        )),
+    }
+    .map_err(|problem| {
+        UserFilesError::Other(format!(
+            "the user-files journal {} cannot be read: {problem}. Nothing was changed",
+            path.display()
+        ))
+    })
+}
+
+/// A journal from before the envelope, read for the explicit forced restore only: the human who
+/// checked that nothing of the game is running is the proof its session is over. It gets a new
+/// envelope under the lock the restore holds, and the restore writes that from then on.
+fn parse_legacy_for_forced_restore(
+    text: &str,
+    game: &GameId,
+    store: &StoreId,
+) -> Result<Option<Journal>, UserFilesError> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    if value.get("format").is_some() {
+        return Ok(None);
+    }
+    let value = with_new_envelope(value, game, store, SessionState::Swapped)?;
+    Ok(Some(serde_json::from_value(value)?))
+}
+
+/// A session journal's own fields with a new envelope (in `state`, under the game and store's
+/// user-files lock, written by this process) merged in at the top level, where a journal keeps it.
+/// For a caller that builds the payload as JSON: a test fixture, or a journal from before the
+/// envelope.
+pub fn with_new_envelope(
+    mut payload: serde_json::Value,
+    game: &GameId,
+    store: &StoreId,
+    state: SessionState,
+) -> Result<serde_json::Value, UserFilesError> {
+    let serde_json::Value::Object(fields) =
+        serde_json::to_value(new_envelope(game, store, state)?)?
+    else {
+        return Err(UserFilesError::Other(
+            "the journal envelope is not a JSON object".into(),
+        ));
+    };
+    let Some(object) = payload.as_object_mut() else {
+        return Err(UserFilesError::Other(
+            "a session journal is a JSON object".into(),
+        ));
+    };
+    object.extend(fields);
+    Ok(payload)
+}
+
+/// The one recovery decision about a session journal (MASTER_SPEC §32.11), under the game and
+/// store's user-files lock the caller holds: the journal is a user-files session's, written under
+/// this lock, and its writer is gone, or is this process, or handed the session over (a swapped
+/// session). `Ok(false)` means there is no journal any more. Only after `Ok(true)` do the session's
+/// own liveness rules run.
+///
+/// `forced` is the explicit forced restore: the person who checked that nothing of the game is
+/// running vouches for the writer, so a journal whose writer cannot be told, or whose writer lives
+/// on with the lock free, can still be put back. A journal of another kind or another lock is
+/// never acted on.
+fn decide_session(
+    lock: &crate::lock_manager::LockGuard,
+    game: &GameId,
+    store: &StoreId,
+    journal_path: &Path,
+    text: &str,
+    journal: &Journal,
+    forced: bool,
+) -> Result<bool, UserFilesError> {
+    let resource = LockResource::GameUserFiles(game.clone(), store.clone());
+    let self_writer = journal.envelope.writer.as_ref().and_then(|writer| {
+        (writer.pid == std::process::id()
+            && process_identity::capture_self().as_ref() == Some(writer))
+        .then(|| journal.envelope.operation_id.clone())
+    });
+    let vouched = if forced {
+        Some(journal.envelope.operation_id.clone())
+    } else {
+        self_writer
+    };
+    match crate::recovery::decide_holding_reading::<SessionState>(
+        lock,
+        &resource,
+        Some(journal_path),
+        || crate::recovery::read_document(text.as_bytes(), &journal_path.display().to_string()),
+        &crate::recovery::NoContentProof,
+        &process_identity::OsProcesses,
+        vouched.as_deref(),
+    ) {
+        crate::recovery::Decision::Nothing => Ok(false),
+        crate::recovery::Decision::Busy(_) => Err(UserFilesError::CannotRestoreRunning {
+            instance: journal.instance_id.clone(),
+        }),
+        crate::recovery::Decision::NeedsHand(why) => {
+            // The forced restore overrides the writer's liveness, never a journal written under
+            // another lock: it is offered only where it would help.
+            let same_lock =
+                matches!(resource.lock_name(), Ok(name) if name == journal.envelope.lock);
+            let way_out = if forced || !same_lock {
+                String::new()
+            } else {
+                format!(
+                    " If no game or tool of {} is running, put the files back with `{}`",
+                    journal.game,
+                    restore_instruction_forced(game.as_str(), store.as_str())
+                )
+            };
+            Err(UserFilesError::Other(format!(
+                "the user-files journal {} of instance {} ({}/{}) needs a hand: {why}{way_out}",
+                journal_path.display(),
+                journal.instance_id,
+                game,
+                store
+            )))
+        }
+        crate::recovery::Decision::Act(_) => Ok(true),
+    }
+}
+
 /// Owns the "starting" mark a launch writes into the journal. The mark keeps a swap that has not
 /// yet spawned from being restored under it, but it must not outlive the call that wrote it: a
 /// failed swap keeps its journal for recovery, and a live mark would make that recovery and every
@@ -850,7 +1056,7 @@ impl Drop for StartingMarkGuard<'_> {
         let Ok(text) = std::fs::read_to_string(self.journal_path) else {
             return;
         };
-        let Ok(mut journal) = serde_json::from_str::<Journal>(&text) else {
+        let Ok(mut journal) = parse_journal(&text, self.journal_path) else {
             return;
         };
         if journal.starting_launcher.is_some() {
@@ -1038,8 +1244,19 @@ pub fn swap_in_locked(
     // 1. If a journal exists, check if running. A journal that cannot be examined is not "no
     // journal": it may record a live session, and swapping in over one would lose its files.
     if let Some(text) = read_journal(&journal_path)? {
-        let existing: Journal = serde_json::from_str(&text)?;
-        if is_session_running(&existing) {
+        let existing = parse_journal(&text, &journal_path)?;
+        // The one recovery decision first (§32.11), under the lock this swap holds; the session's
+        // own liveness rules run after it.
+        let decided = decide_session(
+            lock,
+            &definition.id,
+            store,
+            &journal_path,
+            &text,
+            &existing,
+            false,
+        )?;
+        if decided && is_session_running(&existing) {
             let store_display = match store.as_str() {
                 "steam" => "Steam",
                 "gog" => "GOG",
@@ -1060,7 +1277,7 @@ pub fn swap_in_locked(
         // has unknown liveness: another process's launch between its swap and its spawn looks
         // exactly like this, so this launch must not restore under it. It refuses and names the
         // command that can decide once nothing is running.
-        if liveness_unknown(&existing) {
+        if decided && liveness_unknown(&existing) {
             return Err(UserFilesError::Other(needs_hand_message(
                 &journal_path,
                 &existing,
@@ -1068,14 +1285,16 @@ pub fn swap_in_locked(
         }
         // In its spawning window with no provably dead process, a tool may be running that no
         // record can see: this launch must not restore under it.
-        if spawning_without_dead_process(&existing) {
+        if decided && spawning_without_dead_process(&existing) {
             return Err(UserFilesError::Other(spawning_needs_hand_message(
                 &journal_path,
                 &existing,
             )));
         }
         // A new launch's catch-up is automatic recovery, so it is strict.
-        let _ = restore_journal_internal(ctx, definition, &existing, true, false)?;
+        if decided {
+            let _ = restore_journal_internal(ctx, definition, &existing, true, false)?;
+        }
     }
 
     // 2. Filter mappings that apply to this store
@@ -1162,6 +1381,7 @@ pub fn swap_in_locked(
         .collect();
 
     let mut journal = Journal {
+        envelope: new_envelope(&definition.id, store, SessionState::SwappingIn)?,
         game: definition.id.clone(),
         store: store.clone(),
         instance_id: instance_id.to_string(),
@@ -1293,6 +1513,10 @@ pub fn swap_in_locked(
                 write_journal(&ctx.test_seams, &journal_path, &journal)?;
             }
         }
+        // Every file is in: the swap hands the session over. The lock is released when this
+        // returns, and the session lasts as long as its game, which its own records decide.
+        journal.envelope.state = SessionState::Swapped;
+        write_journal(&ctx.test_seams, &journal_path, &journal)?;
         Ok(())
     })();
 
@@ -1320,11 +1544,11 @@ pub fn restore(
     definition: &GameDefinition,
     store: &StoreId,
 ) -> Result<RestoreReport, UserFilesError> {
-    let _lock = ctx.lock_manager.acquire(
+    let lock = ctx.lock_manager.acquire(
         LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "restore",
     )?;
-    restore_locked(ctx, definition, store)
+    restore_locked(ctx, &lock, definition, store)
 }
 
 /// [`restore`] with the explicit override: on a both-changed conflict it still writes the
@@ -1335,11 +1559,11 @@ pub fn restore_forced(
     definition: &GameDefinition,
     store: &StoreId,
 ) -> Result<RestoreReport, UserFilesError> {
-    let _lock = ctx.lock_manager.acquire(
+    let lock = ctx.lock_manager.acquire(
         LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "restore-forced",
     )?;
-    restore_locked_forced(ctx, definition, store)
+    restore_locked_forced(ctx, &lock, definition, store)
 }
 
 /// The body of [`restore`] under the caller's game-user-files lock: read the journal, refuse a
@@ -1347,19 +1571,21 @@ pub fn restore_forced(
 /// this instead of taking the lock again — the lock manager is not re-entrant.
 pub fn restore_locked(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     definition: &GameDefinition,
     store: &StoreId,
 ) -> Result<RestoreReport, UserFilesError> {
-    restore_locked_mode(ctx, definition, store, false, false)
+    restore_locked_mode(ctx, lock, definition, store, false, false)
 }
 
 /// [`restore_forced`] for a caller that already holds the game/store user-files lock.
 pub fn restore_locked_forced(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     definition: &GameDefinition,
     store: &StoreId,
 ) -> Result<RestoreReport, UserFilesError> {
-    restore_locked_mode(ctx, definition, store, false, true)
+    restore_locked_mode(ctx, lock, definition, store, false, true)
 }
 
 /// [`restore`] as automatic crash recovery, under the caller's game-user-files lock: the same
@@ -1368,10 +1594,11 @@ pub fn restore_locked_forced(
 /// may do the full put-back after checking nothing of that game is running.
 pub fn restore_locked_recovery(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     definition: &GameDefinition,
     store: &StoreId,
 ) -> Result<RestoreReport, UserFilesError> {
-    restore_locked_mode(ctx, definition, store, true, false)
+    restore_locked_mode(ctx, lock, definition, store, true, false)
 }
 
 /// [`restore_locked_recovery`] for an automatic caller that does not hold the lock.
@@ -1380,15 +1607,16 @@ pub fn restore_for_recovery(
     definition: &GameDefinition,
     store: &StoreId,
 ) -> Result<RestoreReport, UserFilesError> {
-    let _lock = ctx.lock_manager.acquire(
+    let lock = ctx.lock_manager.acquire(
         LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "restore-recovery",
     )?;
-    restore_locked_recovery(ctx, definition, store)
+    restore_locked_recovery(ctx, &lock, definition, store)
 }
 
 fn restore_locked_mode(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     definition: &GameDefinition,
     store: &StoreId,
     strict: bool,
@@ -1405,7 +1633,37 @@ fn restore_locked_mode(
     }
 
     let text = std::fs::read_to_string(&journal_path)?;
-    let journal: Journal = serde_json::from_str(&text)?;
+    let journal = match parse_journal(&text, &journal_path) {
+        Ok(journal) => {
+            // The one recovery decision first (§32.11), under the lock the caller holds; the
+            // session's own liveness rules below run only once it says act.
+            if !decide_session(
+                lock,
+                &definition.id,
+                store,
+                &journal_path,
+                &text,
+                &journal,
+                force,
+            )? {
+                return Err(UserFilesError::NoSession {
+                    game: definition.id.clone(),
+                    store: store.clone(),
+                });
+            }
+            journal
+        }
+        // A journal from before the envelope has no record to decide from: only the explicit
+        // forced restore, where a person vouches that nothing of the game runs, may read it.
+        Err(refused) if force => {
+            match parse_legacy_for_forced_restore(&text, &definition.id, store) {
+                Ok(Some(journal)) => journal,
+                // Not a legacy journal (or not readable as one): the refusal stands.
+                Ok(None) | Err(_) => return Err(refused),
+            }
+        }
+        Err(refused) => return Err(refused),
+    };
 
     if session_running_apart_from_starting(&journal) {
         return Err(UserFilesError::CannotRestoreRunning {
@@ -1457,7 +1715,7 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
         let Ok(text) = std::fs::read_to_string(&journal_path) else {
             continue;
         };
-        let Ok(journal) = serde_json::from_str::<Journal>(&text) else {
+        let Ok(journal) = parse_journal(&text, &journal_path) else {
             continue;
         };
         if journal.instance_id != instance_id {
@@ -1547,13 +1805,10 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
                 continue;
             }
         };
-        let journal: Journal = match serde_json::from_str(&text) {
+        let journal = match parse_journal(&text, &journal_path) {
             Ok(journal) => journal,
             Err(e) => {
-                warnings.push(format!(
-                    "the user-files journal {} is malformed ({e}), so it was left alone",
-                    journal_path.display()
-                ));
+                warnings.push(format!("{e}, so it was left alone"));
                 continue;
             }
         };
@@ -1568,13 +1823,14 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
             continue;
         };
         // Never wait on the lock at startup: another Agora may be mid-swap on this game and store.
+        let locked_store = journal.store.clone();
         let lock = ctx.lock_manager.acquire_with_timeout(
-            LockResource::GameUserFiles(journal.game.clone(), journal.store.clone()),
+            LockResource::GameUserFiles(journal.game.clone(), locked_store.clone()),
             "startup-recovery",
             std::time::Duration::ZERO,
             None,
         );
-        let _lock = match lock {
+        let lock = match lock {
             Ok(lock) => lock,
             Err(error) => {
                 warnings.push(format!(
@@ -1598,16 +1854,40 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
                 continue;
             }
         };
-        let journal: Journal = match serde_json::from_str(&text) {
+        let journal = match parse_journal(&text, &journal_path) {
             Ok(journal) => journal,
             Err(e) => {
-                warnings.push(format!(
-                    "the user-files journal {} is malformed ({e}), so it was left alone",
-                    journal_path.display()
-                ));
+                warnings.push(format!("{e}, so it was left alone"));
                 continue;
             }
         };
+        // The one recovery decision first (§32.11): busy or needing a hand is reported, and
+        // only then do the session's own liveness rules decide.
+        match decide_session(
+            &lock,
+            &definition.id,
+            &locked_store,
+            &journal_path,
+            &text,
+            &journal,
+            false,
+        ) {
+            Ok(true) => {}
+            // Another process finished the session between the directory scan and the lock.
+            Ok(false) => continue,
+            Err(UserFilesError::CannotRestoreRunning { instance }) => {
+                warnings.push(format!(
+                    "the user-files session of instance {instance} ({}/{}) was left alone: it may \
+                     still be going",
+                    journal.game, journal.store
+                ));
+                continue;
+            }
+            Err(e) => {
+                warnings.push(e.to_string());
+                continue;
+            }
+        }
         if liveness_unknown(&journal) {
             warnings.push(needs_hand_message(&journal_path, &journal));
             continue;
@@ -1616,7 +1896,7 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
             warnings.push(spawning_needs_hand_message(&journal_path, &journal));
             continue;
         }
-        match restore_locked_recovery(ctx, definition, &journal.store) {
+        match restore_locked_recovery(ctx, &lock, definition, &journal.store) {
             Ok(report) => actions.push(format!(
                 "Put back the user files of {} ({}) after the interrupted session of instance {} \
                  ({} file(s) restored).",
@@ -1752,7 +2032,7 @@ pub fn finish_starting_locked(
         return Ok(());
     }
     let text = std::fs::read_to_string(&journal_path)?;
-    let mut journal: Journal = serde_json::from_str(&text)?;
+    let mut journal = parse_journal(&text, &journal_path)?;
     if journal.starting_launcher.is_some() {
         journal.starting_launcher = None;
         journal.spawning = false;
@@ -1791,7 +2071,7 @@ pub fn finish_starting_launch_locked(
         return Ok(());
     }
     let text = std::fs::read_to_string(&journal_path)?;
-    let mut journal: Journal = serde_json::from_str(&text)?;
+    let mut journal = parse_journal(&text, &journal_path)?;
     if journal.starting_launcher.is_none() {
         return Ok(());
     }
@@ -2093,6 +2373,11 @@ fn restore_journal_internal(
         });
     }
 
+    // Everything is validated and nothing is changed yet: the journal says the files are going
+    // back, under the lock this restore holds, before the first one moves.
+    journal.envelope.state = SessionState::Restoring;
+    write_journal(&ctx.test_seams, &journal_path, &journal)?;
+
     // 4. Restore trusts only what it can prove. A backup is written only when its hash equals the
     // journal's recorded original. A real file that still holds that original never changed (or was
     // already put back): it and the instance copy are left alone. A torn or unverifiable backup is
@@ -2298,7 +2583,7 @@ pub fn record_process_locked(
     }
 
     let text = std::fs::read_to_string(&journal_path)?;
-    let mut journal: Journal = serde_json::from_str(&text)?;
+    let mut journal = parse_journal(&text, &journal_path)?;
     journal.processes.push(identity);
     // The game now has an identity that says whether it is alive; the launcher mark is done, and
     // the spawn is recorded, so the spawning window is over.
@@ -2327,7 +2612,7 @@ pub fn mark_spawning_locked(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let mut journal: Journal = serde_json::from_str(&text)?;
+    let mut journal = parse_journal(&text, &journal_path)?;
     if !journal.spawning {
         journal.spawning = true;
         write_journal(&ctx.test_seams, &journal_path, &journal)?;
@@ -2354,12 +2639,7 @@ pub fn status(
             journal_path.display()
         ))
     })?;
-    let journal: Journal = serde_json::from_str(&text).map_err(|e| {
-        UserFilesError::Other(format!(
-            "the user-files journal {} cannot be read: {e}",
-            journal_path.display()
-        ))
-    })?;
+    let journal = parse_journal(&text, &journal_path)?;
     let running = is_session_running(&journal);
     Ok(Some(SessionStatus {
         instance: journal.instance_id,
@@ -2397,12 +2677,7 @@ pub fn details(
     let Some(text) = read_journal(&journal_path)? else {
         return Ok(None);
     };
-    let journal: Journal = serde_json::from_str(&text).map_err(|e| {
-        UserFilesError::Other(format!(
-            "the user-files journal {} cannot be read: {e}",
-            journal_path.display()
-        ))
-    })?;
+    let journal = parse_journal(&text, &journal_path)?;
     let running_apart_from_starting = session_running_apart_from_starting(&journal);
     // A launch the player cannot close: only the launcher that was about to spawn the game is still
     // alive, and nothing in the journal records the game itself.
@@ -2471,15 +2746,13 @@ pub fn list_statuses(
         }
         // An unreadable journal is a session nobody can see the state of: report it rather
         // than listing "no sessions", which would invite launching over it.
-        let journal = std::fs::read_to_string(&journal_path)
-            .map_err(UserFilesError::from)
-            .and_then(|text| serde_json::from_str::<Journal>(&text).map_err(UserFilesError::from))
-            .map_err(|e| {
-                UserFilesError::Other(format!(
-                    "the user-files journal {} cannot be read: {e}",
-                    journal_path.display()
-                ))
-            })?;
+        let text = std::fs::read_to_string(&journal_path).map_err(|e| {
+            UserFilesError::Other(format!(
+                "the user-files journal {} cannot be read: {e}",
+                journal_path.display()
+            ))
+        })?;
+        let journal = parse_journal(&text, &journal_path)?;
         if let Some(filter) = filter_game {
             if &journal.game != filter {
                 continue;

@@ -485,6 +485,12 @@ fn delete_refuses_while_the_instances_session_is_starting_or_running() {
     let journal_path = ctx.paths.user_files_journal_path("skyrim-se", "steam");
     std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
     let journal = |starting: bool| Journal {
+        envelope: agora_core::game_user_files::new_envelope(
+            &GameId::new("skyrim-se").unwrap(),
+            &StoreId::new("steam").unwrap(),
+            agora_core::game_user_files::SessionState::Swapped,
+        )
+        .unwrap(),
         game: GameId::new("skyrim-se").unwrap(),
         store: StoreId::new("steam").unwrap(),
         instance_id: rec.instance_id.clone(),

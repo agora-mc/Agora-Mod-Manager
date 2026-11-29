@@ -146,15 +146,21 @@ fn write_journal(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("the session folder");
     }
-    let journal = serde_json::json!({
-        "game": "skyrim-se",
-        "store": "steam",
-        "instance_id": instance_id,
-        "created_at": started_at.to_rfc3339(),
-        "running_from": ctx.paths.instances_root().join(instance_id),
-        "processes": processes,
-        "files": []
-    });
+    let journal = agora_core::game_user_files::with_new_envelope(
+        serde_json::json!({
+            "game": "skyrim-se",
+            "store": "steam",
+            "instance_id": instance_id,
+            "created_at": started_at.to_rfc3339(),
+            "running_from": ctx.paths.instances_root().join(instance_id),
+            "processes": processes,
+            "files": []
+        }),
+        &agora_game_api::GameId::new("skyrim-se").unwrap(),
+        &agora_game_api::StoreId::steam(),
+        agora_core::game_user_files::SessionState::Swapped,
+    )
+    .expect("an envelope");
     std::fs::write(&path, serde_json::to_vec(&journal).expect("a journal")).expect("the journal");
     path
 }

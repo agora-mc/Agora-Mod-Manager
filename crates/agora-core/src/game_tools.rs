@@ -2045,6 +2045,7 @@ fn refuse_during_session(
 /// not re-entrant), so the run releases through this locked variant.
 fn release_session_locked(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     definition: &GameDefinition,
     store: &StoreId,
     launch_id: &str,
@@ -2055,7 +2056,7 @@ fn release_session_locked(
     // This run swapped the files in, so it is the launch that may give up its own start before
     // restoring. A restore from another caller refuses while a launch is starting.
     game_user_files::finish_starting_launch_locked(ctx, &definition.id, store, launch_id)?;
-    match game_user_files::restore_locked(ctx, definition, store) {
+    match game_user_files::restore_locked(ctx, lock, definition, store) {
         Ok(_) | Err(UserFilesError::NoSession { .. }) => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -3530,13 +3531,13 @@ fn run_under_vfs(
     // session journal lives under it, and every recovery takes it with no wait. Holding it from
     // before the journal is written until the session is released means a recovery in another
     // process can never act on a live run.
-    let _run_lock = ctx.lock_manager.acquire(
+    let run_lock = ctx.lock_manager.acquire(
         crate::lock_manager::LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "tool-run",
     )?;
     let swapped = match game_user_files::swap_in_locked(
         ctx,
-        &_run_lock,
+        &run_lock,
         instance_id,
         definition,
         &store,
@@ -3550,7 +3551,7 @@ fn run_under_vfs(
     };
     if let Some(configured) = configured {
         if let Err(e) = configured.move_aside() {
-            release_session_locked(ctx, definition, &store, &swapped.launch_id)?;
+            release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id)?;
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
@@ -3569,7 +3570,7 @@ fn run_under_vfs(
     // set up and do not launch.
     if let Err(e) = game_user_files::mark_spawning_locked(ctx, &definition.id, &store) {
         let _ = watch.finish();
-        let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+        let _ = release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id);
         let _ = std::fs::remove_dir_all(&staging);
         return Err(ToolError::Other(format!(
             "the spawning state could not be recorded ({e}), so the tool was not launched and \
@@ -3579,7 +3580,7 @@ fn run_under_vfs(
     let mut launched = match launcher.launch_capturing(&prepared) {
         Ok(launched) => launched,
         Err(e) => {
-            release_session_locked(ctx, definition, &store, &swapped.launch_id)?;
+            release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id)?;
             let _ = std::fs::remove_dir_all(&staging);
             return Err(match e {
                 LaunchError::VfsUnavailable { reason } => ToolError::VfsUnavailable {
@@ -3622,7 +3623,7 @@ fn run_under_vfs(
         });
     // The game's files go back whatever became of the output, and a failure to settle is reported
     // only after that.
-    let released = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+    let released = release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id);
     let (settled, unchanged_dropped) = settled?;
     released?;
 
@@ -3721,13 +3722,13 @@ fn run_from_links(
     // session journal lives under it, and every recovery takes it with no wait. Holding it from
     // before the journal is written, through the tool's run and the post-exit capture, until the
     // session is released means a recovery in another process can never act on a live run.
-    let _run_lock = ctx.lock_manager.acquire(
+    let run_lock = ctx.lock_manager.acquire(
         crate::lock_manager::LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "tool-run",
     )?;
     let swapped = game_user_files::swap_in_locked(
         ctx,
-        &_run_lock,
+        &run_lock,
         instance_id,
         definition,
         &store,
@@ -3736,7 +3737,7 @@ fn run_from_links(
     if let Some(configured) = configured {
         if let Err(e) = configured.move_aside() {
             let _ = discard_deployment(&deployment_dir, instance_id);
-            release_session_locked(ctx, definition, &store, &swapped.launch_id)?;
+            release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id)?;
             return Err(e);
         }
     }
@@ -3753,7 +3754,7 @@ fn run_from_links(
     if let Err(e) = game_user_files::mark_spawning_locked(ctx, &definition.id, &store) {
         let _ = watch.finish();
         let _ = discard_deployment(&deployment_dir, instance_id);
-        let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+        let _ = release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id);
         return Err(ToolError::Other(format!(
             "the spawning state could not be recorded ({e}), so the tool was not launched and \
              this run was undone"
@@ -3762,7 +3763,7 @@ fn run_from_links(
     let mut launched = match launcher.launch_capturing(&prepared) {
         Ok(launched) => launched,
         Err(e) => {
-            release_session_locked(ctx, definition, &store, &swapped.launch_id)?;
+            release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id)?;
             return Err(ToolError::Launch(e));
         }
     };
@@ -3799,7 +3800,7 @@ fn run_from_links(
     // The farm holds whatever the tool wrote. It goes whatever became of the output, and without a
     // harvest: the writes were captured above, and the next launch deploys the promoted output.
     let forgotten = discard_deployment(&deployment_dir, instance_id);
-    let released = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+    let released = release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id);
     let settled = settled?;
     forgotten?;
     released?;
@@ -3892,7 +3893,7 @@ fn run_by_swap(
 
     let mut journal = SwapJournal {
         envelope: game_tool_swap::new_envelope(&swap_resource).inspect_err(|_| {
-            let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+            let _ = release_session_locked(ctx, &swap_lock, definition, &store, &swapped.launch_id);
         })?,
         game: definition.id.to_string(),
         store: store.as_str().to_string(),
@@ -3910,7 +3911,7 @@ fn run_by_swap(
     };
     // The journal is written, and made durable, before the copy or the real Data is touched.
     if let Err(e) = game_tool_swap::write_journal(ctx, &journal) {
-        let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+        let _ = release_session_locked(ctx, &swap_lock, definition, &store, &swapped.launch_id);
         return Err(e.into());
     }
 
@@ -3919,6 +3920,7 @@ fn run_by_swap(
         Err(e) => {
             return Err(abandon_swap(
                 ctx,
+                &swap_lock,
                 definition,
                 &store,
                 &swapped.launch_id,
@@ -3930,6 +3932,7 @@ fn run_by_swap(
     if let Err(e) = game_tool_swap::engage(&journal) {
         return Err(abandon_swap(
             ctx,
+            &swap_lock,
             definition,
             &store,
             &swapped.launch_id,
@@ -3948,6 +3951,7 @@ fn run_by_swap(
         if let Err(e) = configured.move_aside() {
             return Err(put_back_after(
                 ctx,
+                &swap_lock,
                 definition,
                 &store,
                 &swapped.launch_id,
@@ -3970,6 +3974,7 @@ fn run_by_swap(
         Err(e) => {
             return Err(put_back_after(
                 ctx,
+                &swap_lock,
                 definition,
                 &store,
                 &swapped.launch_id,
@@ -3998,6 +4003,7 @@ fn run_by_swap(
     if let Err(e) = game_tool_swap::write_journal(ctx, &journal) {
         return Err(put_back_after(
             ctx,
+            &swap_lock,
             definition,
             &store,
             &swapped.launch_id,
@@ -4011,6 +4017,7 @@ fn run_by_swap(
     if let Err(e) = game_user_files::mark_spawning_locked(ctx, &definition.id, &store) {
         return Err(put_back_after(
             ctx,
+            &swap_lock,
             definition,
             &store,
             &swapped.launch_id,
@@ -4027,6 +4034,7 @@ fn run_by_swap(
             let _ = watch.finish();
             return Err(put_back_after(
                 ctx,
+                &swap_lock,
                 definition,
                 &store,
                 &swapped.launch_id,
@@ -4082,7 +4090,7 @@ fn run_by_swap(
         eprintln!("[tool-swap] the swap journal could not record the restore ({error})");
     }
     if let Err(e) = game_tool_swap::disengage(&journal) {
-        let _ = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+        let _ = release_session_locked(ctx, &swap_lock, definition, &store, &swapped.launch_id);
         return Err(e.into());
     }
 
@@ -4101,7 +4109,7 @@ fn run_by_swap(
         output_dir,
     );
     let finished = game_tool_copy::finish_copy(ctx, definition, &journal);
-    let released = release_session_locked(ctx, definition, &store, &swapped.launch_id);
+    let released = release_session_locked(ctx, &swap_lock, definition, &store, &swapped.launch_id);
     let refreshed = finished?;
     game_tool_swap::remove_journal(ctx, &journal)?;
     released?;
@@ -4227,6 +4235,7 @@ fn outside_data(changes: InstallChanges) -> InstallChanges {
 #[allow(clippy::too_many_arguments)]
 fn abandon_swap(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     definition: &GameDefinition,
     store: &StoreId,
     launch_id: &str,
@@ -4237,7 +4246,7 @@ fn abandon_swap(
         return e.into();
     }
     let _ = game_tool_swap::remove_journal(ctx, journal);
-    let _ = release_session_locked(ctx, definition, store, launch_id);
+    let _ = release_session_locked(ctx, lock, definition, store, launch_id);
     error
 }
 
@@ -4246,6 +4255,7 @@ fn abandon_swap(
 #[allow(clippy::too_many_arguments)]
 fn put_back_after(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     definition: &GameDefinition,
     store: &StoreId,
     launch_id: &str,
@@ -4253,18 +4263,18 @@ fn put_back_after(
     error: ToolError,
 ) -> ToolError {
     if let Err(e) = game_tool_swap::disengage(journal) {
-        let _ = release_session_locked(ctx, definition, store, launch_id);
+        let _ = release_session_locked(ctx, lock, definition, store, launch_id);
         return e.into();
     }
     if let Err(e) = game_tool_copy::finish_copy(ctx, definition, journal) {
-        let _ = release_session_locked(ctx, definition, store, launch_id);
+        let _ = release_session_locked(ctx, lock, definition, store, launch_id);
         return e.into();
     }
     if let Err(e) = game_tool_swap::remove_journal(ctx, journal) {
-        let _ = release_session_locked(ctx, definition, store, launch_id);
+        let _ = release_session_locked(ctx, lock, definition, store, launch_id);
         return e.into();
     }
-    let _ = release_session_locked(ctx, definition, store, launch_id);
+    let _ = release_session_locked(ctx, lock, definition, store, launch_id);
     error
 }
 

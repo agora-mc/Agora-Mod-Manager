@@ -75,9 +75,9 @@ const RECOVERY_OPERATION: &str = "recovery";
 
 /// The kind of operation a journal belongs to.
 ///
-/// One variant per journal that writes an envelope. The others (tool swaps, user-files sessions,
-/// Recently deleted restores, snapshot restores, launcher imports and the database's own marker)
-/// still write their own shapes and move here one at a time.
+/// One variant per journal that writes an envelope. The others (Recently deleted restores,
+/// snapshot restores, launcher imports and the database's own marker) still write their own
+/// shapes and move here one at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OperationKind {
@@ -92,6 +92,9 @@ pub enum OperationKind {
     /// Running a tool on a copy of a game's real `Data` folder, swapped in for the run, under the
     /// game's user-files lock (§26.9).
     ToolSwap,
+    /// A game's per-user files swapped in for a launch session and put back after it, under the
+    /// game's user-files lock (§26.5).
+    UserFiles,
 }
 
 impl OperationKind {
@@ -103,6 +106,7 @@ impl OperationKind {
             OperationKind::StagedApply => "staged-apply",
             OperationKind::NewInstance => "new-instance",
             OperationKind::ToolSwap => "tool-swap",
+            OperationKind::UserFiles => "user-files",
         }
     }
 }
