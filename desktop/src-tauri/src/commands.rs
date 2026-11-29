@@ -5426,9 +5426,21 @@ pub async fn delete_snapshot(
             code: "ERR_PATH".into(),
             message: e.to_string(),
         })?;
-    tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let report =
-            agora_core::snapshot::delete_snapshot_with_report(&instance_dir, &snapshot_id)?;
+    tokio::task::spawn_blocking(move || -> LauncherResult<_> {
+        let snapshot_error = |e: String| LauncherError::Generic {
+            code: "ERR_SNAPSHOT".into(),
+            message: e,
+        };
+        // Gone is its own answer, decided by looking (a caller that kept a pointer forgets it).
+        if !agora_core::snapshot::snapshot_present(&instance_dir, &snapshot_id)
+            .map_err(snapshot_error)?
+        {
+            return Err(agora_core::snapshot_service::snapshot_not_found(
+                &snapshot_id,
+            ));
+        }
+        let report = agora_core::snapshot::delete_snapshot_with_report(&instance_dir, &snapshot_id)
+            .map_err(snapshot_error)?;
         log_snapshot_retention(&instance_dir, "after snapshot deletion");
         Ok(report.outcome())
     })
@@ -5437,10 +5449,6 @@ pub async fn delete_snapshot(
         code: "ERR_SNAPSHOT_TASK".into(),
         message: format!("Snapshot deletion task failed: {e}"),
     })?
-    .map_err(|e| LauncherError::Generic {
-        code: "ERR_SNAPSHOT".into(),
-        message: e,
-    })
 }
 
 fn log_snapshot_retention(instance_dir: &std::path::Path, reason: &str) {

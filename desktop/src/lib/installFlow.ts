@@ -245,7 +245,12 @@ export interface SnapshotPlan { label: string; estimatedBytes: number; }
 export interface DiskSpaceEstimate { downloadBytes: number; snapshotBytes: number; applyOverheadBytes: number; peakAdditionalBytes: number; postCommitDeltaBytes: number; }
 
 export interface PlanWarning { code: string; message: string; }
-export interface PlanError { code: string; message: string; }
+export interface PlanError {
+  code: string;
+  message: string;
+  /** The batch item this error stops, when it belongs to one (never parsed out of `message`). */
+  itemId?: string;
+}
 
 /** Plan-warning code for a curator's install warning on an item the plan writes. Set by core. */
 export const CURATOR_WARNING_CODE = 'WARN_CURATOR_WARNING';

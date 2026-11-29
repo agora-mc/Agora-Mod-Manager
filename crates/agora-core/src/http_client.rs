@@ -1524,8 +1524,8 @@ where
 
     if !response.status().is_success() {
         log_response_error(&response, &format!("{category:?} GET"));
-        return Err(LauncherError::Generic {
-            code: "ERR_HTTP_STATUS".into(),
+        return Err(LauncherError::HttpStatus {
+            status: response.status().as_u16(),
             message: format!(
                 "HTTP {} for {}",
                 response.status(),
@@ -1740,8 +1740,8 @@ pub fn blocking_checked_get_bytes_with_policy(
     let response = blocking_checked_request_with_policy(clients, category, url, policy)?;
 
     if !response.status().is_success() {
-        return Err(LauncherError::Generic {
-            code: "ERR_HTTP_STATUS".into(),
+        return Err(LauncherError::HttpStatus {
+            status: response.status().as_u16(),
             message: format!(
                 "HTTP {} for {}",
                 response.status(),
@@ -1802,8 +1802,8 @@ pub fn blocking_checked_post_json(
         });
     }
     if !response.status().is_success() {
-        return Err(LauncherError::Generic {
-            code: "ERR_HTTP_STATUS".into(),
+        return Err(LauncherError::HttpStatus {
+            status: response.status().as_u16(),
             message: format!(
                 "HTTP {} for {}",
                 response.status(),

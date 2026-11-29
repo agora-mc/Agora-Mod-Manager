@@ -466,6 +466,10 @@ pub struct PlanWarning {
 pub struct PlanError {
     pub code: String,
     pub message: String,
+    /// The batch item this error stops, when it belongs to one, so a caller that skips the item
+    /// reads it here rather than out of the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,6 +1011,7 @@ impl InstallPipeline {
         }
         if manifest.is_locked {
             blocking_errors.push(PlanError {
+                item_id: None,
                 code: "ERR_INSTANCE_LOCKED".into(),
                 message: "This instance is locked. Unlock it explicitly before changing files."
                     .into(),
@@ -1014,6 +1019,7 @@ impl InstallPipeline {
         }
         if registry_revision.is_empty() {
             blocking_errors.push(PlanError {
+                item_id: None,
                 code: "ERR_REGISTRY_REVISION".into(),
                 message:
                     "The registry revision is unavailable, so plan freshness cannot be verified."
@@ -1048,6 +1054,7 @@ impl InstallPipeline {
                         });
                     } else {
                         blocking_errors.push(PlanError {
+                            item_id: None,
                             code: "ERR_UNCHECKED_REQUIREMENTS".into(),
                             message: format!(
                                 "Couldn't check what {dependency_name} needs ({reason}). {needed_by} may need something Agora can't verify. Install Anyway continues without that check."
@@ -1073,6 +1080,7 @@ impl InstallPipeline {
                             });
                         } else {
                             blocking_errors.push(PlanError {
+                                item_id: None,
                                 code: "ERR_MISSING_DEPENDENCY".into(),
                                 message: format!(
                                     "{needed_by} needs {dependency_name}, which Agora could not find for this instance ({reason}). Install it separately, or use Install Anyway."
@@ -1096,6 +1104,7 @@ impl InstallPipeline {
                             });
                         } else {
                             blocking_errors.push(PlanError {
+                                item_id: None,
                                 code: "ERR_REQUIRED_DEPENDENCY".into(),
                                 message: format!(
                                     "Required dependency {dependency_name} could not be resolved: {reason}. Install Anyway continues without it."
@@ -1107,6 +1116,7 @@ impl InstallPipeline {
             } else if matches!(&intent.optional_deps, OptionalDepsPolicy::Include { .. }) {
                 if let DepDisposition::Unresolved { reason } = &dependency.disposition {
                     blocking_errors.push(PlanError {
+                        item_id: None,
                         code: "ERR_OPTIONAL_DEPENDENCY".into(),
                         message: format!(
                             "Selected optional dependency {dependency_name} could not be resolved: {reason}"
@@ -1187,6 +1197,7 @@ impl InstallPipeline {
             ResolvedOperation::BatchUpdate { operations } => {
                 if operations.is_empty() {
                     blocking_errors.push(PlanError {
+                        item_id: None,
                         code: "ERR_EMPTY_BATCH".into(),
                         message: "No updates were selected.".into(),
                     });
@@ -1210,6 +1221,7 @@ impl InstallPipeline {
                             &mut files_to_enable,
                         ),
                         _ => blocking_errors.push(PlanError {
+                            item_id: None,
                             code: "ERR_INVALID_BATCH_OPERATION".into(),
                             message: "A batch-update plan contained a non-update operation.".into(),
                         }),
@@ -1219,6 +1231,7 @@ impl InstallPipeline {
             ResolvedOperation::BatchRemove { operations } => {
                 if operations.is_empty() {
                     blocking_errors.push(PlanError {
+                        item_id: None,
                         code: "ERR_EMPTY_BATCH".into(),
                         message: "No content was selected for removal.".into(),
                     });
@@ -1246,6 +1259,7 @@ impl InstallPipeline {
                             &mut warnings,
                         ),
                         _ => blocking_errors.push(PlanError {
+                            item_id: None,
                             code: "ERR_INVALID_BATCH_OPERATION".into(),
                             message: "A batch-remove plan contained a non-remove operation.".into(),
                         }),
@@ -1255,6 +1269,7 @@ impl InstallPipeline {
             ResolvedOperation::BatchInstall { operations } => {
                 if operations.is_empty() {
                     blocking_errors.push(PlanError {
+                        item_id: None,
                         code: "ERR_EMPTY_BATCH".into(),
                         message: "No items were selected for installation.".into(),
                     });
@@ -1278,6 +1293,7 @@ impl InstallPipeline {
                             &mut files_to_enable,
                         ),
                         _ => blocking_errors.push(PlanError {
+                            item_id: None,
                             code: "ERR_INVALID_BATCH_OPERATION".into(),
                             message: "A batch-install plan contained a non-install operation."
                                 .into(),
@@ -1347,6 +1363,7 @@ impl InstallPipeline {
                             &mut warnings,
                         ),
                         _ => blocking_errors.push(PlanError {
+                            item_id: None,
                             code: "ERR_INVALID_RECONCILE_OPERATION".into(),
                             message: "A lockfile repair contained an unsupported nested operation."
                                 .into(),
@@ -2155,6 +2172,7 @@ fn apply_conflict_choices(
 
         if conflict.chosen == Some(ConflictResolution::Abort) {
             blocking_errors.push(PlanError {
+                item_id: None,
                 code: "ERR_CONFLICT_ABORTED".into(),
                 message: conflict.message.clone(),
             });
@@ -2460,6 +2478,7 @@ fn plan_artifact_change(
     let filename = artifact_filename(artifact);
     if let Err(error) = validate_filename(filename) {
         blocking_errors.push(PlanError {
+            item_id: None,
             code: "ERR_UNSAFE_FILENAME".into(),
             message: error,
         });
@@ -2473,11 +2492,8 @@ fn plan_artifact_change(
             }));
         }
     }
-    if let Err(error) = validate_artifact_hashes(artifact) {
-        blocking_errors.push(PlanError {
-            code: "ERR_HASH_UNAVAILABLE".into(),
-            message: error,
-        });
+    if let Some(error) = hash_check(artifact) {
+        blocking_errors.push(error);
         return;
     }
 
@@ -2487,6 +2503,7 @@ fn plan_artifact_change(
     let mut replaces_missing_file = false;
     if require_existing && same_identity.is_none() {
         blocking_errors.push(PlanError {
+            item_id: None,
             code: "ERR_UPDATE_TARGET_MISSING".into(),
             message: format!(
                 "{} is not currently installed, so it cannot be updated.",
@@ -2572,6 +2589,7 @@ fn plan_artifact_change(
                 Ok(false) => {}
                 Err(message) => {
                     blocking_errors.push(PlanError {
+                        item_id: None,
                         code: "ERR_FILE_CONFLICT".into(),
                         message,
                     });
@@ -2602,6 +2620,7 @@ fn plan_artifact_change(
                 }),
                 (false, Ok(true)) => {
                     blocking_errors.push(PlanError {
+                        item_id: None,
                         code: "ERR_FILE_CONFLICT".into(),
                         message: format!(
                             "{} is on disk as an enabled file, but the instance records it as disabled. Remove or disable that file, then reinstall.",
@@ -2612,6 +2631,7 @@ fn plan_artifact_change(
                 }
                 (_, Err(error)) => {
                     blocking_errors.push(PlanError {
+                        item_id: None,
                         code: "ERR_FILE_CONFLICT".into(),
                         message: format!("Could not check {} on disk: {error}", other_name),
                     });
@@ -2671,6 +2691,7 @@ fn plan_artifact_change(
             });
         } else if conflict.chosen == Some(ConflictResolution::Abort) {
             blocking_errors.push(PlanError {
+                item_id: None,
                 code: "ERR_FILENAME_CONFLICT".into(),
                 message: conflict.message.clone(),
             });
@@ -2828,6 +2849,7 @@ fn plan_removal(
 ) {
     if validate_filename(target_filename).is_err() {
         blocking_errors.push(PlanError {
+            item_id: None,
             code: "ERR_UNSAFE_FILENAME".into(),
             message: format!("Unsafe removal filename: {target_filename}"),
         });
@@ -2849,6 +2871,7 @@ fn plan_removal(
         });
     } else {
         blocking_errors.push(PlanError {
+            item_id: None,
             code: "ERR_NOT_INSTALLED".into(),
             message: format!("{target_filename} is not installed in this instance."),
         });
@@ -2889,6 +2912,7 @@ fn plan_removal(
             ),
         }),
         Some(_) => blocking_errors.push(PlanError {
+            item_id: None,
             code: "ERR_BROKEN_REVERSE_DEP".into(),
             message: message.clone(),
         }),
@@ -3209,6 +3233,7 @@ fn report_duplicate_targets(
                 .collect::<Vec<_>>()
                 .join("; ");
             blocking_errors.push(PlanError {
+                item_id: None,
                 code: "ERR_DUPLICATE_TARGET".into(),
                 message: format!(
                     "Multiple different artifacts resolve to {filename}: {described}."
@@ -3286,6 +3311,17 @@ fn validate_filename(filename: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// The blocking error for an artifact with no acceptable published hash, naming its item.
+fn hash_check(artifact: &ResolvedArtifact) -> Option<PlanError> {
+    validate_artifact_hashes(artifact)
+        .err()
+        .map(|message| PlanError {
+            code: "ERR_HASH_UNAVAILABLE".into(),
+            message,
+            item_id: Some(artifact_item_id(artifact).to_string()),
+        })
 }
 
 fn validate_artifact_hashes(artifact: &ResolvedArtifact) -> Result<(), String> {
@@ -7460,6 +7496,24 @@ mod tests {
         }
     }
 
+    /// The batch item a hash stop belongs to is a field the desktop reads, never a word it parses
+    /// out of the sentence (which may name the mod differently).
+    #[test]
+    fn a_hash_stop_names_its_item_in_a_field() {
+        let refused = provider_artifact(Vec::new(), false);
+        let error = hash_check(&refused.artifact).expect("no acceptable hash");
+        assert_eq!(error.code, "ERR_HASH_UNAVAILABLE");
+        assert_eq!(
+            error.item_id.as_deref(),
+            Some(artifact_item_id(&refused.artifact))
+        );
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["itemId"], artifact_item_id(&refused.artifact));
+
+        let accepted = provider_artifact(Vec::new(), true);
+        assert!(hash_check(&accepted.artifact).is_none());
+    }
+
     #[test]
     fn a_provider_file_without_a_digest_installs_only_as_an_accepted_low_security_download() {
         let accepted = provider_artifact(Vec::new(), true);
@@ -8685,6 +8739,7 @@ mod tests {
             disk_estimate: DiskSpaceEstimate::zero(),
             warnings: vec![],
             blocking_errors: vec![PlanError {
+                item_id: None,
                 code: "ERR_TEST_BLOCKER".into(),
                 message: "Test blocker".into(),
             }],

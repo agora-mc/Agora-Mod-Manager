@@ -8,6 +8,7 @@ import {
   exportCrashReport,
   formatError,
   getDisablePlan,
+  hasErrorCode,
   investigateCrash,
   pickOpenFile,
   openExternalUrl,
@@ -38,6 +39,9 @@ import {
 import { CrashAnswerView, ownerKey, ownerName, english, playerCouldNotCheck } from './CrashAnswerView';
 import { ModBisectPanel } from './ModBisectPanel';
 import { DependencyPrompt } from './DependencyPrompt';
+
+/** The recovery point is gone (deleted elsewhere): forget it. Decided by core, never by wording. */
+const SNAPSHOT_NOT_FOUND = 'ERR_SNAPSHOT_NOT_FOUND';
 import { Button } from '@/components/ui/button';
 import { InstallFlow } from './InstallFlow';
 import { showToast } from './Toast';
@@ -445,8 +449,7 @@ export function CrashInvestigator({
     try {
       await deleteSnapshot(instanceId, snapshotId);
     } catch (cause) {
-      const message = formatError(cause).toLowerCase();
-      if (!message.includes('not found') && !message.includes('not_found')) {
+      if (!hasErrorCode(cause, SNAPSHOT_NOT_FOUND)) {
         console.warn('Crash Doctor could not remove its completed recovery point', cause);
       }
     }
@@ -496,9 +499,9 @@ export function CrashInvestigator({
       onClose();
     } catch (cause) {
       const raw = formatError(cause);
-      const lower = raw.toLowerCase();
-      const isMissing = lower.includes('not found') || lower.includes('not_found') || lower.includes('unavailable') || lower.includes('no backup');
-      if (isMissing) {
+      // Only a recovery point that is provably gone is forgotten. Any other failure keeps it, so
+      // the player can try again.
+      if (hasErrorCode(cause, SNAPSHOT_NOT_FOUND)) {
         clearRecoverySnapshotState();
         if (!cancelledRef.current) {
           setFlowError(null);
@@ -983,8 +986,7 @@ export function CrashInvestigator({
                       .then(onClose)
                       .catch((cause) => {
                         const msg = formatError(cause);
-                        const lower = msg.toLowerCase();
-                        if (lower.includes('not found') || lower.includes('not_found') || lower.includes('unavailable') || lower.includes('no backup')) {
+                        if (hasErrorCode(cause, SNAPSHOT_NOT_FOUND)) {
                           clearRecoverySnapshotState();
                           onClose();
                         } else {
