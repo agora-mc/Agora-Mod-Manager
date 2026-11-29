@@ -39,6 +39,8 @@ pub enum PendingKind {
     StagedApply,
     /// A new instance whose creation was cut off before it was settled.
     NewInstance,
+    /// A content conversion (shared links or separate copies) cut off before it was settled.
+    ContentConvert,
 }
 
 /// One record left in an instance folder.
@@ -80,6 +82,14 @@ pub fn pending(ctx: &Ctx, folder: &str) -> LauncherResult<Vec<Pending>> {
         found.push(Pending {
             kind: PendingKind::NewInstance,
             path: root.join(new_instance::JOURNAL).display().to_string(),
+        });
+    }
+    if crate::content_store::convert::has_journal(&root) {
+        found.push(Pending {
+            kind: PendingKind::ContentConvert,
+            path: crate::content_store::convert::journal_path(&root)
+                .display()
+                .to_string(),
         });
     }
     if staged_apply::has_stage(&root) {
@@ -132,7 +142,8 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
         }
     }
 
-    if !staged_apply::has_stage(&root) {
+    let converting = crate::content_store::convert::has_journal(&root);
+    if !staged_apply::has_stage(&root) && !converting {
         return Ok(done);
     }
     let lock = match ctx.lock_manager.acquire_with_timeout_typed(
@@ -148,6 +159,38 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
         }
         Err(LockRefusal::Unavailable(error)) => return Err(error),
     };
+    if converting {
+        let settled = ctx
+            .paths
+            .instance_manifest(folder)
+            .map_err(|error| error.to_string())
+            .and_then(|manifest| {
+                crate::content_store::convert::settle_journal(&root, &manifest)
+                    .map_err(|error| error.to_string())
+            });
+        match settled {
+            Ok(_) => done.settled.push(format!(
+                "Finished an interrupted content conversion in instance '{folder}'."
+            )),
+            Err(_) if keep_aside => done.kept_at.push(
+                keep_aside_folder(
+                    &lock,
+                    &root,
+                    &crate::content_store::convert::journal_path(&root),
+                    "content-convert",
+                )?
+                .display()
+                .to_string(),
+            ),
+            Err(reason) => done.unresolved.push(Unresolved {
+                kind: PendingKind::ContentConvert,
+                reason,
+            }),
+        }
+        if !staged_apply::has_stage(&root) {
+            return Ok(done);
+        }
+    }
     let mut reasons = Vec::new();
     for outcome in staged_apply::settle_holding(&lock, folder, &root, conn.as_ref()) {
         match outcome {
@@ -274,9 +317,20 @@ fn aside_folder(root: &Path, what: &str) -> LauncherResult<PathBuf> {
 }
 
 /// Move the whole stage folder aside, under the instance lock the caller holds.
-fn keep_stage_aside(_lock: &LockGuard, root: &Path) -> LauncherResult<PathBuf> {
+fn keep_stage_aside(lock: &LockGuard, root: &Path) -> LauncherResult<PathBuf> {
+    keep_aside_folder(lock, root, &staged_apply::stage_root(root), "stage")
+}
+
+/// Move the record folder `stage` (inside `root`) aside as `what-<time>`, under the instance lock
+/// the caller holds. A rename inside the instance: nothing is copied or deleted.
+fn keep_aside_folder(
+    _lock: &LockGuard,
+    root: &Path,
+    stage: &Path,
+    what: &str,
+) -> LauncherResult<PathBuf> {
     staged_apply::plain_directory(root)?;
-    let stage = staged_apply::stage_root(root);
+    let stage = stage.to_path_buf();
     match std::fs::symlink_metadata(&stage) {
         Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => {}
         Ok(_) => {
@@ -287,7 +341,7 @@ fn keep_stage_aside(_lock: &LockGuard, root: &Path) -> LauncherResult<PathBuf> {
         }
         Err(error) => return Err(io(&stage, error)),
     }
-    let to = aside_folder(root, "stage")?;
+    let to = aside_folder(root, what)?;
     crate::recovery::rename_directory(&stage, &to).map_err(|error| io(&stage, error))?;
     crate::recovery::sync_parent(&to).map_err(|error| io(&to, error))?;
     // The instance may hold part of the change now and for good: a recovery snapshot taken before

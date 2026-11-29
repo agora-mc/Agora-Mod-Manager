@@ -77,6 +77,8 @@ pub enum JournalKind {
     StagedApply,
     /// A new instance (created, cloned or imported) being put in place.
     NewInstance,
+    /// An instance's content being converted to shared links or separate copies.
+    ContentConvert,
 }
 
 impl JournalKind {
@@ -92,6 +94,7 @@ impl JournalKind {
             JournalKind::SnapshotObjectMigration => "snapshot-object-migration",
             JournalKind::StagedApply => "staged-apply",
             JournalKind::NewInstance => "new-instance",
+            JournalKind::ContentConvert => "content-convert",
         }
     }
 }
@@ -220,6 +223,10 @@ fn instance_journals(paths: &AppPaths, report: &mut RecoveryReport) {
             (
                 JournalKind::StagedApply,
                 crate::staged_apply::stage_root(&folder),
+            ),
+            (
+                JournalKind::ContentConvert,
+                crate::content_store::convert::journal_path(&folder),
             ),
         ] {
             if matches!(probe(&record), Probe::Absent) {

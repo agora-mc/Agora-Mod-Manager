@@ -596,13 +596,15 @@ fn decide(
             return refusal;
         }
     }
-    let guard = InstanceGuard {
+    let mut guard = InstanceGuard {
         instance_id: instance_id.to_string(),
         lock,
         allow_while_running,
+        settled_conversion: Vec::new(),
     };
-    if let Err(error) = crate::staged_apply::settle_under_new_guard(ctx, &guard) {
-        return MayMutate::CantTell { error };
+    match crate::staged_apply::settle_under_new_guard(ctx, &guard) {
+        Ok(settled) => guard.settled_conversion = settled,
+        Err(error) => return MayMutate::CantTell { error },
     }
     MayMutate::Yes(guard)
 }
@@ -743,6 +745,8 @@ pub struct InstanceGuard {
     instance_id: String,
     lock: LockGuard,
     allow_while_running: bool,
+    /// What settling an interrupted content conversion kept aside when this guard was taken.
+    settled_conversion: Vec<crate::content_store::convert::ConvertSkip>,
 }
 
 impl InstanceGuard {
@@ -824,13 +828,15 @@ impl InstanceGuard {
                 return refusal;
             }
         }
-        let guard = InstanceGuard {
+        let mut guard = InstanceGuard {
             instance_id: instance_id.to_string(),
             lock,
             allow_while_running,
+            settled_conversion: Vec::new(),
         };
-        if let Err(error) = crate::staged_apply::settle_under_new_guard(ctx, &guard) {
-            return MayMutate::CantTell { error };
+        match crate::staged_apply::settle_under_new_guard(ctx, &guard) {
+            Ok(settled) => guard.settled_conversion = settled,
+            Err(error) => return MayMutate::CantTell { error },
         }
         MayMutate::Yes(guard)
     }
@@ -839,6 +845,12 @@ impl InstanceGuard {
     /// that have their own running-session check use this to skip it as well.
     pub fn allows_running(&self) -> bool {
         self.allow_while_running
+    }
+
+    /// What settling an interrupted content conversion kept aside when this guard was taken (the
+    /// conversion that takes it reports these with its own result).
+    pub fn settled_conversion(&self) -> &[crate::content_store::convert::ConvertSkip] {
+        &self.settled_conversion
     }
 
     /// The instance this guard authorises changes to.

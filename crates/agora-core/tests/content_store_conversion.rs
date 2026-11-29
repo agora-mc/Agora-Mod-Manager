@@ -27,6 +27,9 @@ use data_root::DataRoot;
 fn test_ctx() -> (DataRoot, Ctx) {
     let tmp = DataRoot::new();
     let ctx = Ctx::for_testing(tmp.path().to_path_buf());
+    // A conversion takes the instance guard, which reads the game-session records in the local
+    // database: a data root without one could not tell whether a game is running.
+    agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
     (tmp, ctx)
 }
 
@@ -419,4 +422,96 @@ fn preview_and_bulk_conversion_cover_every_instance() {
     let single = preview_instance(&ctx, "one", PlacementMode::Copy).unwrap();
     assert_eq!(single.files_converted, 1);
     assert_eq!(single.bytes, first.len() as u64);
+}
+
+// ---------------------------------------------------------------------------
+// 6. A half-done conversion does not wait for the next conversion (MASTER_SPEC 32.11, D1c)
+// ---------------------------------------------------------------------------
+
+/// A conversion cut off after moving a mod out and before putting its replacement in: the mod is
+/// missing from the instance, and only the journal folder has it.
+fn interrupted_with_a_missing_mod(ctx: &Ctx) -> (PathBuf, Vec<u8>) {
+    let bytes = b"the mod a crash left only in the journal".repeat(12);
+    let hash = store_bytes(ctx, "kept.jar", &bytes);
+    let dir = setup_instance(ctx, &manifest_with(vec![entry("kept.jar", &hash, true)]));
+    let journal = dir.join(".agora/content-convert/mods");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(journal.join("kept.jar"), &bytes).unwrap();
+    let _ = std::fs::remove_file(dir.join("mods/kept.jar"));
+    (dir, bytes)
+}
+
+#[test]
+fn the_next_change_to_the_instance_puts_a_mod_back_that_a_conversion_left_out() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, bytes) = interrupted_with_a_missing_mod(&ctx);
+
+    let guard = agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+        .expect("the conversion settles; nothing needs a hand");
+    drop(guard);
+
+    assert_eq!(std::fs::read(dir.join("mods/kept.jar")).unwrap(), bytes);
+    assert!(!dir.join(".agora/content-convert").exists());
+}
+
+#[test]
+fn startup_puts_a_mod_back_that_a_conversion_left_out() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, bytes) = interrupted_with_a_missing_mod(&ctx);
+
+    let report = agora_core::startup_recovery::run_at_startup(&ctx);
+
+    assert_eq!(std::fs::read(dir.join("mods/kept.jar")).unwrap(), bytes);
+    assert!(!dir.join(".agora/content-convert").exists());
+    assert!(
+        report
+            .actions
+            .iter()
+            .any(|line| line.contains("conversion")),
+        "the user is told: {:?}",
+        report.actions
+    );
+}
+
+#[test]
+fn doctor_and_instance_recover_see_a_half_done_conversion() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, bytes) = interrupted_with_a_missing_mod(&ctx);
+
+    let report = agora_core::recovery_report::report(&ctx.paths);
+    assert!(
+        report
+            .entries
+            .iter()
+            .any(|entry| entry.kind.as_str() == "content-convert" && entry.resource == "inst"),
+        "{:?}",
+        report.entries
+    );
+    let pending = agora_core::instance_recovery::pending(&ctx, "inst").unwrap();
+    assert!(pending
+        .iter()
+        .any(|item| item.kind == agora_core::instance_recovery::PendingKind::ContentConvert));
+
+    let resolution = agora_core::instance_recovery::resolve(&ctx, "inst", false).unwrap();
+    assert!(resolution.unresolved.is_empty(), "{resolution:?}");
+    assert_eq!(std::fs::read(dir.join("mods/kept.jar")).unwrap(), bytes);
+}
+
+/// A game Agora launched from another process has no in-process session here, only its runtime
+/// lease: that is what a conversion must see.
+#[test]
+fn a_game_running_from_another_agora_refuses_a_conversion() {
+    let (_tmp, ctx) = test_ctx();
+    let manifest = manifest_with(Vec::new());
+    setup_instance(&ctx, &manifest);
+    let generation = agora_core::instance_runtime::publish_starting(&ctx.paths, "inst").unwrap();
+    let me = agora_core::process_identity::capture_self().expect("this process");
+    agora_core::instance_runtime::publish_running(&ctx.paths, "inst", &generation, me).unwrap();
+
+    let refused = convert_instance(&ctx, "inst", PlacementMode::Link).unwrap_err();
+
+    assert!(
+        matches!(refused, ContentError::InstanceBusy(_)),
+        "{refused:?}"
+    );
 }
