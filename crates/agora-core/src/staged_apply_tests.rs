@@ -1053,6 +1053,54 @@ fn a_left_journal_temporary_is_cleared_with_the_stage() {
     );
 }
 
+/// Recovery checks the instance folder itself, whoever asks for it: taking the guard on an instance
+/// whose folder is a link settles nothing through it, and leaves what it points at as it was.
+#[test]
+fn recovery_through_a_linked_instance_folder_touches_nothing() {
+    let (dir, ctx, root) = fixture();
+    fs::remove_dir(&root).unwrap();
+    let outside = dir.path().join("outside-instance");
+    let stage = outside.join(".agora_stage");
+    fs::create_dir_all(stage.join("44444444-4444-4444-4444-444444444444")).unwrap();
+    fs::write(stage.join(".journal-0000.tmp"), b"theirs").unwrap();
+    let before = tree(&outside);
+    assert!(
+        make_folder_link(&outside, &root),
+        "this process cannot create a folder link, so the check must not be skipped silently"
+    );
+
+    drop(guard(&ctx));
+    let outcomes = staged_apply::recover(&ctx.lock_manager, ID, &root);
+
+    assert!(
+        matches!(outcomes.as_slice(), [StagedRecovery::NeedsHand(_)]),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        tree(&outside),
+        before,
+        "nothing behind the link was touched"
+    );
+    assert!(stage.join("44444444-4444-4444-4444-444444444444").exists());
+}
+
+/// A crash before `begin` wrote the marker (or after the cleanup removed it, before the folder)
+/// leaves an empty stage folder: nothing in it is anyone's, so it is removed, never "needs a hand",
+/// which would refuse every later apply to the instance.
+#[test]
+fn an_empty_stage_folder_is_cleared_and_the_next_apply_runs() {
+    let (_dir, ctx, root) = fixture();
+    let folder = staged_apply::stage_root(&root).join("33333333-3333-3333-3333-333333333333");
+    fs::create_dir_all(&folder).unwrap();
+
+    let outcomes = staged_apply::recover(&ctx.lock_manager, ID, &root);
+
+    assert!(outcomes.is_empty(), "{outcomes:?}");
+    assert!(!folder.exists());
+    let guard = guard(&ctx);
+    Stage::begin(&guard, &root).unwrap().commit().unwrap();
+}
+
 #[test]
 fn a_stage_without_a_journal_whose_marker_names_another_change_needs_a_hand() {
     let (_dir, ctx, root) = fixture();
