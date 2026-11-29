@@ -23,11 +23,10 @@
 //!
 //! The journal lives at `<data>/tool-swaps/<game>_<store>.json`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use agora_game_api::fold_path_case;
-use agora_game_api::{BaseReference, GameDefinition};
+use agora_game_api::{BaseReference, GameDefinition, GameId, StoreId};
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::Ctx;
@@ -40,8 +39,44 @@ use crate::lock_manager::LockResource;
 pub const ASIDE_PREFIX: &str = "Data.agora-aside-";
 /// The name prefix of a per-run copy on the install's volume (`<install>\Data.agora-copy-<run>`).
 pub const COPY_PREFIX: &str = "Data.agora-copy-";
-/// Journal version 2 (junction swaps were version 1; recovery refuses those).
-pub const JOURNAL_VERSION: u32 = 2;
+/// The last journal version before the envelope (junction swaps were version 1). Both are read only to
+/// be refused by name: recovery never improvises on a journal it cannot prove.
+pub const LEGACY_JOURNAL_VERSION: u32 = 2;
+
+/// Where a tool swap had got to, the swap journal's state on the envelope (MASTER_SPEC §32.11).
+///
+/// Recovery still checks the disk positions before every move (`restore_and_discard`); the state
+/// says which positions the run can have left, and when a tool may be running unseen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwapState {
+    /// The journal is written; the real `Data` and the copy may be anywhere between untouched and
+    /// swapped (engage may have been cut off).
+    Prepared,
+    /// About to spawn the tool: until a process is recorded, a tool may be running that no record
+    /// can see, so recovery needs a hand unless a recorded process is provably gone.
+    Spawning,
+    /// The tool's process is recorded.
+    Running,
+    /// The tool has exited; the copy is going home and the real `Data` coming back.
+    Restoring,
+}
+
+impl crate::recovery::JournalState for SwapState {
+    const KIND: crate::recovery::OperationKind = crate::recovery::OperationKind::ToolSwap;
+}
+
+/// A new swap journal's envelope, under the game's user-files lock the run holds from before the
+/// journal is written until it is cleared.
+pub fn new_envelope(
+    lock: &crate::lock_manager::LockResource,
+) -> Result<crate::recovery::Envelope<SwapState>, SwapError> {
+    Ok(crate::recovery::Envelope::new(
+        lock,
+        SwapState::Prepared,
+        Vec::new(),
+    )?)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SwapError {
@@ -66,7 +101,9 @@ pub enum SwapError {
 /// back (version 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwapJournal {
-    pub version: u32,
+    /// The envelope every crash journal shares: operation id, kind, the lock, the writer, the state.
+    #[serde(flatten)]
+    pub envelope: crate::recovery::Envelope<SwapState>,
     pub game: String,
     pub store: String,
     pub instance_id: String,
@@ -89,12 +126,15 @@ pub struct SwapJournal {
     /// even when the tool runs from outside the install folder.
     #[serde(default)]
     pub processes: Vec<crate::process_identity::ProcessIdentity>,
-    /// Written (durably) before the tool is spawned. While this is set and no recorded process is
-    /// provably dead, recovery cannot tell whether a tool is running — the writer may have died
-    /// between the spawn and recording it — so the journal needs a hand, never an automatic
-    /// restore. Cleared when the spawned process is recorded.
-    #[serde(default)]
-    pub spawning: bool,
+}
+
+impl SwapJournal {
+    /// Whether the run had recorded that it was about to spawn the tool, and not yet the tool's
+    /// process: while that holds and no recorded process is provably dead, recovery cannot tell
+    /// whether a tool is running, so the journal needs a hand, never an automatic restore.
+    pub fn spawning(&self) -> bool {
+        self.envelope.state == SwapState::Spawning
+    }
 }
 
 /// A journal found on disk, for `games tools-swap status`.
@@ -200,17 +240,9 @@ pub fn write_journal(ctx: &Ctx, journal: &SwapJournal) -> Result<(), SwapError> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(journal)?;
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path)?;
-    // The rename is durable only once its folder entry is: a power cut must not bring back no
-    // journal for a swap whose Data folder is already moved.
-    crate::recovery::sync_parent(&path)?;
+    // The shared durable writer: a temporary file flushed, renamed into place, and the folder entry
+    // flushed, so a power cut never brings back no journal for a swap whose Data has moved.
+    crate::recovery::write(&path, journal)?;
     Ok(())
 }
 
@@ -235,6 +267,22 @@ pub fn read_journal(path: &Path) -> Result<SwapJournal, SwapError> {
             path.display()
         ))
     })?;
+    if value.get("format").is_some() {
+        let journal: SwapJournal = serde_json::from_value(value).map_err(|e| {
+            SwapError::Stuck(format!(
+                "the swap journal {} is unreadable ({e}). Nothing was changed.",
+                path.display()
+            ))
+        })?;
+        if journal.envelope.kind != crate::recovery::OperationKind::ToolSwap {
+            return Err(SwapError::Stuck(format!(
+                "the swap journal {} is a {} journal, not a tool swap's. Nothing was changed.",
+                path.display(),
+                journal.envelope.kind.as_str()
+            )));
+        }
+        return Ok(journal);
+    }
     match value.get("version").and_then(serde_json::Value::as_u64) {
         Some(1) => {
             let field = |name: &str| {
@@ -252,13 +300,25 @@ pub fn read_journal(path: &Path) -> Result<SwapJournal, SwapError> {
                 field("real_data")
             )))
         }
-        Some(v) if v == u64::from(JOURNAL_VERSION) => {
-            serde_json::from_value(value).map_err(|e| {
-                SwapError::Stuck(format!(
-                    "the swap journal {} is unreadable ({e}). Nothing was changed.",
-                    path.display()
-                ))
-            })
+        Some(v) if v == u64::from(LEGACY_JOURNAL_VERSION) => {
+            let field = |name: &str| {
+                value
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("(unknown)")
+                    .to_string()
+            };
+            Err(SwapError::Stuck(format!(
+                "the swap journal {} was written by an older Agora, before journals recorded who \
+                 wrote them, so Agora cannot prove the run is over. Nothing was changed. If no tool \
+                 of instance {} is running, put the real Data folder back by hand: rename {} to {} \
+                 if {} is the copy, or delete the copy only if you are sure, then delete the journal.",
+                path.display(),
+                field("instance_id"),
+                field("aside"),
+                field("real_data"),
+                field("real_data")
+            )))
         }
         other => Err(SwapError::Stuck(format!(
             "the swap journal {} has version {}, which this Agora does not read. Nothing was changed.",
@@ -690,14 +750,48 @@ pub fn check_journal_shape(journal: &SwapJournal, loc: &SwapLocation) -> Result<
 /// alive is put back. Returns the journal that was put back, if there was one.
 pub fn recover_store_unlocked(
     ctx: &Ctx,
-    game: &str,
-    store: &str,
+    lock: &crate::lock_manager::LockGuard,
+    game: &GameId,
+    store: &StoreId,
 ) -> Result<Option<SwapJournal>, SwapError> {
-    let path = journal_path(ctx, game, store);
+    let path = journal_path(ctx, game.as_str(), store.as_str());
     if !may_exist(&path) {
         return Ok(None);
     }
     let journal = read_journal(&path)?;
+    // The one recovery decision (§32.11): the journal is a tool swap's, written under this lock,
+    // and its writer is gone (or is this process, whose run released the lock it holds now).
+    let resource = crate::lock_manager::LockResource::GameUserFiles(game.clone(), store.clone());
+    let self_writer = journal.envelope.writer.as_ref().and_then(|writer| {
+        (writer.pid == std::process::id()
+            && crate::process_identity::capture_self().as_ref() == Some(writer))
+        .then(|| journal.envelope.operation_id.clone())
+    });
+    let capability = match crate::recovery::decide_holding_reading::<SwapState>(
+        lock,
+        &resource,
+        Some(&path),
+        || crate::recovery::read(&path),
+        &crate::recovery::NoContentProof,
+        &crate::process_identity::OsProcesses,
+        self_writer.as_deref(),
+    ) {
+        crate::recovery::Decision::Nothing => return Ok(None),
+        crate::recovery::Decision::Busy(why) => {
+            return Err(SwapError::Refused(format!(
+                "the tool swap for instance {} may still be going: {why}",
+                journal.instance_id
+            )))
+        }
+        crate::recovery::Decision::NeedsHand(why) => {
+            return Err(SwapError::Stuck(format!(
+                "the swap journal {} for instance {} needs a hand: {why}",
+                path.display(),
+                journal.instance_id
+            )))
+        }
+        crate::recovery::Decision::Act(capability) => capability,
+    };
     let loc = swap_location(ctx, &journal.instance_id).map_err(|e| {
         SwapError::Stuck(format!(
             "the swap journal {} names instance {}, whose location Agora cannot read ({e}). Nothing was changed.",
@@ -734,7 +828,7 @@ pub fn recover_store_unlocked(
     // The journal says a tool was spawning and no recorded process is provably dead: the writer
     // may have died between the spawn and recording the process, so a tool may be running that
     // no record can prove dead. That is a needs-a-hand case, never an automatic restore.
-    if journal.spawning
+    if journal.spawning()
         && !journal.processes.iter().any(|process| {
             crate::process_identity::check(process) == crate::process_identity::ProcessCheck::Gone
         })
@@ -751,7 +845,8 @@ pub fn recover_store_unlocked(
         )));
     }
     restore_and_discard(&journal)?;
-    remove_journal(ctx, &journal)?;
+    // The journal and the operation's markers go together, durably.
+    capability.finish()?;
     Ok(Some(journal))
 }
 
@@ -830,7 +925,7 @@ fn recover_game_locked(
                 continue;
             }
         };
-        match recover_store_unlocked(ctx, definition.id.as_str(), store) {
+        match recover_store_unlocked(ctx, &_lock, &definition.id, &entry.store) {
             Ok(Some(journal)) => out.push(StoreOutcome::Restored(Box::new(journal))),
             Ok(None) => {}
             Err(e) => out.push(StoreOutcome::Failed(e)),

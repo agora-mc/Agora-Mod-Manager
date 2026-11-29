@@ -89,6 +89,9 @@ pub enum OperationKind {
     StagedApply,
     /// Building a new instance aside and publishing it whole, under its instance lock (§32.4).
     NewInstance,
+    /// Running a tool on a copy of a game's real `Data` folder, swapped in for the run, under the
+    /// game's user-files lock (§26.9).
+    ToolSwap,
 }
 
 impl OperationKind {
@@ -99,6 +102,7 @@ impl OperationKind {
             OperationKind::SnapshotObjectMigration => "snapshot-object-migration",
             OperationKind::StagedApply => "staged-apply",
             OperationKind::NewInstance => "new-instance",
+            OperationKind::ToolSwap => "tool-swap",
         }
     }
 }

@@ -1002,11 +1002,11 @@ pub fn swap_in(
     store: &StoreId,
     running_from: &Path,
 ) -> Result<SwapOutcome, UserFilesError> {
-    let _lock = ctx.lock_manager.acquire(
+    let lock = ctx.lock_manager.acquire(
         LockResource::GameUserFiles(definition.id.clone(), store.clone()),
         "swap-in",
     )?;
-    swap_in_locked(ctx, instance_id, definition, store, running_from)
+    swap_in_locked(ctx, &lock, instance_id, definition, store, running_from)
 }
 
 /// [`swap_in`] for a caller that already holds the game/store user-files lock (the lock manager
@@ -1015,6 +1015,7 @@ pub fn swap_in(
 /// can never act on the live run.
 pub fn swap_in_locked(
     ctx: &Ctx,
+    lock: &crate::lock_manager::LockGuard,
     instance_id: &str,
     definition: &GameDefinition,
     store: &StoreId,
@@ -1027,7 +1028,7 @@ pub fn swap_in_locked(
 
     // An interrupted tool swap for this game and store is put back before a session starts
     // (MASTER_SPEC §26.9). The lock is held here, so the check does not take it again.
-    crate::game_tool_swap::recover_store_unlocked(ctx, definition.id.as_str(), store.as_str())
+    crate::game_tool_swap::recover_store_unlocked(ctx, lock, &definition.id, store)
         .map_err(|e| UserFilesError::Other(e.to_string()))?;
 
     let journal_path = ctx
