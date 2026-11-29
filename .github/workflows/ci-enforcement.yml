@@ -118,6 +118,23 @@ jobs:
       - name: Clippy desktop and the Windows VFS crates
         run: cargo clippy -p agora-desktop -p agora-vfs -p agora-vfs-inject --all-targets -- -D warnings
 
+  release-check:
+    # A release build compiles code a debug build leaves out and the reverse (test seams are
+    # debug-only), so a debug-only CI once let core stop compiling in release for two days. This
+    # compiles what ships, in release, with warnings as errors; it runs nothing.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: release-check
+      - name: Release check of the desktop app, the CLI and the packages they ship
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --release -p agora-desktop -p agora-cli -p agora-core -p agora-game-minecraft -p agora-game-creation -p agora-plugin-host
+
   rust-tests:
     strategy:
       fail-fast: false

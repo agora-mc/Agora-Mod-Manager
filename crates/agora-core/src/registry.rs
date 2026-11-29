@@ -5,6 +5,7 @@ use crate::governance::{
     get_governance_summary, list_governance_events, table_exists, GovernanceEvent,
     GovernanceSummary,
 };
+#[cfg(debug_assertions)]
 use crate::registry_sync::APP_REGISTRY_SCHEMA_VERSION;
 use crate::version_match::{evaluate_version_match, VersionMatch};
 use rusqlite::Connection;

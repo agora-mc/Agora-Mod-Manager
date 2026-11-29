@@ -448,6 +448,8 @@ impl RuntimeCatalog {
                 Err(errors) => {
                     #[cfg(debug_assertions)]
                     eprintln!("[runtime-catalog] Registry catalog invalid: {:?}", errors);
+                    #[cfg(not(debug_assertions))]
+                    let _ = errors;
                 }
             }
         }

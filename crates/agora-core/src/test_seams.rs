@@ -14,7 +14,9 @@
 //! Every test that installs a seam asserts the seam fired: a pause that never triggers must fail
 //! the test rather than pass it silently.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(debug_assertions)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

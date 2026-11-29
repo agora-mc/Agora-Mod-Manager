@@ -422,6 +422,8 @@ impl LoaderCatalog {
                 Err(e) => {
                     #[cfg(debug_assertions)]
                     eprintln!("[agora-core] Registry loader_catalog invalid: {e}");
+                    #[cfg(not(debug_assertions))]
+                    let _ = e;
                 }
             }
         }

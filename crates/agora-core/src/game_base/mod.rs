@@ -677,6 +677,9 @@ pub fn build_base_with_frameworks(
     seams: &crate::test_seams::TestSeams,
     progress: &(dyn Fn(BuildProgress) + Send + Sync),
 ) -> Result<BuildOutcome, BaseError> {
+    // The pauses are debug-only test seams.
+    #[cfg(not(debug_assertions))]
+    let _ = seams;
     // 1. Runtime must be Identified
     let runtime = match &install.runtime {
         crate::game_registry::RuntimeResolution::Identified { runtime, .. } => runtime,
