@@ -2562,7 +2562,7 @@ fn recover_one_job(
         Ok(present) => present,
         Err(error) => {
             return Some(format!(
-                "The interrupted import for {} was left alone: whether it was registered could                  not be read ({error}). Nothing was changed.",
+                "The interrupted import for {} was left alone: whether it was registered could not be read ({error}). Nothing was changed.",
                 job.instance_id
             ));
         }

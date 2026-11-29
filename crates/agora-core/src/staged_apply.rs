@@ -1032,10 +1032,10 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
             // A new instance whose creation was cut off: registered, or removed.
             match new_instance::settle(&ctx.lock_manager, &instance, conn.as_ref()) {
                 StagedRecovery::RolledBack { .. } => actions.push(format!(
-                    "Removed '{id}', an instance whose creation was interrupted before it was                      registered."
+                    "Removed '{id}', an instance whose creation was interrupted before it was registered."
                 )),
                 StagedRecovery::Finished { .. } => actions.push(format!(
-                    "Finished creating instance '{id}', which was interrupted after it was                      registered."
+                    "Finished creating instance '{id}', which was interrupted after it was registered."
                 )),
                 StagedRecovery::Busy(reason) => warnings.push(format!(
                     "An instance being created at '{id}' was left alone: {reason}"

@@ -1201,7 +1201,7 @@ pub fn import_mrpack_inner(
         {
             return Err(import_error(
                 "ERR_IMPORT_MISSING_LOADER",
-                "This pack contains mods but its modrinth.index.json names no mod loader                  (expected a fabric-loader, quilt-loader, forge or neoforge dependency),                  so Agora cannot tell which loader the mods need.",
+                "This pack contains mods but its modrinth.index.json names no mod loader (expected a fabric-loader, quilt-loader, forge or neoforge dependency), so Agora cannot tell which loader the mods need.",
             ));
         }
         let resourcepacks = inventory_pack_content(
