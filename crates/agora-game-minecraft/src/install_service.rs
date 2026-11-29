@@ -425,6 +425,7 @@ impl InstallService {
                     rollback_performed: false,
                     snapshot_id: None,
                     hash_confirmation: None,
+                    failed_item_id: None,
                 };
             }
         };
@@ -448,6 +449,7 @@ impl InstallService {
                     rollback_performed: false,
                     snapshot_id: None,
                     hash_confirmation: None,
+                    failed_item_id: None,
                 };
             }
         };

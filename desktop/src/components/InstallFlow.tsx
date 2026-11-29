@@ -31,6 +31,7 @@ import {
   formatError,
   getSetting,
   listSnapshots,
+  errorItemId,
   parseLauncherError,
   restoreSnapshot,
 } from '../lib/tauri';
@@ -60,12 +61,12 @@ type FlowState =
   | { phase: 'review'; plan: ResolvedInstallPlan; choices: PlanChoices; dirty: boolean }
   | { phase: 'executing'; plan: ResolvedInstallPlan; progress: ProgressEvent }
   | { phase: 'result'; outcome: InstallOutcome }
-  | { phase: 'error'; message: string; retryable: boolean; code?: string }
+  | { phase: 'error'; message: string; retryable: boolean; code?: string; itemId?: string }
   | { phase: 'closed' };
 
 type FlowAction =
   | { type: 'resolved'; plan: ResolvedInstallPlan; choices?: PlanChoices }
-  | { type: 'resolve-error'; error: string; code?: string }
+  | { type: 'resolve-error'; error: string; code?: string; itemId?: string }
   | { type: 'patch-choice'; modJarId: string; included: boolean }
   | { type: 'resolve-conflict'; conflictId: string; resolution: string }
   | { type: 'confirm' }
@@ -88,7 +89,7 @@ function flowReducer(state: FlowState, action: FlowAction): FlowState {
       };
 
     case 'resolve-error':
-      return { phase: 'error', message: action.error, retryable: true, code: action.code };
+      return { phase: 'error', message: action.error, retryable: true, code: action.code, itemId: action.itemId };
 
     case 'patch-choice':
       if (state.phase !== 'review') return state;
@@ -197,10 +198,9 @@ function carryOptionalChoices(
   return choices;
 }
 
-function failedBatchItemId(intent: InstallIntent, message: string): string | undefined {
+/** The failed item, when it is one of this batch's: named by the error itself, never parsed. */
+function failedBatchItemId(intent: InstallIntent, itemId: string | undefined): string | undefined {
   if (intent.action.type !== 'batch-install') return undefined;
-  const match = message.match(/(?:curated|Modrinth|manual) item '([^']+)'/);
-  const itemId = match?.[1];
   return itemId && intent.action.items.some((item) => item.itemId === itemId)
     ? itemId
     : undefined;
@@ -377,7 +377,7 @@ export function InstallFlow({
             recheckChoicesRef.current = null;
             forceFinalReviewRef.current = false;
             const parsed = parseLauncherError(e);
-          dispatch({ type: 'resolve-error', error: parsed.message, code: parsed.code });
+          dispatch({ type: 'resolve-error', error: parsed.message, code: parsed.code, itemId: errorItemId(e) });
         }
       }
     })();
@@ -661,7 +661,7 @@ export function InstallFlow({
         />;
       case 'error':
         {
-          const skippedItemId = initialError?.skipItemId ?? failedBatchItemId(resolutionIntent, state.message);
+          const skippedItemId = initialError?.skipItemId ?? failedBatchItemId(resolutionIntent, state.itemId);
         return <ErrorView
           message={state.message}
           retryable={state.retryable}

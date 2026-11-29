@@ -2342,12 +2342,13 @@ pinned_version: None,
                         .await
                         .map(|summary| format!(" Closest available: {summary}."))
                         .unwrap_or_default();
-                    return Err(LauncherError::Generic {
+                    return Err(LauncherError::ItemFailed {
                         code: "ERR_VERSION_NOT_FOUND".into(),
                         message: format!(
                             "No compatible version found for {source} item '{}' on Minecraft {} / {}.{} Try the closest available version or skip this item from the batch.",
                             item.item_id, manifest.minecraft_version, manifest.loader, closest
                         ),
+                        item_id: item.item_id.clone(),
                     });
                 }
                 Err(error) => return Err(error),

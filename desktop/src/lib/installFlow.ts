@@ -340,7 +340,7 @@ export type InstallOutcome =
   // snapshot for manual rollback if desired.
   | { type: 'health-rollback'; healthReport: HealthReportLike; snapshotId: string; warnings: PlanWarning[] }
   | { type: 'cancelled'; phase: string; rollbackPerformed: boolean }
-  | { type: 'failed'; error: string; rollbackPerformed: boolean; snapshotId: string | null; hashConfirmation?: HashConfirmation | null };
+  | { type: 'failed'; error: string; rollbackPerformed: boolean; snapshotId: string | null; hashConfirmation?: HashConfirmation | null; failedItemId?: string };
 
 /**
  * A download that does not match a curator pin or the hash recorded on an

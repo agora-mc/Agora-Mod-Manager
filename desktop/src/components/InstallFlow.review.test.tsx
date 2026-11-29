@@ -646,3 +646,18 @@ describe('install review: optional choices survive every replan', () => {
     await waitFor(() => expect(amecsBox(panel())).toBeChecked());
   });
 });
+
+describe('install review: a failed batch item is named by the error, not its words', () => {
+  it('offers to skip a provider item whose sentence the old pattern never matched', async () => {
+    installFlowMocks.resolveInstallPlan.mockRejectedValueOnce({
+      code: 'ERR_VERSION_NOT_FOUND',
+      message: "No compatible version found for provider item 'p:sodium' on Minecraft 1.21 / fabric.",
+      itemId: 'sodium',
+      details: null,
+      suggested_action: null,
+    });
+    render(<InstallFlow intent={intent} instanceName="Test Instance" open onClose={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Skip This Mod' })).toBeInTheDocument());
+  });
+});
