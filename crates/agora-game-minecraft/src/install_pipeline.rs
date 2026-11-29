@@ -1839,7 +1839,7 @@ impl InstallPipeline {
             // the next change to the instance. The snapshot stays as the user's recovery point.
             return fail(
                 format!(
-                    "Apply failed and putting the instance back did not finish; it is tried again the next time Agora starts or changes this instance, and recovery snapshot {}                      can restore it: {apply_error}",
+                    "Apply failed and putting the instance back did not finish; it is tried again the next time Agora starts or changes this instance, and recovery snapshot {} can restore it: {apply_error}",
                     snapshot.id
                 ),
                 Some(snapshot.id),

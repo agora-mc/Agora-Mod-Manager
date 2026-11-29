@@ -3926,6 +3926,16 @@ pub fn receipt_recorded(conn: &Connection, operation: &str) -> anyhow::Result<bo
     )?)
 }
 
+/// Retire a finished import job: its journal row and its receipt, in one transaction. Call it only
+/// once the folders the job's recovery would act on are cleaned up: until then both stay, so the
+/// next start finishes the job rather than reading a job without its receipt as never committed.
+pub fn retire_instance_import_job(conn: &Connection, job_id: &str) -> anyhow::Result<()> {
+    in_one_transaction(conn, |tx| -> anyhow::Result<()> {
+        delete_instance_import_job(tx, job_id)?;
+        forget_receipt(tx, job_id)
+    })
+}
+
 /// Drop the receipt of a finished operation. A receipt left behind is harmless.
 pub fn forget_receipt(conn: &Connection, operation: &str) -> anyhow::Result<()> {
     conn.execute(

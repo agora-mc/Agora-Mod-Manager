@@ -1992,9 +1992,12 @@ impl LauncherImportService {
                     });
                 }
 
-                // ── Clean up job ─────────────────────────────────────────
-                let _ = db::delete_instance_import_job(&conn, &job_id);
-                let _ = db::forget_receipt(&conn, &job_id);
+                // ── Retire the job ───────────────────────────────────────
+                // The row and its receipt together: a failure leaves both, and the next start
+                // finishes the committed job.
+                if let Err(error) = db::retire_instance_import_job(&conn, &job_id) {
+                    eprintln!("[launcher-import] the finished job {job_id} stays for the next start: {error}");
+                }
                 job_guard.disarm();
 
                 // The extraction rewrote tracked content; a pre-launch
@@ -2320,11 +2323,26 @@ impl LauncherImportService {
                     });
                 }
 
-                // ── Clean up quarantine ──────────────────────────────────
-                let _ = std::fs::remove_dir_all(quarantine);
-                // ── Clean up job ─────────────────────────────────────────
-                let _ = db::delete_instance_import_job(&conn, &job_id);
-                let _ = db::forget_receipt(&conn, &job_id);
+                // ── Clean up quarantine, then retire the job ─────────────
+                // Only once the old instance is gone: a job retired with its quarantine still there
+                // would leave the old copy behind for good, and one that keeps its row without its
+                // receipt would be read as never committed. A failed removal keeps both for the
+                // next start, which finishes the committed job.
+                match std::fs::remove_dir_all(quarantine) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => eprintln!(
+                        "[launcher-import] the old copy of {dest_id} stays at {} for the next start: \
+                         {error}",
+                        quarantine.display()
+                    ),
+                    _ => {
+                        if let Err(error) = db::retire_instance_import_job(&conn, &job_id) {
+                            eprintln!(
+                                "[launcher-import] the finished job {job_id} stays for the next \
+                                 start: {error}"
+                            );
+                        }
+                    }
+                }
                 job_guard.disarm();
 
                 // The update rewrote tracked content; a pre-launch snapshot
@@ -2589,9 +2607,23 @@ fn recover_one_job(
         }
     };
     let line = if committed {
-        let _ = std::fs::remove_dir_all(&staging);
-        if let Some(quarantine) = quarantine {
-            let _ = std::fs::remove_dir_all(quarantine);
+        // The job (and its receipt) is retired below only when both folders are gone: one left
+        // behind keeps the job, so the next start tries the cleanup again.
+        let gone = |dir: &Path| match std::fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("{}: {error}", dir.display())),
+        };
+        let cleaned = gone(&staging).and_then(|()| match &quarantine {
+            Some(quarantine) => gone(quarantine),
+            None => Ok(()),
+        });
+        if let Err(left) = cleaned {
+            return Some(format!(
+                "Imported instance {} is in place, but cleaning up after it did not finish ({left}); \
+                 the next start tries again.",
+                job.instance_id
+            ));
         }
         format!(
             "Finished cleanup for imported instance {} after an interrupted shutdown",
@@ -2725,8 +2757,11 @@ fn recover_one_job(
         let _ = std::fs::remove_dir_all(&staging);
         format!("Rolled back interrupted import for {}", job.instance_id)
     };
-    let _ = db::delete_instance_import_job(connection, &job.job_id);
-    let _ = db::forget_receipt(connection, &job.job_id);
+    if let Err(error) = db::retire_instance_import_job(connection, &job.job_id) {
+        return Some(format!(
+            "{line}. Its record stays for the next start: {error}"
+        ));
+    }
     Some(line)
 }
 

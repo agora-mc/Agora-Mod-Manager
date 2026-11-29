@@ -830,7 +830,11 @@ impl ImportService {
                 // advisory scan, it does not take the import back.
                 let manifest_path = instance_dir.join("instance_manifest.json");
                 {
-                    if let Ok(manifest) = agora_core::helpers::read_manifest(&manifest_path) {
+                    let cancelled = check(&op, &cancel).is_err();
+                    if let (false, Ok(manifest)) = (
+                        cancelled,
+                        agora_core::helpers::read_manifest(&manifest_path),
+                    ) {
                         // Use the cache-aware scan so the durable report is
                         // published here and the first launch of the imported
                         // instance does not repeat the full JAR parse (11s+
@@ -865,11 +869,6 @@ impl ImportService {
                         }
                     }
                 }
-                if let Err(error) = check(&op, &cancel) {
-                    let _ = rollback();
-                    let _ = agora_core::db::delete_instance(&conn, &result.instance_id);
-                    return Err(error);
-                }
             }
         }
 
@@ -883,52 +882,52 @@ impl ImportService {
                 // The extraction rewrote tracked content; the pre-launch
                 // snapshot reuse must not outlive the import.
                 let _ = agora_core::snapshot::mark_instance_mutated(&instance_dir);
-                agora_core::snapshot::mark_snapshot_pending(&instance_dir).map_err(|error| {
-                    let _ = rollback();
-                    let _ = agora_core::db::delete_instance(&conn, &result.instance_id);
-                    op.clone().fail(error.clone());
-                    LauncherError::Generic {
-                        code: "ERR_SNAPSHOT_FAILED".into(),
-                        message: error,
-                    }
-                })?;
-                sink.report(ProgressEvent::new(
-                    op_id.clone(),
-                    ProgressPhase::Snapshotting,
-                    "Finalizing the initial recovery snapshot…",
-                ));
-                if let Err(error) = check(&op, &cancel) {
-                    let _ = rollback();
-                    let _ = agora_core::db::delete_instance(&conn, &result.instance_id);
-                    return Err(error);
+                // Past the commit point the instance stands, whatever happens here: a recovery
+                // point that cannot be started is reported, and the first launch takes one.
+                if let Err(error) = agora_core::snapshot::mark_snapshot_pending(&instance_dir) {
+                    self.ctx.event_sink.emit(CoreEvent::Warning {
+                        message: format!(
+                            "Imported '{}', but its first recovery snapshot could not be started.",
+                            result.instance_id
+                        ),
+                        details: Some(error),
+                    });
+                } else {
+                    sink.report(ProgressEvent::new(
+                        op_id.clone(),
+                        ProgressPhase::Snapshotting,
+                        "Finalizing the initial recovery snapshot…",
+                    ));
+                    let snapshot_sink = sink.clone();
+                    let snapshot_operation_id = op_id.clone();
+                    tokio::task::spawn_blocking(
+                        move || match agora_core::snapshot::create_snapshot(
+                            &instance_dir,
+                            Some("Initial import state"),
+                            crate::snapshot_scope::tracked_entries(),
+                        ) {
+                            Ok(_) => {
+                                let _ = agora_core::snapshot::mark_snapshot_ready(&instance_dir);
+                                snapshot_sink.report(ProgressEvent::new(
+                                    snapshot_operation_id,
+                                    ProgressPhase::Done,
+                                    "Initial recovery snapshot ready",
+                                ));
+                            }
+                            Err(error) => {
+                                let _ = agora_core::snapshot::mark_snapshot_failed(
+                                    &instance_dir,
+                                    &error,
+                                );
+                                snapshot_sink.report(ProgressEvent::new(
+                                    snapshot_operation_id,
+                                    ProgressPhase::Failed,
+                                    format!("Initial recovery snapshot failed: {error}"),
+                                ));
+                            }
+                        },
+                    );
                 }
-                let snapshot_sink = sink.clone();
-                let snapshot_operation_id = op_id.clone();
-                tokio::task::spawn_blocking(move || {
-                    match agora_core::snapshot::create_snapshot(
-                        &instance_dir,
-                        Some("Initial import state"),
-                        crate::snapshot_scope::tracked_entries(),
-                    ) {
-                        Ok(_) => {
-                            let _ = agora_core::snapshot::mark_snapshot_ready(&instance_dir);
-                            snapshot_sink.report(ProgressEvent::new(
-                                snapshot_operation_id,
-                                ProgressPhase::Done,
-                                "Initial recovery snapshot ready",
-                            ));
-                        }
-                        Err(error) => {
-                            let _ =
-                                agora_core::snapshot::mark_snapshot_failed(&instance_dir, &error);
-                            snapshot_sink.report(ProgressEvent::new(
-                                snapshot_operation_id,
-                                ProgressPhase::Failed,
-                                format!("Initial recovery snapshot failed: {error}"),
-                            ));
-                        }
-                    }
-                });
             }
         }
 
@@ -952,9 +951,9 @@ impl ImportService {
     /// Synchronous archive/filesystem extraction is offloaded via
     /// `spawn_blocking`. Metadata bootstrap, loader installation, health
     /// validation, and DB registration are genuinely async and respect
-    /// the configured [`NetworkPolicy`]. On any failure after promotion,
-    /// the instance directory and DB row are rolled back so no orphan
-    /// instance remains.
+    /// the configured [`NetworkPolicy`]. A failure before registration removes
+    /// the published folder (and a crash leaves it for the next start to
+    /// remove); once registered, the import stands.
     pub async fn run_import(&self, request: ImportRequest) -> LauncherResult<ImportResult> {
         self.run_import_with_sink(
             request,

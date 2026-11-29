@@ -1361,3 +1361,52 @@ fn a_file_rewritten_between_the_plan_and_its_move_is_kept() {
     );
     no_stage_left(&root);
 }
+
+/// A backup changed after it moved into the stage (the moment between the last check and the
+/// move) is not the file judged Agora's: the cleanup keeps it aside instead of deleting it.
+#[test]
+fn a_backup_changed_after_its_move_is_kept_aside_not_deleted() {
+    let (_dir, ctx, root) = fixture();
+    put(&root, "mods/agora.jar", b"agora-v1");
+    {
+        let guard = guard(&ctx);
+        let mut stage = Stage::begin(&guard, &root).unwrap();
+        stage
+            .write(
+                &rel("mods/agora.jar"),
+                b"agora-v2",
+                Expect::Agora(sha(b"agora-v1")),
+            )
+            .unwrap();
+        // Committed, the cleanup not yet run: the old file sits in the stage as a backup.
+        stage.crash_at(Boundary::AfterCommit);
+        assert!(stage.commit().is_err());
+    }
+    let backups: Vec<PathBuf> = fs::read_dir(staged_apply::stage_root(&root))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .flat_map(|dir| {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+        })
+        .filter(|path| fs::read(path).ok().as_deref() == Some(b"agora-v1".as_slice()))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    fs::write(&backups[0], b"changed in the stage").unwrap();
+
+    let outcomes = staged_apply::recover(&ctx.lock_manager, ID, &root);
+
+    assert!(
+        matches!(outcomes.as_slice(), [StagedRecovery::Finished { .. }]),
+        "{outcomes:?}"
+    );
+    assert_eq!(fs::read(root.join("mods/agora.jar")).unwrap(), b"agora-v2");
+    assert_eq!(
+        copies_of(&root, b"changed in the stage"),
+        1,
+        "the changed backup is kept aside, not deleted"
+    );
+    no_stage_left(&root);
+}
