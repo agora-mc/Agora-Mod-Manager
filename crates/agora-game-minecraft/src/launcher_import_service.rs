@@ -4395,7 +4395,8 @@ name=Dup Instance
         let warnings = recover_interrupted_jobs(&ctx);
 
         assert_eq!(
-            std::fs::read(final_dir.join("old.txt")).unwrap_or_else(|e| panic!("{e}: {warnings:?}")),
+            std::fs::read(final_dir.join("old.txt"))
+                .unwrap_or_else(|e| panic!("{e}: {warnings:?}")),
             b"the instance after the first update",
             "the old instance is back where it was"
         );
