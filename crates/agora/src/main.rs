@@ -18749,6 +18749,7 @@ mod tests {
         let error = |code: &str| PlanError {
             code: code.into(),
             message: "blocked".into(),
+            item_id: None,
         };
         for code in [
             "ERR_MISSING_DEPENDENCY",

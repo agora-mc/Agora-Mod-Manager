@@ -302,6 +302,7 @@ error_codes! {
     Share = "ERR_SHARE", Instance, 1;
     ShareTask = "ERR_SHARE_TASK", Instance, 1;
     Snapshot = "ERR_SNAPSHOT", Instance, 1;
+    SnapshotNotFound = "ERR_SNAPSHOT_NOT_FOUND", Instance, 1;
     SnapshotCreate = "ERR_SNAPSHOT_CREATE", Instance, 1;
     SnapshotFailed = "ERR_SNAPSHOT_FAILED", Instance, 1;
     SnapshotNotIdle = "ERR_SNAPSHOT_NOT_IDLE", Instance, 1;

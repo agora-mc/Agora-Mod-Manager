@@ -193,6 +193,12 @@ impl SnapshotService {
             return Ok(outcome.outcome);
         }
 
+        // "The snapshot is gone" is its own answer (callers that kept a pointer to it forget it),
+        // decided by looking, never by reading a later error's words.
+        if !snapshot::snapshot_present(&instance_dir, snapshot_id).map_err(snapshot_error)? {
+            return Err(snapshot_not_found(snapshot_id));
+        }
+
         let declared = self.declared_scope(instance_id)?;
         let entries: Vec<&str> = declared.iter().map(String::as_str).collect();
         // A snapshot can carry another instance's manifest (an imported backup,
@@ -358,6 +364,14 @@ impl SnapshotService {
     }
 }
 
+/// `ERR_SNAPSHOT_NOT_FOUND`: the snapshot is not there (deleted, or never was).
+pub fn snapshot_not_found(snapshot_id: &str) -> LauncherError {
+    LauncherError::generic(
+        crate::error_code::ErrorCode::SnapshotNotFound,
+        format!("Snapshot {snapshot_id} is no longer there."),
+    )
+}
+
 fn snapshot_error(message: String) -> LauncherError {
     LauncherError::Generic {
         code: "ERR_SNAPSHOT".into(),
@@ -515,6 +529,19 @@ mod tests {
             .create(&id, None)
             .expect_err("no declaration, no snapshot");
         assert!(refused.to_string().contains("scope-game"), "{refused}");
+    }
+
+    /// A snapshot that is not there is its own typed answer, so a caller holding a pointer to it
+    /// (Crash Doctor's recovery point) forgets it only then, never on another failure's wording.
+    #[test]
+    fn restoring_a_snapshot_that_is_not_there_is_snapshot_not_found() {
+        let (_root, service, _ctx, id) = service();
+
+        let error = service
+            .restore(&id, "snap-that-was-deleted")
+            .expect_err("nothing to restore");
+
+        assert_eq!(error.code(), "ERR_SNAPSHOT_NOT_FOUND", "{error}");
     }
 
     /// A snapshot owns what it captured, so a folder the game no longer declares is still

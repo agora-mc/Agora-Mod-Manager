@@ -117,6 +117,9 @@ async function installMock(page: Page) {
         }
         if (command === 'delete_snapshot') return Promise.resolve(null);
         if (command === 'restore_snapshot') {
+          // A test sets `__restoreError` to make the undo fail with that error.
+          const failure = (window as unknown as { __restoreError?: unknown }).__restoreError;
+          if (failure) return Promise.reject(failure);
           return Promise.resolve({ snapshotId: 'snap-1', coverage: 'exact', restoredRoots: ['mods'], preservedRoots: [] });
         }
 
@@ -329,4 +332,29 @@ test.describe('CrashInvestigator', () => {
     expect((await calls(page)).report_still_crashing).toBe(1);
     expect((await calls(page)).restore_snapshot).toBeGreaterThanOrEqual(1);
   });
+
+  // MASTER_SPEC 32.10: only core's "the snapshot is gone" forgets the recovery point. A failure
+  // whose words happen to say "unavailable" or "not found" keeps it, so the player can try again.
+  for (const [name, failure, forgets] of [
+    ['a failed undo keeps the recovery point and says why', { code: 'ERR_SNAPSHOT', message: 'Snapshot metadata unavailable: not found on disk' }, false],
+    ['an undo whose snapshot is gone forgets it and closes', { code: 'ERR_SNAPSHOT_NOT_FOUND', message: 'Snapshot snap-1 is no longer there.' }, true],
+  ] as const) {
+    test(name, async ({ page }) => {
+      await openDoctor(page);
+      await page.getByRole('button', { name: 'Test without Example Mod' }).click();
+      await finishSuccessfulLaunch(page);
+      await page.evaluate((error) => {
+        (window as unknown as { __restoreError?: unknown }).__restoreError = error;
+      }, failure);
+
+      await page.getByRole('button', { name: 'Undo and close' }).click();
+
+      if (forgets) {
+        await expect(page.getByRole('heading', { name: 'Crash Doctor' })).toHaveCount(0, { timeout: 5_000 });
+      } else {
+        await expect(page.getByText(/We couldn.t put your mods back/)).toBeVisible({ timeout: 5_000 });
+        await expect(page.getByRole('button', { name: 'Undo and close' })).toBeVisible();
+      }
+    });
+  }
 });

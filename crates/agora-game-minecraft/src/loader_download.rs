@@ -90,8 +90,8 @@ async fn profile_response_bytes(
         return Ok(None);
     }
     if !response.status().is_success() {
-        return Err(LauncherError::Generic {
-            code: "ERR_HTTP_STATUS".into(),
+        return Err(LauncherError::HttpStatus {
+            status: response.status().as_u16(),
             message: format!(
                 "HTTP {} for {}",
                 response.status(),

@@ -968,7 +968,7 @@ where
 }
 
 fn is_http_not_found(error: &LauncherError) -> bool {
-    error.to_string().contains("HTTP 404")
+    error.http_status() == Some(404)
 }
 
 /// `<release>` first, then `<latest>`, then the last `<version>` in a Maven
@@ -2004,6 +2004,54 @@ side = "CLIENT"
             verify_published_hash(b"other bytes", Some(&digest), "fabric-installer.jar", false),
             Err(LauncherError::HashMismatch)
         ));
+    }
+
+    /// Only a 404 for the `.sha512` itself means "no hash published": the status is read from the
+    /// error's type, never from its words, so another failure that mentions a 404 still stops the
+    /// export.
+    #[tokio::test]
+    async fn only_a_typed_404_for_the_hash_file_reads_as_no_published_hash() {
+        let fetch_with =
+            |hash_error: fn() -> LauncherError| {
+                move |url: String, _name: String| async move {
+                    if url.ends_with("maven-metadata.xml") {
+                        Ok(b"<metadata><versioning><release>1.0.0</release></versioning></metadata>"
+                        .to_vec())
+                    } else if url.ends_with(".sha512") {
+                        Err(hash_error())
+                    } else {
+                        Ok(b"installer bytes".to_vec())
+                    }
+                }
+            };
+
+        let not_found = fetch_with(|| LauncherError::HttpStatus {
+            status: 404,
+            message: "HTTP 404 Not Found for https://maven.example/x.jar.sha512".into(),
+        });
+        let (_, _, _, verified) = prepare_official_installer("fabric", true, &not_found)
+            .await
+            .unwrap();
+        assert!(!verified, "no published hash, allowed unverified");
+
+        let words_only = fetch_with(|| LauncherError::Generic {
+            code: "ERR_PROXY".into(),
+            message: "the proxy answered HTTP 404 for its own status page".into(),
+        });
+        assert!(
+            prepare_official_installer("fabric", true, &words_only)
+                .await
+                .is_err(),
+            "a failure that only mentions a 404 is not a missing hash file"
+        );
+
+        let server_error = fetch_with(|| LauncherError::HttpStatus {
+            status: 503,
+            message: "HTTP 503 Service Unavailable".into(),
+        });
+        assert!(prepare_official_installer("fabric", true, &server_error)
+            .await
+            .is_err());
     }
 
     #[test]

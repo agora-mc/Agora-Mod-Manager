@@ -594,7 +594,12 @@ describe('install review: optional choices survive every replan', () => {
 
   it('keeps an extra the user ticked when Skip This Mod re-plans', async () => {
     const blocked = planWith([extraDep()]);
-    blocked.blockingErrors = [{ code: 'ERR_HASH_UNAVAILABLE', message: 'sodium has no acceptable published hash' }];
+    // The sentence names the mod by its display name; the item is only in `itemId`.
+    blocked.blockingErrors = [{
+      code: 'ERR_HASH_UNAVAILABLE',
+      message: 'Sodium has no acceptable published hash for Modrinth source.',
+      itemId: 'sodium',
+    }];
     installFlowMocks.resolveInstallPlan
       .mockResolvedValueOnce(blocked)
       .mockResolvedValueOnce(planWith([extraDep()]));

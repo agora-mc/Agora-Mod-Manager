@@ -3125,6 +3125,49 @@ pub fn list_snapshots(instance_dir: &Path) -> Result<Vec<Snapshot>, String> {
     list_snapshots_with(instance_dir, |path| fs::symlink_metadata(path))
 }
 
+/// Whether snapshot `snapshot_id` is there (its manifest or its archive). A location that cannot be
+/// examined is an error, never "not there": a caller that forgets a snapshot it cannot find must
+/// not forget one it only could not see.
+pub fn snapshot_present(instance_dir: &Path, snapshot_id: &str) -> Result<bool, String> {
+    validate_snapshot_id(snapshot_id)?;
+    let mut found = false;
+    for path in [
+        snapshot_manifest_path(instance_dir, snapshot_id),
+        snapshot_zip_path(instance_dir, snapshot_id),
+    ] {
+        match agora_game_api::probe(&path) {
+            agora_game_api::Probe::Present(_) => found = true,
+            agora_game_api::Probe::Absent => {}
+            agora_game_api::Probe::CantTell(error) => return Err(format!(
+                "cannot tell what is at {}, so snapshot {snapshot_id} cannot be checked: {error}",
+                path.display()
+            )),
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a restore holds the instance: its marker is there. A marker that cannot be checked is an
+/// error, never "no restore", so a caller that waits for restores does not go ahead in one.
+pub fn restore_in_progress(instance_dir: &Path) -> Result<bool, String> {
+    restore_in_progress_with(instance_dir, |path| fs::symlink_metadata(path))
+}
+
+fn restore_in_progress_with(
+    instance_dir: &Path,
+    metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<bool, String> {
+    let marker = instance_dir.join(RESTORE_MARKER);
+    match metadata(&marker) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot check restore marker {}: {error}",
+            marker.display()
+        )),
+    }
+}
+
 /// Listing with the metadata lookups injected, so a failed lookup can be
 /// exercised without depending on the OS to fail on cue. The public wrapper
 /// always stats the real filesystem.
@@ -3132,21 +3175,11 @@ fn list_snapshots_with(
     instance_dir: &Path,
     metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
 ) -> Result<Vec<Snapshot>, String> {
-    let marker = instance_dir.join(RESTORE_MARKER);
-    match metadata(&marker) {
-        Ok(_) => {
-            return Err(
-                "Previous restore was interrupted. Check .agora_pre_restore/ for backed-up files."
-                    .into(),
-            )
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "cannot check restore marker {}: {error}",
-                marker.display()
-            ))
-        }
+    if restore_in_progress_with(instance_dir, &metadata)? {
+        return Err(
+            "Previous restore was interrupted. Check .agora_pre_restore/ for backed-up files."
+                .into(),
+        );
     }
 
     let dir = snapshots_dir(instance_dir);
@@ -3680,6 +3713,41 @@ mod tests {
             blob_exists_in_any_store(&a, &hash),
             "a manifest that names an object must keep it, whatever else it spells wrong"
         );
+    }
+
+    #[test]
+    fn a_snapshot_is_present_absent_or_an_error_never_guessed() {
+        let tmp = TempDir::new().unwrap();
+        let inst = tmp.path().join("inst");
+        fs::create_dir_all(&inst).unwrap();
+        assert_eq!(super::snapshot_present(&inst, "snap-1"), Ok(false));
+        fs::create_dir_all(snapshot_manifest_path(&inst, "snap-1").parent().unwrap()).unwrap();
+        fs::write(snapshot_manifest_path(&inst, "snap-1"), b"{}").unwrap();
+        assert_eq!(super::snapshot_present(&inst, "snap-1"), Ok(true));
+        assert!(super::snapshot_present(&inst, "../escape").is_err());
+    }
+
+    /// "Cannot tell" whether a restore holds the instance is an error, never "no restore": every
+    /// caller that skips work during a restore would otherwise go ahead in the middle of one.
+    #[test]
+    fn a_restore_marker_that_cannot_be_checked_is_an_error_not_absent() {
+        let tmp = TempDir::new().unwrap();
+        let inst = tmp.path().join("inst");
+        fs::create_dir_all(&inst).unwrap();
+        let marker = inst.join(RESTORE_MARKER);
+        let error = super::restore_in_progress_with(&inst, |path| {
+            if path == marker {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                fs::symlink_metadata(path)
+            }
+        })
+        .expect_err("cannot tell is not \"no restore\"");
+        assert!(error.contains(RESTORE_MARKER), "{error}");
+
+        assert_eq!(super::restore_in_progress(&inst), Ok(false));
+        fs::write(&marker, b"{}").unwrap();
+        assert_eq!(super::restore_in_progress(&inst), Ok(true));
     }
 
     #[test]

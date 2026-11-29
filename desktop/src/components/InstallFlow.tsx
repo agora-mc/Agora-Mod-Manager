@@ -208,11 +208,10 @@ function failedBatchItemId(intent: InstallIntent, message: string): string | und
 
 function failedBlockingBatchItemId(plan: ResolvedInstallPlan): string | undefined {
   if (plan.intent.action.type !== 'batch-install') return undefined;
-  const error = plan.blockingErrors.find((candidate) =>
-    candidate.code === 'ERR_HASH_UNAVAILABLE'
-    || candidate.message.includes('has no acceptable published hash'),
-  );
-  const itemId = error?.message.match(/^([^ ]+) has no acceptable published hash/)?.[1];
+  // The item is a field of the error, never a word parsed out of its sentence.
+  const itemId = plan.blockingErrors.find((candidate) =>
+    candidate.code === 'ERR_HASH_UNAVAILABLE' && candidate.itemId,
+  )?.itemId;
   return itemId && plan.intent.action.items.some((item) => item.itemId === itemId)
     ? itemId
     : undefined;

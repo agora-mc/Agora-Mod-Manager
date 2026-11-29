@@ -542,22 +542,14 @@ fn run_backup_retention_with_report(
     let _locations =
         crate::snapshot::lock_snapshot_locations(instance_dir, "backup-retention", true)?;
 
-    // Concurrency guard: never mutate snapshots while a restore holds the marker.
-    if instance_dir.join(crate::snapshot::RESTORE_MARKER).exists() {
+    // Concurrency guard: never mutate snapshots while a restore holds the marker. A marker that
+    // cannot be checked stops retention with an error; a restore that starts after this check makes
+    // the listing below fail, which stops it too.
+    if crate::snapshot::restore_in_progress(instance_dir)? {
         return Ok((Vec::new(), None));
     }
 
-    let snapshots = match crate::snapshot::list_snapshots(instance_dir) {
-        Ok(snapshots) => snapshots,
-        Err(error) => {
-            // `list_snapshots` errors precisely when the restore marker is
-            // present (`snapshot.rs:1769`).  Treat it as "skip retention".
-            if error.contains("Previous restore was interrupted") {
-                return Ok((Vec::new(), None));
-            }
-            return Err(error);
-        }
-    };
+    let snapshots = crate::snapshot::list_snapshots(instance_dir)?;
     if snapshots.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -574,7 +566,7 @@ fn run_backup_retention_with_report(
     for id in to_evict {
         // Re-check marker before each deletion in case a restore started
         // concurrently between the initial check and this iteration.
-        if instance_dir.join(crate::snapshot::RESTORE_MARKER).exists() {
+        if crate::snapshot::restore_in_progress(instance_dir)? {
             break;
         }
         match crate::snapshot::delete_snapshot_records(instance_dir, &id) {
@@ -635,7 +627,7 @@ pub fn export_snapshot(
     // Prevent export while a restore is mutating the live tree; the snapshot
     // bytes themselves are immutable, but a concurrent restore would confuse
     // the caller about "which snapshot are we exporting".
-    if instance_dir.join(crate::snapshot::RESTORE_MARKER).exists() {
+    if crate::snapshot::restore_in_progress(instance_dir)? {
         return Err(
             "cannot export while a restore is in progress; retry after the restore completes"
                 .into(),
@@ -1202,7 +1194,7 @@ pub fn import_backup(
 
     // Do not import while a restore is in progress — the live tree is in a
     // transient state (some tracked roots already moved to `.agora_pre_restore`).
-    if instance_dir.exists() && instance_dir.join(crate::snapshot::RESTORE_MARKER).exists() {
+    if crate::snapshot::restore_in_progress(instance_dir)? {
         return Err(
             "cannot import while a restore is in progress; retry after the restore completes"
                 .into(),
@@ -1565,7 +1557,7 @@ pub fn export_game_snapshot(
             instance_dir.display()
         ));
     }
-    if instance_dir.join(crate::snapshot::RESTORE_MARKER).exists() {
+    if crate::snapshot::restore_in_progress(instance_dir)? {
         return Err(
             "cannot export while a restore is in progress; retry after the restore completes"
                 .into(),
@@ -2289,7 +2281,7 @@ fn import_game_backup(
     manifest: &BackupManifest,
     member_hashes: BTreeMap<String, u64>,
 ) -> Result<crate::snapshot::Snapshot, String> {
-    if instance_dir.join(crate::snapshot::RESTORE_MARKER).exists() {
+    if crate::snapshot::restore_in_progress(instance_dir)? {
         return Err(
             "cannot import while a restore is in progress; retry after the restore completes"
                 .into(),
@@ -2778,7 +2770,7 @@ pub fn preview_instance_retention(
 ) -> crate::error::LauncherResult<Vec<String>> {
     let sanitized = crate::paths::sanitize_id(instance_id);
     let instance_dir = ctx.paths.instance_dir(&sanitized)?;
-    if instance_dir.join(crate::snapshot::RESTORE_MARKER).exists() {
+    if crate::snapshot::restore_in_progress(&instance_dir).map_err(backup_error)? {
         return Ok(Vec::new());
     }
     let snapshots = crate::snapshot::list_snapshots(&instance_dir).map_err(backup_error)?;
