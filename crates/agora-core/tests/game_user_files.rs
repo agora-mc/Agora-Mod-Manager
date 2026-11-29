@@ -822,6 +822,13 @@ fn interrupted_swap_restores_correctly() {
     std::fs::write(&real_plugin_file, "Swapped Plugins Content\n").unwrap();
 
     let journal = Journal {
+        // Cut off mid-swap.
+        envelope: agora_core::game_user_files::new_envelope(
+            &def.id,
+            &StoreId::steam(),
+            agora_core::game_user_files::SessionState::SwappingIn,
+        )
+        .unwrap(),
         game: def.id.clone(),
         store: StoreId::steam(),
         instance_id: "instance-a".to_string(),
@@ -1142,4 +1149,252 @@ fn real_file_not_existing_before_session_deleted_on_restore() {
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// The journal envelope (MASTER_SPEC §32.11, D1c step 3)
+// ---------------------------------------------------------------------------
+
+/// The session journal as JSON, so these tests read exactly what is on disk.
+fn journal_value(ctx: &CoreContext) -> serde_json::Value {
+    let path = ctx.paths.user_files_journal_path("skyrim-se", "steam");
+    serde_json::from_str(&std::fs::read_to_string(path).expect("the journal")).expect("JSON")
+}
+
+fn write_journal_value(ctx: &CoreContext, value: &serde_json::Value) {
+    let path = ctx.paths.user_files_journal_path("skyrim-se", "steam");
+    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+fn real_plugins(harness: &TestHarness) -> String {
+    std::fs::read_to_string(
+        harness
+            .local_dir()
+            .join("Skyrim Special Edition")
+            .join("Plugins.txt"),
+    )
+    .unwrap()
+}
+
+/// A process that stays alive for the test: a writer that is not this process. Killed on drop,
+/// so a failing assertion does not leave it running.
+struct Sleeper(std::process::Child);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_sleeper() -> Sleeper {
+    Sleeper(if cfg!(windows) {
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "ping", "-n", "120", "127.0.0.1>nul"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a sleeper process")
+    } else {
+        std::process::Command::new("sleep")
+            .arg("120")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a sleeper process")
+    })
+}
+
+#[test]
+fn a_written_session_journal_carries_the_journal_envelope() {
+    let harness = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = harness.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&harness, &def, "instance-a", &ctx);
+
+    let value = journal_value(&ctx);
+    assert_eq!(value["format"], 1, "{value:#}");
+    assert_eq!(value["kind"], "user-files", "{value:#}");
+    assert_eq!(
+        value["lock"], "game-user-files-skyrim-se-steam",
+        "{value:#}"
+    );
+    assert_eq!(value["state"], "swapped", "{value:#}");
+    assert!(
+        value["operation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{value:#}"
+    );
+    let writer: process_identity::ProcessIdentity =
+        serde_json::from_value(value["writer"].clone()).expect("the writer is recorded");
+    assert_eq!(writer.pid, std::process::id(), "this process wrote it");
+    // The payload keeps every field: spawning is still its own flag beside the state.
+    assert_eq!(value["spawning"], false, "{value:#}");
+    assert_eq!(value["instance_id"], "instance-a", "{value:#}");
+    assert_eq!(value["game"], "skyrim-se", "{value:#}");
+    assert!(
+        value["files"].as_array().is_some_and(|f| !f.is_empty()),
+        "{value:#}"
+    );
+}
+
+#[test]
+fn a_session_journal_from_before_the_envelope_is_refused_by_name() {
+    let harness = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = harness.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&harness, &def, "instance-a", &ctx);
+    // Today's shape, before journals recorded who wrote them: no envelope fields at all.
+    let mut value = journal_value(&ctx);
+    for key in [
+        "format",
+        "operation_id",
+        "kind",
+        "lock",
+        "writer",
+        "owned",
+        "state",
+    ] {
+        value.as_object_mut().unwrap().remove(key);
+    }
+    write_journal_value(&ctx, &value);
+
+    let (actions, warnings) = agora_core::game_user_files::recover_finished_sessions(&ctx);
+    assert!(actions.is_empty(), "nothing is recovered: {actions:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("older Agora")),
+        "the startup pass names why: {warnings:?}"
+    );
+    let refused = restore(&ctx, &def, &StoreId::steam()).expect_err("restore refuses");
+    assert!(refused.to_string().contains("older Agora"), "{refused}");
+    let status = status(&ctx, &def.id, &StoreId::steam()).expect_err("status reports it");
+    assert!(status.to_string().contains("older Agora"), "{status}");
+    assert!(
+        restore_finished_for_instance(&ctx, "instance-a").is_none_or(|found| found.error.is_some()),
+        "the catch-up never calls it restored"
+    );
+
+    assert_eq!(
+        real_plugins(&harness),
+        "Instance copy\n",
+        "nothing restored"
+    );
+    assert!(
+        ctx.paths
+            .user_files_journal_path("skyrim-se", "steam")
+            .exists(),
+        "the journal is kept"
+    );
+    assert!(
+        refused.to_string().contains("--force"),
+        "the refusal names the way out: {refused}"
+    );
+
+    // The way out it names: a person vouches that nothing of the game runs.
+    agora_core::game_user_files::restore_forced(&ctx, &def, &StoreId::steam())
+        .expect("the forced restore puts a legacy session back");
+    assert_eq!(real_plugins(&harness), "Player original\n");
+    assert!(!ctx
+        .paths
+        .user_files_journal_path("skyrim-se", "steam")
+        .exists());
+}
+
+#[test]
+fn a_finished_session_written_by_this_live_process_is_restored_at_startup() {
+    let harness = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = harness.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&harness, &def, "instance-a", &ctx);
+    let value = journal_value(&ctx);
+    assert_eq!(value["state"], "swapped", "{value:#}");
+    assert_eq!(value["writer"]["pid"], std::process::id(), "{value:#}");
+
+    let (actions, warnings) = agora_core::game_user_files::recover_finished_sessions(&ctx);
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.contains("Put back the user files")),
+        "the session is restored, not busy: {actions:?} {warnings:?}"
+    );
+    assert_eq!(real_plugins(&harness), "Player original\n");
+    assert!(!ctx
+        .paths
+        .user_files_journal_path("skyrim-se", "steam")
+        .exists());
+}
+
+/// The point of handing a session over (D1c step 1): the desktop that swapped the files in stays
+/// open for hours after its game exits. A finished session is restored even though its writer
+/// lives — while a state the writer holds the lock through, with a live writer and a free lock, is
+/// a record that contradicts the lock and needs a hand.
+#[test]
+fn a_finished_session_whose_writer_is_another_live_process_is_restored_only_once_handed_over() {
+    let harness = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = harness.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&harness, &def, "instance-a", &ctx);
+    let sleeper = spawn_sleeper();
+    let other = process_identity::capture(sleeper.0.id()).expect("the sleeper's identity");
+
+    let mut value = journal_value(&ctx);
+    value["writer"] = serde_json::to_value(&other).unwrap();
+    value["state"] = "swapping-in".into();
+    write_journal_value(&ctx, &value);
+    let (actions, warnings) = agora_core::game_user_files::recover_finished_sessions(&ctx);
+    assert!(actions.is_empty(), "{actions:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains(&other.pid.to_string())),
+        "the warning names the live writer: {warnings:?}"
+    );
+    assert_eq!(real_plugins(&harness), "Instance copy\n");
+
+    value["state"] = "swapped".into();
+    write_journal_value(&ctx, &value);
+    let (actions, warnings) = agora_core::game_user_files::recover_finished_sessions(&ctx);
+    drop(sleeper);
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.contains("Put back the user files")),
+        "{actions:?} {warnings:?}"
+    );
+    assert_eq!(real_plugins(&harness), "Player original\n");
+}
+
+#[test]
+fn a_session_journal_claiming_another_stores_lock_needs_a_hand() {
+    let harness = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = harness.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&harness, &def, "instance-a", &ctx);
+    let mut value = journal_value(&ctx);
+    value["lock"] = "game-user-files-skyrim-se-gog".into();
+    write_journal_value(&ctx, &value);
+
+    let (actions, warnings) = agora_core::game_user_files::recover_finished_sessions(&ctx);
+    assert!(actions.is_empty(), "{actions:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("game-user-files-skyrim-se-gog")),
+        "the warning names the lock it claims: {warnings:?}"
+    );
+    let refused = restore(&ctx, &def, &StoreId::steam()).expect_err("restore refuses");
+    assert!(
+        refused
+            .to_string()
+            .contains("game-user-files-skyrim-se-gog"),
+        "{refused}"
+    );
+    assert_eq!(
+        real_plugins(&harness),
+        "Instance copy\n",
+        "nothing restored"
+    );
+    assert!(ctx
+        .paths
+        .user_files_journal_path("skyrim-se", "steam")
+        .exists());
 }

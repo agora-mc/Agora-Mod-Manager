@@ -1297,15 +1297,21 @@ mod tests {
     ) {
         let journal = ctx.paths.user_files_journal_path("skyrim-se", "steam");
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
-        let mut record = serde_json::json!({
-            "game": "skyrim-se",
-            "store": "steam",
-            "instance_id": "demo",
-            "created_at": "2026-01-01T00:00:00Z",
-            "running_from": ctx.paths.instance_dir("demo").unwrap().join("no-such-folder"),
-            "processes": processes,
-            "files": [],
-        });
+        let mut record = crate::game_user_files::with_new_envelope(
+            serde_json::json!({
+                "game": "skyrim-se",
+                "store": "steam",
+                "instance_id": "demo",
+                "created_at": "2026-01-01T00:00:00Z",
+                "running_from": ctx.paths.instance_dir("demo").unwrap().join("no-such-folder"),
+                "processes": processes,
+                "files": [],
+            }),
+            &agora_game_api::GameId::new("skyrim-se").unwrap(),
+            &agora_game_api::StoreId::steam(),
+            crate::game_user_files::SessionState::Swapped,
+        )
+        .unwrap();
         if let Some(launcher) = starting_launcher {
             record["starting_launcher"] = serde_json::to_value(launcher).unwrap();
         }

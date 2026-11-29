@@ -208,6 +208,13 @@ fn bug_crash_between_overwrite_and_journal_loses_the_original_file() {
     // ...real file overwritten, journal not yet updated.
     std::fs::write(h.plugins(), "A Plugins\n").unwrap();
     let journal = Journal {
+        // Cut off mid-swap.
+        envelope: agora_core::game_user_files::new_envelope(
+            &def.id,
+            &StoreId::steam(),
+            agora_core::game_user_files::SessionState::SwappingIn,
+        )
+        .unwrap(),
         game: def.id.clone(),
         store: StoreId::steam(),
         instance_id: "inst-a".to_string(),

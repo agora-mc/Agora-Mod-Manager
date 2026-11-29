@@ -317,7 +317,23 @@ fn build(h: &TestHarness, def: &GameDefinition, id: &str, stages: &[Stage]) {
         }
         files.push(f);
     }
+    // Where the session had got to: a stop in a restore, a finished swap, or a stop mid-swap.
+    let state = if stages
+        .iter()
+        .any(|s| matches!(s, RInstTorn | RInstSaved | RRealOrig | RDone | RRealTorn))
+    {
+        agora_core::game_user_files::SessionState::Restoring
+    } else if stages
+        .iter()
+        .all(|s| matches!(s, SwWritten | SwGame | SwTorn))
+    {
+        agora_core::game_user_files::SessionState::Swapped
+    } else {
+        agora_core::game_user_files::SessionState::SwappingIn
+    };
     let journal = Journal {
+        envelope: agora_core::game_user_files::new_envelope(&def.id, &StoreId::steam(), state)
+            .unwrap(),
         game: def.id.clone(),
         store: StoreId::steam(),
         instance_id: id.to_string(),
@@ -524,6 +540,12 @@ fn a_shortened_new_real_file_after_swap_in_is_kept_as_the_instance_copy() {
     // journal: existed=false, swapped, written = hash(x). The game left a shorter file, which is a
     // real change: an Agora write is atomic, so a prefix is not a torn write.
     let journal = Journal {
+        envelope: agora_core::game_user_files::new_envelope(
+            &def.id,
+            &StoreId::steam(),
+            agora_core::game_user_files::SessionState::Swapped,
+        )
+        .unwrap(),
         game: def.id.clone(),
         store: StoreId::steam(),
         instance_id: "n".into(),
@@ -582,11 +604,18 @@ fn old_journal(h: &TestHarness, def: &GameDefinition, id: &str, swapped: bool) {
         f["backup_path"] = serde_json::json!(backup_dir_of(h, def).join("0"));
         f["original_sha256"] = serde_json::json!(sha(o.as_bytes()));
     }
-    let j = serde_json::json!({
-        "game": def.id, "store": "steam", "instance_id": id,
-        "created_at": "2026-01-01T00:00:00Z", "running_from": h.running_from,
-        "processes": [], "files": [f],
-    });
+    // The per-file format is the old one; the session journal itself is on the envelope.
+    let j = agora_core::game_user_files::with_new_envelope(
+        serde_json::json!({
+            "game": def.id, "store": "steam", "instance_id": id,
+            "created_at": "2026-01-01T00:00:00Z", "running_from": h.running_from,
+            "processes": [], "files": [f],
+        }),
+        &def.id,
+        &StoreId::steam(),
+        agora_core::game_user_files::SessionState::Swapped,
+    )
+    .unwrap();
     let jp = journal_path_of(h, def);
     std::fs::create_dir_all(jp.parent().unwrap()).unwrap();
     std::fs::write(&jp, serde_json::to_string(&j).unwrap()).unwrap();

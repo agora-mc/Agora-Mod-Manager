@@ -910,16 +910,22 @@ mod tests {
         // A session journal whose starting launcher is this still-live process
         // reads as running, the way a launch between the swap and the spawn does.
         let identity = crate::process_identity::capture_self().expect("self identity");
-        let journal = serde_json::json!({
-            "game": "test-game",
-            "store": "steam",
-            "instance_id": "test-instance",
-            "created_at": "2026-01-01T00:00:00Z",
-            "running_from": s.dir,
-            "processes": [],
-            "starting_launcher": identity,
-            "files": [],
-        });
+        let journal = crate::game_user_files::with_new_envelope(
+            serde_json::json!({
+                "game": "test-game",
+                "store": "steam",
+                "instance_id": "test-instance",
+                "created_at": "2026-01-01T00:00:00Z",
+                "running_from": s.dir,
+                "processes": [],
+                "starting_launcher": identity,
+                "files": [],
+            }),
+            &agora_game_api::GameId::new("test-game").unwrap(),
+            &agora_game_api::StoreId::steam(),
+            crate::game_user_files::SessionState::Swapped,
+        )
+        .unwrap();
         let path = s.ctx.paths.user_files_journal_path("test-game", "steam");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();

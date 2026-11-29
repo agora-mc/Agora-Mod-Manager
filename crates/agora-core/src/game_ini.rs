@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::ctx::Ctx;
 use crate::error::LauncherError;
 use crate::game_plugins::PluginListError;
-use crate::game_user_files::{self, Journal};
+use crate::game_user_files;
 use crate::instance_runtime::{BusyCause, InstanceGuard, MayMutate};
 use crate::lock_manager::{LockGuard, LockResource};
 
@@ -875,12 +875,8 @@ fn refuse_during_session(
             journal_path.display()
         ))
     })?;
-    let journal: Journal = serde_json::from_str(&text).map_err(|e| {
-        IniError::Other(format!(
-            "the session journal {} cannot be read: {e}",
-            journal_path.display()
-        ))
-    })?;
+    let journal = game_user_files::parse_journal(&text, &journal_path)
+        .map_err(|e| IniError::Other(e.to_string()))?;
     let game = definition.id.as_str().to_string();
     let store_name = store.as_str().to_string();
     if game_user_files::is_session_running(&journal) {
