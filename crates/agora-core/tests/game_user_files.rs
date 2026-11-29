@@ -1398,3 +1398,25 @@ fn a_session_journal_claiming_another_stores_lock_needs_a_hand() {
         .user_files_journal_path("skyrim-se", "steam")
         .exists());
 }
+
+/// Catch-up never reads a session journal it cannot use as "nothing to do": the player's files were
+/// not put back, and the report says so, naming the way out (MASTER_SPEC 32.13).
+#[test]
+fn catch_up_reports_a_journal_it_cannot_read_instead_of_nothing_to_do() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let path = h
+        .ctx
+        .paths
+        .user_files_journal_path(def.id.as_str(), StoreId::steam().as_str());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{ half a journal").unwrap();
+
+    let found = agora_core::game_user_files::restore_finished_for_instance(&h.ctx, "any-instance")
+        .expect("an unreadable journal is reported, not skipped");
+
+    let error = found.error.expect("the report is an error, never success");
+    assert!(error.contains("user-files restore"), "{error}");
+    assert_eq!(found.restored, 0);
+    assert!(path.exists(), "the journal is kept");
+}
