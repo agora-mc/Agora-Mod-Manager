@@ -838,10 +838,12 @@ fn a_missing_file_is_refused_as_missing() {
         Ok(_) => panic!("a missing file is never an empty archive"),
         Err(error) => error,
     };
-    match error {
-        ArchiveError::Unreadable { error, .. } => assert!(error.contains("missing")),
-        other => panic!("unexpected error {other:?}"),
-    }
+    // Its own variant, so callers branch on it rather than on the words; the words are unchanged.
+    assert!(matches!(error, ArchiveError::Missing { .. }), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        format!("cannot read archive '{}': it is missing", missing.display())
+    );
 }
 
 #[test]
@@ -1861,22 +1863,4 @@ fn stopping_while_an_unwanted_solid_member_is_drained_is_noticed() {
         )
         .expect_err("the drain noticed the stop");
     assert!(matches!(error, ArchiveError::Cancelled { .. }), "{error:?}");
-}
-
-/// A file that is not there is its own variant, so callers branch on it rather than on the words;
-/// the words a person reads are the same as before.
-#[test]
-fn a_missing_archive_is_its_own_variant_with_the_same_words() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gone.zip");
-
-    let error = SafeArchive::open(&path, small_limits())
-        .err()
-        .expect("nothing to open");
-
-    assert!(matches!(error, ArchiveError::Missing { .. }), "{error:?}");
-    assert_eq!(
-        error.to_string(),
-        format!("cannot read archive '{}': it is missing", path.display())
-    );
 }
