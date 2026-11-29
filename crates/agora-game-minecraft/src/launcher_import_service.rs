@@ -1979,6 +1979,9 @@ impl LauncherImportService {
                     &import_record,
                     &file_inventory,
                     pack_files.as_deref(),
+                    // The job's own id is its receipt: recovery finishes the job if, and only
+                    // if, this transaction committed.
+                    Some(&job_id),
                 ) {
                     // Nothing was registered: unpublish the folder and clean up.
                     let _ = std::fs::rename(&final_dir, &staging);
@@ -1991,6 +1994,7 @@ impl LauncherImportService {
 
                 // ── Clean up job ─────────────────────────────────────────
                 let _ = db::delete_instance_import_job(&conn, &job_id);
+                let _ = db::forget_receipt(&conn, &job_id);
                 job_guard.disarm();
 
                 // The extraction rewrote tracked content; a pre-launch
@@ -2299,6 +2303,9 @@ impl LauncherImportService {
                     &import_record,
                     &file_inventory,
                     pack_files.as_deref(),
+                    // The job's own id is its receipt: recovery finishes the job if, and only
+                    // if, this transaction committed.
+                    Some(&job_id),
                 ) {
                     // Nothing was written: put the old instance back, then remove failed staging.
                     let _ = std::fs::rename(&final_dir, &staging);
@@ -2317,6 +2324,7 @@ impl LauncherImportService {
                 let _ = std::fs::remove_dir_all(quarantine);
                 // ── Clean up job ─────────────────────────────────────────
                 let _ = db::delete_instance_import_job(&conn, &job_id);
+                let _ = db::forget_receipt(&conn, &job_id);
                 job_guard.disarm();
 
                 // The update rewrote tracked content; a pre-launch snapshot
@@ -2545,15 +2553,16 @@ fn recover_one_job(
         ));
     }
 
-    // A failed lookup is "could not tell", never "no row": stop without touching the journal.
-    let import_committed = match db::get_instance_import(connection, &job.instance_id) {
-        Ok(record) => {
-            record.is_some_and(|record| record.source_fingerprint == job.plan_fingerprint)
-        }
+    // The job committed if, and only if, its receipt (its own id, written in the registration's
+    // transaction) is there. The import record's fingerprint is not proof: two updates of one
+    // source with the same settings share it, so a second update cut off between its renames
+    // would be read as committed and both copies of the instance deleted. A failed lookup is
+    // "could not tell", never "no receipt": stop without touching the journal.
+    let import_committed = match db::receipt_recorded(connection, &job.job_id) {
+        Ok(present) => present,
         Err(error) => {
             return Some(format!(
-                "The interrupted import for {} was left alone: its import record could not be \
-                     read ({error}). Nothing was changed.",
+                "The interrupted import for {} was left alone: whether it was registered could                  not be read ({error}). Nothing was changed.",
                 job.instance_id
             ));
         }
@@ -2717,6 +2726,7 @@ fn recover_one_job(
         format!("Rolled back interrupted import for {}", job.instance_id)
     };
     let _ = db::delete_instance_import_job(connection, &job.job_id);
+    let _ = db::forget_receipt(connection, &job.job_id);
     Some(line)
 }
 
@@ -4293,6 +4303,101 @@ name=Dup Instance
                 .unwrap()
                 .is_empty(),
             "a finished rollback must clear its job row so it cannot re-run"
+        );
+    }
+
+    /// Two updates of one source with the same settings share a plan fingerprint. The second is cut
+    /// off after the old instance went to quarantine and before the new folder took its place: the
+    /// first update's import record (same fingerprint) is not proof that this one committed, so
+    /// recovery puts the old instance back. It used to delete both copies.
+    #[test]
+    fn a_second_update_cut_off_between_its_renames_puts_the_old_instance_back() {
+        let ctx = test_ctx();
+        let id = "repeat-update";
+        let staging = ctx.paths.staging_root().join("repeat-update-staging");
+        let final_dir = ctx.paths.instances_root().join(id);
+        let quarantine = ctx
+            .paths
+            .staging_root()
+            .join(".agora-quarantine-repeat-update");
+        std::fs::create_dir_all(ctx.paths.instances_root()).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("new.txt"), b"second update").unwrap();
+        std::fs::create_dir_all(&quarantine).unwrap();
+        std::fs::write(
+            quarantine.join("old.txt"),
+            b"the instance after the first update",
+        )
+        .unwrap();
+        mark_owner(&staging, "second-update-job");
+        mark_owner(&quarantine, "second-update-job");
+        let connection = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        // The first update committed: its row and its record, fingerprint "plan".
+        let request = crate::instance_service::CreateInstanceRequest {
+            name: "Repeat".into(),
+            instance_id: id.into(),
+            minecraft_version: "1.21".into(),
+            loader: "vanilla".into(),
+            loader_version: String::new(),
+            jvm_memory_mb: None,
+            jvm_memory_mode: None,
+            jvm_gc: None,
+            jvm_custom_args: None,
+            jvm_always_pre_touch: None,
+            is_modpack: None,
+            pack_icon_url: None,
+            template_id: None,
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        db::commit_instance_import(
+            &connection,
+            crate::GAME_ID,
+            &crate::instance_service::prepare_row(id, &request),
+            &InstanceImportRecord {
+                instance_id: id.into(),
+                launcher_kind: "prism".into(),
+                installation_key: "prism:repeat".into(),
+                source_instance_key: "source".into(),
+                source_path: "/src".into(),
+                source_metadata_json: "{}".into(),
+                imported_settings_json: "{}".into(),
+                source_fingerprint: "plan".into(),
+                imported_at: now.clone(),
+                updated_at: now.clone(),
+                last_result: "updated".into(),
+            },
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        // The second update's job, with the same plan fingerprint, cut off between its renames.
+        db::upsert_instance_import_job(
+            &connection,
+            &InstanceImportJob {
+                job_id: "second-update-job".into(),
+                instance_id: id.into(),
+                launcher_kind: "prism".into(),
+                source_instance_key: "source".into(),
+                staging_path: staging.to_string_lossy().into_owned(),
+                final_path: final_dir.to_string_lossy().into_owned(),
+                quarantine_path: Some(quarantine.to_string_lossy().into_owned()),
+                state: "prepared_update".into(),
+                plan_fingerprint: "plan".into(),
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        )
+        .unwrap();
+        drop(connection);
+
+        let warnings = recover_interrupted_jobs(&ctx);
+
+        assert_eq!(
+            std::fs::read(final_dir.join("old.txt")).unwrap_or_else(|e| panic!("{e}: {warnings:?}")),
+            b"the instance after the first update",
+            "the old instance is back where it was"
         );
     }
 

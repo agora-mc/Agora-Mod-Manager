@@ -3887,10 +3887,10 @@ pub fn replace_instance_pack_files(
     })
 }
 
-/// Register an imported instance: its row, its import record and (when given) its pack inventory,
-/// in **one** transaction (MASTER_SPEC §32.4's receipt rule). The import record's fingerprint is
-/// the import's receipt: recovery decides roll back or finish by it, so it must never be written
-/// without the row it describes, nor the row without it.
+/// Register an imported instance: its row, its import record, (when given) its pack inventory and
+/// (when given) the import's receipt, in **one** transaction (MASTER_SPEC §32.4's receipt rule).
+/// The receipt is the import job's own id: recovery finishes the job if, and only if, it is there.
+/// (A record's fingerprint is not proof: two updates of one source with the same settings share it.)
 pub fn commit_instance_import(
     conn: &Connection,
     game: &str,
@@ -3898,6 +3898,7 @@ pub fn commit_instance_import(
     record: &InstanceImportRecord,
     files: &[InstanceImportFileRecord],
     pack_files: Option<&[InstancePackFile]>,
+    receipt: Option<&str>,
 ) -> anyhow::Result<()> {
     in_one_transaction(conn, |tx| -> anyhow::Result<()> {
         upsert_instance(tx, game, row)?;
@@ -3905,8 +3906,33 @@ pub fn commit_instance_import(
         if let Some(pack_files) = pack_files {
             replace_instance_pack_files(tx, &row.instance_id, pack_files)?;
         }
+        if let Some(receipt) = receipt {
+            tx.execute(
+                "INSERT INTO staged_apply_receipts (operation_id, created_at) VALUES (?1, ?2)",
+                rusqlite::params![receipt, chrono::Utc::now().to_rfc3339()],
+            )?;
+        }
         Ok(())
     })
+}
+
+/// Whether the receipt of `operation` (a staged apply, a new instance's publication, an import
+/// job) is in the database. A database that cannot answer is an error, never "no receipt".
+pub fn receipt_recorded(conn: &Connection, operation: &str) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM staged_apply_receipts WHERE operation_id = ?1)",
+        [operation],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+/// Drop the receipt of a finished operation. A receipt left behind is harmless.
+pub fn forget_receipt(conn: &Connection, operation: &str) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM staged_apply_receipts WHERE operation_id = ?1",
+        [operation],
+    )?;
+    Ok(())
 }
 
 /// A pack entry that is still missing from an instance.
@@ -4880,6 +4906,7 @@ mod tests {
             &import_test_record("fp-old"),
             &[],
             Some(&[pack("old")]),
+            None,
         )
         .unwrap();
 
@@ -4896,6 +4923,7 @@ mod tests {
             &import_test_record("fp-new"),
             &[],
             Some(&[pack("new")]),
+            None,
         )
         .unwrap_err();
         assert!(error.to_string().contains("disk is full"), "{error}");
