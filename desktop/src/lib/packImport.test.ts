@@ -71,7 +71,10 @@ describe('pack import report helpers', () => {
     expect(packOnlyOutcomes(report([only, outcome('b.jar', 'installed')]))).toEqual([only]);
     expect(importHasIssues(report([only]))).toBe(true);
     // The retry's note on a file that was already there is not that.
-    const there = outcome('c.jar', 'installed', { reason: 'Already installed (verified against the pack).' });
+    const there = outcome('c.jar', 'installed', {
+      reason: 'Already installed (verified against the pack).',
+      already_installed: 'verified',
+    });
     expect(packOnlyOutcomes(report([there]))).toEqual([]);
     expect(importHasIssues(report([there]))).toBe(false);
   });

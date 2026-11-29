@@ -216,7 +216,6 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
   const importBusyRef = useRef(false);
   const cancellationRequestedRef = useRef(false);
   const operationIdRef = useRef<string | null>(null);
-  const eventGatePassedRef = useRef(false);
   const unlistenRef = useRef<(() => void) | null>(null);
 
   // Init & detect on first open
@@ -238,7 +237,6 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
     setImportError(null);
     setProgress(null);
     operationIdRef.current = null;
-    eventGatePassedRef.current = false;
     cancellationRequestedRef.current = false;
 
     let cancelled = false;
@@ -269,16 +267,12 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
 
     let active = true;
     (async () => {
-      const unlisten = await listen<OperationProgressPayload>('operation-progress', (event) => {
+      // The launcher import's own event: nothing else emits it, so no event is told apart by
+      // its words (MASTER_SPEC 32.10).
+      const unlisten = await listen<OperationProgressPayload>('launcher-import-progress', (event) => {
         if (!active) return;
         if (!importBusyRef.current) return;
         const p = event.payload;
-
-        if (!eventGatePassedRef.current) {
-          const msg = (p.message || '').toLowerCase();
-          if (!msg.includes('importing') && !msg.includes('launcher import')) return;
-          eventGatePassedRef.current = true;
-        }
 
         operationIdRef.current = p.operationId;
         setProgress(p);
@@ -433,7 +427,6 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
     setImportError(null);
     setProgress(null);
     operationIdRef.current = null;
-    eventGatePassedRef.current = false;
     cancellationRequestedRef.current = false;
     setStage('importing');
     try {

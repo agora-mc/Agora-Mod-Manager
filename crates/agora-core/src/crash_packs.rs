@@ -1709,17 +1709,13 @@ fn run_one(
                         agora_plugin_api::PluginErrorCode::NotActivated => {
                             ParserFailureKind::NotRunning
                         }
-                        agora_plugin_api::PluginErrorCode::ScriptError
-                            if error.message.contains("exports no function named") =>
-                        {
+                        // By code only: the host sets these, and a plugin's own thrown words
+                        // never decide the kind (an interrupt is already Timeout).
+                        agora_plugin_api::PluginErrorCode::MissingExport => {
                             ParserFailureKind::MissingExport
                         }
                         agora_plugin_api::PluginErrorCode::ScriptError => {
-                            if error.message.contains("interrupted") {
-                                ParserFailureKind::TimedOut
-                            } else {
-                                ParserFailureKind::ScriptThrew
-                            }
+                            ParserFailureKind::ScriptThrew
                         }
                         _ => ParserFailureKind::Internal,
                     };
@@ -1952,17 +1948,13 @@ pub fn run_inspector(
                         agora_plugin_api::PluginErrorCode::NotActivated => {
                             ParserFailureKind::NotRunning
                         }
-                        agora_plugin_api::PluginErrorCode::ScriptError
-                            if error.message.contains("exports no function named") =>
-                        {
+                        // By code only: the host sets these, and a plugin's own thrown words
+                        // never decide the kind (an interrupt is already Timeout).
+                        agora_plugin_api::PluginErrorCode::MissingExport => {
                             ParserFailureKind::MissingExport
                         }
                         agora_plugin_api::PluginErrorCode::ScriptError => {
-                            if error.message.contains("interrupted") {
-                                ParserFailureKind::TimedOut
-                            } else {
-                                ParserFailureKind::ScriptThrew
-                            }
+                            ParserFailureKind::ScriptThrew
                         }
                         _ => ParserFailureKind::Internal,
                     };

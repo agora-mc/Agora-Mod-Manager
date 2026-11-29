@@ -1,9 +1,5 @@
 import type { PackEntryOutcome, PackImportReport } from './tauri';
 
-/** The core's note on an entry that was already in the instance (a retry). */
-const ALREADY_INSTALLED = 'Already installed.';
-/** A retry's note on a file that was already there and checked against the pack. */
-const ALREADY_INSTALLED_PREFIX = 'Already installed';
 
 /** The entries a user action could still get installed. */
 export function needsActionOutcomes(report: PackImportReport): PackEntryOutcome[] {
@@ -37,7 +33,7 @@ export function packOnlyOutcomes(report: PackImportReport): PackEntryOutcome[] {
     (outcome) => outcome.status === 'installed'
       && outcome.verified_against_pack
       && outcome.reason !== null
-      && !outcome.reason.startsWith(ALREADY_INSTALLED_PREFIX),
+      && !outcome.already_installed,
   );
 }
 
@@ -46,7 +42,8 @@ export function uncheckedOutcomes(report: PackImportReport): PackEntryOutcome[] 
   return report.outcomes.filter(
     (outcome) => outcome.status === 'installed'
       && !outcome.verified_against_pack
-      && outcome.reason !== ALREADY_INSTALLED,
+      // A file already there with no pin to check it against is the user's, not unchecked.
+      && outcome.already_installed !== 'unpinned',
   );
 }
 
