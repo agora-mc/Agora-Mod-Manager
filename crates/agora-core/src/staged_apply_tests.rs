@@ -1316,7 +1316,7 @@ fn a_recovery_that_changes_the_instance_marks_it_changed() {
         assert_eq!(outcomes.len(), 1, "{boundary:?}: {outcomes:?}");
         assert!(
             generation(&root) > before,
-            "{boundary:?} (committed: {committed}): a snapshot taken before the recovery no longer              matches the instance, so it must not be reused"
+            "{boundary:?} (committed: {committed}): a snapshot taken before the recovery no longer matches the instance, so it must not be reused"
         );
     }
 }

@@ -382,7 +382,7 @@ pub(crate) fn settle(
         Some(Ok(false)) => {}
         Some(Ok(true)) => {
             return StagedRecovery::NeedsHand(format!(
-                "{} has a record of being created but no proof it finished, while instance '{}' is                  registered. The folder was kept as it is.",
+                "{} has a record of being created but no proof it finished, while instance '{}' is registered. The folder was kept as it is.",
                 folder.display(),
                 journal.instance_id
             ))
