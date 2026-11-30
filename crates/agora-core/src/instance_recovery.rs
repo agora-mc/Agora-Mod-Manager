@@ -1,9 +1,12 @@
 //! An instance's own interrupted changes, and the way out when recovery cannot settle one
 //! (MASTER_SPEC §32.11: every "needs a hand" has a way out, shipped with the state).
 //!
-//! Two records can be left in an instance folder by a crash: a staged apply's stage
-//! (`.agora_stage`) and a new instance's publication record. Startup recovery, and every writer
-//! taking the instance's guard, settle them whenever the evidence decides. When it does not, the
+//! Records a crash can leave in an instance folder: a staged apply's stage (`.agora_stage`), a new
+//! instance's publication record, a content conversion's journal and a snapshot restore's journal.
+//! Startup recovery, and every writer taking the instance's guard, settle them whenever the
+//! evidence decides, and only while the instance's game is provably not running (asked with the
+//! instance lock held, as [`resolve`] asks too: a running game leaves every record, and `resolve`
+//! reports it busy). When the evidence does not decide, the
 //! instance refuses changes ([`ErrorCode::InstanceNeedsAttention`]) until a person decides, and
 //! [`resolve`] is that decision:
 //!
@@ -72,7 +75,8 @@ pub struct Resolution {
     pub unresolved: Vec<Unresolved>,
     /// Where each record that was kept aside now is.
     pub kept_at: Vec<String>,
-    /// Set when another Agora is changing the instance: nothing was done, try again later.
+    /// Set when another Agora is changing the instance, or its game is running (or nothing can
+    /// tell whether it is): nothing was done, try again later.
     pub busy: Option<String>,
 }
 
@@ -142,8 +146,9 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
                     done.busy = Some(busy_reason(folder));
                     return Ok(done);
                 };
-                done.kept_at
-                    .push(keep_record_aside(&root)?.display().to_string());
+                if let Some(kept) = keep_record_aside(&root)? {
+                    done.kept_at.push(kept.display().to_string());
+                }
             }
             StagedRecovery::NeedsHand(reason) => done.unresolved.push(Unresolved {
                 kind: PendingKind::NewInstance,
@@ -170,14 +175,32 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
         }
         Err(LockRefusal::Unavailable(error)) => return Err(error),
     };
+    // The one admission every settle passes: the lock is held, and the instance's game is provably
+    // not running (asked with the lock held, as every writer's guard asks). A running game, or one
+    // nothing can tell about, leaves every record as it is.
+    match crate::instance_runtime::liveness_holding(ctx, folder, &lock) {
+        crate::instance_runtime::Liveness::Free => {}
+        crate::instance_runtime::Liveness::Busy(error) => {
+            done.busy = Some(format!(
+                "{error} Nothing was settled or moved; try again once the game is closed."
+            ));
+            return Ok(done);
+        }
+        crate::instance_runtime::Liveness::CantTell(error) => {
+            done.busy = Some(format!("{error} Nothing was settled or moved."));
+            return Ok(done);
+        }
+    }
     if restoring {
         match crate::snapshot::recover_interrupted_restore(&root) {
             Ok(_) => done.settled.push(format!(
                 "Settled an interrupted snapshot restore in instance '{folder}'."
             )),
-            Err(_) if keep_aside => done
-                .kept_at
-                .push(keep_restore_aside(&lock, &root)?.display().to_string()),
+            Err(_) if keep_aside => {
+                if let Some(kept) = keep_restore_aside(&lock, &root)? {
+                    done.kept_at.push(kept.display().to_string());
+                }
+            }
             Err(reason) => done.unresolved.push(Unresolved {
                 kind: PendingKind::SnapshotRestore,
                 reason,
@@ -381,52 +404,84 @@ fn keep_aside_folder(
 /// Move what an interrupted restore left (its journal, its marker and its backup folder) aside
 /// together, under the instance lock the caller holds. Renames inside the instance: nothing is
 /// copied or deleted, and the backup folder keeps the instance's own files.
-fn keep_restore_aside(_lock: &LockGuard, root: &Path) -> LauncherResult<PathBuf> {
+///
+/// Everything is examined before anything moves: a backup folder that is not a plain folder, or a
+/// record that cannot be examined, refuses the whole keep-aside, so it never half moves. `None`
+/// when nothing was there to keep.
+fn keep_restore_aside(_lock: &LockGuard, root: &Path) -> LauncherResult<Option<PathBuf>> {
     staged_apply::plain_directory(root)?;
-    let to = aside_folder(root, "snapshot-restore")?;
-    std::fs::create_dir_all(&to).map_err(|error| io(&to, error))?;
-    for name in [
-        crate::snapshot::RESTORE_JOURNAL_FILE,
-        crate::snapshot::RESTORE_MARKER,
-    ] {
-        let from = root.join(name);
-        if std::fs::symlink_metadata(&from).is_err() {
-            continue;
-        }
-        crate::recovery::move_file_below(root, &from, &to.join(name))?;
-    }
     let pre = crate::snapshot::pre_restore_dir(root);
-    match std::fs::symlink_metadata(&pre) {
-        Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => {
-            let into = to.join(crate::snapshot::PRE_RESTORE_DIR);
-            crate::recovery::rename_directory(&pre, &into).map_err(|error| io(&pre, error))?;
-            crate::recovery::sync_parent(&into).map_err(|error| io(&into, error))?;
-        }
+    let pre_there = match std::fs::symlink_metadata(&pre) {
+        Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => true,
         Ok(_) => {
             return Err(refused(format!(
-                "{} is not a plain folder, so it was not moved",
+                "{} is not a plain folder, so nothing was kept aside",
                 pre.display()
             )))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(io(&pre, error)),
+    };
+    let files = present_files(
+        root,
+        &[
+            crate::snapshot::RESTORE_JOURNAL_FILE,
+            crate::snapshot::RESTORE_MARKER,
+        ],
+    )?;
+    if files.is_empty() && !pre_there {
+        return Ok(None);
+    }
+    let to = aside_folder(root, "snapshot-restore")?;
+    std::fs::create_dir_all(&to).map_err(|error| io(&to, error))?;
+    for name in files {
+        crate::recovery::move_file_below(root, &root.join(name), &to.join(name))?;
+    }
+    if pre_there {
+        let into = to.join(crate::snapshot::PRE_RESTORE_DIR);
+        crate::recovery::rename_directory(&pre, &into).map_err(|error| io(&pre, error))?;
+        crate::recovery::sync_parent(&into).map_err(|error| io(&into, error))?;
     }
     let _ = crate::snapshot::mark_instance_mutated(root);
-    Ok(to)
+    Ok(Some(to))
 }
 
-/// Move a publication record's journal and marker aside, under the locks the caller holds.
-fn keep_record_aside(root: &Path) -> LauncherResult<PathBuf> {
+/// Move a publication record's journal and marker aside, under the locks the caller holds. `None`
+/// when neither is there any more.
+fn keep_record_aside(root: &Path) -> LauncherResult<Option<PathBuf>> {
     staged_apply::plain_directory(root)?;
-    let to = aside_folder(root, "new-instance")?;
-    for name in [new_instance::JOURNAL, new_instance::MARKER] {
-        let from = root.join(name);
-        if std::fs::symlink_metadata(&from).is_err() {
-            continue;
-        }
-        crate::recovery::move_file_below(root, &from, &to.join(name))?;
+    let files = present_files(root, &[new_instance::JOURNAL, new_instance::MARKER])?;
+    if files.is_empty() {
+        return Ok(None);
     }
-    Ok(to)
+    let to = aside_folder(root, "new-instance")?;
+    for name in files {
+        crate::recovery::move_file_below(root, &root.join(name), &to.join(name))?;
+    }
+    Ok(Some(to))
+}
+
+/// Which of `names`, at the top of `root`, are there as plain files. Only "not found" means absent:
+/// an entry that cannot be examined, or is not a plain file, refuses before anything is moved.
+fn present_files<'n>(root: &Path, names: &[&'n str]) -> LauncherResult<Vec<&'n str>> {
+    let mut present = Vec::new();
+    for &name in names {
+        let path = root.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(kind) if kind.is_file() && !agora_game_api::is_a_reparse_point(&kind) => {
+                present.push(name)
+            }
+            Ok(_) => {
+                return Err(refused(format!(
+                    "{} is not a plain file, so nothing was kept aside",
+                    path.display()
+                )))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(&path, error)),
+        }
+    }
+    Ok(present)
 }
 
 fn refused(message: String) -> LauncherError {

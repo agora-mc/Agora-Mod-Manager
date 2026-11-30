@@ -29,6 +29,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
 use agora_game_api::StrictRelPath;
@@ -37,7 +38,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{LauncherError, LauncherResult};
 use crate::instance_runtime::InstanceGuard;
-use crate::lock_manager::{LockGuard, LockManager, LockRefusal, LockResource};
+use crate::lock_manager::{LockGuard, LockResource};
+#[cfg(any(test, feature = "test-support"))]
+use crate::lock_manager::{LockManager, LockRefusal};
 use crate::process_identity;
 use crate::recovery::{
     self, Decision, Envelope, FileStamp, JournalRead, JournalState, NoContentProof, OperationKind,
@@ -961,15 +964,18 @@ fn previous_location(root: &Path, dir: &Path, previous: &Previous) -> PathBuf {
 /// Settle every apply a crash left unresolved in the instance at `root`, without waiting: an
 /// instance another Agora is changing right now is reported busy and left alone.
 ///
-/// Every adapter's startup pass calls this through its game package, and [`Stage::begin`] calls it
-/// before every apply.
+/// Test seam only: it takes the lock but does not ask whether the instance's game is running.
+/// Production settles through the one admission instead: the startup pass
+/// ([`recover_instances`]) and every writer's guard ([`settle_under_new_guard`]).
+#[cfg(any(test, feature = "test-support"))]
 pub fn recover(locks: &LockManager, instance_id: &str, root: &Path) -> Vec<StagedRecovery> {
     recover_inner(locks, instance_id, root, None, None)
 }
 
 /// [`recover`], judging an apply whose commit point is a receipt by the receipts in `conn` (the
 /// local state database). Without the database such an apply needs a hand: rolling it back could
-/// pair old files with a database change that committed.
+/// pair old files with a database change that committed. A test seam, as [`recover`] is.
+#[cfg(any(test, feature = "test-support"))]
 pub fn recover_with_receipts(
     locks: &LockManager,
     instance_id: &str,
@@ -1024,29 +1030,17 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let id = entry.file_name().to_string_lossy().to_string();
-        if (converting || restoring) && !publication {
-            settle_through_guard_at_startup(
-                ctx,
-                &id,
-                converting,
-                restoring,
-                &mut actions,
-                &mut warnings,
-            );
-        }
-        if !staged && !publication {
-            continue;
-        }
-        if !conn_tried {
-            conn_tried = true;
-            match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
-                Ok(opened) => conn = Some(opened),
-                Err(error) => warnings.push(format!(
-                    "Agora could not open the local database to finish interrupted changes: {error}"
-                )),
-            }
-        }
         if publication {
+            if !conn_tried {
+                conn_tried = true;
+                match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+                    Ok(opened) => conn = Some(opened),
+                    Err(error) => warnings.push(format!(
+                        "Agora could not open the local database to finish interrupted changes: \
+                         {error}"
+                    )),
+                }
+            }
             // A new instance whose creation was cut off: registered, or removed.
             match new_instance::settle(&ctx.lock_manager, &instance, conn.as_ref()) {
                 StagedRecovery::RolledBack { .. } => actions.push(format!(
@@ -1062,87 +1056,105 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
                     "An instance being created at '{id}' needs a hand: {reason}"
                 )),
             }
-            if !staged || !instance.exists() {
+            // Removed, or its record still waits for a hand (said above): the instance's other
+            // records wait with it, and its guard would refuse them anyway.
+            if !instance.exists() || new_instance::has_journal(&instance) {
                 continue;
             }
         }
-        let outcomes = match &conn {
-            Some(conn) => recover_with_receipts(&ctx.lock_manager, &id, &instance, conn),
-            None => recover(&ctx.lock_manager, &id, &instance),
-        };
-        for outcome in outcomes {
-            match outcome {
-                StagedRecovery::RolledBack { left_at, .. } if left_at.is_empty() => actions
-                    .push(format!(
-                        "Put instance '{id}' back as it was before a change that was interrupted."
-                    )),
-                StagedRecovery::RolledBack { left_at, .. } => warnings.push(format!(
-                    "Put instance '{id}' back as it was before a change that was interrupted, except \
-                     where something else had put a file since. Those files were kept, and Agora's \
-                     own were left at: {}",
-                    left_at
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )),
-                StagedRecovery::Finished { .. } => actions.push(format!(
-                    "Finished a change to instance '{id}' that was interrupted after it was made."
-                )),
-                StagedRecovery::Busy(reason) => warnings.push(format!(
-                    "An interrupted change to instance '{id}' was left alone: {reason}"
-                )),
-                StagedRecovery::NeedsHand(reason) => warnings.push(format!(
-                    "An interrupted change to instance '{id}' needs a hand: {reason}"
-                )),
-            }
+        if staged || converting || restoring {
+            settle_through_guard_at_startup(ctx, &id, &mut actions, &mut warnings);
         }
     }
     (actions, warnings)
 }
 
-/// A content conversion or snapshot restore a crash cut off in instance `id`, settled at startup by
-/// taking the instance guard without waiting: the same liveness check every writer passes (a game
-/// another Agora is running refuses it), and the same settle (`settle_under_new_guard`).
+/// A staged apply, content conversion or snapshot restore a crash cut off in instance `id`, settled
+/// at startup by taking the instance guard without waiting: the same admission every writer passes
+/// (the lock, and no game using the instance, checked with the lock held), and the same settle
+/// (`settle_under_new_guard`), whose notes become what the user is told.
 fn settle_through_guard_at_startup(
     ctx: &crate::ctx::Ctx,
     id: &str,
-    converting: bool,
-    restoring: bool,
     actions: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
-    let what = match (converting, restoring) {
-        (true, true) => "content conversion and snapshot restore",
-        (true, false) => "content conversion",
-        _ => "snapshot restore",
-    };
     match crate::instance_runtime::may_mutate_now(ctx, id, "settling an interrupted change") {
         crate::instance_runtime::MayMutate::Yes(guard) => {
-            actions.push(format!(
-                "Finished an interrupted {what} in instance '{id}'."
-            ));
-            let aside: Vec<String> = guard
-                .settled_conversion()
-                .iter()
-                .filter_map(|skip| skip.moved_to.clone())
-                .collect();
-            if !aside.is_empty() {
-                warnings.push(format!(
-                    "Some files of instance '{id}' did not match their records and were kept aside, \
-                     not deleted: {}",
-                    aside.join(", ")
+            let settled = guard.settled();
+            if settled.publication_finished {
+                actions.push(format!(
+                    "Finished creating instance '{id}', which was interrupted after it was registered."
                 ));
+            }
+            if settled.restore {
+                actions.push(format!(
+                    "Finished an interrupted snapshot restore in instance '{id}'."
+                ));
+            }
+            if let Some(skipped) = &settled.conversion {
+                actions.push(format!(
+                    "Finished an interrupted content conversion in instance '{id}'."
+                ));
+                let aside: Vec<String> = skipped
+                    .iter()
+                    .filter_map(|skip| skip.moved_to.clone())
+                    .collect();
+                if !aside.is_empty() {
+                    warnings.push(format!(
+                        "Some files of instance '{id}' did not match their records and were kept \
+                         aside, not deleted: {}",
+                        aside.join(", ")
+                    ));
+                }
+            }
+            for outcome in &settled.staged {
+                match outcome {
+                    StagedRecovery::RolledBack { left_at, .. } if left_at.is_empty() => actions
+                        .push(format!(
+                            "Put instance '{id}' back as it was before a change that was interrupted."
+                        )),
+                    StagedRecovery::RolledBack { left_at, .. } => warnings.push(format!(
+                        "Put instance '{id}' back as it was before a change that was interrupted, \
+                         except where something else had put a file since. Those files were kept, \
+                         and Agora's own were left at: {}",
+                        left_at
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                    StagedRecovery::Finished { .. } => actions.push(format!(
+                        "Finished a change to instance '{id}' that was interrupted after it was made."
+                    )),
+                    // The guard is refused for these; they never reach a granted one.
+                    StagedRecovery::Busy(_) | StagedRecovery::NeedsHand(_) => {}
+                }
             }
         }
         crate::instance_runtime::MayMutate::Busy { error, .. } => warnings.push(format!(
-            "An interrupted {what} in instance '{id}' was left alone while the instance is in use \
+            "An interrupted change in instance '{id}' was left alone while the instance is in use \
              ({error}); it is settled the next time the instance is changed or Agora starts."
         )),
         crate::instance_runtime::MayMutate::CantTell { error } => warnings.push(format!(
-            "An interrupted {what} in instance '{id}' needs a hand: {error}"
+            "An interrupted change in instance '{id}' needs a hand: {error}"
         )),
     }
+}
+
+/// What settling an instance's interrupted-change records did when a guard was taken, for the
+/// caller that reports it (startup) or passes it on (a conversion reports what was kept aside).
+#[derive(Debug, Default)]
+pub(crate) struct SettledRecords {
+    /// A registered instance's publication record was cleared.
+    pub(crate) publication_finished: bool,
+    /// An interrupted snapshot restore was rolled back or finished.
+    pub(crate) restore: bool,
+    /// An interrupted content conversion was finished, with what it kept aside.
+    pub(crate) conversion: Option<Vec<crate::content_store::convert::ConvertSkip>>,
+    /// The staged applies that were settled: [`StagedRecovery::RolledBack`] or
+    /// [`StagedRecovery::Finished`], each with its own detail.
+    pub(crate) staged: Vec<StagedRecovery>,
 }
 
 /// Settle what a crash left in an instance as soon as a writer takes its guard, before the writer
@@ -1153,24 +1165,87 @@ fn settle_through_guard_at_startup(
 /// An apply that cannot be settled refuses the guard: every writer, staged or not, would otherwise
 /// change an instance that may hold half of an earlier change. The refusal names the way out
 /// ([`crate::instance_recovery::resolve`]), which takes the lock itself, never this guard.
+///
+/// Settling moves files the instance's game may be using, so it runs only under the one admission
+/// every path that settles an instance's records passes: the lock is held (the guard's) and the
+/// game is provably not running ([`crate::instance_runtime::liveness_holding`]). A guard the user
+/// allowed while the game runs skips the game check for its own change, never for this settle: when
+/// a record is there and the game may be running, the guard is refused and the record stays.
 pub(crate) fn settle_under_new_guard(
     ctx: &crate::ctx::Ctx,
     guard: &InstanceGuard,
-) -> LauncherResult<Vec<crate::content_store::convert::ConvertSkip>> {
+) -> LauncherResult<SettledRecords> {
+    let mut done = SettledRecords::default();
     let Ok(root) = ctx.paths.instance_dir(guard.instance_id()) else {
-        return Ok(Vec::new());
+        return Ok(done);
+    };
+    let publication = new_instance::has_journal(&root);
+    if !publication
+        && !crate::snapshot::has_interrupted_restore(&root)
+        && !crate::content_store::convert::has_journal(&root)
+        && !has_stage(&root)
+    {
+        return Ok(done);
+    }
+    match crate::instance_runtime::liveness_holding(ctx, guard.instance_id(), guard.lock()) {
+        crate::instance_runtime::Liveness::Free => {}
+        crate::instance_runtime::Liveness::Busy(error)
+        | crate::instance_runtime::Liveness::CantTell(error) => {
+            return Err(crate::instance_recovery::needs_attention(
+                guard.instance_id(),
+                &[format!(
+                    "it is not settled while the game may be using the instance: {error}"
+                )],
+            ))
+        }
+    }
+    // Without the database an apply or a publication with a receipt is left alone, never guessed
+    // (and refuses below).
+    let conn = match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+        Ok(conn) => Some(conn),
+        Err(error) => {
+            eprintln!("[staged-apply] the local database could not be opened to settle: {error}");
+            None
+        }
     };
     let mut left = Vec::new();
-    let mut settled_conversion = Vec::new();
+    // A new instance's creation cut off: a registered instance loses only the record, under the
+    // lock this guard holds; one never registered is removed, so there is nothing to change.
+    if publication {
+        match new_instance::settle_holding(guard.lock(), guard.instance_id(), &root, conn.as_ref())
+        {
+            StagedRecovery::Finished { .. } => done.publication_finished = true,
+            StagedRecovery::RolledBack { .. } => {
+                return Err(LauncherError::generic(
+                    crate::error_code::ErrorCode::InstanceNotFound,
+                    format!(
+                        "Instance '{}' was never registered: its creation was interrupted, so its \
+                         half-made folder was removed.",
+                        guard.instance_id()
+                    ),
+                ))
+            }
+            StagedRecovery::Busy(reason) | StagedRecovery::NeedsHand(reason) => {
+                return Err(crate::instance_recovery::needs_attention(
+                    guard.instance_id(),
+                    &[reason],
+                ))
+            }
+        }
+    }
     // A restore cut off before it committed left the instance part snapshot, part its own files
     // (waiting in `.agora_pre_restore`): it is rolled back, or finished, before any writer reads.
     if crate::snapshot::has_interrupted_restore(&root) {
         match crate::snapshot::recover_interrupted_restore(&root) {
-            Ok(None) => {}
-            Ok(Some(preserved)) => eprintln!(
-                "[snapshot] a restore backup no journal explains was kept at {}",
-                preserved.display()
-            ),
+            Ok(preserved) => {
+                done.restore = true;
+                if let Some(preserved) = preserved {
+                    eprintln!(
+                        "[snapshot] a restore backup no journal explains was kept at {}",
+                        preserved.display()
+                    );
+                }
+            }
             Err(error) => left.push(format!(
                 "an interrupted snapshot restore could not be settled: {error}"
             )),
@@ -1188,53 +1263,40 @@ pub(crate) fn settle_under_new_guard(
                     .map_err(|error| error.to_string())
             });
         match settled {
-            Ok(skipped) => settled_conversion = skipped,
+            Ok(skipped) => done.conversion = Some(skipped),
             Err(error) => left.push(format!(
                 "an interrupted content conversion could not be finished: {error}"
             )),
         }
     }
-    if !has_stage(&root) {
-        return if left.is_empty() {
-            Ok(settled_conversion)
-        } else {
-            Err(crate::instance_recovery::needs_attention(
-                guard.instance_id(),
-                &left,
-            ))
-        };
-    }
-    let conn = match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
-        Ok(conn) => Some(conn),
-        // Without it, an apply with a receipt is left alone, never guessed (and refuses below).
-        Err(error) => {
-            eprintln!("[staged-apply] the local database could not be opened to settle: {error}");
-            None
+    if has_stage(&root) {
+        for outcome in settle(
+            guard.lock(),
+            guard.instance_id(),
+            &root,
+            None,
+            conn.as_ref(),
+        ) {
+            match outcome {
+                StagedRecovery::NeedsHand(reason) | StagedRecovery::Busy(reason) => {
+                    eprintln!(
+                        "[staged-apply] an interrupted change to instance '{}' was left: {reason}",
+                        guard.instance_id()
+                    );
+                    left.push(reason);
+                }
+                settled => done.staged.push(settled),
+            }
         }
-    };
-    for outcome in settle(
-        guard.lock(),
-        guard.instance_id(),
-        &root,
-        None,
-        conn.as_ref(),
-    ) {
-        if let StagedRecovery::NeedsHand(reason) | StagedRecovery::Busy(reason) = outcome {
-            eprintln!(
-                "[staged-apply] an interrupted change to instance '{}' was left: {reason}",
-                guard.instance_id()
-            );
-            left.push(reason);
+        if left.is_empty() && has_stage(&root) {
+            left.push(format!(
+                "{} could not be cleared",
+                stage_root(&root).display()
+            ));
         }
-    }
-    if left.is_empty() && has_stage(&root) {
-        left.push(format!(
-            "{} could not be cleared",
-            stage_root(&root).display()
-        ));
     }
     if left.is_empty() {
-        Ok(settled_conversion)
+        Ok(done)
     } else {
         Err(crate::instance_recovery::needs_attention(
             guard.instance_id(),
@@ -1264,6 +1326,7 @@ pub fn recover_crashing_after(
     recover_inner(locks, instance_id, root, Some(moves), None)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn recover_inner(
     locks: &LockManager,
     instance_id: &str,

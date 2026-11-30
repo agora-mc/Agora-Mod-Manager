@@ -534,3 +534,46 @@ fn startup_leaves_a_conversion_alone_while_its_game_runs() {
     assert!(dir.join(".agora/content-convert").exists());
     assert!(!report.warnings.is_empty());
 }
+
+/// Every file under `root`, by path, with its bytes.
+fn files_of(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// `agora instance recover` never finishes or keeps aside a conversion under a game another Agora
+/// is running (review A1): busy, and every file and record as it was.
+#[test]
+fn resolving_a_conversion_while_its_game_runs_is_busy_and_moves_nothing() {
+    for keep_aside in [false, true] {
+        let (_tmp, ctx) = test_ctx();
+        let (dir, _bytes) = interrupted_with_a_missing_mod(&ctx);
+        let generation =
+            agora_core::instance_runtime::publish_starting(&ctx.paths, "inst").unwrap();
+        let me = agora_core::process_identity::capture_self().expect("this process");
+        agora_core::instance_runtime::publish_running(&ctx.paths, "inst", &generation, me).unwrap();
+        let before = files_of(&dir);
+
+        let resolution = agora_core::instance_recovery::resolve(&ctx, "inst", keep_aside).unwrap();
+
+        assert!(
+            resolution.busy.is_some(),
+            "keep_aside {keep_aside}: {resolution:?}"
+        );
+        assert!(resolution.settled.is_empty() && resolution.kept_at.is_empty());
+        assert_eq!(files_of(&dir), before, "keep_aside {keep_aside}");
+        assert!(!dir.join("mods/kept.jar").exists());
+    }
+}

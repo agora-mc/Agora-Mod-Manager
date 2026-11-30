@@ -4519,6 +4519,7 @@ impl crate::install_pipeline::ProgressReporter for agora_core::event_sink::Progr
 mod tests {
     use super::*;
     use agora_core::{
+        db,
         download::sha256_hex,
         models::{InstalledMod, InstanceManifest, CURRENT_MANIFEST_VERSION},
     };
@@ -5333,6 +5334,9 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let made = make_instance(&tmp);
             let ctx = Ctx::for_testing(tmp.path().join("app"));
+            // Startup settles only when it can tell no game is using the instance, which it reads
+            // from the local database (every adapter opens it before the startup pass).
+            db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
             let instance_dir = ctx.paths.instance_dir("test").unwrap();
             std::fs::create_dir_all(instance_dir.parent().unwrap()).unwrap();
             std::fs::rename(&made, &instance_dir).unwrap();

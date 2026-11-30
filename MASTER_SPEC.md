@@ -5897,6 +5897,14 @@ Most late review findings this week were one class: an error read as "nothing th
 - **One liveness check** in core, offered through `GameHost`: `may_mutate(resource) -> Yes(guard) |
   Busy | CantTell`, built on what exists (`InstanceGuard`, `GameActivity::CouldNotTell`, runtime
   leases, the journal's process identity).
+- **Settling an instance's crash records has one admission** (2026-11-29): startup, every writer's
+  guard, `agora instance recover` and its keep-aside settle or move a stage, conversion, restore or
+  publication record only with the instance lock held and the game provably not running
+  (`instance_runtime::liveness_holding`, the answer `may_mutate` gives after the lock). Busy or
+  can't-tell leaves every record. A guard the user allowed while the game runs never settles under
+  the game: with a record present it is refused (`ERR_INSTANCE_NEEDS_ATTENTION`). (Startup and
+  `instance recover` still settle a publication record under its own lock: it moves only Agora's
+  two record files, or removes a folder no row names.)
 - **Guard:** in recovery, trust, lease, GC and staging code, `.exists()`, `.ok()` on a filesystem or
   parse result, and `unwrap_or_default()` on a read are counted and may only go down.
 

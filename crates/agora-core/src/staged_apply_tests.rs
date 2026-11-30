@@ -685,6 +685,54 @@ fn the_startup_pass_finishes_an_apply_cut_off_after_its_commit() {
     no_stage_left(&root);
 }
 
+/// Publish a live runtime lease for `id`, the way another Agora running the game does.
+fn run_the_game(ctx: &Ctx, id: &str) {
+    let generation = crate::instance_runtime::publish_starting(&ctx.paths, id).unwrap();
+    let me = crate::process_identity::capture_self().unwrap();
+    crate::instance_runtime::publish_running(&ctx.paths, id, &generation, me).unwrap();
+}
+
+/// Startup never settles a staged apply under a game another Agora is running, whether the apply
+/// is alone or beside an interrupted conversion (review A2).
+#[test]
+fn the_startup_pass_leaves_an_apply_alone_while_its_game_runs() {
+    for with_conversion in [false, true] {
+        let (_dir, ctx, root) = fixture();
+        old_instance(&root);
+        {
+            let guard = guard(&ctx);
+            let mut stage = stage_the_apply(&guard, &root);
+            stage.crash_at(Boundary::AfterMove(5));
+            assert!(stage.commit().is_err());
+        }
+        if with_conversion {
+            put(
+                &root,
+                ".agora/content-convert/mods/agora.jar",
+                b"a conversion's copy",
+            );
+        }
+        run_the_game(&ctx, ID);
+        let before = tree(&root);
+
+        let report = crate::startup_recovery::run_at_startup(&ctx);
+
+        assert_eq!(
+            tree(&root),
+            before,
+            "with_conversion {with_conversion}: nothing moved under the running game"
+        );
+        assert!(
+            !report.warnings.is_empty(),
+            "with_conversion {with_conversion}: the user is told: {report:?}"
+        );
+        assert!(
+            !report.actions.iter().any(|line| line.contains(ID)),
+            "with_conversion {with_conversion}: nothing was settled: {report:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Files and the database together: the receipt is the commit point
 // ---------------------------------------------------------------------------

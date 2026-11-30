@@ -500,8 +500,9 @@ pub enum BusyCause {
     Lock,
 }
 
-/// The liveness half of the answer, before the lock is tried.
-enum Liveness {
+/// The liveness half of the answer: before the lock is tried, and again (by
+/// [`liveness_holding`]) once it is held.
+pub(crate) enum Liveness {
     /// Nothing says a game is using the instance.
     Free,
     /// The instance's game is using it.
@@ -598,28 +599,62 @@ fn decide(
         // so the answer is can't-tell, not "busy".
         Err(LockRefusal::Unavailable(error)) => return MayMutate::CantTell { error },
     };
-    // Held, so this process is the one that may write: a lease whose game is provably gone is
-    // stale, and clearing it here (rather than while asking) keeps the question read-only. A lease
-    // that cannot be released is can't-tell, never permission.
-    if let Err(error) = clear_stale_lease(ctx, instance_id) {
-        return MayMutate::CantTell { error };
+    if let Some(refusal) = check_holding(ctx, instance_id, &lock, allow_while_running) {
+        return refusal;
     }
-    if !allow_while_running {
-        if let Some(refusal) = refusal(liveness_answer(ctx, instance_id)) {
-            return refusal;
-        }
+    admit(ctx, instance_id, lock, allow_while_running)
+}
+
+/// The checks [`decide`] and [`InstanceGuard::take_async`] make once the lock is held: the
+/// liveness answer again, unless the user allowed the change while the game runs (a stale lease is
+/// cleared either way, by the holder of the lock).
+fn check_holding(
+    ctx: &Ctx,
+    instance_id: &str,
+    lock: &LockGuard,
+    allow_while_running: bool,
+) -> Option<MayMutate> {
+    if allow_while_running {
+        // Held, so this process is the one that may write: a lease whose game is provably gone is
+        // stale, and is cleared. A lease that cannot be released is can't-tell, never permission.
+        return match clear_stale_lease(ctx, instance_id) {
+            Ok(()) => None,
+            Err(error) => Some(MayMutate::CantTell { error }),
+        };
     }
+    refusal(liveness_holding(ctx, instance_id, lock))
+}
+
+/// The guard, once its checks passed: what a crash left in the instance is settled first (only
+/// when its game is provably not running, whatever the user allowed; see
+/// [`crate::staged_apply::settle_under_new_guard`]).
+fn admit(ctx: &Ctx, instance_id: &str, lock: LockGuard, allow_while_running: bool) -> MayMutate {
     let mut guard = InstanceGuard {
         instance_id: instance_id.to_string(),
         lock,
         allow_while_running,
-        settled_conversion: Vec::new(),
+        settled: crate::staged_apply::SettledRecords::default(),
     };
     match crate::staged_apply::settle_under_new_guard(ctx, &guard) {
-        Ok(settled) => guard.settled_conversion = settled,
+        Ok(settled) => guard.settled = settled,
         Err(error) => return MayMutate::CantTell { error },
     }
     MayMutate::Yes(guard)
+}
+
+/// Whether the instance's game is provably not running, asked by the holder of the instance's lock:
+/// the answer [`decide`] acts on after it takes the lock (the runtime lease, then the game's own
+/// session records), with a lease whose game is provably gone cleared first. Every path that
+/// settles or moves an instance's interrupted-change records asks this with the lock held, and
+/// acts only on [`Liveness::Free`].
+pub(crate) fn liveness_holding(ctx: &Ctx, instance_id: &str, _lock: &LockGuard) -> Liveness {
+    // Held, so this process is the one that may write: a lease whose game is provably gone is
+    // stale, and clearing it here (rather than while asking) keeps the question read-only. A lease
+    // that cannot be released is can't-tell, never permission.
+    if let Err(error) = clear_stale_lease(ctx, instance_id) {
+        return Liveness::CantTell(error);
+    }
+    liveness_answer(ctx, instance_id)
 }
 
 /// The liveness answer as a refusal, or `None` when a change may proceed.
@@ -758,8 +793,8 @@ pub struct InstanceGuard {
     instance_id: String,
     lock: LockGuard,
     allow_while_running: bool,
-    /// What settling an interrupted content conversion kept aside when this guard was taken.
-    settled_conversion: Vec<crate::content_store::convert::ConvertSkip>,
+    /// What settling the instance's interrupted changes did when this guard was taken.
+    settled: crate::staged_apply::SettledRecords,
 }
 
 impl InstanceGuard {
@@ -833,25 +868,10 @@ impl InstanceGuard {
             Err(LockRefusal::Unavailable(error)) => return MayMutate::CantTell { error },
         };
         // Held, so this process is the one that may write (see [`decide`]).
-        if let Err(error) = clear_stale_lease(ctx, instance_id) {
-            return MayMutate::CantTell { error };
+        if let Some(refusal) = check_holding(ctx, instance_id, &lock, allow_while_running) {
+            return refusal;
         }
-        if !allow_while_running {
-            if let Some(refusal) = refusal(liveness_answer(ctx, instance_id)) {
-                return refusal;
-            }
-        }
-        let mut guard = InstanceGuard {
-            instance_id: instance_id.to_string(),
-            lock,
-            allow_while_running,
-            settled_conversion: Vec::new(),
-        };
-        match crate::staged_apply::settle_under_new_guard(ctx, &guard) {
-            Ok(settled) => guard.settled_conversion = settled,
-            Err(error) => return MayMutate::CantTell { error },
-        }
-        MayMutate::Yes(guard)
+        admit(ctx, instance_id, lock, allow_while_running)
     }
 
     /// Whether the user explicitly allowed this change while the game runs. Services
@@ -863,7 +883,16 @@ impl InstanceGuard {
     /// What settling an interrupted content conversion kept aside when this guard was taken (the
     /// conversion that takes it reports these with its own result).
     pub fn settled_conversion(&self) -> &[crate::content_store::convert::ConvertSkip] {
-        &self.settled_conversion
+        match &self.settled.conversion {
+            Some(skipped) => skipped,
+            None => &[],
+        }
+    }
+
+    /// What settling the instance's interrupted changes did when this guard was taken (startup
+    /// reports it).
+    pub(crate) fn settled(&self) -> &crate::staged_apply::SettledRecords {
+        &self.settled
     }
 
     /// The instance this guard authorises changes to.

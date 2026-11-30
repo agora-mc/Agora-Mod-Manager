@@ -1652,13 +1652,21 @@ impl<'a, S> RecoveryCapability<'a, S> {
     ///
     /// A marker that cannot be removed is reported; the journal is deleted all the same, because
     /// the operation is over and a journal left behind would be recovered again over a finished job.
+    ///
+    /// Each removal is made durable (its folder synced) before the next step: a power cut must not
+    /// bring a retired journal back, least of all after its markers are gone.
     pub fn finish(self) -> LauncherResult<()> {
         let journal_path = self
             .journal_path
             .as_deref()
             .ok_or_else(|| journal_error("the journal must be finished in its own store".into()))?;
         match std::fs::remove_file(journal_path) {
-            Ok(()) => {}
+            Ok(()) => sync_parent(journal_path).map_err(|error| {
+                journal_error(format!(
+                    "removed the journal {} but could not make that durable: {error}",
+                    journal_path.display()
+                ))
+            })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(journal_error(format!(
@@ -1669,7 +1677,8 @@ impl<'a, S> RecoveryCapability<'a, S> {
         }
         let mut first_error = None;
         for marker in &self.markers {
-            match std::fs::remove_file(marker) {
+            let removed = std::fs::remove_file(marker).and_then(|()| sync_parent(marker));
+            match removed {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -2304,6 +2313,52 @@ mod tests {
             std::fs::symlink_metadata(&marker).is_err(),
             "finish removes the marker too"
         );
+    }
+
+    /// `finish` retires the journal and every marker, in folders of their own, and says Ok. (That
+    /// each removal is made durable, `sync_parent` after it, is not observable without a power cut:
+    /// it is checked by reading `finish`.)
+    #[test]
+    fn finish_retires_the_journal_and_every_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = LockManager::new(dir.path().join("locks"));
+        let path = dir.path().join("journal.json");
+        let (first, second) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let envelope = crashed_envelope(vec![
+            OwnedPath {
+                path: first.join("data"),
+                proof: PathProof::Marker {
+                    at: first.join("marker.json"),
+                },
+            },
+            OwnedPath {
+                path: second.join("data"),
+                proof: PathProof::Marker {
+                    at: second.join("marker.json"),
+                },
+            },
+        ]);
+        write_marker(&first.join("marker.json"), &envelope.operation_id).unwrap();
+        write_marker(&second.join("marker.json"), &envelope.operation_id).unwrap();
+        write(&path, &envelope).unwrap();
+
+        let capability = match decide::<TestState>(
+            &locks,
+            &LockResource::PluginInstall,
+            &path,
+            &NoContentProof,
+            &StandInTable::without_the_pid(),
+        ) {
+            Decision::Act(capability) => capability,
+            other => panic!("expected a capability, got {other:?}"),
+        };
+        capability.finish().unwrap();
+
+        assert!(matches!(read::<TestState>(&path), JournalRead::Absent));
+        assert!(std::fs::symlink_metadata(first.join("marker.json")).is_err());
+        assert!(std::fs::symlink_metadata(second.join("marker.json")).is_err());
     }
 
     // -- the capability acts on what it verified (MASTER_SPEC §32.11) --------------------------
