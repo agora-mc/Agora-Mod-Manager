@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The user-data folders are redirected by `AGORA_TEST_USER_DATA_ROOT`, a process-wide setting, so
+/// the tests that set it run one at a time (`cargo test` runs a file's tests as threads of one process).
+static USER_DATA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use agora_core::ctx::CoreContext;
 use agora_core::game_base::{get_file_identity, BaseMode};
 use agora_core::game_deploy::{
@@ -1502,6 +1506,7 @@ fn recorded_mode(ctx: &CoreContext, id: &str) -> DeployMode {
 
 #[test]
 fn a_failed_spawn_whose_restore_also_fails_is_reported_and_keeps_the_journal() {
+    let _user_data = USER_DATA.lock().unwrap_or_else(|e| e.into_inner());
     let user_root = TempDir::new().unwrap();
     std::env::set_var("AGORA_TEST_USER_DATA_ROOT", user_root.path());
     let real = user_root
@@ -1611,6 +1616,7 @@ impl agora_core::game_launch::Launcher for UnverifiedSpawn {
 #[cfg(windows)]
 #[test]
 fn a_started_game_whose_identity_cannot_be_captured_keeps_the_user_files_session() {
+    let _user_data = USER_DATA.lock().unwrap_or_else(|e| e.into_inner());
     let user_root = TempDir::new().unwrap();
     std::env::set_var("AGORA_TEST_USER_DATA_ROOT", user_root.path());
     let real = user_root
