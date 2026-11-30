@@ -3063,6 +3063,8 @@ fn journal_of(f: &Fixture, run: &str, kind: CopyKind) -> SwapJournal {
         copy_dir: game_tool_copy::copy_dir_for(kind, &loc, run),
         swap_dir: loc.swap_dir.clone(),
         processes: Vec::new(),
+        real_identity: None,
+        copy_identity: None,
     }
 }
 
@@ -3070,9 +3072,10 @@ fn journal_of(f: &Fixture, run: &str, kind: CopyKind) -> SwapJournal {
 /// Data is renamed aside; 5 the copy is renamed into its place; 6 the tool has written into it; 7 the
 /// copy has been renamed back home. The journal is on disk.
 fn crash_after(f: &Fixture, step: u8, kind: CopyKind, run: &str) -> SwapJournal {
-    let journal = journal_of(f, run, kind);
-    swap::write_journal(&f.ctx, &journal).unwrap();
+    let mut journal = journal_of(f, run, kind);
+    swap::begin(&f.ctx, &mut journal).unwrap();
     game_tool_copy::prepare(&f.ctx, &journal, &planned_files(f)).unwrap();
+    swap::record_copy(&f.ctx, &mut journal).unwrap();
     if step >= 4 {
         std::fs::rename(&journal.real_data, &journal.aside).unwrap();
     }
@@ -3330,7 +3333,14 @@ fn a_taken_aside_name_is_refused_before_anything_moves() {
         bytes: 0,
     };
 
-    let result = swap::preflight(&f.ctx.test_seams, &install, &real_data(&f), &aside, &space);
+    let result = swap::preflight(
+        &f.ctx.test_seams,
+        &*f.ctx.process_view(),
+        &install,
+        &real_data(&f),
+        &aside,
+        &space,
+    );
 
     match result {
         Err(SwapError::Refused(message)) => {
@@ -3439,7 +3449,7 @@ fn a_journal_whose_copy_points_at_a_victim_folder_stops_recovery_and_touches_not
     std::fs::write(victim.join("keep.txt"), b"keep").unwrap();
     let mut journal = journal_of(&f, "tamper", CopyKind::Kept);
     journal.copy_dir = victim.clone();
-    swap::write_journal(&f.ctx, &journal).unwrap();
+    swap::begin(&f.ctx, &mut journal).unwrap();
     std::fs::rename(real_data(&f), aside_named(&f, "tamper")).unwrap();
 
     let result = swap::recover_game(&f.ctx, &f.def);
@@ -3459,8 +3469,8 @@ fn a_journal_whose_copy_points_at_a_victim_folder_stops_recovery_and_touches_not
 #[test]
 fn a_copy_without_a_matching_marker_stops_recovery_before_anything_moves() {
     let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
-    let journal = journal_of(&f, "stranger", CopyKind::Kept);
-    swap::write_journal(&f.ctx, &journal).unwrap();
+    let mut journal = journal_of(&f, "stranger", CopyKind::Kept);
+    swap::begin(&f.ctx, &mut journal).unwrap();
     std::fs::rename(real_data(&f), aside_named(&f, "stranger")).unwrap();
     std::fs::create_dir_all(kept_copy(&f)).unwrap();
     std::fs::write(kept_copy(&f).join("stranger.txt"), b"not ours").unwrap();
@@ -7914,4 +7924,329 @@ fn a_failed_spawning_mark_on_the_vfs_path_does_not_launch_the_tool() {
         staging_left.is_empty(),
         "a staging folder is left behind: {staging_left:?}"
     );
+}
+
+// ---- review batch 4: what recovery and the runner prove before they move a game's real Data ----
+
+/// A swap journal as a run writes it before it touches the copy: the journal is durable and the
+/// real Data has not moved.
+fn begin_journal(f: &Fixture, run: &str, kind: CopyKind) -> SwapJournal {
+    let mut journal = journal_of(f, run, kind);
+    swap::begin(&f.ctx, &mut journal).unwrap();
+    journal
+}
+
+/// H1: the folder at the aside's name after a crash is not the real Data the run moved there (it
+/// was moved away and another folder took its name). Recovery must not move it into `Data`: it
+/// needs a hand, and nothing moves.
+#[test]
+fn a_replaced_aside_folder_needs_a_hand_and_nothing_moves() {
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    let journal = crash_after(&f, 5, CopyKind::Kept, "replaced");
+    let original = f._tmp.path().join("the-real-data");
+    std::fs::rename(&journal.aside, &original).unwrap();
+    std::fs::create_dir_all(&journal.aside).unwrap();
+    std::fs::write(journal.aside.join("stranger.txt"), b"not the real Data").unwrap();
+    let before = snapshot(&install_dir(&f));
+
+    let result = swap::recover_game(&f.ctx, &f.def);
+
+    assert!(matches!(result, Err(SwapError::Stuck(_))), "{result:?}");
+    assert_eq!(snapshot(&install_dir(&f)), before, "nothing moved");
+    assert!(original.join("Skyrim.bsa").is_file());
+    assert!(journal_file(&f).exists(), "the journal is kept for a hand");
+}
+
+/// H1: the folder in place of `Data` carries a kept-copy marker for this instance, but it is not
+/// the copy this run put there (no proof of this run). Recovery refuses: it does not move it home,
+/// bring the aside back or delete it.
+#[test]
+fn a_copy_in_place_without_this_runs_proof_is_refused() {
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    let journal = crash_after(&f, 5, CopyKind::Kept, "mine");
+    let ours = f._tmp.path().join("this-runs-copy");
+    std::fs::rename(&journal.real_data, &ours).unwrap();
+    std::fs::create_dir_all(&journal.real_data).unwrap();
+    let marker = serde_json::json!({
+        "format": 1,
+        "instance_id": f.id(),
+        "kind": "kept",
+        "run": "kept",
+    });
+    std::fs::write(
+        journal.real_data.join(game_tool_copy::MARKER_FILE),
+        serde_json::to_vec_pretty(&marker).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(journal.real_data.join("other-run.txt"), b"another run").unwrap();
+    let before = snapshot(&install_dir(&f));
+
+    let result = swap::recover_game(&f.ctx, &f.def);
+
+    assert!(matches!(result, Err(SwapError::Stuck(_))), "{result:?}");
+    assert_eq!(snapshot(&install_dir(&f)), before, "nothing moved");
+    assert!(
+        journal.aside.join("Skyrim.bsa").is_file(),
+        "the real Data is still aside"
+    );
+    assert!(journal_file(&f).exists());
+}
+
+/// H2: a crash right after the per-run copy's folder was made, before its marker: the real Data
+/// never moved. Recovery leaves the real Data where it is and does not delete the unmarked folder.
+#[test]
+fn a_crash_before_the_copy_has_its_marker_leaves_the_real_data_and_deletes_nothing() {
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    let before = snapshot(&real_data(&f));
+    let journal = begin_journal(&f, "unmarked", CopyKind::PerRun);
+    std::fs::create_dir(&journal.copy_dir).unwrap();
+    std::fs::write(journal.copy_dir.join("half.txt"), b"half a copy").unwrap();
+
+    let _ = swap::recover_game(&f.ctx, &f.def);
+
+    assert_eq!(
+        snapshot(&real_data(&f)),
+        before,
+        "the real Data is in place"
+    );
+    assert_eq!(
+        std::fs::read(journal.copy_dir.join("half.txt")).unwrap(),
+        b"half a copy",
+        "an unmarked folder is never deleted"
+    );
+    assert!(!journal.aside.exists());
+}
+
+/// H2: a crash between the two engage renames on another volume (the real Data is aside, the
+/// per-run copy still at home) puts the real Data back and deletes the copy.
+#[test]
+fn a_crash_between_the_engage_renames_on_another_volume_is_put_back() {
+    crash_case_on_other_volume(4);
+}
+
+/// A launcher that starts the tool and then reports that its identity could not be captured, as
+/// `game_launch::spawn` does when `process_identity::capture` fails after the spawn. The started
+/// process is kept so the test can end it.
+struct UnverifiedLauncher {
+    inner: StagingLauncher,
+    started: Mutex<Option<LaunchedGame>>,
+}
+
+impl Launcher for UnverifiedLauncher {
+    fn locate_vfs_dll(&self) -> Result<PathBuf, String> {
+        self.inner.locate_vfs_dll()
+    }
+
+    fn launch(&self, prepared: &PreparedLaunch) -> Result<LaunchedGame, LaunchError> {
+        self.launch_capturing(prepared)
+    }
+
+    fn launch_capturing(&self, prepared: &PreparedLaunch) -> Result<LaunchedGame, LaunchError> {
+        let launched = self.inner.launch_capturing(prepared)?;
+        *self.started.lock().unwrap() = Some(launched);
+        Err(LaunchError::ProcessCapture(
+            "the process table did not list the new process".into(),
+        ))
+    }
+}
+
+/// H3: the tool was spawned, but its identity could not be captured. The swap must not be put
+/// back under a tool that may be running: the copy stays in place, the journal stays in its
+/// spawning state (recovery needs a hand), and the error says so.
+#[test]
+fn a_spawned_tool_whose_identity_cannot_be_captured_keeps_the_swap() {
+    let f = swap_fixture(vec![swap_tool(
+        "nemesis",
+        "Nemesis",
+        &["/c", "ping", "-n", "4", "127.0.0.1"],
+    )]);
+    let _swap = SwapTest::same_volume().arm(&f.ctx);
+    let launcher = UnverifiedLauncher {
+        inner: swap_launcher(&f),
+        started: Mutex::new(None),
+    };
+
+    let result = f.run_as("nemesis", &launcher, CaptureMode::Swap);
+
+    let journal_text = std::fs::read_to_string(journal_file(&f));
+    let aside_is_dir = names(&install_dir(&f))
+        .iter()
+        .any(|n| n.starts_with(swap::ASIDE_PREFIX));
+    if let Some(mut started) = launcher.started.lock().unwrap().take() {
+        let _ = started.child.kill();
+        let _ = started.child.wait();
+    }
+    let error = result.expect_err("the run reports the unverified spawn");
+    assert!(
+        error.to_string().contains("may still be running"),
+        "the error says the tool may be running: {error}"
+    );
+    let text = journal_text.expect("the swap journal is kept");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["state"], "spawning", "{text}");
+    assert!(
+        aside_is_dir,
+        "the real Data is still aside: the swap was kept"
+    );
+    assert!(game_tool_copy::marker_matches(
+        &real_data(&f),
+        f.id(),
+        CopyKind::Kept,
+        value["run"].as_str().unwrap()
+    ));
+}
+
+/// H3: the tool's direct process exits at once and leaves a child running from outside the
+/// install folder, in the tool's job. The swap is not put back until every process of the job has
+/// ended.
+#[test]
+fn a_swap_waits_for_every_process_in_the_tools_job_before_putting_the_data_back() {
+    let f = swap_fixture(Vec::new());
+    let _swap = SwapTest::same_volume().arm(&f.ctx);
+    let outside = TempDir::new().unwrap();
+    let external_exe = outside.path().join("Launcher.exe");
+    std::fs::copy(r"C:\Windows\System32\cmd.exe", &external_exe).unwrap();
+    let user = add_user_tool_full(
+        &f,
+        "Launcher",
+        external_exe.to_str().unwrap(),
+        &[
+            "/c",
+            "start",
+            "",
+            "/b",
+            r"C:\Windows\System32\PING.EXE",
+            "-n",
+            "5",
+            "127.0.0.1",
+        ],
+        false,
+        None,
+    );
+    let members_at_put_back = Arc::new(Mutex::new(Vec::<Result<usize, String>>::new()));
+    let seen = Arc::clone(&members_at_put_back);
+    f.ctx
+        .test_seams
+        .set_run_hook(Some(Arc::new(move |_ctx, journal, point| {
+            if point != swap::RunHookPoint::PostExitCapture {
+                return;
+            }
+            let Some(journal) = journal else { return };
+            for process in &journal.processes {
+                if let Some(job) = process.job.as_deref() {
+                    seen.lock()
+                        .unwrap()
+                        .push(agora_core::process_job::members(job));
+                }
+            }
+        })));
+
+    let outcome = game_tools::run_user_tool(
+        &f.ctx,
+        f.id(),
+        &f.def,
+        &user.id,
+        CaptureMode::Swap,
+        true,
+        false,
+        &StagingLauncher::new(),
+        &CancellationToken::new(),
+    );
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let members = members_at_put_back.lock().unwrap().clone();
+    assert!(
+        !members.is_empty(),
+        "the tool ran in a job and the hook saw it"
+    );
+    assert!(
+        members.iter().all(|m| m == &Ok(0)),
+        "the swap was put back while the tool's job still held processes: {members:?}"
+    );
+}
+
+/// H4: a swap journal from a newer Agora (a higher envelope format) is refused by name wherever
+/// it is read, and nothing moves.
+#[test]
+fn a_swap_journal_from_a_newer_agora_is_refused_by_name() {
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    crash_after(&f, 5, CopyKind::Kept, "newer");
+    let path = journal_file(&f);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["format"] = serde_json::json!(agora_core::recovery::ENVELOPE_FORMAT + 1);
+    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    let before = snapshot(&install_dir(&f));
+
+    match swap::read_journal(&path) {
+        Err(SwapError::Stuck(message)) => assert!(message.contains("newer"), "{message}"),
+        other => panic!("expected the newer journal to be refused, got {other:?}"),
+    }
+    assert!(swap::recover_game(&f.ctx, &f.def).is_err());
+    assert_eq!(snapshot(&install_dir(&f)), before, "nothing moved");
+}
+
+/// A process table where one process's executable cannot be read: the scan of a folder answers
+/// "could not tell" for it. Every other question goes to the real table.
+struct UnreadableExe;
+
+impl agora_core::process_identity::ProcessView for UnreadableExe {
+    fn lookup(&self, pid: u32) -> agora_core::process_identity::Lookup {
+        agora_core::process_identity::OsProcesses.lookup(pid)
+    }
+    fn job_members(&self, job: &str) -> Result<usize, String> {
+        agora_core::process_identity::OsProcesses.job_members(job)
+    }
+    fn running_from(&self, _dir: &Path) -> agora_core::game_launch::RunningFrom {
+        agora_core::game_launch::RunningFrom {
+            processes: Vec::new(),
+            unreadable: vec![agora_core::game_launch::UnreadableProcess {
+                pid: 4242,
+                name: "Game.exe".into(),
+                reason: "access is denied".into(),
+            }],
+        }
+    }
+}
+
+/// Q: a process whose executable cannot be read may be running from the install folder. The run
+/// refuses to swap, and recovery refuses to put a swap back, rather than reading it as "nothing
+/// runs there".
+#[test]
+fn a_process_agora_cannot_identify_refuses_a_swap_and_its_recovery() {
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    let _swap = SwapTest::same_volume().arm(&f.ctx);
+    f.ctx
+        .test_seams
+        .set_process_view(Some(Arc::new(UnreadableExe)));
+    let hits = f.ctx.test_seams.process_view_hits();
+    let before = snapshot(&real_data(&f));
+
+    match f.run_as("nemesis", &swap_launcher(&f), CaptureMode::Swap) {
+        Err(ToolError::Swap(SwapError::Refused(message))) => {
+            assert!(message.contains("cannot tell"), "{message}")
+        }
+        other => panic!("expected the swap to be refused, got {other:?}"),
+    }
+    assert_eq!(snapshot(&real_data(&f)), before);
+    assert!(!journal_file(&f).exists());
+
+    f.ctx.test_seams.set_process_view(None);
+    let journal = crash_after(&f, 5, CopyKind::Kept, "unreadable");
+    f.ctx
+        .test_seams
+        .set_process_view(Some(Arc::new(UnreadableExe)));
+    let install_before = snapshot(&install_dir(&f));
+
+    match swap::recover_game(&f.ctx, &f.def) {
+        Err(SwapError::Refused(message)) => assert!(message.contains("cannot tell"), "{message}"),
+        other => panic!("expected the recovery to refuse, got {other:?}"),
+    }
+    assert_eq!(snapshot(&install_dir(&f)), install_before, "nothing moved");
+    assert!(journal.aside.is_dir());
+    assert!(
+        f.ctx.test_seams.process_view_hits() > hits,
+        "the stand-in table was asked"
+    );
+    f.ctx.test_seams.set_process_view(None);
 }

@@ -106,38 +106,52 @@ pub async fn games_user_files_restore(
 ) -> Result<RestoreDto, GamesError> {
     tokio::task::spawn_blocking(move || -> Result<RestoreDto, GamesError> {
         let ctx = crate::core_context(&app)?;
-        let wanted_game = game_id.trim().to_string();
-        let wanted_store = store.trim().to_string();
-        let game = ctx
-            .games
-            .games()
-            .find(|game| game.id.as_str() == wanted_game)
-            .ok_or_else(|| unsupported_game(&wanted_game))?;
-        // The store id comes from the session that exists, never from the request alone, so a
-        // restore only ever runs on a session the journal names.
-        let store_id = game_user_files::list_statuses(&ctx, Some(&game.id))
-            .map_err(core_failed)?
-            .into_iter()
-            .map(|(_, store_id, _)| store_id)
-            .find(|candidate| candidate.as_str() == wanted_store)
-            .ok_or_else(|| {
-                GamesError::new(
-                    NO_SESSION,
-                    format!(
-                        "There is no user-file session for {wanted_game} in {wanted_store}, so there is nothing to restore."
-                    ),
-                )
-            })?;
-        let report = if force.unwrap_or(false) {
-            game_user_files::restore_forced(&ctx, game, &store_id)
-        } else {
-            game_user_files::restore(&ctx, game, &store_id)
-        }
-        .map_err(restore_failed)?;
-        Ok(restore_dto(report))
+        restore_session(&ctx, &game_id, &store, force.unwrap_or(false))
     })
     .await
     .map_err(|_| GamesError::new(TASK_FAILED, "Restoring the user files did not finish."))?
+}
+
+/// The restore behind [`games_user_files_restore`], through the entry point
+/// `agora games user-files restore` uses: the game from the registry, the store a valid store id,
+/// and the session journal read by the restore itself. Listing the sessions first would refuse a
+/// journal from an older Agora before it reached the forced restore, its documented way out.
+fn restore_session(
+    ctx: &agora_core::ctx::CoreContext,
+    game_id: &str,
+    store: &str,
+    force: bool,
+) -> Result<RestoreDto, GamesError> {
+    let wanted_game = game_id.trim().to_string();
+    let wanted_store = store.trim().to_string();
+    let game = ctx
+        .games
+        .games()
+        .find(|game| game.id.as_str() == wanted_game)
+        .ok_or_else(|| unsupported_game(&wanted_game))?;
+    let store_id = agora_game_api::StoreId::new(&wanted_store)
+        .map_err(|_| no_session(&wanted_game, &wanted_store))?;
+    let report = if force {
+        game_user_files::restore_forced(ctx, game, &store_id)
+    } else {
+        game_user_files::restore(ctx, game, &store_id)
+    };
+    match report {
+        Ok(report) => Ok(restore_dto(report)),
+        Err(game_user_files::UserFilesError::NoSession { .. }) => {
+            Err(no_session(&wanted_game, &wanted_store))
+        }
+        Err(error) => Err(restore_failed(error)),
+    }
+}
+
+fn no_session(game: &str, store: &str) -> GamesError {
+    GamesError::new(
+        NO_SESSION,
+        format!(
+            "There is no user-file session for {game} in {store}, so there is nothing to restore."
+        ),
+    )
 }
 
 fn unsupported_game(game_id: &str) -> GamesError {
@@ -239,6 +253,51 @@ mod tests {
         assert_eq!(dto.files.len(), 1);
         assert!(dto.files[0].swapped);
         assert!(dto.files[0].real_path.ends_with("Skyrim.ini"));
+    }
+
+    /// I4: a session journal from before the envelope is refused by the plain listing, but the
+    /// forced restore is its documented way out, and the desktop must reach it.
+    #[test]
+    fn a_forced_restore_reaches_a_journal_from_an_older_agora() {
+        let root = std::env::temp_dir().join(format!(
+            "agora-desktop-user-files-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut builder = agora_core::game_registry::GameRegistry::builder();
+        builder
+            .add(
+                agora_core::game_registry::PackageSource::Compiled {
+                    crate_name: "agora-game-creation".to_string(),
+                },
+                agora_game_creation::game_package(),
+            )
+            .expect("the Creation Engine package registers");
+        let ctx = agora_core::ctx::CoreContext::for_testing(root.clone())
+            .with_games(std::sync::Arc::new(builder.build()));
+        let path = ctx.paths.user_files_journal_path("skyrim-se", "steam");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = serde_json::json!({
+            "game": "skyrim-se",
+            "store": "steam",
+            "instance_id": "inst-9",
+            "created_at": "2026-11-29T00:00:00Z",
+            "running_from": root.join("game"),
+            "processes": [],
+            "files": [],
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        assert!(
+            game_user_files::list_statuses(&ctx, None).is_err(),
+            "the listing refuses the legacy journal"
+        );
+
+        let restored = restore_session(&ctx, "skyrim-se", "steam", true);
+
+        let dto = restored.expect("the forced restore read the legacy journal");
+        assert_eq!(dto.instance_id, "inst-9");
+        assert!(!path.exists(), "the session is settled");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

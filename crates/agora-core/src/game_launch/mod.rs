@@ -362,6 +362,54 @@ pub struct RunningGameProcess {
     pub exe: PathBuf,
 }
 
+/// A running process whose executable Agora could not find out, so it cannot tell whether the
+/// process runs from the folder it was asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UnreadableProcess {
+    pub pid: u32,
+    /// The process's image name, as the process table gives it.
+    pub name: String,
+    /// Why its executable could not be read.
+    pub reason: String,
+}
+
+/// What a scan for the processes running from a folder found (MASTER_SPEC §32.13): the ones that
+/// do, and the ones Agora could not tell about. A scan that could not tell about a process is
+/// never "nothing runs from there": a caller treats it as "may be running" and refuses or waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningFrom {
+    /// The processes whose executable lies inside the folder.
+    pub processes: Vec<RunningGameProcess>,
+    /// The processes whose executable could not be read.
+    pub unreadable: Vec<UnreadableProcess>,
+}
+
+impl RunningFrom {
+    /// Whether something may be running from the folder: a process does, or one could not be
+    /// told about.
+    pub fn may_be_running(&self) -> bool {
+        !self.processes.is_empty() || !self.unreadable.is_empty()
+    }
+
+    /// The first few processes in words for a message: `pid 12 (C:\Games\Game.exe)` for one that
+    /// runs from the folder, `pid 40 (Name.exe, could not be identified: why)` for one Agora
+    /// could not tell about.
+    pub fn describe(&self) -> String {
+        self.processes
+            .iter()
+            .map(|p| format!("pid {} ({})", p.pid, p.exe.display()))
+            .chain(self.unreadable.iter().map(|p| {
+                format!(
+                    "pid {} ({}, could not be identified: {})",
+                    p.pid, p.name, p.reason
+                )
+            }))
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// Exit and process monitoring summary for a game launch session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionExitReport {
@@ -888,23 +936,217 @@ pub fn is_subpath(path: &Path, dir: &Path) -> bool {
     }
 }
 
-/// List all running processes whose executable path lies inside `dir`.
-pub fn processes_running_from(dir: &Path) -> Vec<RunningGameProcess> {
+/// The running processes whose executable lies inside `dir`, and the ones Agora could not tell
+/// about (MASTER_SPEC §32.13).
+///
+/// The process table reports no executable for a process of another account (a service, the
+/// system's own processes). On Windows the image name is then asked of the kernel's process list
+/// (`SystemProcessIdInformation`), which answers for every process without opening it; a process
+/// with no image file at all (the System or Registry process) runs from no folder. Only a process
+/// whose executable no source would give is unreadable. On other systems the processes of the
+/// current user are the ones a game or tool can be: one of those that cannot be read is
+/// unreadable; another account's is not counted. A process table that lists nothing gave no
+/// answer, and is reported as unreadable too.
+pub fn processes_running_from(dir: &Path) -> RunningFrom {
     let mut sys = sysinfo::System::new();
     sys.refresh_processes();
-    let mut running = Vec::new();
+    let mut found = RunningFrom::default();
+    if sys.processes().is_empty() {
+        found.unreadable.push(UnreadableProcess {
+            pid: 0,
+            name: "(the process table)".into(),
+            reason: "the operating system listed no processes".into(),
+        });
+        return found;
+    }
+    #[cfg(windows)]
+    let devices = image_names::DosDevices::read();
     for (pid, process) in sys.processes() {
-        if let Some(exe) = process.exe() {
-            if is_subpath(exe, dir) {
-                running.push(RunningGameProcess {
-                    pid: pid.as_u32(),
-                    exe: exe.to_path_buf(),
-                });
+        let pid = pid.as_u32();
+        let exe = match process.exe() {
+            Some(exe) => Some(exe.to_path_buf()),
+            None => {
+                #[cfg(windows)]
+                let fallback = image_names::image_of(pid, &devices);
+                #[cfg(not(windows))]
+                let fallback = unreadable_elsewhere(process);
+                match fallback {
+                    Ok(exe) => exe,
+                    Err(reason) => {
+                        found.unreadable.push(UnreadableProcess {
+                            pid,
+                            name: process.name().to_string(),
+                            reason,
+                        });
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(exe) = exe {
+            if is_subpath(&exe, dir) {
+                found.processes.push(RunningGameProcess { pid, exe });
             }
         }
     }
-    running.sort_by_key(|p| p.pid);
-    running
+    found.processes.sort_by_key(|p| p.pid);
+    found.unreadable.sort_by_key(|p| p.pid);
+    found
+}
+
+/// A process whose executable the process table did not give, on a system without the Windows
+/// fallback: a kernel thread or another account's process runs no program of this user's, and
+/// one of this user's that cannot be read is "could not tell".
+#[cfg(not(windows))]
+fn unreadable_elsewhere(process: &sysinfo::Process) -> Result<Option<PathBuf>, String> {
+    // A kernel thread has no command line and no executable.
+    if process.cmd().is_empty() {
+        return Ok(None);
+    }
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let me = unsafe { libc::getuid() };
+    match process.user_id() {
+        Some(uid) if **uid != me => Ok(None),
+        _ => Err("its executable could not be read".into()),
+    }
+}
+
+/// The kernel's own record of a process's image, for a process Agora may not open.
+#[cfg(windows)]
+mod image_names {
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
+
+    /// `SystemProcessIdInformation`: the image name of one process, by id, without a handle.
+    const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    /// The id names no process: it has exited since the table was read.
+    const STATUS_INVALID_CID: i32 = 0xC000_000B_u32 as i32;
+
+    #[repr(C)]
+    struct SystemProcessIdInformation {
+        process_id: usize,
+        image_name: UNICODE_STRING,
+    }
+
+    type NtQuerySystemInformation = unsafe extern "system" fn(i32, *mut u8, u32, *mut u32) -> i32;
+
+    /// The drive letters and the NT devices they name (`C:` is `\Device\HarddiskVolume3`).
+    pub(super) struct DosDevices(Vec<(String, String)>);
+
+    impl DosDevices {
+        pub(super) fn read() -> Self {
+            use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+            let mut out = Vec::new();
+            for letter in b'A'..=b'Z' {
+                let drive = format!("{}:", letter as char);
+                let wide: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+                let mut buffer = vec![0u16; 1024];
+                // SAFETY: both buffers are valid for the lengths given.
+                let len = unsafe {
+                    QueryDosDeviceW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+                };
+                if len == 0 {
+                    continue;
+                }
+                let end = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+                out.push((String::from_utf16_lossy(&buffer[..end]), drive));
+            }
+            Self(out)
+        }
+
+        /// `\Device\HarddiskVolume3\Games\x.exe` as `C:\Games\x.exe`; a share as `\\server\share`.
+        fn to_dos(&self, nt: &str) -> Option<PathBuf> {
+            for (device, drive) in &self.0 {
+                if let Some(rest) = nt.strip_prefix(device.as_str()) {
+                    if rest.starts_with('\\') {
+                        return Some(PathBuf::from(format!("{drive}{rest}")));
+                    }
+                }
+            }
+            nt.strip_prefix(r"\Device\Mup\")
+                .map(|rest| PathBuf::from(format!(r"\\{rest}")))
+        }
+    }
+
+    fn query() -> Option<NtQuerySystemInformation> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: ntdll is loaded in every process; the name is nul-terminated.
+        let module = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: the export has this signature on every Windows Agora runs on.
+        unsafe {
+            GetProcAddress(module, c"NtQuerySystemInformation".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, NtQuerySystemInformation>(f))
+        }
+    }
+
+    /// The executable of `pid`: `Ok(None)` for a process with no image file or one that has
+    /// exited, `Err` when the kernel would not say.
+    pub(super) fn image_of(pid: u32, devices: &DosDevices) -> Result<Option<PathBuf>, String> {
+        let Some(query) = query() else {
+            return Err("the kernel's process list cannot be asked".into());
+        };
+        let mut capacity: u16 = 1024;
+        loop {
+            let mut buffer = vec![0u16; usize::from(capacity) / 2];
+            let mut info = SystemProcessIdInformation {
+                process_id: pid as usize,
+                image_name: UNICODE_STRING {
+                    Length: 0,
+                    MaximumLength: capacity,
+                    Buffer: buffer.as_mut_ptr(),
+                },
+            };
+            let mut returned = 0u32;
+            // SAFETY: `info` and the buffer it points at live through the call, and the size
+            // given is the struct's.
+            let status = unsafe {
+                query(
+                    SYSTEM_PROCESS_ID_INFORMATION,
+                    (&mut info as *mut SystemProcessIdInformation).cast(),
+                    std::mem::size_of::<SystemProcessIdInformation>() as u32,
+                    &mut returned,
+                )
+            };
+            match status {
+                0 => {
+                    let len = usize::from(info.image_name.Length) / 2;
+                    if len == 0 || info.image_name.Buffer.is_null() {
+                        return Ok(None);
+                    }
+                    let name = String::from_utf16_lossy(&buffer[..len.min(buffer.len())]);
+                    // A bare name (`Registry`, `MemCompression`, `vmmemWSL`) is a minimal
+                    // process the kernel made, with no image file: it runs from no folder.
+                    if !name.starts_with('\\') {
+                        return Ok(None);
+                    }
+                    return devices.to_dos(&name).map(Some).ok_or_else(|| {
+                        format!("its image {name} is on a device Agora cannot name")
+                    });
+                }
+                STATUS_INVALID_CID => return Ok(None),
+                STATUS_INFO_LENGTH_MISMATCH
+                    if info.image_name.MaximumLength > capacity && capacity < u16::MAX / 2 =>
+                {
+                    capacity = info.image_name.MaximumLength;
+                }
+                STATUS_INFO_LENGTH_MISMATCH if capacity < u16::MAX / 2 => {
+                    capacity = capacity.saturating_mul(2);
+                }
+                other => {
+                    return Err(format!(
+                        "the kernel would not give its image (status {:#x})",
+                        other as u32
+                    ))
+                }
+            }
+        }
+    }
 }
 
 /// The image names whose exit decides a session: the game's declared `session.processes`, else

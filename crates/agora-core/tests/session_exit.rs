@@ -527,7 +527,7 @@ fn an_ended_process_someone_still_holds_is_not_running() {
     }
 
     assert_eq!(
-        agora_core::game_launch::processes_running_from(dir.path()),
+        agora_core::game_launch::processes_running_from(dir.path()).processes,
         Vec::new(),
         "an ended process counted as running"
     );

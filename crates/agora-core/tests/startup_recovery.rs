@@ -277,16 +277,19 @@ fn journal_of(f: &SwapFixture, run: &str, kind: CopyKind) -> SwapJournal {
         copy_dir: agora_core::game_tool_copy::copy_dir_for(kind, &loc, run),
         swap_dir: loc.swap_dir.clone(),
         processes: Vec::new(),
+        real_identity: None,
+        copy_identity: None,
     }
 }
 
 /// Simulates a crash in a kept-copy swap after `step`: 4 the real Data is renamed aside; 5 the
 /// copy is renamed into its place; 6 the tool has written into it. The journal is on disk.
 fn crash_after(f: &SwapFixture, step: u8, kind: CopyKind, run: &str) -> SwapJournal {
-    let journal = journal_of(f, run, kind);
-    swap::write_journal(&f.ctx, &journal).unwrap();
+    let mut journal = journal_of(f, run, kind);
+    swap::begin(&f.ctx, &mut journal).unwrap();
     let planned = agora_core::game_tool_copy::data_files(&f.ctx, &f.instance_id, &f.def).unwrap();
     agora_core::game_tool_copy::prepare(&f.ctx, &journal, &planned).unwrap();
+    swap::record_copy(&f.ctx, &mut journal).unwrap();
     if step >= 4 {
         std::fs::rename(&journal.real_data, &journal.aside).unwrap();
     }

@@ -1156,8 +1156,8 @@ fn session_running_apart_from_starting(journal: &Journal) -> bool {
     // process executables, so it does not need the folder to be readable — and skipping it on a
     // probe that could not tell would be the same error-read-as-absent bug as `exists()`.
     if !matches!(probe(&journal.running_from), Probe::Absent) {
-        let procs = crate::game_launch::processes_running_from(&journal.running_from);
-        if !procs.is_empty() {
+        // A process the scan could not identify may be the game: "may still be running".
+        if crate::game_launch::processes_running_from(&journal.running_from).may_be_running() {
             return true;
         }
     }

@@ -171,6 +171,11 @@ pub trait ProcessView: Send + Sync {
     fn lookup(&self, pid: u32) -> Lookup;
     /// How many processes the named job still holds.
     fn job_members(&self, job: &str) -> Result<usize, String>;
+    /// The processes running from `dir`, and the ones that could not be told about
+    /// ([`crate::game_launch::processes_running_from`]).
+    fn running_from(&self, dir: &Path) -> crate::game_launch::RunningFrom {
+        crate::game_launch::processes_running_from(dir)
+    }
 }
 
 /// The real process table.

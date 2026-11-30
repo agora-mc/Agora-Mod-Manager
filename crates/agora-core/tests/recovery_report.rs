@@ -1284,7 +1284,8 @@ fn swap_journal(paths: &AppPaths, writer_gone: bool) -> PathBuf {
         envelope.writer = Some(gone_process());
     }
     let install = paths.root().join("install");
-    let journal = SwapJournal {
+    std::fs::create_dir_all(install.join("Data")).unwrap();
+    let mut journal = SwapJournal {
         envelope,
         game: "test-game".into(),
         store: "steam".into(),
@@ -1299,9 +1300,17 @@ fn swap_journal(paths: &AppPaths, writer_gone: bool) -> PathBuf {
         copy_dir: paths.root().join("swap").join("Data"),
         swap_dir: paths.root().join("swap"),
         processes: Vec::new(),
+        real_identity: None,
+        copy_identity: None,
     };
     let path = paths.tool_swap_journal_path("test-game", "steam");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // As a run writes it: the real Data's identity and the ownership marker beside the journal.
+    agora_core::game_tool_swap::record_real_data(
+        &mut journal,
+        &agora_core::game_tool_swap::owner_marker_for(&path),
+    )
+    .unwrap();
     std::fs::write(&path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
     path
 }
@@ -1404,4 +1413,86 @@ fn a_session_journal_from_before_the_envelope_needs_a_hand_with_the_forced_resto
         found.command.as_deref(),
         Some("agora games user-files restore test-game steam --force")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Review batch 4: the report says what the swap recovery would really do
+// ---------------------------------------------------------------------------
+
+/// I1: a swap journal in its spawning window, with no recorded process provably gone, is a hand
+/// for the real recovery (it never restores it automatically), so the report says needs a hand and
+/// names the explicit restore, which reports what to check.
+#[test]
+fn a_swap_in_its_spawning_window_needs_a_hand_with_the_restore_command() {
+    let (_dir, paths) = data_root();
+    let path = swap_journal(&paths, true);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["state"] = serde_json::json!("spawning");
+    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+    let found = entry(&report(&paths), JournalKind::ToolSwap).clone();
+
+    assert_eq!(found.outcome, RecoveryOutcome::NeedsHand, "{found:?}");
+    assert_eq!(
+        found.command.as_deref(),
+        Some("agora games tools-swap restore")
+    );
+}
+
+/// I2: a program running from the install folder keeps the real recovery from acting, so the
+/// report must not say it would put the swap back.
+#[cfg(windows)]
+#[test]
+fn a_swap_whose_install_runs_a_program_is_busy() {
+    let (_dir, paths) = data_root();
+    swap_journal(&paths, true);
+    let install = paths.root().join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::copy(r"C:\Windows\System32\cmd.exe", install.join("busy.exe")).unwrap();
+    let mut busy = std::process::Command::new(install.join("busy.exe"))
+        .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let found = entry(&report(&paths), JournalKind::ToolSwap).clone();
+    let _ = busy.kill();
+    let _ = busy.wait();
+
+    assert_eq!(found.outcome, RecoveryOutcome::Busy, "{found:?}");
+    assert!(found.command.is_none());
+}
+
+/// I3: when the instances folder cannot be listed, every kind of record kept inside instance
+/// folders is reported as not searched, not only two of them.
+#[test]
+fn an_unlistable_instances_folder_leaves_every_instance_record_kind_unsearched() {
+    let (_dir, paths) = data_root();
+    let root = paths.instances_root();
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+    std::fs::write(&root, b"not a folder").unwrap();
+
+    let report = report(&paths);
+
+    for kind in [
+        JournalKind::StagedApply,
+        JournalKind::NewInstance,
+        JournalKind::ContentConvert,
+        JournalKind::SnapshotRestore,
+    ] {
+        assert!(
+            report
+                .not_searched
+                .iter()
+                .any(|missing| missing.kind == kind && missing.blocking),
+            "{kind:?} is not reported as not searched: {:?}",
+            report.not_searched
+        );
+    }
 }
