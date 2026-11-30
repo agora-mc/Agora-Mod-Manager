@@ -1786,6 +1786,8 @@ pub struct FinishedRestore {
     pub changed: usize,
     /// Why the journal is still swapped in. `None` means it was restored and removed.
     pub error: Option<String>,
+    /// What the restore left in place on purpose ([`RestoreReport::kept`]), one line each.
+    pub kept: Vec<String>,
 }
 
 /// Put back the user files of this instance's finished swap session, if there is one and its game
@@ -1822,6 +1824,7 @@ fn unreadable_session(
         instance_id: instance_id.to_string(),
         restored: 0,
         changed: 0,
+        kept: Vec::new(),
     })
 }
 
@@ -1891,6 +1894,7 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             restored,
             changed,
             error,
+            kept: Vec::new(),
         };
         if is_session_running(&journal) {
             return unusable;
@@ -1923,6 +1927,7 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
         };
         // Restore the session checked above, and only that one: under the lock the journal is
         // read again, and a different session by then is left to its own checks.
+        ctx.test_seams.user_files_recovery_checked();
         match restore_checked_for_recovery(
             ctx,
             definition,
@@ -1931,11 +1936,13 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             &journal.instance_id,
         ) {
             Ok(Some(found)) => {
-                return Some(report(
+                let mut done = report(
                     None,
                     found.files.len(),
                     found.files.iter().filter(|file| file.changed).count(),
-                ))
+                );
+                done.kept = found.kept;
+                return Some(done);
             }
             Ok(None) => continue,
             Err(error) => return Some(report(Some(error.to_string()), 0, 0)),
@@ -2314,6 +2321,43 @@ pub fn finish_starting_launch_locked(
     journal.spawning = false;
     write_journal(&ctx.test_seams, &journal_path, &journal)?;
     Ok(())
+}
+
+/// A launch that started its game but could not record which process it is: the game may be
+/// running on the swapped files, so they must not go back under it. Under the lock, the launch's
+/// own "starting" mark (and only that launch's) becomes the spawning state, in one write: recovery
+/// then needs a hand, and only the forced restore, where a person vouches nothing runs, puts the
+/// files back. `Ok(false)` when there is no session (the game swaps no files).
+pub fn keep_unverified_launch(
+    ctx: &Ctx,
+    game: &GameId,
+    store: &StoreId,
+    launch_id: &str,
+) -> Result<bool, UserFilesError> {
+    let _lock = ctx.lock_manager.acquire(
+        LockResource::GameUserFiles(game.clone(), store.clone()),
+        "keep-unverified-launch",
+    )?;
+    let journal_path = ctx
+        .paths
+        .user_files_journal_path(game.as_str(), store.as_str());
+    let text = match std::fs::read_to_string(&journal_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut journal = parse_journal(&text, &journal_path)?;
+    if journal.launch_id.as_deref() != Some(launch_id) {
+        return Err(UserFilesError::Other(
+            "the per-user files were swapped in by a different launch, so this launch left them \
+             in place"
+                .to_string(),
+        ));
+    }
+    journal.starting_launcher = None;
+    journal.spawning = true;
+    write_journal(&ctx.test_seams, &journal_path, &journal)?;
+    Ok(true)
 }
 
 fn restore_journal_internal(

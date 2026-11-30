@@ -2617,6 +2617,40 @@ pub fn launch_with(
         ctx, id, definition, prepared, options, launcher,
     ) {
         Ok(l) => l,
+        // The game was started, but which process it is could not be recorded: it may be running
+        // on the swapped files right now. They are not put back under it: the journal says a
+        // launch was spawning, so recovery needs a hand, and the error says what to check.
+        Err(InstanceError::LaunchError(LaunchError::ProcessCapture(detail))) => {
+            let kept = crate::game_user_files::keep_unverified_launch(
+                ctx,
+                &definition.id,
+                &store,
+                &swapped.launch_id,
+            );
+            let restore = crate::game_user_files::restore_instruction_forced(
+                definition.id.as_str(),
+                store.as_str(),
+            );
+            return Err(InstanceError::Other(match kept {
+                Ok(false) => {
+                    return Err(InstanceError::LaunchError(LaunchError::ProcessCapture(
+                        detail,
+                    )))
+                }
+                Ok(true) => format!(
+                    "the game was started, but Agora could not record its process ({detail}), \
+                     so it may still be running. The player's files stay swapped in and their \
+                     journal says a launch was spawning. Once the game has closed, run \
+                     `{restore}` to put them back."
+                ),
+                Err(error) => format!(
+                    "the game was started, but Agora could not record its process ({detail}), \
+                     so it may still be running, and the journal could not say so ({error}). \
+                     The player's files stay swapped in. Once the game has closed, run \
+                     `{restore}` to put them back."
+                ),
+            }));
+        }
         Err(e) => {
             // "If spawning fails, restore immediately." This launch swapped the files in and may
             // give up its own start; another launch's restore would have to refuse. A restore that

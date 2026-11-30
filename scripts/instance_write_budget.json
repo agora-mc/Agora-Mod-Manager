@@ -18,7 +18,7 @@
     "crates/agora-game-minecraft/src/instance_service.rs": 23,
     "crates/agora-game-minecraft/src/java.rs": 5,
     "crates/agora-game-minecraft/src/launch_planner.rs": 11,
-    "crates/agora-game-minecraft/src/launcher_import_service.rs": 32,
+    "crates/agora-game-minecraft/src/launcher_import_service.rs": 31,
     "crates/agora-game-minecraft/src/launcher_profiles.rs": 10,
     "crates/agora-game-minecraft/src/launcher_ui_state.rs": 4,
     "crates/agora-game-minecraft/src/loader_service.rs": 15,

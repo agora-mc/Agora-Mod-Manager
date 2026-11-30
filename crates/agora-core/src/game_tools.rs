@@ -2062,6 +2062,41 @@ fn release_session_locked(
     }
 }
 
+/// A tool that was started but whose process Agora could not record (the links and virtual file
+/// system paths; the swap path says the same of its swap). It may be running right now, so the
+/// user-files session is kept, its journal still says a tool was spawning (recovery needs a hand),
+/// and the error says what to check before putting the files back.
+fn spawned_unverified(
+    detail: &str,
+    instance_id: &str,
+    definition: &GameDefinition,
+    store: &StoreId,
+) -> ToolError {
+    ToolError::Other(format!(
+        "the tool was started, but Agora could not record its process ({detail}), so it may still \
+         be running. The game's own files stay swapped in and their journal says a tool was \
+         spawning. When no tool of instance {instance_id} is running, run `{}` to put them back.",
+        game_user_files::restore_instruction_forced(definition.id.as_str(), store.as_str())
+    ))
+}
+
+/// The tool's own process exited, but whether everything it started has cannot be told (the
+/// links and virtual file system paths): the user-files session is kept rather than put back
+/// under a process that may still use it.
+fn run_not_proven_over(
+    why: &str,
+    instance_id: &str,
+    definition: &GameDefinition,
+    store: &StoreId,
+) -> ToolError {
+    ToolError::Other(format!(
+        "the tool's own process has exited, but Agora cannot tell whether everything it started \
+         has ({why}). The game's own files stay swapped in. When no tool of instance \
+         {instance_id} is running, run `{}` to put them back.",
+        game_user_files::restore_instruction_forced(definition.id.as_str(), store.as_str())
+    ))
+}
+
 struct TreeExit {
     code: Option<i32>,
     cancelled: bool,
@@ -2150,14 +2185,39 @@ fn wait_for_tree(dir: &Path, launched: &mut LaunchedGame, cancel: &CancellationT
     }
 }
 
-/// Wait until every process of the tool's job has ended: the positive evidence a swap needs that
-/// the run is over, because a process the tool started outside the install folder is seen by
-/// nothing else. A cancel ends the job. `Err` when that cannot be told (no job, or a job that
-/// cannot be asked). Where there are no jobs (not Windows), the direct process and the
-/// install-folder scan are all there is.
-fn wait_for_job(launched: &LaunchedGame, cancel: &CancellationToken) -> Result<(), String> {
+/// The process group a tool run leads, where groups are the evidence (not Windows): the tool was
+/// started as the leader of its own group (`game_launch::launch_capturing`), checked here while
+/// Agora still holds its process, so a group id is only trusted when it is the tool's own.
+#[cfg(unix)]
+fn own_group(launched: &LaunchedGame) -> Option<u32> {
+    let pid = launched.child.id();
+    // SAFETY: getpgid has no memory preconditions. The process is Agora's unreaped child, so
+    // its id still names it (a zombie keeps its group until it is reaped).
+    let group = unsafe { libc::getpgid(pid as libc::pid_t) };
+    (group >= 0 && group as u32 == pid).then_some(pid)
+}
+
+#[cfg(not(unix))]
+fn own_group(_launched: &LaunchedGame) -> Option<u32> {
+    None
+}
+
+/// Wait until every process the tool started has ended: the positive evidence a swap, or a
+/// user-files session, needs that the run is over, because a process the tool started outside the
+/// folder `wait_for_tree` scans is seen by nothing else. On Windows that is the tool's job being
+/// empty; elsewhere, the process group the tool leads (`group`, from [`own_group`]) having no
+/// member left. While any member lives, the group's id cannot be reused, so "no such group" is an
+/// answer. A process that deliberately leaves its group (a daemon that calls `setsid`) is not
+/// seen; a process of the run ordinarily stays in it. A cancel ends the job or the group. `Err`
+/// when that cannot be told (no job or group, or one that cannot be asked).
+fn wait_for_job(
+    launched: &LaunchedGame,
+    group: Option<u32>,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
+        let _ = group;
         let Some(job) = launched.identity.job.as_deref() else {
             return Err(
                 "the tool was not started in a job, so what it started cannot be seen".into(),
@@ -2177,10 +2237,51 @@ fn wait_for_job(launched: &LaunchedGame, cancel: &CancellationToken) -> Result<(
             std::thread::sleep(POLL);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (launched, cancel);
-        Ok(())
+        let _ = launched;
+        let Some(group) = group else {
+            return Err(
+                "the tool was not started in its own process group, so what it started cannot be \
+                 seen"
+                    .into(),
+            );
+        };
+        let mut cancelled = false;
+        loop {
+            match group_has_members(group) {
+                Ok(false) => return Ok(()),
+                Ok(true) => {}
+                Err(why) => return Err(format!("its process group could not be asked ({why})")),
+            }
+            if !cancelled && cancel.is_cancelled() {
+                cancelled = true;
+                // SAFETY: a signal to the run's own group, which only the run's processes are in.
+                unsafe { libc::kill(-(group as libc::pid_t), libc::SIGKILL) };
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (launched, group, cancel);
+        Err("this system has no way to see what the tool started".into())
+    }
+}
+
+/// Whether process group `group` still has a member. Signal 0 sends nothing; it only asks.
+#[cfg(unix)]
+fn group_has_members(group: u32) -> Result<bool, String> {
+    // SAFETY: kill with signal 0 has no effect and no memory preconditions.
+    if unsafe { libc::kill(-(group as libc::pid_t), 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        // A member exists that this user may not signal: it is still a member.
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(error.to_string()),
     }
 }
 
@@ -3614,6 +3715,12 @@ fn run_under_vfs(
     }
     let mut launched = match launcher.launch_capturing(&prepared) {
         Ok(launched) => launched,
+        // Started, but not recorded: the tool may be running on the player's files and writing
+        // into this run's staging folder, so neither goes back or away under it.
+        Err(LaunchError::ProcessCapture(detail)) => {
+            let _ = watch.finish();
+            return Err(spawned_unverified(&detail, instance_id, definition, &store));
+        }
         Err(e) => {
             release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id)?;
             let _ = std::fs::remove_dir_all(&staging);
@@ -3635,7 +3742,14 @@ fn run_under_vfs(
         launched.identity.clone(),
     );
 
+    let group = own_group(&launched);
     let exit = wait_for_tree(&game_dir, &mut launched, cancel);
+    // A process the tool started outside the game folder may still be writing through the VFS or
+    // using the player's files: they go back only once everything the run started has ended.
+    if let Err(why) = wait_for_job(&launched, group, cancel) {
+        let _ = watch.finish();
+        return Err(run_not_proven_over(&why, instance_id, definition, &store));
+    }
     let installed = watch.finish();
     let injected = !game_launch::processes_ended_since(&log, log_from).is_empty();
     // The copies the VFS made of files the tool only opened for writing are not output, so they go before
@@ -3797,6 +3911,12 @@ fn run_from_links(
     }
     let mut launched = match launcher.launch_capturing(&prepared) {
         Ok(launched) => launched,
+        // Started, but not recorded: the tool may be running in the farm on the player's files,
+        // so the session and the deployment stay as they are.
+        Err(LaunchError::ProcessCapture(detail)) => {
+            let _ = watch.finish();
+            return Err(spawned_unverified(&detail, instance_id, definition, &store));
+        }
         Err(e) => {
             release_session_locked(ctx, &run_lock, definition, &store, &swapped.launch_id)?;
             return Err(ToolError::Launch(e));
@@ -3809,7 +3929,14 @@ fn run_from_links(
         launched.identity.clone(),
     );
 
+    let group = own_group(&launched);
     let exit = wait_for_tree(&game_dir, &mut launched, cancel);
+    // A process the tool started outside the game folder may still be at work in the farm or on
+    // the player's files: they go back only once everything the run started has ended.
+    if let Err(why) = wait_for_job(&launched, group, cancel) {
+        let _ = watch.finish();
+        return Err(run_not_proven_over(&why, instance_id, definition, &store));
+    }
     let installed = watch.finish();
     // The tool has exited and the post-exit capture window is open. A recovery running right now
     // must leave the operation alone (the lock above is held).
@@ -4138,11 +4265,12 @@ fn run_by_swap(
         );
     }
 
+    let group = own_group(&launched);
     let exit = wait_for_tree(&install, &mut launched, cancel);
     // The direct process has exited and nothing runs from the install folder, but a process the
     // tool started elsewhere may still be at work on the copy. The real Data comes back only on
-    // positive evidence that the whole run ended: the tool's job is empty.
-    if let Err(why) = wait_for_job(&launched, cancel) {
+    // positive evidence that the whole run ended: the tool's job (or process group) is empty.
+    if let Err(why) = wait_for_job(&launched, group, cancel) {
         let _ = watch.finish();
         return Err(ToolError::Other(format!(
             "the tool's own process has exited, but Agora cannot tell whether everything it \
@@ -5368,6 +5496,65 @@ fn files_by_key(root: &Path) -> Result<BTreeMap<String, (String, PathBuf)>, Tool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L: off Windows a tool's own process can exit at once and leave what it started running
+    /// outside any folder `wait_for_tree` scans. The run waits for the process group it leads to
+    /// empty before it reports the run over; this one leaves a `sleep` behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_run_waits_for_what_the_tool_left_running_in_its_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = game_launch::ResolvedLaunch {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 2 >/dev/null 2>&1 &".into()],
+            env: BTreeMap::new(),
+            cwd: tmp.path().to_path_buf(),
+        };
+        let prepared = PreparedLaunch::undeployed(resolved, Vec::new(), None);
+        let mut launched = game_launch::launch_capturing(&prepared).expect("the tool starts");
+        let group = own_group(&launched);
+        assert_eq!(
+            group,
+            Some(launched.child.id()),
+            "the tool leads its own group"
+        );
+        let started = Instant::now();
+        launched.child.wait().unwrap();
+        let _ = launched.finish_output();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the tool's own process exits at once"
+        );
+
+        wait_for_job(&launched, group, &CancellationToken::new()).expect("the group can be asked");
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "the run was called over while the sleep it started was still running"
+        );
+    }
+
+    /// L: a run whose tool was not started in its own group has no evidence that what it started
+    /// has ended, so it is not called over.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_run_without_its_own_group_is_not_called_over() {
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        let launched = LaunchedGame {
+            identity: crate::process_identity::ProcessIdentity {
+                pid: child.id(),
+                start_time: 0,
+                expected_exe: None,
+                job: None,
+            },
+            child,
+            program: PathBuf::from("/bin/true"),
+            output: None,
+        };
+
+        assert!(wait_for_job(&launched, None, &CancellationToken::new()).is_err());
+    }
 
     #[test]
     fn the_pinned_base_itself_is_a_forbidden_output_root() {

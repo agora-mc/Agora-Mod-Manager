@@ -417,40 +417,75 @@ fn an_ordinary_restore_refuses_a_session_in_its_spawning_window() {
 }
 
 /// G4: catch-up checked one session before it took the lock; under the lock it restores only that
-/// session, never whatever journal is there by then.
+/// session, never whatever journal is there by then. The seam fires between the check and the
+/// lock, where another restore finished that session and another instance's started.
 #[test]
 fn catch_up_restores_only_the_session_it_checked() {
     let h = TestHarness::new();
     let def = test_skyrim_definition();
     let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
     swap_one_file(&h, &def, "instance-a", &ctx);
-    let held = ctx
-        .lock_manager
-        .acquire(
-            LockResource::GameUserFiles(def.id.clone(), StoreId::steam()),
-            "another restore",
-        )
-        .unwrap();
-    let worker = {
+    let fired = Arc::new(AtomicUsize::new(0));
+    {
         let ctx = ctx.clone();
-        std::thread::spawn(move || restore_finished_for_instance(&ctx, "instance-a"))
-    };
-    // The catch-up has read instance-a's session and waits for the lock. Meanwhile that session
-    // was finished elsewhere and another instance's started.
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    let mut value = journal_value(&ctx);
-    value["instance_id"] = "instance-b".into();
-    value["operation_id"] = "another-operation".into();
-    write_journal_value(&ctx, &value);
-    drop(held);
+        let fired = Arc::clone(&fired);
+        h.ctx
+            .test_seams
+            .set_user_files_recovery_checked(Some(Arc::new(move || {
+                fired.fetch_add(1, Ordering::SeqCst);
+                let mut value = journal_value(&ctx);
+                value["instance_id"] = "instance-b".into();
+                value["operation_id"] = "another-operation".into();
+                write_journal_value(&ctx, &value);
+            })));
+    }
 
-    let found = worker.join().unwrap();
+    let found = restore_finished_for_instance(&ctx, "instance-a");
 
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "the seam fired: {found:?}");
     assert!(
         journal_path(&ctx).exists(),
         "instance-b's session is left: {found:?}"
     );
-    assert_eq!(read(&h.plugins()), "Instance copy\n", "nothing restored");
+    assert_eq!(
+        read(&h.plugins()),
+        "Instance copy
+",
+        "nothing restored"
+    );
+}
+
+/// R2: what a catch-up's restore kept aside rather than deleted reaches Crash Doctor's report.
+#[test]
+fn crash_catch_up_carries_what_the_restore_kept() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    let backups = ctx.paths.user_files_backup_dir("skyrim-se", "steam");
+    std::fs::write(backups.join("player-notes.txt"), "mine").unwrap();
+
+    let host = agora_plugin_host::QuickJsHost::new();
+    let report = agora_core::crash_live::catch_up(
+        &ctx,
+        "instance-a",
+        agora_core::crash_live::LivePacks {
+            packs: &[],
+            built_in: &[],
+            host: &host,
+            instances: None,
+        },
+    );
+
+    let user = report.user_files.expect("the finished session is restored");
+    assert!(user.error.is_none(), "{user:?}");
+    assert!(
+        user.kept
+            .iter()
+            .any(|line| line.contains(&backups.display().to_string())),
+        "the kept folder is reported: {user:?}"
+    );
+    assert_eq!(read(&backups.join("player-notes.txt")), "mine");
 }
 
 /// G5: every backup the restore needs is proven before the first file is put back.

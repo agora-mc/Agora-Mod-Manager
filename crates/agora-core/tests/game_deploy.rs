@@ -1576,6 +1576,115 @@ fn a_failed_spawn_whose_restore_also_fails_is_reported_and_keeps_the_journal() {
     drop(user_root);
 }
 
+/// A launcher that starts the game and then reports that its identity could not be captured, as
+/// `game_launch::spawn` does when `process_identity::capture` fails after the spawn.
+#[cfg(windows)]
+struct UnverifiedSpawn {
+    started: std::sync::Mutex<Option<std::process::Child>>,
+}
+
+#[cfg(windows)]
+impl agora_core::game_launch::Launcher for UnverifiedSpawn {
+    fn locate_vfs_dll(&self) -> Result<PathBuf, String> {
+        Err("no VFS in this test".into())
+    }
+
+    fn launch(
+        &self,
+        _prepared: &agora_core::game_launch::PreparedLaunch,
+    ) -> Result<agora_core::game_launch::LaunchedGame, agora_core::game_launch::LaunchError> {
+        let child = std::process::Command::new(r"C:\Windows\System32\PING.EXE")
+            .args(["-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        *self.started.lock().unwrap() = Some(child);
+        Err(agora_core::game_launch::LaunchError::ProcessCapture(
+            "the process table did not list the new process".into(),
+        ))
+    }
+}
+
+/// H3b: the game was started, but its process could not be recorded. It may be running on the
+/// player's swapped files, so they are not put back: the journal stays, in its spawning state, and
+/// the error says the game may still be running.
+#[cfg(windows)]
+#[test]
+fn a_started_game_whose_identity_cannot_be_captured_keeps_the_user_files_session() {
+    let user_root = TempDir::new().unwrap();
+    std::env::set_var("AGORA_TEST_USER_DATA_ROOT", user_root.path());
+    let real = user_root
+        .path()
+        .join("local")
+        .join("TestGame")
+        .join("config.txt");
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    std::fs::write(&real, b"the player's original").unwrap();
+
+    let mut def = make_test_definition();
+    def.user_files = vec![UserFileMapping {
+        source: GamePath::UserData {
+            location: UserDataLocation::LocalAppData,
+            path: RelPath::new("TestGame/config.txt").unwrap(),
+        },
+        instance_path: RelPath::new("user/config.txt").unwrap(),
+        strategy: UserFileStrategy::JournaledSwap,
+        stores: vec![StoreId::new("steam").unwrap()],
+    }];
+    let (tmp, ctx, inst) = rung_fixture("Unverified", &def);
+    let instance_copy = ctx
+        .paths
+        .instance_dir(&inst.instance_id)
+        .unwrap()
+        .join("user")
+        .join("config.txt");
+    std::fs::create_dir_all(instance_copy.parent().unwrap()).unwrap();
+    std::fs::write(&instance_copy, b"the instance's copy").unwrap();
+
+    let launcher = UnverifiedSpawn {
+        started: std::sync::Mutex::new(None),
+    };
+    let result = agora_core::game_instance::launch_with(
+        &ctx,
+        &inst.instance_id,
+        &def,
+        agora_core::game_instance::LaunchOptions {
+            launch_anyway: true,
+            plain: false,
+            deployment: Some(DeployMode::Links),
+            on_vfs_failure: VfsFailure::FallBack,
+            before_launch: Default::default(),
+        },
+        &DiscoveryReport::default,
+        &launcher,
+    );
+    let journal_path = ctx.paths.user_files_journal_path(def.id.as_str(), "steam");
+    let journal = std::fs::read_to_string(&journal_path);
+    let player_file = std::fs::read(&real).unwrap();
+    if let Some(mut child) = launcher.started.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    std::env::remove_var("AGORA_TEST_USER_DATA_ROOT");
+
+    let error = result
+        .err()
+        .expect("the launch reports the unverified spawn");
+    assert!(
+        error.to_string().contains("may still be running"),
+        "the error says the game may be running: {error}"
+    );
+    assert_eq!(
+        player_file, b"the instance's copy",
+        "the player's file was put back under a game that may be running"
+    );
+    let text = journal.expect("the journal is kept");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["spawning"], true, "{text}");
+    drop(tmp);
+    drop(user_root);
+}
+
 #[test]
 fn a_vfs_game_runs_under_the_vfs_by_default() {
     let def = make_test_definition();

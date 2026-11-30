@@ -882,6 +882,14 @@ fn spawn(prepared: &PreparedLaunch, capture: bool) -> Result<LaunchedGame, Launc
         cmd.stderr(std::process::Stdio::null());
     }
 
+    // A tool run leads its own process group where there are no jobs: everything it starts joins
+    // the group, so the run can tell when all of it has ended (`game_tools::wait_for_job`).
+    #[cfg(unix)]
+    if capture {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     // The game and everything it starts join a job object Agora made, so Stop can end a game
     // whose launcher has already exited and left only a child (`skse64_loader.exe` starting
     // `SkyrimSE.exe`). See `process_job`.

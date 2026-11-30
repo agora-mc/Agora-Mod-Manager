@@ -136,9 +136,9 @@ jobs:
         run: cargo check --release -p agora-desktop -p agora-cli -p agora-core -p agora-game-minecraft -p agora-game-creation -p agora-plugin-host
 
   release-check-linux:
-    # The same on Linux, where the unix-only code (no-replace renames, the Linux game view) is
-    # compiled. The desktop app needs system libraries here, so it stays with the Windows job, as
-    # in clippy.
+    # The same on Linux, where the unix-only code (no-replace renames, the Linux game view, the
+    # desktop app's own Linux paths) is compiled. The desktop app needs Tauri's system libraries;
+    # the list is release.yml's, with the Ayatana indicator Ubuntu 24.04 ships.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -147,10 +147,14 @@ jobs:
         with:
           workspaces: . -> target
           key: release-check
-      - name: Release check of the CLI and the packages it ships
+      - name: Install the desktop app's Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libglib2.0-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Release check of the desktop app, the CLI and the packages they ship
         env:
           RUSTFLAGS: -D warnings
-        run: cargo check --release -p agora-cli -p agora-core -p agora-game-api -p agora-game-minecraft -p agora-game-creation -p agora-plugin-host
+        run: cargo check --release -p agora-desktop -p agora-cli -p agora-core -p agora-game-api -p agora-game-minecraft -p agora-game-creation -p agora-plugin-host
 
   rust-tests:
     strategy:

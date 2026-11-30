@@ -8096,6 +8096,62 @@ fn a_spawned_tool_whose_identity_cannot_be_captured_keeps_the_swap() {
     ));
 }
 
+/// H3b: the links and VFS paths keep the user-files session when the tool was started but its
+/// process could not be recorded: the player's file stays the instance's copy, the journal stays
+/// in its spawning state, and the error says the tool may be running.
+#[test]
+fn a_spawned_tool_whose_identity_cannot_be_captured_keeps_the_user_files_session() {
+    for mode in [CaptureMode::Links, CaptureMode::Vfs] {
+        let _user_data = UserData::new();
+        let f = fixture_with(
+            vec![tool(
+                "nemesis",
+                "Nemesis",
+                &["/c", "ping", "-n", "3", "127.0.0.1"],
+            )],
+            true,
+            false,
+        );
+        let user_root = std::env::var("AGORA_TEST_USER_DATA_ROOT").unwrap();
+        let real = Path::new(&user_root)
+            .join("local")
+            .join("Test Game")
+            .join("Plugins.txt");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "Player original\n").unwrap();
+        let copy = f.instance_dir().join("user/Plugins.txt");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, "Instance copy\n").unwrap();
+        let journal_path = f.ctx.paths.user_files_journal_path(GAME, "steam");
+        let launcher = UnverifiedLauncher {
+            inner: StagingLauncher::new(),
+            started: Mutex::new(None),
+        };
+
+        let result = f.run_as("nemesis", &launcher, mode);
+
+        let journal_text = std::fs::read_to_string(&journal_path);
+        let player_file = std::fs::read_to_string(&real).unwrap();
+        let started = launcher.started.lock().unwrap().take();
+        if let Some(mut started) = started {
+            let _ = started.child.kill();
+            let _ = started.child.wait();
+        }
+        let error = result.expect_err("the run reports the unverified spawn");
+        assert!(
+            error.to_string().contains("may still be running"),
+            "{mode:?}: the error says the tool may be running: {error}"
+        );
+        assert_eq!(
+            player_file, "Instance copy\n",
+            "{mode:?}: the player's file was put back under a tool that may be running"
+        );
+        let text = journal_text.unwrap_or_else(|e| panic!("{mode:?}: the journal is kept: {e}"));
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["spawning"], true, "{mode:?}: {text}");
+    }
+}
+
 /// H3: the tool's direct process exits at once and leaves a child running from outside the
 /// install folder, in the tool's job. The swap is not put back until every process of the job has
 /// ended.

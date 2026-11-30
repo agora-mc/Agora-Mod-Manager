@@ -63,6 +63,24 @@ describe('InstanceRecoveryBanner', () => {
     expect(onResolved).not.toHaveBeenCalled();
   });
 
+  it('says when it cannot tell whether the game runs, not that someone is busy', async () => {
+    vi.mocked(instanceRecoveryStatus).mockResolvedValue(stuck);
+    vi.mocked(instanceRecoveryResolve).mockResolvedValue({
+      settled: [],
+      unresolved: [],
+      keptAt: [],
+      busy: null,
+      cantTell: 'The runtime record for pack could not be read. Nothing was settled or moved.',
+    });
+    const onResolved = show();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByText(/Agora can’t tell whether this instance’s game is running/)).toBeTruthy();
+    expect(screen.getByText(/The runtime record for pack could not be read/)).toBeTruthy();
+    expect(onResolved).not.toHaveBeenCalled();
+  });
+
   it('asks before keeping files aside, and does nothing when cancelled', async () => {
     vi.mocked(instanceRecoveryStatus).mockResolvedValue(stuck);
     show();

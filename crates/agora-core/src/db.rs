@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 /// Expected schema version for the mutable local SQLite database.
 /// Migrations are applied sequentially on startup.
-pub const LOCAL_STATE_SCHEMA_VERSION: i64 = 33;
+pub const LOCAL_STATE_SCHEMA_VERSION: i64 = 34;
 
 /// The game whose columns `minecraft_instances` holds.
 ///
@@ -1160,6 +1160,22 @@ fn migrate_v33(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Schema step 34: an import job says whether it was written by a build that records its receipt.
+///
+/// A launcher import's job committed if, and only if, its receipt is there; but a job a build
+/// before per-job receipts wrote never gets one, so for it "no receipt" is not "not committed".
+/// Every job written from here on sets `receipts`; one without it is judged by what the folders
+/// and the import record can still prove.
+fn migrate_v34(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(
+        conn,
+        "instance_import_jobs",
+        "receipts",
+        "ALTER TABLE instance_import_jobs ADD COLUMN receipts INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
 /// The three triggers schema step 32 installs on `user_settings`, with the SQL that installs each.
 ///
 /// They are named and kept here, rather than inlined in the step, because a database can lose one:
@@ -1449,6 +1465,12 @@ const MIGRATIONS: &[MigrationStep] = &[
         name: "staged apply receipts",
         foreign_keys_off: false,
         run: migrate_v33,
+    },
+    MigrationStep {
+        version: 34,
+        name: "import jobs say they use receipts",
+        foreign_keys_off: false,
+        run: migrate_v34,
     },
 ];
 
@@ -4018,6 +4040,10 @@ pub struct InstanceImportJob {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Written by a build that records the job's receipt when it commits (schema step 34). A job
+    /// without it may have committed with no receipt to show for it.
+    #[serde(default)]
+    pub receipts: bool,
 }
 
 pub fn upsert_instance_import_job(
@@ -4028,8 +4054,8 @@ pub fn upsert_instance_import_job(
         "INSERT INTO instance_import_jobs (
              job_id, instance_id, launcher_kind, source_instance_key,
              staging_path, final_path, quarantine_path, state, plan_fingerprint, error,
-             created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             created_at, updated_at, receipts
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(job_id) DO UPDATE SET
              state = excluded.state,
              error = excluded.error,
@@ -4047,6 +4073,7 @@ pub fn upsert_instance_import_job(
             job.error,
             job.created_at,
             job.updated_at,
+            job.receipts,
         ],
     )?;
     Ok(())
@@ -4064,7 +4091,7 @@ pub fn list_instance_import_jobs(conn: &Connection) -> anyhow::Result<Vec<Instan
     let mut statement = conn.prepare(
         "SELECT job_id, instance_id, launcher_kind, source_instance_key,
                 staging_path, final_path, quarantine_path, state, plan_fingerprint, error,
-                created_at, updated_at
+                created_at, updated_at, receipts
          FROM instance_import_jobs ORDER BY created_at",
     )?;
     let rows = statement.query_map([], row_to_import_job)?;
@@ -4087,7 +4114,7 @@ pub fn instance_import_job_rows(conn: &Connection) -> anyhow::Result<Vec<Instanc
     let mut statement = conn.prepare(
         "SELECT job_id, instance_id, launcher_kind, source_instance_key,
                 staging_path, final_path, quarantine_path, state, plan_fingerprint, error,
-                created_at, updated_at
+                created_at, updated_at, receipts
          FROM instance_import_jobs ORDER BY created_at",
     )?;
     let mut rows = statement.query([])?;
@@ -4122,6 +4149,7 @@ fn row_to_import_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceImport
         error: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        receipts: row.get(12)?,
     })
 }
 

@@ -3804,7 +3804,10 @@ export interface InstanceRecoveryResolution {
   settled: string[];
   unresolved: { kind: 'staged-apply' | 'new-instance' | 'content-convert' | 'snapshot-restore'; reason: string }[];
   keptAt: string[];
+  /** Another Agora is changing the instance, or its game is running. */
   busy: string | null;
+  /** Whether the instance's game is running cannot be told; nothing was done. */
+  cantTell?: string | null;
 }
 
 /** The interrupted changes left in an instance; while there is one, the instance refuses changes. */

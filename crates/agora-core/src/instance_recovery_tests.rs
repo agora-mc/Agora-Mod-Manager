@@ -400,3 +400,31 @@ fn a_publication_record_that_needs_a_hand_refuses_every_writer() {
     );
     assert_eq!(tree(&folder), before, "the record and the folder are kept");
 }
+
+/// R1: when whether the game runs cannot be told (here the launch record cannot be read), resolve
+/// says exactly that, not that someone is busy with the instance, and moves nothing.
+#[test]
+fn resolving_while_the_launch_record_cannot_be_read_is_cant_tell_not_busy() {
+    for keep_aside in [false, true] {
+        let (_dir, ctx, root) = fixture();
+        stuck_stage(&root);
+        // A folder where the launch record goes: it exists, and it cannot be read as one.
+        let lease = ctx
+            .paths
+            .instance_lock(ID)
+            .unwrap()
+            .with_extension("runtime.json");
+        fs::create_dir_all(&lease).unwrap();
+        let before = tree(&root);
+
+        let resolution = resolve(&ctx, ID, keep_aside).unwrap();
+
+        assert!(resolution.busy.is_none(), "{keep_aside}: {resolution:?}");
+        assert!(
+            resolution.cant_tell.is_some(),
+            "{keep_aside}: {resolution:?}"
+        );
+        assert!(resolution.settled.is_empty() && resolution.kept_at.is_empty());
+        assert_eq!(tree(&root), before, "{keep_aside}: nothing moved");
+    }
+}

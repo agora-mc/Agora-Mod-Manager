@@ -46,6 +46,8 @@ pub struct RestoreDto {
     pub store: String,
     pub instance_id: String,
     pub files: Vec<RestoredFileDto>,
+    /// What the restore left in place on purpose rather than deleting, one line each.
+    pub kept: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -193,6 +195,7 @@ fn restore_dto(report: RestoreReport) -> RestoreDto {
                 final_sha256: file.final_sha256,
             })
             .collect(),
+        kept: report.kept,
     }
 }
 

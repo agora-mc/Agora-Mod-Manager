@@ -56,7 +56,7 @@ export function InstanceRecoveryBanner({
       setResult(done);
       const left = (await instanceRecoveryStatus(instanceId)) ?? [];
       setPending(left);
-      if (left.length === 0 && !done.busy) onResolved?.();
+      if (left.length === 0 && !done.busy && !done.cantTell) onResolved?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -119,6 +119,12 @@ export function InstanceRecoveryBanner({
           may hold part of that change.
         </p>
         {result?.busy ? <p className="text-foreground/80">{result.busy}</p> : null}
+        {result?.cantTell ? (
+          <p className="text-foreground/80">
+            Agora can’t tell whether this instance’s game is running, so it left everything as it
+            was: {result.cantTell}
+          </p>
+        ) : null}
         {reasons.length > 0 ? (
           <details className="text-foreground/70">
             <summary className="cursor-pointer">Why Agora couldn’t decide</summary>

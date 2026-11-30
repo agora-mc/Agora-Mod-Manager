@@ -508,6 +508,7 @@ fn import_job(paths: &AppPaths, job_id: &str, instance_id: &str, state: &str) ->
         error: None,
         created_at: "2026-01-01T00:00:00Z".into(),
         updated_at: "2026-01-01T00:00:00Z".into(),
+        receipts: true,
     };
     agora_core::db::upsert_instance_import_job(&conn, &job).unwrap();
     job.staging_path
