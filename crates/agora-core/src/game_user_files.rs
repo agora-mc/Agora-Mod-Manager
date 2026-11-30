@@ -232,6 +232,10 @@ pub struct RestoreReport {
     pub store: StoreId,
     pub instance_id: String,
     pub files: Vec<RestoredFile>,
+    /// What the restore left in place on purpose, one line each: a file it cannot prove Agora
+    /// made, or a backup (and so the journal) it could not remove. Empty when nothing was left.
+    #[serde(default)]
+    pub kept: Vec<String>,
 }
 
 impl RestoreReport {
@@ -889,6 +893,16 @@ pub fn parse_journal(text: &str, path: &Path) -> Result<Journal, UserFilesError>
         ))
     })?;
     if value.get("format").is_none() {
+        // A journal that lost only `format` is not one from before the envelope: nothing about
+        // it can be trusted, and the forced restore does not read it either.
+        if let Some(field) = envelope_field_in(&value) {
+            return Err(UserFilesError::Other(format!(
+                "the user-files journal {} cannot be read: it has the envelope field `{field}` but \
+                 no `format`, so it is neither a current journal nor one from an older Agora. \
+                 Nothing was changed; check it by hand",
+                path.display()
+            )));
+        }
         let field = |name: &str| {
             value
                 .get(name)
@@ -935,11 +949,31 @@ fn parse_legacy_for_forced_restore(
     store: &StoreId,
 ) -> Result<Option<Journal>, UserFilesError> {
     let value: serde_json::Value = serde_json::from_str(text)?;
-    if value.get("format").is_some() {
+    // Only the recognised legacy shape: no envelope field at all. Anything else would have its
+    // kind or lock silently overwritten by the new envelope.
+    if envelope_field_in(&value).is_some() {
         return Ok(None);
     }
     let value = with_new_envelope(value, game, store, SessionState::Swapped)?;
     Ok(Some(serde_json::from_value(value)?))
+}
+
+/// The fields every crash journal's envelope adds at the top level.
+const ENVELOPE_FIELDS: [&str; 7] = [
+    "format",
+    "operation_id",
+    "kind",
+    "lock",
+    "writer",
+    "owned",
+    "state",
+];
+
+/// The first envelope field `value` carries, if any: a journal from before the envelope has none.
+fn envelope_field_in(value: &serde_json::Value) -> Option<&'static str> {
+    ENVELOPE_FIELDS
+        .into_iter()
+        .find(|field| value.get(field).is_some())
 }
 
 /// A session journal's own fields with a new envelope (in `state`, under the game and store's
@@ -1176,7 +1210,9 @@ pub fn spawning_needs_hand_message(journal_path: &Path, journal: &Journal) -> St
         journal.game,
         journal.store,
         journal.game,
-        restore_instruction(journal.game.as_str(), journal.store.as_str())
+        // The ordinary restore respects the spawning window too; only the explicit override,
+        // where a person vouches that no tool runs, puts the files back.
+        restore_instruction_forced(journal.game.as_str(), journal.store.as_str())
     )
 }
 
@@ -1293,7 +1329,7 @@ pub fn swap_in_locked(
         }
         // A new launch's catch-up is automatic recovery, so it is strict.
         if decided {
-            let _ = restore_journal_internal(ctx, definition, &existing, true, false)?;
+            let _ = restore_journal_internal(ctx, definition, store, &existing, true, false)?;
         }
     }
 
@@ -1523,7 +1559,7 @@ pub fn swap_in_locked(
     if let Err(e) = swap_result {
         // Any error puts back what was swapped so far. A restore that also fails is reported, and
         // its journal is left for the next launch or a restore to finish.
-        return Err(match restore_journal_internal(ctx, definition, &journal, true, false) {
+        return Err(match restore_journal_internal(ctx, definition, store, &journal, true, false) {
             Ok(_) => e,
             Err(restore_error) => UserFilesError::Other(format!(
                 "{e}; putting the player's files back also failed: {restore_error}. The journal was kept so recovery can finish it."
@@ -1622,6 +1658,18 @@ fn restore_locked_mode(
     strict: bool,
     force: bool,
 ) -> Result<RestoreReport, UserFilesError> {
+    // The guard the caller hands over must be this game and store's: under any other lock a
+    // writer of this session could be working right now.
+    let resource = LockResource::GameUserFiles(definition.id.clone(), store.clone());
+    if !lock.is_for(&resource) {
+        return Err(UserFilesError::Other(format!(
+            "the restore of {} ({}) was asked to run under the lock {}, which is not this game and \
+             store's; nothing was changed",
+            definition.id,
+            store,
+            lock.path().display()
+        )));
+    }
     let journal_path = ctx
         .paths
         .user_files_journal_path(definition.id.as_str(), store.as_str());
@@ -1685,8 +1733,47 @@ fn restore_locked_mode(
             instance: journal.instance_id.clone(),
         });
     }
+    // In its spawning window with no provably dead process, a tool may be running that no record
+    // can see: the same rule startup and catch-up follow. The forced restore is the explicit
+    // override, where a person vouches that no tool runs.
+    if !force && spawning_without_dead_process(&journal) {
+        return Err(UserFilesError::Other(spawning_needs_hand_message(
+            &journal_path,
+            &journal,
+        )));
+    }
 
-    restore_journal_internal(ctx, definition, &journal, strict, force)
+    restore_journal_internal(ctx, definition, store, &journal, strict, force)
+}
+
+/// [`restore_for_recovery`] for the one session the caller checked before taking the lock: under
+/// the lock the journal is read again, and only that session (same operation, same instance) is
+/// restored. `Ok(None)` when the journal is gone or is another session by then: someone else
+/// finished the checked one, and whatever is there now was not checked.
+fn restore_checked_for_recovery(
+    ctx: &Ctx,
+    definition: &GameDefinition,
+    store: &StoreId,
+    operation_id: &str,
+    instance_id: &str,
+) -> Result<Option<RestoreReport>, UserFilesError> {
+    let lock = ctx.lock_manager.acquire(
+        LockResource::GameUserFiles(definition.id.clone(), store.clone()),
+        "restore-recovery",
+    )?;
+    let journal_path = ctx
+        .paths
+        .user_files_journal_path(definition.id.as_str(), store.as_str());
+    let Some(text) = read_journal(&journal_path)? else {
+        return Ok(None);
+    };
+    // An unreadable journal goes on to the restore, which refuses it with the reason.
+    if let Ok(current) = parse_journal(&text, &journal_path) {
+        if current.envelope.operation_id != operation_id || current.instance_id != instance_id {
+            return Ok(None);
+        }
+    }
+    restore_locked_recovery(ctx, &lock, definition, store).map(Some)
 }
 
 /// What a catch-up did with the per-user files of one finished session.
@@ -1741,6 +1828,9 @@ fn unreadable_session(
 pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<FinishedRestore> {
     let root = ctx.paths.user_files_root();
     let entries = std::fs::read_dir(&root).ok()?;
+    // The first journal that cannot be used, reported only when no folder holds this instance's
+    // session that restores: the order folders come in must not decide the answer.
+    let mut unusable: Option<FinishedRestore> = None;
     for entry in entries.flatten() {
         if !entry.file_type().ok().is_some_and(|kind| kind.is_dir()) {
             continue;
@@ -1763,13 +1853,35 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             Ok(journal) => journal,
             Err((true, _)) => continue,
             Err((false, error)) => {
-                match unreadable_session(&entry.file_name(), instance_id, &journal_path, &error) {
-                    Some(report) => return Some(report),
-                    None => continue,
+                if unusable.is_none() {
+                    unusable =
+                        unreadable_session(&entry.file_name(), instance_id, &journal_path, &error);
                 }
+                continue;
             }
         };
         if journal.instance_id != instance_id {
+            continue;
+        }
+        // A journal is only ever acted on at its own game and store's place: one in another
+        // folder cannot be told apart from a copy, and its restore would read another journal.
+        let canonical = ctx
+            .paths
+            .user_files_journal_path(journal.game.as_str(), journal.store.as_str());
+        if canonical != journal_path {
+            if unusable.is_none() {
+                unusable = unreadable_session(
+                    &entry.file_name(),
+                    instance_id,
+                    &journal_path,
+                    &format!(
+                        "it names {}/{}, whose journal is {}",
+                        journal.game,
+                        journal.store,
+                        canonical.display()
+                    ),
+                );
+            }
             continue;
         }
         let report = |error: Option<String>, restored: usize, changed: usize| FinishedRestore {
@@ -1781,7 +1893,7 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             error,
         };
         if is_session_running(&journal) {
-            return None;
+            return unusable;
         }
         // Unknown liveness (no recorded identity): automatic recovery must not act on it; the
         // report says it needs a hand instead.
@@ -1809,18 +1921,27 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
                 0,
             ));
         };
-        return Some(
-            match restore_for_recovery(ctx, definition, &journal.store) {
-                Ok(found) => report(
+        // Restore the session checked above, and only that one: under the lock the journal is
+        // read again, and a different session by then is left to its own checks.
+        match restore_checked_for_recovery(
+            ctx,
+            definition,
+            &journal.store,
+            &journal.envelope.operation_id,
+            &journal.instance_id,
+        ) {
+            Ok(Some(found)) => {
+                return Some(report(
                     None,
                     found.files.len(),
                     found.files.iter().filter(|file| file.changed).count(),
-                ),
-                Err(error) => report(Some(error.to_string()), 0, 0),
-            },
-        );
+                ))
+            }
+            Ok(None) => continue,
+            Err(error) => return Some(report(Some(error.to_string()), 0, 0)),
+        }
     }
-    None
+    unusable
 }
 
 /// Startup recovery over every user-files journal on disk: a session whose game is no longer
@@ -1832,18 +1953,57 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
     let mut actions = Vec::new();
     let mut warnings = Vec::new();
     let root = ctx.paths.user_files_root();
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return (actions, warnings);
+    // Only "not found" is "no sessions" (§32.13): a folder that cannot be listed, an entry that
+    // cannot be read, or a session folder or journal that cannot be examined is a warning.
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (actions, warnings),
+        Err(error) => {
+            warnings.push(format!(
+                "the user-files folder {} cannot be listed ({error}), so no session in it was \
+                 checked",
+                root.display()
+            ));
+            return (actions, warnings);
+        }
     };
-    let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => dirs.push(entry.path()),
+            Err(error) => warnings.push(format!(
+                "an entry of the user-files folder {} cannot be read ({error}), so a session in \
+                 it may not have been checked",
+                root.display()
+            )),
+        }
+    }
     dirs.sort();
     for dir in dirs {
-        if !dir.is_dir() {
-            continue;
+        match presence_following(&dir) {
+            Presence::Present(metadata) if metadata.is_dir() => {}
+            // A file beside the session folders is not one.
+            Presence::Present(_) | Presence::Absent => continue,
+            Presence::CantTell(why) => {
+                warnings.push(format!(
+                    "the user-files session folder {} cannot be examined ({why}), so whether it \
+                     holds a session cannot be told; it was left alone",
+                    dir.display()
+                ));
+                continue;
+            }
         }
         let journal_path = dir.join("journal.json");
-        if !journal_path.exists() {
-            continue;
+        match presence_following(&journal_path) {
+            Presence::Present(_) => {}
+            Presence::Absent => continue,
+            Presence::CantTell(why) => {
+                warnings.push(format!(
+                    "the user-files journal {} cannot be examined ({why}), so it was left alone",
+                    journal_path.display()
+                ));
+                continue;
+            }
         }
         // Fail closed on an unreadable journal: never read "cannot tell" as "nothing pending".
         let text = match std::fs::read_to_string(&journal_path) {
@@ -1863,6 +2023,20 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
                 continue;
             }
         };
+        // A journal is only acted on at its own game and store's place; the restore reads it there.
+        let canonical = ctx
+            .paths
+            .user_files_journal_path(journal.game.as_str(), journal.store.as_str());
+        if canonical != journal_path {
+            warnings.push(format!(
+                "the user-files journal {} names {}/{}, whose journal is {}, so it was left alone",
+                journal_path.display(),
+                journal.game,
+                journal.store,
+                canonical.display()
+            ));
+            continue;
+        }
         if is_session_running(&journal) {
             continue;
         }
@@ -1948,14 +2122,17 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
             continue;
         }
         match restore_locked_recovery(ctx, &lock, definition, &journal.store) {
-            Ok(report) => actions.push(format!(
-                "Put back the user files of {} ({}) after the interrupted session of instance {} \
-                 ({} file(s) restored).",
-                report.game,
-                report.store,
-                report.instance_id,
-                report.files.len()
-            )),
+            Ok(report) => {
+                actions.push(format!(
+                    "Put back the user files of {} ({}) after the interrupted session of instance \
+                     {} ({} file(s) restored).",
+                    report.game,
+                    report.store,
+                    report.instance_id,
+                    report.files.len()
+                ));
+                warnings.extend(report.kept);
+            }
             // Another process finished the session between the directory scan and the lock.
             Err(UserFilesError::NoSession { .. }) => {}
             Err(UserFilesError::CannotRestoreRunning { instance }) => warnings.push(format!(
@@ -2142,26 +2319,37 @@ pub fn finish_starting_launch_locked(
 fn restore_journal_internal(
     ctx: &Ctx,
     definition: &GameDefinition,
+    store: &StoreId,
     journal: &Journal,
     strict: bool,
     force: bool,
 ) -> Result<RestoreReport, UserFilesError> {
-    if journal.game != definition.id {
+    // The journal was read from the requested game and store's place, under their lock. Its
+    // payload and envelope must name the same game, store and lock before anything is touched:
+    // every path below comes from the request, and a journal that disagrees is not this session's.
+    let lock_name =
+        LockResource::GameUserFiles(definition.id.clone(), store.clone()).lock_name()?;
+    if journal.game != definition.id
+        || journal.store != *store
+        || journal.envelope.lock != lock_name
+    {
         return Err(UserFilesError::Other(format!(
-            "journal game '{}' does not match definition '{}'",
-            journal.game, definition.id
+            "the user-files journal of {}/{} names the game '{}', the store '{}' and the lock '{}', \
+             which do not all agree with it, so it was left as it is and nothing was changed. \
+             Check it by hand",
+            definition.id, store, journal.game, journal.store, journal.envelope.lock
         )));
     }
 
     let session_dir = ctx
         .paths
-        .user_files_dir(definition.id.as_str(), journal.store.as_str());
+        .user_files_dir(definition.id.as_str(), store.as_str());
     let journal_path = ctx
         .paths
-        .user_files_journal_path(definition.id.as_str(), journal.store.as_str());
+        .user_files_journal_path(definition.id.as_str(), store.as_str());
     let backup_dir = ctx
         .paths
-        .user_files_backup_dir(definition.id.as_str(), journal.store.as_str());
+        .user_files_backup_dir(definition.id.as_str(), store.as_str());
 
     // 1. Validate instance_id the way AppPaths does
     let instance_dir = ctx
@@ -2173,9 +2361,7 @@ fn restore_journal_internal(
     let applicable_mappings: Vec<&UserFileMapping> = definition
         .user_files
         .iter()
-        .filter(|m| {
-            m.strategy == UserFileStrategy::JournaledSwap && m.applies_to_store(&journal.store)
-        })
+        .filter(|m| m.strategy == UserFileStrategy::JournaledSwap && m.applies_to_store(store))
         .collect();
     // A session that journaled no files has nothing whose real path needs resolving, so ending it
     // must not fail just because the Proton prefix (and its base record) is unavailable.
@@ -2413,6 +2599,22 @@ fn restore_journal_internal(
             }
         }
 
+        // Every backup this restore will need is proven now, before the first file goes back, so
+        // a bad backup for a later file cannot stop the restore after an earlier one moved.
+        if !file.restored && !real_is_original && !real_matches_backup {
+            if file_state(file) == FileState::Swapped {
+                if existed {
+                    prove_backup(
+                        &destination,
+                        file.original_sha256.as_deref(),
+                        backup_hash.as_deref(),
+                    )?;
+                }
+            } else if has_backup {
+                return Err(unmatched_backup(&destination));
+            }
+        }
+
         validated_entries.push(ValidatedEntry {
             index: i,
             file: file.clone(),
@@ -2425,9 +2627,13 @@ fn restore_journal_internal(
     }
 
     // Everything is validated and nothing is changed yet: the journal says the files are going
-    // back, under the lock this restore holds, before the first one moves.
+    // back, under the lock this restore holds, before the first one moves. The restore is this
+    // process's work from here on, so the record names it as the writer: a session swapped in by
+    // a desktop that is still open must not read as that desktop's restore if this one dies.
     journal.envelope.state = SessionState::Restoring;
+    journal.envelope.writer = process_identity::capture_self();
     write_journal(&ctx.test_seams, &journal_path, &journal)?;
+    let mut kept = Vec::new();
 
     // 4. Restore trusts only what it can prove. A backup is written only when its hash equals the
     // journal's recorded original. A real file that still holds that original never changed (or was
@@ -2477,21 +2683,21 @@ fn restore_journal_internal(
             // already handled; one that does not may be the only copy of the player's file, so it
             // is kept and reported instead of removed.
             if file_presence(&entry.destination.backup, "the backup")? {
-                return Err(UserFilesError::Other(format!(
-                    "the user file '{}' does not match its backup '{}', and the journal records no swap; both were left in place",
-                    entry.destination.real.display(),
-                    entry.destination.backup.display()
-                )));
+                return Err(unmatched_backup(&entry.destination));
             }
-            // A stop between Agora's write and the "swapped" mark leaves the file Agora wrote
-            // under a journal that says no swap happened. Only bytes exactly matching the
-            // recorded write are removed; anything else was not written by Agora and is left
-            // exactly as it is.
+            // A stop between Agora's write and the "swapped" mark leaves a file with the bytes
+            // Agora meant to write under a journal that says no swap happened. Nothing proves
+            // Agora made it: the player or the game may have made the same bytes before Agora's
+            // write. It is kept where it is, and the restore says so.
             if file_presence(&entry.destination.real, "the user file")?
                 && !entry.file.written_sha256.is_empty()
                 && real_hash.as_deref() == Some(entry.file.written_sha256.as_str())
             {
-                let _ = std::fs::remove_file(&entry.destination.real);
+                kept.push(format!(
+                    "'{}' holds the bytes Agora meant to write, but the journal never recorded \
+                     Agora writing it, so it may be the player's or the game's; it was left in place",
+                    entry.destination.real.display()
+                ));
             }
             let _ = std::fs::remove_file(entry.destination.backup.with_extension("tmp"));
             journal.files[entry.index].restored = true;
@@ -2505,28 +2711,12 @@ fn restore_journal_internal(
         // from a game edit by looking at a prefix, and guessing wrongly throws the game's change away.
 
         if entry.existed {
-            let Some(original) = entry.original_sha256.as_deref() else {
-                return Err(UserFilesError::Other(format!(
-                    "the backup '{}' of the user file '{}' cannot be verified: the journal has no original hash; both were left in place",
-                    entry.destination.backup.display(),
-                    entry.destination.real.display()
-                )));
-            };
-            let Some(backup_hash) = backup_hash.as_deref() else {
-                return Err(UserFilesError::Other(format!(
-                    "the backup '{}' of the user file '{}' is missing; the file and the journal were left in place",
-                    entry.destination.backup.display(),
-                    entry.destination.real.display()
-                )));
-            };
-            if backup_hash != original {
-                return Err(UserFilesError::HashMismatch {
-                    path: entry.destination.backup.clone(),
-                    real_path: entry.destination.real.clone(),
-                    expected: original.to_string(),
-                    actual: backup_hash.to_string(),
-                });
-            }
+            // Proven before the first put-back; read again here under the same lock.
+            prove_backup(
+                &entry.destination,
+                entry.original_sha256.as_deref(),
+                backup_hash.as_deref(),
+            )?;
 
             // The session's saved copy is the game's changed file, and only when the game changed
             // it from what Agora wrote.
@@ -2580,14 +2770,47 @@ fn restore_journal_internal(
         });
     }
 
-    // Delete the journal and backups only after every file is restored.
-    if backup_dir.exists() {
-        let _ = std::fs::remove_dir_all(&backup_dir);
+    // Every file is back. Only the backups the journal lists go; anything else in the folder is
+    // not Agora's to remove. The journal goes only once every listed backup is gone: one that
+    // stays keeps the journal, so the next restore finishes the cleanup.
+    let mut cleanup_failed = false;
+    for index in 0..journal.files.len() {
+        let listed = backup_dir.join(index.to_string());
+        for path in [listed.with_extension("tmp"), listed] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    cleanup_failed = true;
+                    kept.push(format!(
+                        "the backup '{}' could not be removed ({error})",
+                        path.display()
+                    ));
+                }
+            }
+        }
     }
-    if journal_path.exists() {
-        let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_dir(&backup_dir);
+    if !matches!(probe(&backup_dir), Probe::Absent) && !cleanup_failed {
+        kept.push(format!(
+            "'{}' holds files the journal does not list; they were left in place",
+            backup_dir.display()
+        ));
     }
-    if session_dir.exists() {
+    if cleanup_failed {
+        kept.push(format!(
+            "the journal '{}' was kept so the next restore finishes the cleanup",
+            journal_path.display()
+        ));
+    } else {
+        match std::fs::remove_file(&journal_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => kept.push(format!(
+                "the journal '{}' could not be removed ({error}); the next restore removes it",
+                journal_path.display()
+            )),
+        }
         let _ = std::fs::remove_dir(&session_dir);
     }
 
@@ -2596,7 +2819,51 @@ fn restore_journal_internal(
         store: journal.store.clone(),
         instance_id: journal.instance_id.clone(),
         files: restored_files,
+        kept,
     })
+}
+
+/// A backup the restore will write back is proven first: the journal recorded the original's
+/// hash, the backup is there, and its bytes hash to that original. Anything else stops the restore
+/// with every copy where it is.
+fn prove_backup(
+    destination: &RestoreDestination,
+    original: Option<&str>,
+    backup_hash: Option<&str>,
+) -> Result<(), UserFilesError> {
+    let Some(original) = original else {
+        return Err(UserFilesError::Other(format!(
+            "the backup '{}' of the user file '{}' cannot be verified: the journal has no original hash; both were left in place",
+            destination.backup.display(),
+            destination.real.display()
+        )));
+    };
+    let Some(backup_hash) = backup_hash else {
+        return Err(UserFilesError::Other(format!(
+            "the backup '{}' of the user file '{}' is missing; the file and the journal were left in place",
+            destination.backup.display(),
+            destination.real.display()
+        )));
+    };
+    if backup_hash != original {
+        return Err(UserFilesError::HashMismatch {
+            path: destination.backup.clone(),
+            real_path: destination.real.clone(),
+            expected: original.to_string(),
+            actual: backup_hash.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// A backup of a file the journal records no swap for, that does not match the real file: it may
+/// be the only copy of the player's file, so the restore stops and keeps both.
+fn unmatched_backup(destination: &RestoreDestination) -> UserFilesError {
+    UserFilesError::Other(format!(
+        "the user file '{}' does not match its backup '{}', and the journal records no swap; both were left in place",
+        destination.real.display(),
+        destination.backup.display()
+    ))
 }
 
 /// Record a launched process identity into the session journal.
@@ -2833,6 +3100,30 @@ fn present(path: &Path) -> std::io::Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+/// What is at `path`, following links as `metadata` does.
+enum Presence {
+    Absent,
+    Present(std::fs::Metadata),
+    /// Something may be there, but what cannot be told: an error other than "not found", or a
+    /// link whose target is gone.
+    CantTell(String),
+}
+
+/// [`Presence`] of `path` (§32.13): only "not found", with no link left at the name, is absent.
+fn presence_following(path: &Path) -> Presence {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Presence::Present(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Presence::CantTell("it is a link whose target is not there".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Presence::Absent,
+                Err(error) => Presence::CantTell(error.to_string()),
+            }
+        }
+        Err(error) => Presence::CantTell(error.to_string()),
     }
 }
 

@@ -5917,6 +5917,18 @@ Most late review findings this week were one class: an error read as "nothing th
   `.agora_pre_restore` or the displacement folder) is kept in `.agora_restore_kept_*` and
   reported, never deleted. Importers never bring in a restore's records or `.agora/content-convert`
   (`new_instance::is_reserved_name`).
+- **Proof before a file goes live, and one session per restore** (2026-11-29): conversion
+  recovery hashes every recorded file before its first move; only a journal copy that is in the
+  manifest and hashes to its record is put back, anything else is kept in `.agora/moved-aside`, a
+  target that cannot be read needs a hand, and a journal folder still there after settling is not
+  settled. A user-files restore acts only when the payload's game and store, the envelope's lock,
+  the request, the journal's place and the caller's lock all agree; it proves every backup before
+  the first put-back, names itself the writer when it enters `restoring`, removes a file the
+  session created only when the journal records Agora wrote it, and removes only the backups the
+  journal lists (one it cannot remove keeps the journal). The ordinary restore respects the
+  spawning window; `--force` is the override, and reads only a journal with no envelope field at
+  all as one from before the envelope. Catch-up restores only the session it checked, read again
+  under the lock.
 - **Guard:** in recovery, trust, lease, GC and staging code, `.exists()`, `.ok()` on a filesystem or
   parse result, and `unwrap_or_default()` on a read are counted and may only go down.
 

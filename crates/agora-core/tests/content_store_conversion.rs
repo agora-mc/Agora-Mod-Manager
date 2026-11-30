@@ -650,3 +650,200 @@ fn resolving_a_conversion_while_its_game_runs_is_busy_and_moves_nothing() {
         assert!(!dir.join("mods/kept.jar").exists());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Review batch 3 (F): recovery proves a file before it makes it live, and never reports a
+// journal settled while its folder is still there.
+// ---------------------------------------------------------------------------
+
+/// Where recovery keeps a file it would not put back.
+fn moved_aside(dir: &Path, rel: &str) -> PathBuf {
+    dir.join(".agora/moved-aside").join(rel)
+}
+
+/// A journaled file no manifest entry records is not made a live mod because its place is empty:
+/// nothing proves it is the instance's, so it is kept aside (F1).
+#[test]
+fn recovery_keeps_aside_a_journaled_file_the_manifest_does_not_record() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, bytes) = interrupted_with_a_missing_mod(&ctx);
+    let stray = b"a file no manifest entry records".to_vec();
+    std::fs::write(dir.join(".agora/content-convert/mods/stray.jar"), &stray).unwrap();
+
+    let guard = agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+        .expect("the conversion settles");
+    drop(guard);
+
+    assert_eq!(std::fs::read(dir.join("mods/kept.jar")).unwrap(), bytes);
+    assert!(
+        !dir.join("mods/stray.jar").exists(),
+        "an unrecorded file never becomes a live mod"
+    );
+    assert_eq!(
+        std::fs::read(moved_aside(&dir, "mods/stray.jar")).unwrap(),
+        stray,
+        "it is kept aside, never deleted"
+    );
+}
+
+/// A journaled copy of a recorded mod whose bytes are not the recorded hash is not put back as
+/// the mod: it is kept aside (F1).
+#[test]
+fn recovery_keeps_aside_a_journaled_copy_that_is_not_the_recorded_file() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, _bytes) = interrupted_with_a_missing_mod(&ctx);
+    let corrupt = b"torn half of the mod".to_vec();
+    std::fs::write(dir.join(".agora/content-convert/mods/kept.jar"), &corrupt).unwrap();
+
+    let guard = agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+        .expect("the conversion settles");
+    drop(guard);
+
+    assert!(
+        !dir.join("mods/kept.jar").exists(),
+        "a copy that does not hash to the record never becomes the mod"
+    );
+    assert_eq!(
+        std::fs::read(moved_aside(&dir, "mods/kept.jar")).unwrap(),
+        corrupt
+    );
+    assert!(!dir.join(".agora/content-convert").exists());
+}
+
+/// Keep a file open so it cannot be read but can still be renamed (Windows: shared for delete
+/// only), or make it unreadable (Unix). Dropping the returned value gives it back.
+struct Unreadable {
+    #[cfg(windows)]
+    _handle: std::fs::File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+fn unreadable(path: &Path) -> Unreadable {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 4;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(path)
+            .unwrap();
+        assert!(std::fs::read(path).is_err(), "the file cannot be read now");
+        Unreadable { _handle: handle }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            std::fs::read(path).is_err(),
+            "the file cannot be read now (is this test running as root?)"
+        );
+        Unreadable {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+/// A target whose bytes cannot be read is "can't tell", not a mismatch: the conversion needs a
+/// hand and nothing moves (F2).
+#[test]
+fn recovery_stops_when_a_target_cannot_be_read() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, bytes) = interrupted_with_a_missing_mod(&ctx);
+    let target = dir.join("mods/kept.jar");
+    let present = b"whatever is at the target now".to_vec();
+    std::fs::write(&target, &present).unwrap();
+    let held = unreadable(&target);
+
+    let refused =
+        agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+            .unwrap_err();
+    drop(held);
+
+    assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+    assert_eq!(std::fs::read(&target).unwrap(), present, "the target stays");
+    assert_eq!(
+        std::fs::read(dir.join(".agora/content-convert/mods/kept.jar")).unwrap(),
+        bytes,
+        "the journal keeps its copy"
+    );
+    assert!(
+        !dir.join(".agora/moved-aside").exists(),
+        "nothing moved aside"
+    );
+}
+
+/// Keep a folder from being removed while it stays usable: an open handle that does not share
+/// delete (Windows), or a read-only parent (Unix). Dropping the returned value gives it back.
+struct Unremovable {
+    #[cfg(windows)]
+    _handle: std::fs::File,
+    #[cfg(not(windows))]
+    parent: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for Unremovable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.parent, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn unremovable(folder: &Path) -> Unremovable {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)
+            .unwrap();
+        Unremovable { _handle: handle }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = folder.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Unremovable { parent }
+    }
+}
+
+/// A settle whose journal folder is still there afterwards did not settle: the guard refuses
+/// rather than report the conversion finished (F5).
+#[test]
+fn a_journal_folder_that_cannot_be_removed_is_not_called_settled() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, bytes) = interrupted_with_a_missing_mod(&ctx);
+    let held = unremovable(&dir.join(".agora/content-convert/mods"));
+
+    let outcome =
+        agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change");
+    let journal_left = dir.join(".agora/content-convert").exists();
+    drop(held);
+
+    assert!(journal_left, "the folder stayed, as this test arranged");
+    let Err(refused) = outcome else {
+        panic!("a journal still there is not settled");
+    };
+    assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+    assert_eq!(
+        std::fs::read(dir.join("mods/kept.jar")).unwrap(),
+        bytes,
+        "the mod itself was put back"
+    );
+}

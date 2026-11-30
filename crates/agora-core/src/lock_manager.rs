@@ -397,6 +397,17 @@ impl LockGuard {
     pub fn path(&self) -> &Path {
         &self.lock_path
     }
+
+    /// Whether this guard holds `resource`'s lock: a caller that is handed a guard checks it is
+    /// the one its work needs before it acts under it. A resource whose name is not usable is
+    /// never held.
+    pub fn is_for(&self, resource: &LockResource) -> bool {
+        resource.lock_name().is_ok_and(|name| {
+            self.lock_path
+                .file_name()
+                .is_some_and(|file| file == std::ffi::OsStr::new(&format!("{name}.lock")))
+        })
+    }
 }
 
 impl Drop for LockGuard {
