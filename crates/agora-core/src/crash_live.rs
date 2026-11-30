@@ -134,6 +134,9 @@ pub struct UserFilesCatchUp {
     /// Why the files are still swapped in. A journal that exists was not treated as success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the restore left in place on purpose (kept, not deleted), one line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// Everything one catch-up pass did.
@@ -1206,6 +1209,7 @@ fn restore_user_files_if_finished(ctx: &Ctx, instance_id: &str) -> Option<UserFi
         restored: found.restored,
         changed: found.changed,
         error: found.error,
+        kept: found.kept,
     })
 }
 

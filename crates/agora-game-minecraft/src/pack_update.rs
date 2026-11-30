@@ -1579,12 +1579,26 @@ pub fn apply_merge(
     }
     let snapshot = snapshot::create_snapshot_scoped(instance_dir, Some("pack-merge"), &scope_refs)?;
 
-    let mut stage =
-        Stage::begin_with_receipts(guard, instance_dir, conn).map_err(|e| e.to_string())?;
+    let restored = |error: String| {
+        format!(
+            "merge apply failed and the instance was restored to its state before the merge \
+             (nothing in it was changed; the pre-merge snapshot {} is kept): {error}",
+            snapshot.id
+        )
+    };
+    // From here on every failure names the snapshot taken above.
+    let unchanged = |error: String| MergeFailed {
+        message: restored(error),
+        rolled_back: true,
+        snapshot_id: Some(snapshot.id.clone()),
+    };
+
+    let mut stage = Stage::begin_with_receipts(guard, instance_dir, conn)
+        .map_err(|e| unchanged(e.to_string()))?;
     if ctx.is_some() {
         // A placed link can only be moved out of a folder that grants delete-child.
         crate::content_bridge::ensure_folder_can_delete_children(instance_dir, stage.dir())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| unchanged(e.to_string()))?;
     }
     // Everything the merge changes is staged here; nothing in the instance changes until the
     // commit below, and a failure on the way drops the stage with the instance untouched.
@@ -1627,22 +1641,11 @@ pub fn apply_merge(
             .map_err(|e| format!("failed to stage the reconciled manifest: {e}"))?;
         Ok(baseline)
     })();
-    let restored = |error: String| {
-        format!(
-            "merge apply failed and the instance was restored to its state before the merge \
-             (nothing in it was changed; the pre-merge snapshot {} is kept): {error}",
-            snapshot.id
-        )
-    };
     let baseline = match staged {
         Ok(staged) => staged,
         Err(error) => {
             drop(stage);
-            return Err(MergeFailed {
-                message: restored(error),
-                rolled_back: true,
-                snapshot_id: Some(snapshot.id.clone()),
-            });
+            return Err(unchanged(error));
         }
     };
     #[cfg(test)]
@@ -1982,7 +1985,7 @@ fn stamp_stored_file(
 }
 
 #[cfg(test)]
-use agora_core::staged_apply::{recover_with_receipts, Boundary, StagedRecovery};
+use agora_core::staged_apply::{recover_with_receipts, stage_root, Boundary, StagedRecovery};
 
 #[cfg(test)]
 thread_local! {
@@ -4799,6 +4802,41 @@ mod tests {
         let staged = TempDir::new().unwrap();
         write(staged.path(), "mods/packmod.jar", staged_bytes);
         staged
+    }
+
+    /// M: the stage cannot be set up after the recovery snapshot was taken (here a file stands
+    /// where the stage folder goes). The failure names that snapshot, and says nothing changed.
+    #[test]
+    fn a_merge_whose_stage_cannot_be_set_up_names_its_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let inst = seed_instance(&tmp, "inst");
+        write(&inst, "mods/packmod.jar", b"packA");
+        let staged = staged_update(b"packB");
+        let (_guard_dir, guard) = test_guard();
+        let (plan, reconciled, _dbtmp, mut conn) =
+            update_plan_and_reconcile(&inst, b"packA", staged.path());
+        fs::write(stage_root(&inst), b"not a folder").unwrap();
+
+        let failure = apply_merge(
+            &guard,
+            None,
+            &mut conn,
+            "inst",
+            &inst,
+            staged.path(),
+            &plan,
+            &BTreeMap::new(),
+            &reconciled,
+        )
+        .expect_err("the stage cannot be made");
+
+        let id = failure
+            .snapshot_id
+            .clone()
+            .unwrap_or_else(|| panic!("the failure names no snapshot: {failure}"));
+        assert!(failure.rolled_back, "{failure}");
+        assert!(failure.message.contains(&id), "{failure}");
+        assert_eq!(fs::read(inst.join("mods/packmod.jar")).unwrap(), b"packA");
     }
 
     /// A merge cut off by a crash: before its commit point the next settle puts back the old files

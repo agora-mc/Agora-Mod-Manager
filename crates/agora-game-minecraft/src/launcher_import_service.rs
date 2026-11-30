@@ -1562,6 +1562,7 @@ impl LauncherImportService {
             error: None,
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            receipts: true,
         };
 
         // The journal is required: without it a crash between rename and DB
@@ -2473,6 +2474,41 @@ fn remove_import_owner_marker(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(IMPORT_OWNER_MARKER));
 }
 
+/// Remove a folder this job owns, its ownership marker last: a removal that stops part way leaves
+/// the marker, so the next start still knows the folder is the job's and finishes it. A folder
+/// that is already gone is done. `Err` names the folder and why it is still there.
+fn remove_owned_dir(dir: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", dir.display())),
+    };
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    for entry in entries {
+        let entry = entry.map_err(|error| failed(dir, error))?;
+        if entry.file_name() == IMPORT_OWNER_MARKER {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|error| failed(&path, error))?;
+        let removed = if kind.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(&path, error)),
+        }
+    }
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(failed(dir, error)),
+    }
+}
+
 /// Recover interrupted imports before normal app operations begin.
 ///
 /// Two-process rule: a job whose instance lock another Agora process holds belongs to a live
@@ -2606,16 +2642,38 @@ fn recover_one_job(
             ));
         }
     };
+    // A job an older build wrote has no receipt even when it committed, so its missing receipt
+    // proves nothing. An update of it that still has both copies (the old one in quarantine, the
+    // new one possibly in place) is undecided unless the import record rules the commit out: the
+    // record carries the job's fingerprint only once the update committed.
+    if !job.receipts && !committed && job.state.contains("update") {
+        if let Some(quarantine) = &quarantine {
+            let ruled_out = match db::get_instance_import(connection, &job.instance_id) {
+                Ok(Some(record)) => record.source_fingerprint != job.plan_fingerprint,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if !ruled_out {
+                return Some(format!(
+                    "The interrupted update of {} was left alone: an older Agora started it and \
+                     did not record whether it finished, and both copies are there, the earlier \
+                     one at {} and the instance folder {}. Nothing was changed. Keep the one you \
+                     want: delete {} to keep the instance folder as it is, or put that folder in \
+                     place of the instance folder to go back. The next start then clears the \
+                     record.",
+                    job.instance_id,
+                    quarantine.display(),
+                    final_dir.display(),
+                    quarantine.display()
+                ));
+            }
+        }
+    }
     let line = if committed {
         // The job (and its receipt) is retired below only when both folders are gone: one left
         // behind keeps the job, so the next start tries the cleanup again.
-        let gone = |dir: &Path| match std::fs::remove_dir_all(dir) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("{}: {error}", dir.display())),
-        };
-        let cleaned = gone(&staging).and_then(|()| match &quarantine {
-            Some(quarantine) => gone(quarantine),
+        let cleaned = remove_owned_dir(&staging).and_then(|()| match &quarantine {
+            Some(quarantine) => remove_owned_dir(quarantine),
             None => Ok(()),
         });
         if let Err(left) = cleaned {
@@ -2726,7 +2784,14 @@ fn recover_one_job(
         } else {
             format!("Rolled back interrupted update for {}", job.instance_id)
         };
-        let _ = std::fs::remove_dir_all(&staging);
+        // The job is retired only once its staging folder is gone: one left behind keeps the
+        // job, so the next start removes it rather than leaving a folder no job explains.
+        if let Err(left) = remove_owned_dir(&staging) {
+            return Some(format!(
+                "{line}, but cleaning up after it did not finish ({left}); the next start tries \
+                 again."
+            ));
+        }
         line
     } else {
         // Only a positive "no such instance" permits deleting the final directory. A failed
@@ -2752,9 +2817,21 @@ fn recover_one_job(
                     job.instance_id
                 ));
             }
-            let _ = std::fs::remove_dir_all(&final_dir);
+            if let Err(left) = remove_owned_dir(&final_dir) {
+                return Some(format!(
+                    "The interrupted import for {} was rolled back, but its unfinished instance \
+                     folder could not be removed ({left}); the next start tries again.",
+                    job.instance_id
+                ));
+            }
         }
-        let _ = std::fs::remove_dir_all(&staging);
+        if let Err(left) = remove_owned_dir(&staging) {
+            return Some(format!(
+                "The interrupted import for {} was rolled back, but its staging folder could not \
+                 be removed ({left}); the next start tries again.",
+                job.instance_id
+            ));
+        }
         format!("Rolled back interrupted import for {}", job.instance_id)
     };
     if let Err(error) = db::retire_instance_import_job(connection, &job.job_id) {
@@ -4274,6 +4351,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4323,6 +4401,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4422,6 +4501,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4434,6 +4514,271 @@ name=Dup Instance
                 .unwrap_or_else(|e| panic!("{e}: {warnings:?}")),
             b"the instance after the first update",
             "the old instance is back where it was"
+        );
+    }
+
+    /// Keeps a folder from being deleted while it is held: an open handle that shares no delete
+    /// on a file inside it (Windows), or the folder made read-only so its entries cannot be
+    /// removed (Unix). Dropping it lets go.
+    struct HeldFolder {
+        #[cfg(windows)]
+        _handle: std::fs::File,
+        #[cfg(not(windows))]
+        folder: PathBuf,
+    }
+
+    fn hold_folder(folder: &Path) -> HeldFolder {
+        let file = folder.join("held.bin");
+        std::fs::write(&file, b"held").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only: no delete
+                .open(&file)
+                .unwrap();
+            HeldFolder { _handle: handle }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            HeldFolder {
+                folder: folder.to_path_buf(),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    impl Drop for HeldFolder {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    fn job_rows(ctx: &Ctx) -> usize {
+        let connection = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        db::list_instance_import_jobs(&connection).unwrap().len()
+    }
+
+    /// K1: an import that never reached its receipt is rolled back, but its staging folder cannot
+    /// be deleted. The job (and so the next start's cleanup) is kept and the line says so; once
+    /// the folder can go, the next start finishes and retires the job.
+    #[test]
+    fn an_uncommitted_import_whose_staging_cannot_be_removed_keeps_its_job() {
+        let ctx = test_ctx();
+        let staging = ctx.paths.staging_root().join("held-new-staging");
+        let final_dir = ctx.paths.instances_root().join("held-new");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&final_dir).unwrap();
+        mark_owner(&staging, "held-new-job");
+        mark_owner(&final_dir, "held-new-job");
+        let connection = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::upsert_instance_import_job(
+            &connection,
+            &InstanceImportJob {
+                job_id: "held-new-job".into(),
+                instance_id: "held-new".into(),
+                launcher_kind: "prism".into(),
+                source_instance_key: "source".into(),
+                staging_path: staging.to_string_lossy().into_owned(),
+                final_path: final_dir.to_string_lossy().into_owned(),
+                quarantine_path: None,
+                state: "prepared_new".into(),
+                plan_fingerprint: "plan".into(),
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+                receipts: true,
+            },
+        )
+        .unwrap();
+        drop(connection);
+        let held = hold_folder(&staging);
+
+        let warnings = recover_interrupted_jobs(&ctx);
+
+        assert!(staging.exists(), "the held folder is still there");
+        assert_eq!(job_rows(&ctx), 1, "the job is kept: {warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains("next start") && line.contains("held-new-staging")),
+            "the line names the folder left and the retry: {warnings:?}"
+        );
+
+        drop(held);
+        let warnings = recover_interrupted_jobs(&ctx);
+        assert!(!staging.exists(), "{warnings:?}");
+        assert!(!final_dir.exists(), "{warnings:?}");
+        assert_eq!(
+            job_rows(&ctx),
+            0,
+            "the job is retired once clean: {warnings:?}"
+        );
+    }
+
+    /// K1: the same for an update rolled back from its quarantine whose staging cannot be removed.
+    #[test]
+    fn an_uncommitted_update_whose_staging_cannot_be_removed_keeps_its_job() {
+        let ctx = test_ctx();
+        let staging = ctx.paths.staging_root().join("held-update-staging");
+        let final_dir = ctx.paths.instances_root().join("held-update");
+        let quarantine = ctx
+            .paths
+            .staging_root()
+            .join(".agora-quarantine-held-update-test");
+        std::fs::create_dir_all(ctx.paths.instances_root()).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&quarantine).unwrap();
+        std::fs::write(quarantine.join("old.txt"), b"old").unwrap();
+        mark_owner(&staging, "held-update-job");
+        mark_owner(&quarantine, "held-update-job");
+        let connection = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::upsert_instance_import_job(
+            &connection,
+            &InstanceImportJob {
+                job_id: "held-update-job".into(),
+                instance_id: "held-update".into(),
+                launcher_kind: "prism".into(),
+                source_instance_key: "source".into(),
+                staging_path: staging.to_string_lossy().into_owned(),
+                final_path: final_dir.to_string_lossy().into_owned(),
+                quarantine_path: Some(quarantine.to_string_lossy().into_owned()),
+                state: "prepared_update".into(),
+                plan_fingerprint: "plan".into(),
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+                receipts: true,
+            },
+        )
+        .unwrap();
+        drop(connection);
+        let held = hold_folder(&staging);
+
+        let warnings = recover_interrupted_jobs(&ctx);
+
+        assert_eq!(
+            std::fs::read(final_dir.join("old.txt")).unwrap(),
+            b"old",
+            "the old instance is back: {warnings:?}"
+        );
+        assert_eq!(job_rows(&ctx), 1, "the job is kept: {warnings:?}");
+
+        drop(held);
+        let warnings = recover_interrupted_jobs(&ctx);
+        assert!(!staging.exists(), "{warnings:?}");
+        assert_eq!(std::fs::read(final_dir.join("old.txt")).unwrap(), b"old");
+        assert_eq!(
+            job_rows(&ctx),
+            0,
+            "the job is retired once clean: {warnings:?}"
+        );
+    }
+
+    /// K2: a job written before per-job receipts has none, so "no receipt" does not say the update
+    /// never committed. When both copies are there and the import record cannot rule a commit
+    /// out, recovery leaves both folders and the job alone and says what to do.
+    #[test]
+    fn an_update_job_from_before_receipts_with_both_copies_needs_a_hand() {
+        let ctx = test_ctx();
+        let id = "legacy-update";
+        let staging = ctx.paths.staging_root().join("legacy-update-staging");
+        let final_dir = ctx.paths.instances_root().join(id);
+        let quarantine = ctx
+            .paths
+            .staging_root()
+            .join(".agora-quarantine-legacy-update");
+        std::fs::create_dir_all(&final_dir).unwrap();
+        std::fs::write(final_dir.join("new.txt"), b"the update").unwrap();
+        std::fs::create_dir_all(&quarantine).unwrap();
+        std::fs::write(quarantine.join("old.txt"), b"before the update").unwrap();
+        mark_owner(&final_dir, "legacy-job");
+        mark_owner(&quarantine, "legacy-job");
+        let connection = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        let request = crate::instance_service::CreateInstanceRequest {
+            name: "Legacy".into(),
+            instance_id: id.into(),
+            minecraft_version: "1.21".into(),
+            loader: "vanilla".into(),
+            loader_version: String::new(),
+            jvm_memory_mb: None,
+            jvm_memory_mode: None,
+            jvm_gc: None,
+            jvm_custom_args: None,
+            jvm_always_pre_touch: None,
+            is_modpack: None,
+            pack_icon_url: None,
+            template_id: None,
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        // The import record carries this job's fingerprint: the update may well have committed.
+        db::commit_instance_import(
+            &connection,
+            crate::GAME_ID,
+            &crate::instance_service::prepare_row(id, &request),
+            &InstanceImportRecord {
+                instance_id: id.into(),
+                launcher_kind: "prism".into(),
+                installation_key: "prism:legacy".into(),
+                source_instance_key: "source".into(),
+                source_path: "/src".into(),
+                source_metadata_json: "{}".into(),
+                imported_settings_json: "{}".into(),
+                source_fingerprint: "plan".into(),
+                imported_at: now.clone(),
+                updated_at: now.clone(),
+                last_result: "updated".into(),
+            },
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        db::upsert_instance_import_job(
+            &connection,
+            &InstanceImportJob {
+                job_id: "legacy-job".into(),
+                instance_id: id.into(),
+                launcher_kind: "prism".into(),
+                source_instance_key: "source".into(),
+                staging_path: staging.to_string_lossy().into_owned(),
+                final_path: final_dir.to_string_lossy().into_owned(),
+                quarantine_path: Some(quarantine.to_string_lossy().into_owned()),
+                state: "committing_update".into(),
+                plan_fingerprint: "plan".into(),
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+                receipts: false,
+            },
+        )
+        .unwrap();
+        drop(connection);
+
+        let warnings = recover_interrupted_jobs(&ctx);
+
+        assert_eq!(
+            std::fs::read(final_dir.join("new.txt"))
+                .unwrap_or_else(|e| panic!("{e}: {warnings:?}")),
+            b"the update",
+            "the instance folder is left as it is"
+        );
+        assert_eq!(
+            std::fs::read(quarantine.join("old.txt")).unwrap(),
+            b"before the update",
+            "the older copy is kept where it is"
+        );
+        assert_eq!(job_rows(&ctx), 1, "the job is kept: {warnings:?}");
+        assert!(
+            warnings.iter().any(|line| line.contains("older Agora")
+                && line.contains(&quarantine.display().to_string())),
+            "the line says why and names both copies: {warnings:?}"
         );
     }
 
@@ -4477,6 +4822,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4560,6 +4906,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4635,6 +4982,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4688,6 +5036,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4772,6 +5121,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4821,6 +5171,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4873,6 +5224,7 @@ name=Dup Instance
             error: None,
             created_at: now.clone(),
             updated_at: now.clone(),
+            receipts: true,
         };
         db::upsert_instance_import_job(&connection, &stale).unwrap();
         db::delete_instance_import_job(&connection, &stale.job_id).unwrap();
@@ -4924,6 +5276,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();
@@ -4982,6 +5335,7 @@ name=Dup Instance
                 error: None,
                 created_at: now.clone(),
                 updated_at: now,
+                receipts: true,
             },
         )
         .unwrap();

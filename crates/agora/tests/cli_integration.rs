@@ -9041,6 +9041,44 @@ fn instance_recover_explains_then_keeps_an_unsettled_change_aside() {
     assert!(String::from_utf8_lossy(&again.stdout).contains("no interrupted change"));
 }
 
+/// R1: when whether the instance's game runs cannot be told (its launch record cannot be read),
+/// `instance recover` says that, not that the instance is busy, moves nothing and fails.
+#[test]
+fn instance_recover_reports_cant_tell_when_the_launch_record_cannot_be_read() {
+    let (_tmp, data_dir) = temp_data_dir();
+    run_agora(&data_dir, &["paths"]);
+    create_vanilla_instance(&data_dir, "cant-tell", "1.21");
+    let stage = data_dir
+        .join("instances")
+        .join("cant-tell")
+        .join(".agora_stage")
+        .join("op-without-journal");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("half.jar"), b"half").unwrap();
+    // A folder where the launch record goes: there, and unreadable as one.
+    std::fs::create_dir_all(
+        data_dir
+            .join("locks")
+            .join("instance-cant-tell.runtime.json"),
+    )
+    .unwrap();
+
+    let asked = run_agora_json(&data_dir, &["instance", "recover", "cant-tell"]);
+
+    assert!(!asked.status.success(), "can't-tell is not success");
+    let value: serde_json::Value = serde_json::from_slice(&asked.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&asked.stdout)));
+    assert!(
+        value["resolution"]["busy"].is_null(),
+        "nobody is busy: {value}"
+    );
+    assert!(
+        value["resolution"]["cantTell"].is_string(),
+        "it says it cannot tell: {value}"
+    );
+    assert!(stage.join("half.jar").exists(), "nothing moved");
+}
+
 /// `--json instance recover` on a change it cannot settle prints exactly one JSON value on
 /// standard output (the resolution) and still exits non-zero; the error goes to standard error.
 #[test]

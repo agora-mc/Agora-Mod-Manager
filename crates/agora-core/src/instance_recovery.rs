@@ -6,7 +6,7 @@
 //! Startup recovery, and every writer taking the instance's guard, settle them whenever the
 //! evidence decides, and only while the instance's game is provably not running (asked with the
 //! instance lock held, as [`resolve`] asks too: a running game leaves every record, and `resolve`
-//! reports it busy). When the evidence does not decide, the
+//! reports it busy, or can't-tell when nothing can say). When the evidence does not decide, the
 //! instance refuses changes ([`ErrorCode::InstanceNeedsAttention`]) until a person decides, and
 //! [`resolve`] is that decision:
 //!
@@ -75,9 +75,12 @@ pub struct Resolution {
     pub unresolved: Vec<Unresolved>,
     /// Where each record that was kept aside now is.
     pub kept_at: Vec<String>,
-    /// Set when another Agora is changing the instance, or its game is running (or nothing can
-    /// tell whether it is): nothing was done, try again later.
+    /// Set when another Agora is changing the instance, or its game is running: nothing was done,
+    /// try again later.
     pub busy: Option<String>,
+    /// Set when whether the instance's game is running cannot be told (a launch record that cannot
+    /// be read or checked): nothing was done, and waiting alone may not change that.
+    pub cant_tell: Option<String>,
 }
 
 /// The records left in instance folder `folder`, without taking a lock or changing anything.
@@ -187,7 +190,7 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
             return Ok(done);
         }
         crate::instance_runtime::Liveness::CantTell(error) => {
-            done.busy = Some(format!("{error} Nothing was settled or moved."));
+            done.cant_tell = Some(format!("{error} Nothing was settled or moved."));
             return Ok(done);
         }
     }

@@ -81,6 +81,9 @@ struct Seams {
     /// The grace period an object collection gives a newly written object.
     object_grace: Mutex<Option<std::time::Duration>>,
     object_collection_after_live: Mutex<Option<ObjectCollectionHook>>,
+    /// Between a user-files catch-up's check of a session and the lock its restore takes: the
+    /// window where another restore can finish that session and another one start.
+    user_files_recovery_checked: Mutex<Option<ObjectCollectionHook>>,
     #[cfg(test)]
     snapshot_migration_stop_after_place: Mutex<Option<usize>>,
     #[cfg(test)]
@@ -291,6 +294,19 @@ impl TestSeams {
     /// Run a test's hook after collection lists live instances and before it lists other owners.
     pub fn set_object_collection_after_live(&self, hook: Option<ObjectCollectionHook>) {
         *slot(&self.0.object_collection_after_live) = hook;
+    }
+
+    /// Install the hook that runs after a user-files catch-up checked a session and before its
+    /// restore takes the lock, or clear it.
+    pub fn set_user_files_recovery_checked(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *slot(&self.0.user_files_recovery_checked) = hook;
+    }
+
+    pub(crate) fn user_files_recovery_checked(&self) {
+        let hook = slot(&self.0.user_files_recovery_checked).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn object_collection_after_live(&self) -> Option<ObjectCollectionHook> {

@@ -156,6 +156,9 @@ pub fn catch_up(ctx: &agora_core::ctx::Ctx, instance_id: &str) {
                 user.restored, user.changed
             );
         }
+        for line in &user.kept {
+            eprintln!("[crash] kept, not deleted: {line}");
+        }
     }
 }
 

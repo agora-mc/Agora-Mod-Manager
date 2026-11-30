@@ -41,6 +41,8 @@ export interface RestoreResult {
   store: string;
   instanceId: string;
   files: RestoredFile[];
+  /** What the restore left in place on purpose rather than deleting, one line each. */
+  kept?: string[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

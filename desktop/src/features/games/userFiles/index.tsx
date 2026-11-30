@@ -170,6 +170,11 @@ export function RecoverySection({ gameId, frame }: { gameId: string; frame: Sect
                           Changed since the swap: {file.realPath}
                         </p>
                       ))}
+                    {(restoreState.result.kept ?? []).map((line) => (
+                      <p key={line} className="break-words text-muted-foreground" data-testid="recovery-kept">
+                        Kept, not deleted: {line}
+                      </p>
+                    ))}
                   </div>
                 )}
               </div>

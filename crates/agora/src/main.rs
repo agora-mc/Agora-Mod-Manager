@@ -5284,12 +5284,22 @@ async fn run_instance_command(
                     && resolution.kept_at.is_empty()
                     && resolution.unresolved.is_empty()
                     && resolution.busy.is_none()
+                    && resolution.cant_tell.is_none()
                 {
                     println!("Instance '{id}' has no interrupted change.");
                 }
             }
             if let Some(busy) = resolution.busy {
                 return Err(LauncherError::generic(ErrorCode::LockContested, busy).into());
+            }
+            // Not contested: nobody may hold anything, but whether the game runs cannot be told,
+            // which is what the launch-indeterminate code says everywhere else.
+            if let Some(cant_tell) = resolution.cant_tell {
+                return Err(LauncherError::generic(
+                    ErrorCode::InstanceLaunchIndeterminate,
+                    cant_tell,
+                )
+                .into());
             }
             if !resolution.unresolved.is_empty() {
                 return Err(LauncherError::generic(
