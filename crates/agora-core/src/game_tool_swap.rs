@@ -853,7 +853,7 @@ pub fn recover_store_unlocked(
 /// Whether a process the swap recorded may still be running. An external tool runs from outside
 /// the install folder, so the install-folder scan alone would miss it. A process whose liveness
 /// cannot be checked counts: refusing a restore is recoverable, restoring under a live tool is not.
-fn recorded_process_running(
+pub(crate) fn recorded_process_running(
     journal: &SwapJournal,
 ) -> Option<&crate::process_identity::ProcessIdentity> {
     journal.processes.iter().find(|process| {

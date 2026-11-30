@@ -1715,7 +1715,11 @@ fn unreadable_session(
 ) -> Option<FinishedRestore> {
     let name = folder.to_str()?;
     let (game, store) = name.rsplit_once('_')?;
-    let (game, store) = (GameId::new(game).ok()?, StoreId::new(store).ok()?);
+    // A name that is not `<game>_<store>` of valid ids is not a folder Agora made.
+    let (game, store) = match (GameId::new(game), StoreId::new(store)) {
+        (Ok(game), Ok(store)) => (game, store),
+        _ => return None,
+    };
     Some(FinishedRestore {
         error: Some(format!(
             "the user-files session journal {} cannot be used ({error}), so Agora cannot tell \
