@@ -633,10 +633,10 @@ fn admit(ctx: &Ctx, instance_id: &str, lock: LockGuard, allow_while_running: boo
         instance_id: instance_id.to_string(),
         lock,
         allow_while_running,
-        settled: crate::staged_apply::SettledRecords::default(),
+        settled: Box::default(),
     };
     match crate::staged_apply::settle_under_new_guard(ctx, &guard) {
-        Ok(settled) => guard.settled = settled,
+        Ok(settled) => guard.settled = Box::new(settled),
         Err(error) => return MayMutate::CantTell { error },
     }
     MayMutate::Yes(guard)
@@ -794,7 +794,7 @@ pub struct InstanceGuard {
     lock: LockGuard,
     allow_while_running: bool,
     /// What settling the instance's interrupted changes did when this guard was taken.
-    settled: crate::staged_apply::SettledRecords,
+    settled: Box<crate::staged_apply::SettledRecords>,
 }
 
 impl InstanceGuard {

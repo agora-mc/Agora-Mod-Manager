@@ -751,7 +751,9 @@ fn assert_safe_path(base: &Path, candidate: &Path) -> LauncherResult<()> {
     Ok(())
 }
 
-fn copy_or_symlink(src: &Path, dst: &Path, symlink: bool) -> LauncherResult<()> {
+/// Copy (or link) `src` to `dst`. `relative` is `dst`'s place in the new instance (`""` for the
+/// instance itself), so Agora's own crash records are left out wherever they sit.
+fn copy_or_symlink(src: &Path, dst: &Path, symlink: bool, relative: &str) -> LauncherResult<()> {
     let io_err = |e: io::Error| LauncherError::Generic {
         code: "ERR_COPY".into(),
         message: format!("{}", e),
@@ -782,13 +784,14 @@ fn copy_or_symlink(src: &Path, dst: &Path, symlink: bool) -> LauncherResult<()> 
             if file_type.is_symlink() {
                 continue;
             }
+            let child = below(relative, &entry.file_name());
             // Agora's own crash records are never brought in (a folder exported mid-change).
-            if reserved(&entry.file_name()) {
+            if reserved(&child) {
                 continue;
             }
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            copy_or_symlink(&child_src, &child_dst, false)?;
+            copy_or_symlink(&child_src, &child_dst, false, &child)?;
         }
     } else {
         fs::copy(src, dst).map_err(io_err)?;
@@ -810,20 +813,31 @@ fn copy_directory_excluding_top_level(
     fs::create_dir_all(dst).map_err(io_err)?;
     for entry in fs::read_dir(src).map_err(io_err)? {
         let entry = entry.map_err(io_err)?;
-        if entry.file_name().to_str() == Some(excluded_name) || reserved(&entry.file_name()) {
+        let child = below("", &entry.file_name());
+        if entry.file_name().to_str() == Some(excluded_name) || reserved(&child) {
             continue;
         }
         if entry.file_type().map_err(io_err)?.is_symlink() {
             continue;
         }
-        copy_or_symlink(&entry.path(), &dst.join(entry.file_name()), false)?;
+        copy_or_symlink(&entry.path(), &dst.join(entry.file_name()), false, &child)?;
     }
     Ok(())
 }
 
-/// Whether a name at the top of an instance is one of Agora's own crash records.
-fn reserved(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(new_instance::is_reserved_name)
+/// Whether an instance-relative path is, or is inside, one of Agora's own crash records.
+fn reserved(relative: &str) -> bool {
+    new_instance::is_reserved_name(relative)
+}
+
+/// The instance-relative path of `name` inside the folder at `relative` (`""` is the top).
+fn below(relative: &str, name: &std::ffi::OsStr) -> String {
+    let name = name.to_string_lossy();
+    if relative.is_empty() {
+        name.into_owned()
+    } else {
+        format!("{relative}/{name}")
+    }
 }
 
 /// Strip query and fragment from a URL so a manifest never carries a presigned token.
@@ -1885,12 +1899,8 @@ pub fn import_prism_zip_named(
                 continue;
             }
             let relative_path = relative_archive_path(relative_name);
-            // Agora's own crash records at the instance's top are never taken from an archive.
-            if relative_path
-                .components()
-                .next()
-                .is_some_and(|first| reserved(first.as_os_str()))
-            {
+            // Agora's own crash records are never taken from an archive.
+            if reserved(relative_name) {
                 continue;
             }
             assert_safe_path(target_dir, &relative_path)?;
@@ -2165,17 +2175,23 @@ pub fn import_directory_named(
             copy_directory_excluding_top_level(source_dir, &target.staging_dir, "saves").map_err(
                 |e| import_error("ERR_IMPORT_COPY", format!("Cannot copy instance: {e}")),
             )?;
-            if copy_or_symlink(&saves_src, &target.staging_dir.join("saves"), true).is_err() {
+            if copy_or_symlink(&saves_src, &target.staging_dir.join("saves"), true, "saves")
+                .is_err()
+            {
                 // Symlink creation often requires elevated Windows privileges.
                 // Preserve the player's world by falling back to a regular copy
                 // and report the actual outcome in `ImportResult`.
-                copy_or_symlink(&saves_src, &target.staging_dir.join("saves"), false).map_err(
-                    |e| import_error("ERR_IMPORT_COPY", format!("Cannot copy saves: {e}")),
-                )?;
+                copy_or_symlink(
+                    &saves_src,
+                    &target.staging_dir.join("saves"),
+                    false,
+                    "saves",
+                )
+                .map_err(|e| import_error("ERR_IMPORT_COPY", format!("Cannot copy saves: {e}")))?;
                 linked_saves = false;
             }
         } else {
-            copy_or_symlink(source_dir, &target.staging_dir, false).map_err(|e| {
+            copy_or_symlink(source_dir, &target.staging_dir, false, "").map_err(|e| {
                 import_error("ERR_IMPORT_COPY", format!("Cannot copy instance: {e}"))
             })?;
         }

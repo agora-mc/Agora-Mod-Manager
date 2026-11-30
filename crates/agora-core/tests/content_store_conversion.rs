@@ -553,6 +553,79 @@ fn files_of(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     files
 }
 
+/// Make `link` point at `target`: a junction on Windows (no administrator needed) and a symlink
+/// elsewhere. Returns whether the link exists, so a test fails rather than passes without it.
+fn make_folder_link(target: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        made && std::fs::symlink_metadata(link)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+/// Recovery never writes through an `.agora` folder that is a link: it would move the link's
+/// target's files into the instance, and the instance's out to it (review batch 2, C).
+#[test]
+fn conversion_recovery_never_writes_through_a_linked_agora_folder() {
+    let (tmp, ctx) = test_ctx();
+    let (dir, _bytes) = interrupted_with_a_missing_mod(&ctx);
+    let outside = tmp.path().join("outside");
+    std::fs::rename(dir.join(".agora"), &outside).unwrap();
+    assert!(
+        make_folder_link(&outside, &dir.join(".agora")),
+        "this process cannot create a folder link, so the check must not be skipped silently"
+    );
+    let before = files_of(&outside);
+
+    let refused =
+        agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+            .unwrap_err();
+
+    assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+    assert_eq!(files_of(&outside), before, "nothing outside changed");
+    assert!(!dir.join("mods").join("kept.jar").exists());
+}
+
+/// Recovery never puts a file back through a content folder that is a link (review batch 2, C).
+#[test]
+fn conversion_recovery_never_writes_through_a_linked_content_folder() {
+    let (tmp, ctx) = test_ctx();
+    let (dir, bytes) = interrupted_with_a_missing_mod(&ctx);
+    let outside = tmp.path().join("outside-mods");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("theirs.jar"), b"not agora's").unwrap();
+    std::fs::remove_dir_all(dir.join("mods")).unwrap();
+    assert!(
+        make_folder_link(&outside, &dir.join("mods")),
+        "this process cannot create a folder link, so the check must not be skipped silently"
+    );
+    let before = files_of(&outside);
+
+    let refused =
+        agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+            .unwrap_err();
+
+    assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+    assert_eq!(files_of(&outside), before, "nothing outside changed");
+    assert_eq!(
+        std::fs::read(dir.join(".agora/content-convert/mods/kept.jar")).unwrap(),
+        bytes,
+        "the journal still has the mod"
+    );
+}
+
 /// `agora instance recover` never finishes or keeps aside a conversion under a game another Agora
 /// is running (review A1): busy, and every file and record as it was.
 #[test]
