@@ -1261,3 +1261,147 @@ fn an_instance_whose_lock_is_held_is_busy_with_no_command() {
     assert_eq!(found[0].outcome, RecoveryOutcome::Busy, "{found:?}");
     assert!(found[0].command.is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Tool swaps and user-files sessions on the envelope (D1c step 4): a real decision
+// ---------------------------------------------------------------------------
+
+/// This process's identity with a pid no process has: a writer or game that is provably gone.
+fn gone_process() -> agora_core::process_identity::ProcessIdentity {
+    let mut identity = agora_core::process_identity::capture_self().unwrap();
+    identity.pid = u32::MAX - 1;
+    identity
+}
+
+fn swap_journal(paths: &AppPaths, writer_gone: bool) -> PathBuf {
+    use agora_core::game_tool_swap::{new_envelope, SwapJournal};
+    let lock = LockResource::GameUserFiles(
+        agora_game_api::GameId::new("test-game").unwrap(),
+        agora_game_api::StoreId::steam(),
+    );
+    let mut envelope = new_envelope(&lock).unwrap();
+    if writer_gone {
+        envelope.writer = Some(gone_process());
+    }
+    let install = paths.root().join("install");
+    let journal = SwapJournal {
+        envelope,
+        game: "test-game".into(),
+        store: "steam".into(),
+        instance_id: "inst".into(),
+        tool: "nemesis".into(),
+        run: "run-1".into(),
+        started_unix_ms: 0,
+        install_dir: install.clone(),
+        real_data: install.join("Data"),
+        aside: install.join("Data.agora-aside-run-1"),
+        copy_kind: agora_core::game_tool_copy::CopyKind::Kept,
+        copy_dir: paths.root().join("swap").join("Data"),
+        swap_dir: paths.root().join("swap"),
+        processes: Vec::new(),
+    };
+    let path = paths.tool_swap_journal_path("test-game", "steam");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+    path
+}
+
+fn session_journal(paths: &AppPaths, game_running: bool) -> PathBuf {
+    use agora_core::game_user_files::{new_envelope, Journal, SessionState};
+    let game = agora_game_api::GameId::new("test-game").unwrap();
+    let store = agora_game_api::StoreId::steam();
+    let envelope = new_envelope(&game, &store, SessionState::Swapped).unwrap();
+    let process = if game_running {
+        agora_core::process_identity::capture_self().unwrap()
+    } else {
+        gone_process()
+    };
+    let journal = Journal {
+        envelope,
+        game,
+        store,
+        instance_id: "inst".into(),
+        created_at: "2026-11-29T00:00:00Z".into(),
+        running_from: paths.root().join("game"),
+        processes: vec![process],
+        starting_launcher: None,
+        launch_id: None,
+        spawning: false,
+        files: Vec::new(),
+    };
+    let path = paths.user_files_journal_path("test-game", "steam");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn a_swap_whose_writer_is_gone_would_be_put_back_with_its_command() {
+    let (_dir, paths) = data_root();
+    swap_journal(&paths, true);
+
+    let report = report(&paths);
+
+    let found = entry(&report, JournalKind::ToolSwap);
+    assert_eq!(found.outcome, RecoveryOutcome::WouldUndo, "{found:?}");
+    assert_eq!(found.state.as_deref(), Some("prepared"));
+    assert_eq!(
+        found.command.as_deref(),
+        Some("agora games tools-swap restore")
+    );
+}
+
+#[test]
+fn a_swap_whose_writer_is_still_running_is_busy() {
+    let (_dir, paths) = data_root();
+    swap_journal(&paths, false);
+
+    let found = entry(&report(&paths), JournalKind::ToolSwap).clone();
+
+    assert_eq!(found.outcome, RecoveryOutcome::Busy, "{found:?}");
+    assert!(found.command.is_none());
+}
+
+#[test]
+fn a_finished_session_would_be_restored_and_a_running_one_is_busy() {
+    let (_dir, paths) = data_root();
+    session_journal(&paths, false);
+    let finished = entry(&report(&paths), JournalKind::UserFiles).clone();
+    assert_eq!(finished.outcome, RecoveryOutcome::WouldUndo, "{finished:?}");
+    assert_eq!(
+        finished.command.as_deref(),
+        Some("agora games user-files restore test-game steam")
+    );
+
+    session_journal(&paths, true);
+    let running = entry(&report(&paths), JournalKind::UserFiles).clone();
+    assert_eq!(running.outcome, RecoveryOutcome::Busy, "{running:?}");
+}
+
+#[test]
+fn a_session_journal_from_before_the_envelope_needs_a_hand_with_the_forced_restore() {
+    let (_dir, paths) = data_root();
+    let path = session_journal(&paths, false);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for field in [
+        "format",
+        "operation_id",
+        "kind",
+        "lock",
+        "writer",
+        "owned",
+        "state",
+    ] {
+        value.as_object_mut().unwrap().remove(field);
+    }
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let found = entry(&report(&paths), JournalKind::UserFiles).clone();
+
+    assert_eq!(found.outcome, RecoveryOutcome::NeedsHand, "{found:?}");
+    assert_eq!(
+        found.command.as_deref(),
+        Some("agora games user-files restore test-game steam --force")
+    );
+}

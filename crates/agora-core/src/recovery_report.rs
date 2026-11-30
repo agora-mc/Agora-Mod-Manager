@@ -696,7 +696,10 @@ fn file_entry(kind: JournalKind, path: &Path, locks: &LockManager) -> JournalEnt
                 );
                 return entry;
             }
-            LockProbe::Free => {}
+            LockProbe::Free => {
+                decide_file_journal(&mut entry, path, &document, &resource, locks);
+                return entry;
+            }
         },
         Ok(None) => {}
         Err(reason) => {
@@ -707,6 +710,179 @@ fn file_entry(kind: JournalKind, path: &Path, locks: &LockManager) -> JournalEnt
     }
     entry.command = None;
     entry
+}
+
+/// A tool-swap or user-files journal whose lock is free, decided as the next start would: the
+/// shared read-only decision (MASTER_SPEC §32.11), then the kind's own check of whether its tool or
+/// game is still running. Nothing is changed. A journal from before the envelope needs a hand.
+fn decide_file_journal(
+    entry: &mut JournalEntry,
+    path: &Path,
+    document: &serde_json::Value,
+    resource: &LockResource,
+    locks: &LockManager,
+) {
+    let game = document
+        .get("game")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let store = document
+        .get("store")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let (restore, forced) = match entry.kind {
+        JournalKind::ToolSwap => (
+            "agora games tools-swap restore".to_string(),
+            "agora games tools-swap restore".to_string(),
+        ),
+        _ => (
+            format!("agora games user-files restore {game} {store}"),
+            format!("agora games user-files restore {game} {store} --force"),
+        ),
+    };
+    if document.get("format").is_none() {
+        entry.outcome = RecoveryOutcome::NeedsHand;
+        entry.reason = "The journal was written by an older Agora, before journals recorded who \
+                        wrote them, so nothing proves the operation is over. Nothing would be \
+                        done automatically."
+            .into();
+        entry.command = Some(forced);
+        return;
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            entry.outcome = RecoveryOutcome::NeedsHand;
+            entry.reason = format!("{} could not be read: {error}", path.display());
+            return;
+        }
+    };
+    let label = path.display().to_string();
+    let still_running = match entry.kind {
+        JournalKind::ToolSwap => {
+            let decision = crate::recovery::decide_readonly::<crate::game_tool_swap::SwapState>(
+                locks,
+                resource,
+                || crate::recovery::read_document(&bytes, &label),
+                &crate::recovery::NoContentProof,
+                &OsProcesses,
+            );
+            if !settle_decision(entry, decision, &restore, &forced) {
+                return;
+            }
+            match crate::game_tool_swap::read_journal(path) {
+                Ok(journal) if journal.spawning() => Some(
+                    "The run recorded that it was about to start the tool and no process it \
+                     recorded is provably gone, so a tool may be running that no record can see."
+                        .to_string(),
+                ),
+                Ok(journal) => {
+                    crate::game_tool_swap::recorded_process_running(&journal).map(|process| {
+                        format!(
+                            "The tool it started (pid {}) may still be running.",
+                            process.pid
+                        )
+                    })
+                }
+                Err(error) => {
+                    entry.outcome = RecoveryOutcome::NeedsHand;
+                    entry.reason = error.to_string();
+                    return;
+                }
+            }
+        }
+        _ => {
+            let decision = crate::recovery::decide_readonly::<crate::game_user_files::SessionState>(
+                locks,
+                resource,
+                || crate::recovery::read_document(&bytes, &label),
+                &crate::recovery::NoContentProof,
+                &OsProcesses,
+            );
+            if !settle_decision(entry, decision, &restore, &forced) {
+                return;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            match crate::game_user_files::parse_journal(&text, path) {
+                Ok(journal) if crate::game_user_files::liveness_unknown(&journal) => {
+                    entry.outcome = RecoveryOutcome::NeedsHand;
+                    entry.reason = "The session records no process to check, so Agora cannot \
+                                    tell whether its game is running. Nothing would be done \
+                                    automatically."
+                        .into();
+                    entry.command = Some(forced);
+                    return;
+                }
+                Ok(journal) if crate::game_user_files::spawning_without_dead_process(&journal) => {
+                    Some(
+                        "The session recorded that it was about to start a tool and no process \
+                         it recorded is provably gone."
+                            .to_string(),
+                    )
+                }
+                Ok(journal) if crate::game_user_files::is_session_running(&journal) => Some(
+                    "The game this session swapped the files in for may still be running."
+                        .to_string(),
+                ),
+                Ok(_) => None,
+                Err(error) => {
+                    entry.outcome = RecoveryOutcome::NeedsHand;
+                    entry.reason = error.to_string();
+                    return;
+                }
+            }
+        }
+    };
+    match still_running {
+        Some(why) => {
+            entry.outcome = RecoveryOutcome::Busy;
+            entry.reason = format!("{why} Nothing would be done; the next start checks again.");
+            entry.command = None;
+        }
+        None => {
+            entry.outcome = RecoveryOutcome::WouldUndo;
+            entry.reason = "Nothing is using these files any more: the next start puts the \
+                            originals back."
+                .into();
+            entry.command = Some(restore);
+        }
+    }
+}
+
+/// Apply the shared read-only decision to `entry`; `true` when it would act, so the kind's own
+/// liveness check decides the rest.
+fn settle_decision<S>(
+    entry: &mut JournalEntry,
+    decision: crate::recovery::ReadOnlyDecision<S>,
+    restore: &str,
+    forced: &str,
+) -> bool {
+    match decision {
+        crate::recovery::ReadOnlyDecision::Nothing => {
+            entry.outcome = RecoveryOutcome::NothingToDo;
+            entry.reason = "The journal is already settled: recovery has nothing to do.".into();
+            entry.command = None;
+            false
+        }
+        crate::recovery::ReadOnlyDecision::Busy(why)
+        | crate::recovery::ReadOnlyDecision::UnprovenWriter(why) => {
+            entry.outcome = RecoveryOutcome::Busy;
+            entry.reason = why;
+            entry.command = None;
+            false
+        }
+        crate::recovery::ReadOnlyDecision::NeedsHand(why) => {
+            entry.outcome = RecoveryOutcome::NeedsHand;
+            entry.reason = why;
+            entry.command = Some(if restore == forced {
+                restore.to_string()
+            } else {
+                forced.to_string()
+            });
+            false
+        }
+        crate::recovery::ReadOnlyDecision::WouldAct(..) => true,
+    }
 }
 
 /// The lock a tool-swap or user-files journal's writer holds, from the game and store it records.
