@@ -1,0 +1,676 @@
+//! Review batch 3 (G): the per-user files restore acts only on the session it checked, under the
+//! lock it names, proves every backup first, and never removes what it cannot prove is its own.
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use agora_core::ctx::CoreContext;
+use agora_core::game_registry::{GameRegistry, PackageSource};
+use agora_core::game_user_files::{
+    finish_starting, record_process, recover_finished_sessions, restore,
+    restore_finished_for_instance, restore_forced, restore_locked, swap_in,
+};
+use agora_core::lock_manager::LockResource;
+use agora_core::process_identity::{self, ProcessIdentity};
+use agora_game_api::{
+    DeploymentStrategy, GameDefinition, GameId, GamePackage, GamePath, PackageDefinition, RelPath,
+    StoreId, StoreIdentifier, UserDataLocation, UserFileMapping, UserFileStrategy,
+};
+use tempfile::TempDir;
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct TestHarness {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    _data_dir: TempDir,
+    user_data_dir: TempDir,
+    ctx: CoreContext,
+    running_from: PathBuf,
+}
+
+impl TestHarness {
+    fn new() -> Self {
+        let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data_dir = TempDir::new().unwrap();
+        let user_data_dir = TempDir::new().unwrap();
+        std::env::set_var("AGORA_TEST_USER_DATA_ROOT", user_data_dir.path());
+        let ctx = CoreContext::for_testing(data_dir.path().join("app_data"));
+        let _ = agora_core::db::init_local_state_db(&ctx.paths.local_state_db());
+        let running_from = data_dir.path().join("running_from");
+        std::fs::create_dir_all(&running_from).unwrap();
+        Self {
+            _lock: lock,
+            _data_dir: data_dir,
+            user_data_dir,
+            ctx,
+            running_from,
+        }
+    }
+
+    fn plugins(&self) -> PathBuf {
+        self.user_data_dir
+            .path()
+            .join("local")
+            .join("Skyrim Special Edition")
+            .join("Plugins.txt")
+    }
+
+    fn ini(&self) -> PathBuf {
+        self.user_data_dir
+            .path()
+            .join("documents")
+            .join("My Games")
+            .join("Skyrim Special Edition")
+            .join("Skyrim.ini")
+    }
+
+    fn instance_dir(&self, id: &str) -> PathBuf {
+        let dir = self.ctx.paths.instances_root().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        std::env::remove_var("AGORA_TEST_USER_DATA_ROOT");
+    }
+}
+
+fn mapping(
+    location: UserDataLocation,
+    source: &str,
+    instance: &str,
+    stores: Vec<StoreId>,
+) -> UserFileMapping {
+    UserFileMapping {
+        source: GamePath::UserData {
+            location,
+            path: RelPath::new(source).unwrap(),
+        },
+        instance_path: RelPath::new(instance).unwrap(),
+        strategy: UserFileStrategy::JournaledSwap,
+        stores,
+    }
+}
+
+fn test_skyrim_definition() -> GameDefinition {
+    GameDefinition {
+        snapshot: None,
+        mo2_game_name: None,
+        import_ids: Default::default(),
+        session: Default::default(),
+        id: GameId::new("skyrim-se").unwrap(),
+        extends: None,
+        name: "The Elder Scrolls V: Skyrim Special Edition".to_string(),
+        stores: vec![
+            StoreIdentifier {
+                store: StoreId::steam(),
+                product: "489830".into(),
+            },
+            StoreIdentifier {
+                store: StoreId::gog(),
+                product: "1711230643".into(),
+            },
+        ],
+        version_sources: vec![],
+        deployment: DeploymentStrategy::VirtualFileSystem,
+        content_rules: vec![],
+        framework_ids: vec![],
+        tool_ids: vec![],
+        launch: None,
+        user_files: vec![
+            mapping(
+                UserDataLocation::LocalAppData,
+                "Skyrim Special Edition/Plugins.txt",
+                "user/Plugins.txt",
+                vec![StoreId::steam()],
+            ),
+            mapping(
+                UserDataLocation::Documents,
+                "My Games/Skyrim Special Edition/Skyrim.ini",
+                "user/Skyrim.ini",
+                vec![StoreId::steam()],
+            ),
+            mapping(
+                UserDataLocation::LocalAppData,
+                "Skyrim Special Edition GOG/Plugins.txt",
+                "user/Plugins.txt",
+                vec![StoreId::gog()],
+            ),
+        ],
+        save_paths: vec![],
+        linked_archive_patterns: vec![],
+        declared_writes: vec![],
+        excluded_paths: vec![],
+        load_orders: Vec::new(),
+        runtime_files: Vec::new(),
+        save_location: Vec::new(),
+        ini_checks: Vec::new(),
+        launch_alternatives: Vec::new(),
+        content_layout: None,
+        copy_patterns: Vec::new(),
+    }
+}
+
+/// One mapping that applies to every store, so a journal naming another store resolves to the
+/// same real file.
+fn all_stores_definition() -> GameDefinition {
+    let mut def = test_skyrim_definition();
+    def.user_files = vec![mapping(
+        UserDataLocation::LocalAppData,
+        "Skyrim Special Edition/Plugins.txt",
+        "user/Plugins.txt",
+        Vec::new(),
+    )];
+    def
+}
+
+struct TestPackage(PackageDefinition);
+
+impl GamePackage for TestPackage {
+    fn definition(&self) -> &PackageDefinition {
+        &self.0
+    }
+}
+
+fn skyrim_registry(def: &GameDefinition) -> Arc<GameRegistry> {
+    let mut builder = GameRegistry::builder();
+    let package = PackageDefinition {
+        id: format!("test.{}", def.id),
+        version: semver::Version::new(0, 1, 0),
+        api_range: semver::VersionReq::parse(">=0.1, <0.2").unwrap(),
+        parents: vec![],
+        game_templates: std::collections::BTreeMap::new(),
+        behaviours: None,
+        games: vec![def.clone()],
+        frameworks: vec![],
+        tools: vec![],
+    };
+    builder
+        .add(
+            PackageSource::Compiled {
+                crate_name: "test".into(),
+            },
+            Arc::new(TestPackage(package)),
+        )
+        .unwrap();
+    Arc::new(builder.build())
+}
+
+fn put(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn dead_process() -> ProcessIdentity {
+    ProcessIdentity {
+        pid: u32::MAX - 2,
+        start_time: 5,
+        expected_exe: None,
+        job: None,
+    }
+}
+
+/// Swap in Plugins.txt (player original, instance copy) and record a game that has since exited.
+fn swap_one_file(h: &TestHarness, def: &GameDefinition, instance: &str, ctx: &CoreContext) {
+    put(&h.plugins(), "Player original\n");
+    put(
+        &h.instance_dir(instance).join("user/Plugins.txt"),
+        "Instance copy\n",
+    );
+    swap_in(ctx, instance, def, &StoreId::steam(), &h.running_from).unwrap();
+    record_process(ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
+}
+
+fn journal_path(ctx: &CoreContext) -> PathBuf {
+    ctx.paths.user_files_journal_path("skyrim-se", "steam")
+}
+
+fn journal_value(ctx: &CoreContext) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(journal_path(ctx)).expect("the journal"))
+        .expect("JSON")
+}
+
+fn write_journal_value(ctx: &CoreContext, value: &serde_json::Value) {
+    std::fs::write(journal_path(ctx), serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// A process that stays alive for the test: a writer that is not this process.
+struct Sleeper(std::process::Child);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_sleeper() -> Sleeper {
+    Sleeper(if cfg!(windows) {
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "ping", "-n", "120", "127.0.0.1>nul"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a sleeper process")
+    } else {
+        std::process::Command::new("sleep")
+            .arg("120")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a sleeper process")
+    })
+}
+
+/// G1: the desktop that swapped the files in stays open for hours. A restore from another
+/// process (here, this one) that dies after writing `restoring` must leave a record of itself,
+/// not of the live desktop, so the next recovery proceeds instead of needing a hand.
+#[test]
+fn a_restore_that_dies_part_way_is_recovered_while_the_swapping_desktop_lives() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    let sleeper = spawn_sleeper();
+    let desktop = process_identity::capture(sleeper.0.id()).expect("the sleeper's identity");
+    let mut value = journal_value(&ctx);
+    value["writer"] = serde_json::to_value(&desktop).unwrap();
+    write_journal_value(&ctx, &value);
+
+    // The restore writes `restoring`, puts the file back, and dies before recording that.
+    let path = journal_path(&ctx);
+    let writes = Arc::new(AtomicUsize::new(0));
+    {
+        let writes = writes.clone();
+        let path = path.clone();
+        ctx.test_seams
+            .set_write_fault_hook(Some(Arc::new(move |p: &Path| {
+                p == path && writes.fetch_add(1, Ordering::SeqCst) >= 1
+            })));
+    }
+    let died = restore(&ctx, &def, &StoreId::steam());
+    ctx.test_seams.clear_write_fault_hook();
+    assert!(died.is_err(), "the restore stopped part-way: {died:?}");
+    assert_eq!(journal_value(&ctx)["state"], "restoring");
+
+    let (actions, warnings) = recover_finished_sessions(&ctx);
+    drop(sleeper);
+
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.contains("Put back the user files")),
+        "the next recovery proceeds: {actions:?} {warnings:?}"
+    );
+    assert_eq!(read(&h.plugins()), "Player original\n");
+    assert!(!path.exists());
+}
+
+/// G2: a journal whose payload names another store than the journal it is in is refused before
+/// anything is touched: the store, backups and journal path come from the request, never the payload.
+#[test]
+fn a_journal_whose_payload_names_another_store_is_refused_and_nothing_is_touched() {
+    let h = TestHarness::new();
+    let def = all_stores_definition();
+    // No Plugins.txt before the session: Agora creates it from the instance's copy.
+    put(
+        &h.instance_dir("instance-a").join("user/Plugins.txt"),
+        "Instance copy\n",
+    );
+    swap_in(
+        &h.ctx,
+        "instance-a",
+        &def,
+        &StoreId::steam(),
+        &h.running_from,
+    )
+    .unwrap();
+    record_process(&h.ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
+    let mut value = journal_value(&h.ctx);
+    value["store"] = "gog".into();
+    write_journal_value(&h.ctx, &value);
+    let before = std::fs::read(journal_path(&h.ctx)).unwrap();
+
+    let refused = restore(&h.ctx, &def, &StoreId::steam());
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(read(&h.plugins()), "Instance copy\n", "the real file stays");
+    assert_eq!(
+        std::fs::read(journal_path(&h.ctx)).unwrap(),
+        before,
+        "the journal is untouched"
+    );
+    assert!(
+        !h.ctx.paths.user_files_dir("skyrim-se", "gog").exists(),
+        "nothing was written for the store the payload names"
+    );
+}
+
+/// G2: the lock the caller holds must be the requested game and store's.
+#[test]
+fn a_restore_under_another_stores_lock_is_refused() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    let gog = ctx
+        .lock_manager
+        .acquire(
+            LockResource::GameUserFiles(def.id.clone(), StoreId::gog()),
+            "test",
+        )
+        .unwrap();
+
+    let refused = restore_locked(&ctx, &gog, &def, &StoreId::steam());
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(read(&h.plugins()), "Instance copy\n", "nothing restored");
+    assert!(journal_path(&ctx).exists());
+}
+
+/// G3: the forced restore reads a journal from before the envelope only when it has no envelope
+/// field at all; one that lost only `format` is not a legacy journal.
+#[test]
+fn a_forced_restore_refuses_a_journal_with_envelope_fields_but_no_format() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    let mut value = journal_value(&ctx);
+    value.as_object_mut().unwrap().remove("format");
+    write_journal_value(&ctx, &value);
+
+    let refused = restore_forced(&ctx, &def, &StoreId::steam());
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(read(&h.plugins()), "Instance copy\n", "nothing restored");
+    assert!(journal_path(&ctx).exists(), "the journal is kept");
+}
+
+/// G4: the ordinary restore respects the spawning window startup and catch-up respect; the forced
+/// restore stays the explicit override.
+#[test]
+fn an_ordinary_restore_refuses_a_session_in_its_spawning_window() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    // A tool run that died between its spawning mark and recording the tool.
+    let mut value = journal_value(&ctx);
+    value["processes"] = serde_json::json!([]);
+    value["starting_launcher"] = serde_json::to_value(dead_process()).unwrap();
+    value["spawning"] = true.into();
+    write_journal_value(&ctx, &value);
+
+    let refused = restore(&ctx, &def, &StoreId::steam()).expect_err("a tool may be running");
+
+    assert!(refused.to_string().contains("--force"), "{refused}");
+    assert_eq!(read(&h.plugins()), "Instance copy\n", "nothing restored");
+    restore_forced(&ctx, &def, &StoreId::steam()).expect("the explicit override");
+    assert_eq!(read(&h.plugins()), "Player original\n");
+}
+
+/// G4: catch-up checked one session before it took the lock; under the lock it restores only that
+/// session, never whatever journal is there by then.
+#[test]
+fn catch_up_restores_only_the_session_it_checked() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    let held = ctx
+        .lock_manager
+        .acquire(
+            LockResource::GameUserFiles(def.id.clone(), StoreId::steam()),
+            "another restore",
+        )
+        .unwrap();
+    let worker = {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || restore_finished_for_instance(&ctx, "instance-a"))
+    };
+    // The catch-up has read instance-a's session and waits for the lock. Meanwhile that session
+    // was finished elsewhere and another instance's started.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut value = journal_value(&ctx);
+    value["instance_id"] = "instance-b".into();
+    value["operation_id"] = "another-operation".into();
+    write_journal_value(&ctx, &value);
+    drop(held);
+
+    let found = worker.join().unwrap();
+
+    assert!(
+        journal_path(&ctx).exists(),
+        "instance-b's session is left: {found:?}"
+    );
+    assert_eq!(read(&h.plugins()), "Instance copy\n", "nothing restored");
+}
+
+/// G5: every backup the restore needs is proven before the first file is put back.
+#[test]
+fn a_bad_second_backup_stops_the_restore_before_the_first_file_is_put_back() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    put(&h.plugins(), "orig-plugins\n");
+    put(&h.ini(), "orig-ini\n");
+    let inst = h.instance_dir("instance-a");
+    put(&inst.join("user/Plugins.txt"), "inst-plugins\n");
+    put(&inst.join("user/Skyrim.ini"), "inst-ini\n");
+    swap_in(
+        &h.ctx,
+        "instance-a",
+        &def,
+        &StoreId::steam(),
+        &h.running_from,
+    )
+    .unwrap();
+    std::fs::write(h.plugins(), "session-plugins\n").unwrap();
+    std::fs::write(h.ini(), "session-ini\n").unwrap();
+    finish_starting(&h.ctx, &def.id, &StoreId::steam()).unwrap();
+    let backups = h.ctx.paths.user_files_backup_dir("skyrim-se", "steam");
+    std::fs::write(backups.join("1"), "garbage").unwrap();
+
+    let refused = restore(&h.ctx, &def, &StoreId::steam());
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        read(&h.plugins()),
+        "session-plugins\n",
+        "the first file was not put back"
+    );
+    assert_eq!(read(&h.ini()), "session-ini\n");
+    assert_eq!(read(&backups.join("0")), "orig-plugins\n");
+    assert!(journal_path(&h.ctx).exists());
+}
+
+/// G6: a file the journal records as absent, at a stop before Agora's write was recorded, is not
+/// proven Agora's even when its bytes are what Agora meant to write: the player or the game may
+/// have made it. It is kept, and the restore says so.
+#[test]
+fn a_file_with_agoras_bytes_that_agora_never_recorded_writing_is_kept() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    put(
+        &h.instance_dir("instance-a").join("user/Plugins.txt"),
+        "Instance copy\n",
+    );
+    swap_in(
+        &h.ctx,
+        "instance-a",
+        &def,
+        &StoreId::steam(),
+        &h.running_from,
+    )
+    .unwrap();
+    record_process(&h.ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
+    // The record a stop leaves after journaling the absent file and before Agora's write; the
+    // player then made the same bytes there.
+    let mut value = journal_value(&h.ctx);
+    value["files"][0]["state"] = "backing_up".into();
+    value["files"][0]["swapped"] = false.into();
+    write_journal_value(&h.ctx, &value);
+
+    let report = restore(&h.ctx, &def, &StoreId::steam()).expect("the restore finishes");
+
+    assert_eq!(read(&h.plugins()), "Instance copy\n", "the file is kept");
+    let report = serde_json::to_value(&report).unwrap();
+    assert!(
+        report["kept"]
+            .as_array()
+            .is_some_and(|kept| kept.iter().any(|line| line
+                .as_str()
+                .is_some_and(|line| line.contains("Plugins.txt")))),
+        "the restore says it kept the file: {report:#}"
+    );
+}
+
+/// G7: cleanup removes the backups the journal lists, nothing else in the folder.
+#[test]
+fn cleanup_keeps_a_file_in_the_backup_folder_the_journal_does_not_list() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    let backups = ctx.paths.user_files_backup_dir("skyrim-se", "steam");
+    std::fs::write(backups.join("player-notes.txt"), "mine").unwrap();
+
+    restore(&ctx, &def, &StoreId::steam()).unwrap();
+
+    assert_eq!(read(&h.plugins()), "Player original\n");
+    assert_eq!(read(&backups.join("player-notes.txt")), "mine");
+    assert!(!backups.join("0").exists(), "the listed backup went");
+    assert!(!journal_path(&ctx).exists());
+}
+
+/// Keep a file from being deleted while it stays readable: an open handle that does not share
+/// delete (Windows), or a read-only folder (Unix). Dropping it gives it back.
+struct Undeletable {
+    #[cfg(windows)]
+    _handle: std::fs::File,
+    #[cfg(not(windows))]
+    folder: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for Undeletable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn undeletable(path: &Path) -> Undeletable {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        Undeletable {
+            _handle: std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .unwrap(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Undeletable { folder }
+    }
+}
+
+/// G7: a backup that cannot be removed keeps the journal, and the restore says so; the next
+/// restore finishes the cleanup.
+#[test]
+fn a_backup_that_cannot_be_removed_keeps_the_journal() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    let backups = ctx.paths.user_files_backup_dir("skyrim-se", "steam");
+    let held = undeletable(&backups.join("0"));
+
+    let first = restore(&ctx, &def, &StoreId::steam());
+    let journal_kept = journal_path(&ctx).exists();
+    drop(held);
+
+    assert_eq!(read(&h.plugins()), "Player original\n", "the file is back");
+    assert!(
+        journal_kept,
+        "the journal is kept while a backup remains: {first:?}"
+    );
+    let said = match &first {
+        Ok(report) => serde_json::to_value(report).unwrap()["kept"].to_string(),
+        Err(error) => error.to_string(),
+    };
+    assert!(said.contains("journal"), "the restore says so: {said}");
+
+    restore(&ctx, &def, &StoreId::steam()).expect("the next restore finishes the cleanup");
+    assert!(!journal_path(&ctx).exists());
+    assert!(!backups.join("0").exists());
+}
+
+/// G8: catch-up finds this instance's finished session whatever order the folders come in; a
+/// journal it cannot read elsewhere is reported only when no match restores.
+#[test]
+fn catch_up_restores_this_instances_session_past_an_unreadable_one() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    for folder in ["aaa-game_steam", "zzz-game_steam"] {
+        put(
+            &ctx.paths
+                .user_files_root()
+                .join(folder)
+                .join("journal.json"),
+            "{ half a journal",
+        );
+    }
+
+    let found =
+        restore_finished_for_instance(&ctx, "instance-a").expect("the finished session is found");
+
+    assert!(found.error.is_none(), "{found:?}");
+    assert!(found.restored >= 1, "{found:?}");
+    assert_eq!(read(&h.plugins()), "Player original\n");
+}
+
+/// G9: a session folder startup cannot examine is a warning, never "no sessions".
+#[test]
+fn startup_warns_about_a_session_folder_it_cannot_examine() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    let root = ctx.paths.user_files_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let gone = h.user_data_dir.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let folder = root.join("fallout4_steam");
+    #[cfg(windows)]
+    junction::create(&gone, &folder).expect("a junction (no administrator needed)");
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(&gone, &folder).expect("a symlink");
+    std::fs::remove_dir_all(&gone).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&folder).is_ok(),
+        "the dangling link is there"
+    );
+
+    let (actions, warnings) = recover_finished_sessions(&ctx);
+
+    assert!(actions.is_empty(), "{actions:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("fallout4_steam")),
+        "the folder is named: {warnings:?}"
+    );
+}

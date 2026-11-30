@@ -288,15 +288,20 @@ fn rerun_of_an_interrupted_restore_overwrites_the_sessions_instance_copy() {
     std::fs::write(&ini, "session-ini\n").unwrap();
     finish_starting(&h.ctx, &def.id, &StoreId::steam()).unwrap();
 
-    // The second backup is unreadable as the original once (disk error, AV, ...), so restore
-    // gets through entry 0 and stops on entry 1 with the journal kept.
-    let bak1 = backup_dir_of(&h, &def).join("1");
-    std::fs::write(&bak1, "garbage").unwrap();
-    assert!(restore(&h.ctx, &def, &StoreId::steam()).is_err());
+    // Every backup is proven before the first put-back (review batch 3, G5), so the interruption
+    // is one the backups cannot predict: the second real file is read-only, so restore gets
+    // through entry 0 and stops on entry 1 with the journal kept.
+    let mut perms = std::fs::metadata(&ini).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&ini, perms.clone()).unwrap();
+    let interrupted = restore(&h.ctx, &def, &StoreId::steam());
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&ini, perms).unwrap();
+    assert!(interrupted.is_err());
     assert_eq!(std::fs::read_to_string(&plugins).unwrap(), "orig-plugins\n");
 
-    // The user repairs it and presses restore again.
-    std::fs::write(&bak1, "orig-ini\n").unwrap();
+    // The user makes it writable again and presses restore again.
     restore(&h.ctx, &def, &StoreId::steam()).unwrap();
 
     assert_eq!(

@@ -11251,6 +11251,7 @@ async fn run_command(
                                         "store": report.store,
                                         "instance": report.instance_id,
                                         "files": report.files,
+                                        "kept": report.kept,
                                     }))?
                                 );
                             } else {
@@ -11264,6 +11265,9 @@ async fn run_command(
                                         f.real_path.display(),
                                         if f.changed { "changed" } else { "unchanged" }
                                     );
+                                }
+                                for note in &report.kept {
+                                    println!("Kept: {note}");
                                 }
                             }
                         }
@@ -16119,6 +16123,11 @@ fn report_user_files_restore(
     let result = game_user_files::restore_retrying_while_running(ctx, game_def, store, wait);
     match result {
         Ok(report) => {
+            // What the restore left in place on purpose (a file it cannot prove is Agora's, a
+            // backup it could not remove) is said, whatever else is reported.
+            for note in &report.kept {
+                eprintln!("Note: {note}");
+            }
             // A journal that is still there was not restored, whatever the call returned.
             let still_swapped = match game_user_files::status(ctx, &game_def.id, store) {
                 Ok(status) => status.is_some(),
