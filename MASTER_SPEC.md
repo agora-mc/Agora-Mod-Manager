@@ -5911,8 +5911,10 @@ Most late review findings this week were one class: an error read as "nothing th
   a hand. A restore journal is evidence, not a plan: its root names pass `validate_scope_root`
   (which now also applies the strict path rule), its marker names its `restore_id`, and a live root
   is removed only when the journal recorded it, as the file on disk it still is, before promoting
-  it. Anything a restore's journal does not prove is its own (an unproven live root, an unnamed
-  entry in `.agora_pre_restore` or the displacement folder) is kept in `.agora_restore_kept_*` and
+  it. A root recorded as absent before the restore that rollback cannot prove it promoted is the
+  player's (or the game's): it is left in place, untouched, and reported. Anything else the journal
+  does not prove is its own (an unproven occupant where a backup goes back, an unnamed entry in
+  `.agora_pre_restore` or the displacement folder) is kept in `.agora_restore_kept_*` and
   reported, never deleted. Importers never bring in a restore's records or `.agora/content-convert`
   (`new_instance::is_reserved_name`).
 - **Guard:** in recovery, trust, lease, GC and staging code, `.exists()`, `.ok()` on a filesystem or

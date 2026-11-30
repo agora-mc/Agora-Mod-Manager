@@ -2046,7 +2046,8 @@ fn restore_snapshot_impl(
     fail_after_promotions: Option<usize>,
 ) -> Result<RestoreOutcome, String> {
     validate_snapshot_id(snapshot_id)?;
-    let preserved_recovery_dir = recover_interrupted_restore(instance_dir)?;
+    let recovered = recover_interrupted_restore(instance_dir)?;
+    let preserved_recovery_dir = recovered.kept.clone();
     let manifest_path = snapshot_manifest_path(instance_dir, snapshot_id);
     let zip_path = snapshot_zip_path(instance_dir, snapshot_id);
     // Fail closed (§32.13): only "the operating system said not found" means this snapshot is not
@@ -2263,12 +2264,13 @@ fn restore_snapshot_impl(
     journal.write(instance_dir)?;
 
     let cleanup_warning = match finish_committed_restore(instance_dir, &journal) {
-        Ok(None) => None,
-        Ok(Some(kept)) => Some(format!(
-            "restore applied; what its backup folder held that its journal does not name was \
-             kept at {}",
-            kept.display()
-        )),
+        Ok(finished) => finished.kept.map(|kept| {
+            format!(
+                "restore applied; what its backup folder held that its journal does not name \
+                 was kept at {}",
+                kept.display()
+            )
+        }),
         Err(error) => Some(error),
     };
     let _ = fs::remove_dir_all(&extract_dir);
@@ -2300,7 +2302,12 @@ fn restore_snapshot_impl(
         cleanup_warning,
         preserved_recovery_dir: preserved_recovery_dir.map(|path| path.display().to_string()),
         undo_snapshot_id: None,
-        notices: Vec::new(),
+        // The kept folder is `preserved_recovery_dir`; the roots an earlier rollback left in
+        // place are said here.
+        notices: recovery_notes(&RestoreRecovery {
+            kept: None,
+            left_in_place: recovered.left_in_place,
+        }),
     })
 }
 
@@ -2315,7 +2322,7 @@ fn restore_snapshot_impl(
 fn finish_committed_restore(
     instance_dir: &Path,
     journal: &RestoreJournal,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<RestoreRecovery, String> {
     crate::staged_apply::plain_directory(instance_dir).map_err(|e| e.to_string())?;
     let recorded: Vec<&str> = journal
         .original
@@ -2335,7 +2342,7 @@ fn finish_committed_restore(
         .map_err(|e| format!("restore applied, but marker cleanup failed: {e}"))?;
     remove_record(&restore_journal_path(instance_dir))
         .map_err(|e| format!("restore applied, but journal cleanup failed: {e}"))?;
-    Ok(kept.into_folder())
+    Ok(kept.into_recovery())
 }
 
 /// Complete rollback from a process interruption before starting any new
@@ -2349,7 +2356,7 @@ fn finish_committed_restore(
 /// Recovery moves only below a plain instance folder and between plain folders of its own; a link
 /// in the place of one would carry its moves outside the instance. Any of these refuses before
 /// anything moves.
-pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<RestoreRecovery, String> {
     let marker = instance_dir.join(RESTORE_MARKER);
     let pre_dir = pre_restore_dir(instance_dir);
     crate::staged_apply::plain_directory(instance_dir).map_err(|e| e.to_string())?;
@@ -2384,12 +2391,12 @@ pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Option<
             // An orphaned backup with no marker at all. The old code deleted
             // this. Under the pre-v4 restore bug it is where the instance's
             // only surviving worlds would be, so it is preserved instead.
-            return Ok(Some(preserve_orphaned_recovery_dir(
-                instance_dir,
-                &pre_dir,
-            )?));
+            return Ok(RestoreRecovery {
+                kept: Some(preserve_orphaned_recovery_dir(instance_dir, &pre_dir)?),
+                left_in_place: Vec::new(),
+            });
         }
-        return Ok(None);
+        return Ok(RestoreRecovery::default());
     };
 
     let journal_path = restore_journal_path(instance_dir);
@@ -2500,7 +2507,7 @@ pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Option<
         .map_err(|e| format!("failed to clean recovered restore backup: {e}"))?;
     remove_record(&marker).map_err(|e| format!("failed to clear restore marker: {e}"))?;
     remove_record(&journal_path).map_err(|e| format!("failed to clear restore journal: {e}"))?;
-    Ok(kept.into_folder())
+    Ok(kept.into_recovery())
 }
 
 /// Whether the restore's own folder at `path` is there: a plain folder, or nothing. A link, a file
@@ -2566,11 +2573,23 @@ fn promoted_by_the_restore(path: &Path, name: &str, proofs: &[PromotedRoot]) -> 
     )
 }
 
+/// What settling an interrupted restore left that the user should hear about.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RestoreRecovery {
+    /// Where what no journal proves is the restore's was kept (moved aside, never deleted).
+    pub(crate) kept: Option<PathBuf>,
+    /// Roots the journal recorded as absent before the restore and that rollback cannot prove
+    /// the restore promoted: the player's (or the game's) own, left in place untouched.
+    pub(crate) left_in_place: Vec<String>,
+}
+
 /// Where recovery keeps what no journal proves is the restore's: a folder of its own in the
-/// instance, made the first time something is kept, never deleted by Agora, and reported.
+/// instance, made the first time something is kept, never deleted by Agora, and reported. It also
+/// notes the roots rollback left in place because they are not the restore's.
 struct Kept<'a> {
     instance_dir: &'a Path,
     folder: Option<PathBuf>,
+    left_in_place: Vec<String>,
 }
 
 impl<'a> Kept<'a> {
@@ -2578,6 +2597,7 @@ impl<'a> Kept<'a> {
         Self {
             instance_dir,
             folder: None,
+            left_in_place: Vec::new(),
         }
     }
 
@@ -2610,8 +2630,11 @@ impl<'a> Kept<'a> {
         Ok(to)
     }
 
-    fn into_folder(self) -> Option<PathBuf> {
-        self.folder
+    fn into_recovery(self) -> RestoreRecovery {
+        RestoreRecovery {
+            kept: self.folder,
+            left_in_place: self.left_in_place,
+        }
     }
 }
 
@@ -3355,8 +3378,13 @@ fn rollback_restore(
             agora_game_api::Probe::Present(_) => {}
         }
         if !promoted_by_the_restore(&live, entry_name, proofs) {
-            // Not provably the restore's: it may be the player's. Kept, never deleted.
-            if let Err(e) = kept.keep(&live, "instance") {
+            // Not provably the restore's: it is the player's (or the game's). A root that was
+            // absent before the restore is left where it is, untouched: the pre-restore state plus
+            // the player's own work. One whose backup goes back needs its place, so it is kept
+            // aside instead; never deleted either way.
+            if !moved_current.contains(entry_name) {
+                kept.left_in_place.push(entry_name.clone());
+            } else if let Err(e) = kept.keep(&live, "instance") {
                 errors.push(format!("could not keep {entry_name} aside: {e}"));
             }
             continue;
@@ -3441,7 +3469,7 @@ fn undo_restore(
     moved_current: &[String],
     proofs: &[PromotedRoot],
     restore_id: &str,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<RestoreRecovery, String> {
     let mut kept = Kept::new(instance_dir);
     rollback_restore(
         instance_dir,
@@ -3452,19 +3480,39 @@ fn undo_restore(
         restore_id,
         &mut kept,
     )?;
-    Ok(kept.into_folder())
+    Ok(kept.into_recovery())
 }
 
-fn combine_restore_error(primary: String, rollback: Result<Option<PathBuf>, String>) -> String {
+fn combine_restore_error(primary: String, rollback: Result<RestoreRecovery, String>) -> String {
     match rollback {
-        Ok(None) => format!("{primary}; original instance state was restored"),
-        Ok(Some(kept)) => format!(
-            "{primary}; original instance state was restored, and what was not the restore's \
-             was kept at {}",
-            kept.display()
+        Ok(recovery) => format!(
+            "{primary}; original instance state was restored{}",
+            recovery_notes(&recovery)
+                .iter()
+                .map(|note| format!("; {note}"))
+                .collect::<String>()
         ),
         Err(rollback_error) => format!("{primary}; {rollback_error}"),
     }
+}
+
+/// What a settled restore left for the user to know, one sentence each.
+pub(crate) fn recovery_notes(recovery: &RestoreRecovery) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !recovery.left_in_place.is_empty() {
+        notes.push(format!(
+            "{} did not exist before the restore and is not the restore's, so it was left in \
+             place",
+            recovery.left_in_place.join(", ")
+        ));
+    }
+    if let Some(kept) = &recovery.kept {
+        notes.push(format!(
+            "what was not the restore's was kept aside, not deleted, at {}",
+            kept.display()
+        ));
+    }
+    notes
 }
 
 /// Clear the restore journal once the transaction is over without leaving work behind.
@@ -5369,8 +5417,8 @@ mod tests {
     }
 
     /// A restore cut off after writing its journal and before promoting `saves` (absent before it
-    /// began): a `saves` the player made since is not the restore's, so rollback keeps it, never
-    /// deletes it (review batch 2, D).
+    /// began): a `saves` the player made since is not the restore's, so rollback leaves it in place,
+    /// untouched, and says so: the pre-restore state plus the player's own work (review batch 2, D).
     #[test]
     fn rollback_keeps_a_root_the_player_made_after_the_crash() {
         let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
@@ -5394,17 +5442,69 @@ mod tests {
         let (actions, warnings) = crate::staged_apply::recover_instances(&ctx);
 
         rolled_back(&inst);
-        let kept = files_of(&inst)
-            .into_iter()
-            .any(|(name, bytes)| name.ends_with("level.dat") && bytes == b"the player's world");
-        assert!(
-            kept,
-            "the player's world survives: {actions:?} {warnings:?}"
+        assert_eq!(
+            fs::read(inst.join("saves").join("world").join("level.dat")).unwrap(),
+            b"the player's world",
+            "the player's world is where it was, byte for byte: {actions:?} {warnings:?}"
+        );
+        let saves: Vec<String> = files_of(&inst)
+            .into_keys()
+            .filter(|name| name.contains("saves") || name.ends_with("level.dat"))
+            .collect();
+        assert_eq!(
+            saves.len(),
+            1,
+            "nothing was moved or copied aside: {saves:?}"
         );
         assert!(
-            inst.join("saves").join("world").join("level.dat").is_file()
-                || warnings.iter().any(|line| line.contains("kept")),
-            "a world moved aside is reported: {warnings:?}"
+            warnings
+                .iter()
+                .any(|line| line.contains("saves") && line.contains("left in place")),
+            "the report names it: {warnings:?}"
+        );
+    }
+
+    /// The same rule through `restore_snapshot`: the outcome of the next restore names the root an
+    /// earlier rollback left in place (review batch 2, D).
+    #[test]
+    fn a_restore_outcome_names_a_root_rollback_left_in_place() {
+        let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
+        let mut journal = RestoreJournal::read(&inst).unwrap().unwrap();
+        journal.original.push(SnapshotRoot {
+            name: "saves".into(),
+            state: RootState::Absent,
+        });
+        journal.target.push(SnapshotRoot {
+            name: "saves".into(),
+            state: RootState::Directory,
+        });
+        journal.write(&inst).unwrap();
+        fs::create_dir_all(inst.join("saves").join("world")).unwrap();
+        fs::write(
+            inst.join("saves").join("world").join("level.dat"),
+            b"the player's world",
+        )
+        .unwrap();
+
+        let recovery = recover_interrupted_restore(&inst).unwrap();
+
+        assert_eq!(recovery.left_in_place, vec!["saves".to_string()]);
+        assert_eq!(
+            fs::read(inst.join("saves").join("world").join("level.dat")).unwrap(),
+            b"the player's world"
+        );
+        let notes = recovery_notes(&recovery);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("saves") && note.contains("left in place")),
+            "{notes:?}"
+        );
+        // An in-process restore reports the same in its outcome.
+        let error = combine_restore_error("x".into(), Ok(recovery));
+        assert!(
+            error.contains("saves") && error.contains("left in place"),
+            "{error}"
         );
     }
 
@@ -5433,10 +5533,14 @@ mod tests {
         }
         journal.write(&inst).unwrap();
 
-        let kept = recover_interrupted_restore(&inst).unwrap();
+        let recovery = recover_interrupted_restore(&inst).unwrap();
 
         assert!(!inst.join("shaderpacks").exists());
-        assert!(kept.is_none(), "nothing unproven was there: {kept:?}");
+        assert_eq!(
+            recovery,
+            RestoreRecovery::default(),
+            "nothing unproven was there"
+        );
         rolled_back(&inst);
         drop(ctx);
     }
@@ -5464,7 +5568,7 @@ mod tests {
             b"partial snapshot state",
             "the committed restore stays"
         );
-        let kept = kept.expect("what was kept is reported");
+        let kept = kept.kept.expect("what was kept is reported");
         assert!(
             files_of(&kept)
                 .into_iter()
@@ -5591,7 +5695,11 @@ mod tests {
                 state: RootState::Directory,
             }],
             committed: false,
-            promoted: Vec::new(),
+            // The restore journals each root, as the file it is, before promoting it.
+            promoted: vec![PromotedRoot {
+                name: "shaderpacks".into(),
+                identity: identity_of(&inst.join("shaderpacks")).unwrap().unwrap(),
+            }],
         }
         .write(&inst)
         .unwrap();

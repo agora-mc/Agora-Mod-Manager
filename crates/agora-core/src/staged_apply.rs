@@ -1092,11 +1092,9 @@ fn settle_through_guard_at_startup(
                     "Finished an interrupted snapshot restore in instance '{id}'."
                 ));
             }
-            if let Some(kept) = &settled.restore_kept {
+            for note in &settled.restore_notes {
                 warnings.push(format!(
-                    "Files in instance '{id}' that an interrupted snapshot restore did not make \
-                     were kept aside, not deleted: {}",
-                    kept.display()
+                    "Settling an interrupted snapshot restore in instance '{id}': {note}."
                 ));
             }
             if let Some(skipped) = &settled.conversion {
@@ -1157,8 +1155,9 @@ pub(crate) struct SettledRecords {
     pub(crate) publication_finished: bool,
     /// An interrupted snapshot restore was rolled back or finished.
     pub(crate) restore: bool,
-    /// Where settling the restore kept what its journal does not prove is the restore's.
-    pub(crate) restore_kept: Option<PathBuf>,
+    /// What settling the restore left the user to know: roots it left in place as not the
+    /// restore's, and where it kept what its journal does not prove is the restore's.
+    pub(crate) restore_notes: Vec<String>,
     /// An interrupted content conversion was finished, with what it kept aside.
     pub(crate) conversion: Option<Vec<crate::content_store::convert::ConvertSkip>>,
     /// The staged applies that were settled: [`StagedRecovery::RolledBack`] or
@@ -1246,16 +1245,12 @@ pub(crate) fn settle_under_new_guard(
     // (waiting in `.agora_pre_restore`): it is rolled back, or finished, before any writer reads.
     if crate::snapshot::has_interrupted_restore(&root) {
         match crate::snapshot::recover_interrupted_restore(&root) {
-            Ok(preserved) => {
+            Ok(recovery) => {
                 done.restore = true;
-                if let Some(preserved) = &preserved {
-                    eprintln!(
-                        "[snapshot] what an interrupted restore's journal does not explain was \
-                         kept at {}",
-                        preserved.display()
-                    );
+                done.restore_notes = crate::snapshot::recovery_notes(&recovery);
+                for note in &done.restore_notes {
+                    eprintln!("[snapshot] settling an interrupted restore: {note}");
                 }
-                done.restore_kept = preserved;
             }
             Err(error) => left.push(format!(
                 "an interrupted snapshot restore could not be settled: {error}"
