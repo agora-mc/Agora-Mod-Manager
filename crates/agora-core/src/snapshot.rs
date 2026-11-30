@@ -4811,6 +4811,147 @@ mod tests {
         assert!(!warnings.is_empty());
     }
 
+    /// Publish a live runtime lease for `id`, the way another Agora running the game does.
+    fn run_the_game(ctx: &crate::ctx::Ctx, id: &str) {
+        let generation = crate::instance_runtime::publish_starting(&ctx.paths, id).unwrap();
+        let me = crate::process_identity::capture_self().unwrap();
+        crate::instance_runtime::publish_running(&ctx.paths, id, &generation, me).unwrap();
+    }
+
+    /// Every file under `root`, by path, with its bytes (the snapshot bookkeeping aside).
+    fn files_of(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path == root.join(".agora_snapshots") {
+                    continue;
+                }
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    folders.push(path);
+                } else {
+                    let name = path.strip_prefix(root).unwrap().display().to_string();
+                    files.insert(name, fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// `agora instance recover` (and the banner's Try again / Keep files aside) never settles or
+    /// moves an interrupted restore under a game another Agora is running (review A1).
+    #[test]
+    fn resolving_an_interrupted_restore_while_its_game_runs_is_busy_and_moves_nothing() {
+        for keep_aside in [false, true] {
+            let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
+            run_the_game(&ctx, "inst");
+            let before = files_of(&inst);
+
+            let resolution = crate::instance_recovery::resolve(&ctx, "inst", keep_aside).unwrap();
+
+            assert!(
+                resolution.busy.is_some(),
+                "keep_aside {keep_aside}: {resolution:?}"
+            );
+            assert!(resolution.settled.is_empty() && resolution.kept_at.is_empty());
+            assert_eq!(files_of(&inst), before, "keep_aside {keep_aside}");
+            assert!(pre_restore_dir(&inst).is_dir());
+        }
+    }
+
+    /// A guard the user allowed while the game runs (a save backup while playing) must not roll an
+    /// interrupted restore back under the game: it is refused, and the restore stays (review A3).
+    #[test]
+    fn a_guard_allowed_while_the_game_runs_does_not_settle_a_restore_under_the_game() {
+        let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
+        run_the_game(&ctx, "inst");
+        let before = files_of(&inst);
+
+        let refused = crate::instance_runtime::InstanceGuard::for_mutation_while_running(
+            &ctx,
+            "inst",
+            "a save backup",
+        )
+        .unwrap_err();
+
+        assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+        assert_eq!(
+            files_of(&inst),
+            before,
+            "nothing moved under the running game"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = runtime
+            .block_on(
+                crate::instance_runtime::InstanceGuard::for_mutation_while_running_async(
+                    &ctx,
+                    "inst",
+                    "a save backup",
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+        assert_eq!(files_of(&inst), before);
+    }
+
+    /// The same guard on an idle instance settles the restore as every writer does.
+    #[test]
+    fn a_guard_allowed_while_the_game_runs_settles_a_restore_when_no_game_runs() {
+        let (_tmp, ctx, inst) = interrupted_restore_in_ctx();
+        drop(
+            crate::instance_runtime::InstanceGuard::for_mutation_while_running(
+                &ctx,
+                "inst",
+                "a save backup",
+            )
+            .unwrap(),
+        );
+        rolled_back(&inst);
+    }
+
+    /// Keeping a restore aside checks its backup folder before it moves anything: a link there
+    /// refuses the whole keep-aside, so the journal and marker are never half moved (review N).
+    #[test]
+    fn keeping_a_restore_aside_with_a_linked_backup_folder_moves_nothing() {
+        let (tmp, ctx, inst) = interrupted_restore_in_ctx();
+        // A journal recovery cannot read, so the way out is keeping it aside.
+        fs::write(restore_journal_path(&inst), b"{ half written").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(elsewhere.join("mods")).unwrap();
+        fs::write(elsewhere.join("mods").join("theirs.jar"), b"not agora's").unwrap();
+        let pre = pre_restore_dir(&inst);
+        fs::rename(&pre, tmp.path().join("real-backup")).unwrap();
+        assert!(
+            make_folder_link(&elsewhere, &pre),
+            "this process cannot create a folder link, so the check must not be skipped silently"
+        );
+
+        let result = crate::instance_recovery::resolve(&ctx, "inst", true);
+
+        assert!(
+            result.as_ref().map_or(true, |done| done.kept_at.is_empty()),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read(restore_journal_path(&inst)).unwrap(),
+            b"{ half written",
+            "the journal was not moved"
+        );
+        assert!(
+            inst.join(RESTORE_MARKER).exists(),
+            "the marker was not moved"
+        );
+        assert_eq!(
+            fs::read(elsewhere.join("mods").join("theirs.jar")).unwrap(),
+            b"not agora's"
+        );
+    }
+
     /// A journal that cannot be read is kept, with the evidence, and the instance waits for a hand
     /// (it used to read as "no journal" and be ignored for good).
     #[test]

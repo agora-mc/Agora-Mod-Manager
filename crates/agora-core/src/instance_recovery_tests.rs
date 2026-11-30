@@ -325,3 +325,78 @@ fn a_folder_name_that_is_not_one_component_is_refused() {
     assert!(resolve(&ctx, "../outside", true).is_err());
     assert!(pending(&ctx, "a/b").is_err());
 }
+
+// ---------------------------------------------------------------------------
+// 5. One admission: nothing is settled or moved under a running game (review A1, B)
+// ---------------------------------------------------------------------------
+
+/// Publish a live runtime lease for `id`, the way another Agora running the game does.
+fn run_the_game(ctx: &Ctx, id: &str) {
+    let generation = crate::instance_runtime::publish_starting(&ctx.paths, id).unwrap();
+    let me = crate::process_identity::capture_self().unwrap();
+    crate::instance_runtime::publish_running(&ctx.paths, id, &generation, me).unwrap();
+}
+
+#[test]
+fn resolving_a_stage_while_its_game_runs_is_busy_and_moves_nothing() {
+    for keep_aside in [false, true] {
+        for settleable in [false, true] {
+            let (_dir, ctx, root) = fixture();
+            if settleable {
+                // A stage recovery would clear at once (a crash inside `begin`).
+                let folder = staged_apply::stage_root(&root).join("op-marker-only");
+                crate::recovery::write_marker(&folder.join(".owner.json"), "op-marker-only")
+                    .unwrap();
+            } else {
+                stuck_stage(&root);
+            }
+            run_the_game(&ctx, ID);
+            let before = tree(&root);
+            let case = format!("keep_aside {keep_aside}, settleable {settleable}");
+
+            let resolution = resolve(&ctx, ID, keep_aside).unwrap();
+
+            assert!(resolution.busy.is_some(), "{case}: {resolution:?}");
+            assert!(
+                resolution.settled.is_empty() && resolution.kept_at.is_empty(),
+                "{case}: {resolution:?}"
+            );
+            assert_eq!(tree(&root), before, "{case}: nothing moved");
+            assert!(staged_apply::stage_root(&root).is_dir(), "{case}");
+        }
+    }
+}
+
+/// A folder holding a publication record recovery cannot settle (one naming another instance)
+/// is refused to every writer, as `pending` and the banner say it needs attention (review B).
+#[test]
+fn a_publication_record_that_needs_a_hand_refuses_every_writer() {
+    let (_dir, ctx, _root) = fixture();
+    let folder = copied_record(&ctx);
+    let before = tree(&folder);
+
+    let refused = InstanceGuard::for_mutation(&ctx, "other", "a later change").unwrap_err();
+    assert_eq!(
+        refused.code(),
+        ErrorCode::InstanceNeedsAttention.as_str(),
+        "{refused}"
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let refused = runtime
+        .block_on(InstanceGuard::for_mutation_async(
+            &ctx,
+            "other",
+            "a later change",
+        ))
+        .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        ErrorCode::InstanceNeedsAttention.as_str(),
+        "{refused}"
+    );
+    assert_eq!(tree(&folder), before, "the record and the folder are kept");
+}

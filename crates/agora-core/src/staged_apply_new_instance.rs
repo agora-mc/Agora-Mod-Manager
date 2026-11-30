@@ -23,7 +23,7 @@ use super::{
     database, forget_receipt, io, plain_directory, receipt_present, refused, StagedRecovery,
 };
 use crate::error::{LauncherError, LauncherResult};
-use crate::lock_manager::{LockManager, LockResource};
+use crate::lock_manager::{LockGuard, LockManager, LockResource};
 use crate::process_identity;
 use crate::recovery::{
     self, Decision, Envelope, JournalRead, JournalState, NoContentProof, OperationKind, OwnedPath,
@@ -262,41 +262,10 @@ pub(crate) fn settle(
     folder: &Path,
     conn: Option<&rusqlite::Connection>,
 ) -> StagedRecovery {
-    let journal_path = folder.join(JOURNAL);
-    let read = recovery::read::<State>(&journal_path);
-    let journal: Journal = match &read {
-        JournalRead::Valid(valid) => match valid.payload::<Journal>() {
-            Ok(journal) => journal,
-            Err(problem) => {
-                return StagedRecovery::NeedsHand(format!(
-                    "the publication record {} cannot be used: {problem:?}. Nothing was changed.",
-                    journal_path.display()
-                ))
-            }
-        },
-        JournalRead::Absent => {
-            return StagedRecovery::NeedsHand(format!(
-                "{} disappeared while it was being read",
-                journal_path.display()
-            ))
-        }
-        other => {
-            return StagedRecovery::NeedsHand(format!(
-                "the publication record {} cannot be used: {other:?}. Nothing was changed.",
-                journal_path.display()
-            ))
-        }
+    let (journal, read) = match read_for_settle(folder) {
+        Ok(found) => found,
+        Err(outcome) => return outcome,
     };
-    let operation = journal.envelope.operation_id.clone();
-    // A record that names neither of the folder's names was copied or moved here: not ours to act on.
-    if folder != journal.staging && folder != journal.final_dir {
-        return StagedRecovery::NeedsHand(format!(
-            "{} holds a publication record for {}, so Agora cannot tell it is its own. Nothing was \
-             changed.",
-            folder.display(),
-            journal.final_dir.display()
-        ));
-    }
     let resource = LockResource::Instance(journal.instance_id.clone());
     let lock = match locks.acquire_with_timeout_typed(
         resource.clone(),
@@ -312,8 +281,86 @@ pub(crate) fn settle(
             return StagedRecovery::NeedsHand(error.to_string())
         }
     };
+    settle_locked(&lock, folder, journal, read, conn)
+}
+
+/// [`settle`] under the lock of instance `held` the caller already holds (an instance guard: the
+/// lock is not re-entrant, so it is never taken again). A record naming another instance is not
+/// this lock's to settle, and needs a hand.
+pub(crate) fn settle_holding(
+    lock: &LockGuard,
+    held: &str,
+    folder: &Path,
+    conn: Option<&rusqlite::Connection>,
+) -> StagedRecovery {
+    let (journal, read) = match read_for_settle(folder) {
+        Ok(found) => found,
+        Err(outcome) => return outcome,
+    };
+    if journal.instance_id != held {
+        return StagedRecovery::NeedsHand(format!(
+            "{} holds a publication record for instance '{}', not '{held}'. Nothing was changed.",
+            folder.display(),
+            journal.instance_id
+        ));
+    }
+    settle_locked(lock, folder, journal, read, conn)
+}
+
+/// The publication record in `folder`, read once (the decision acts on this very read), or the
+/// outcome when it cannot be used or is not this folder's.
+fn read_for_settle(folder: &Path) -> Result<(Journal, JournalRead<State>), StagedRecovery> {
+    let journal_path = folder.join(JOURNAL);
+    let read = recovery::read::<State>(&journal_path);
+    let journal: Journal = match &read {
+        JournalRead::Valid(valid) => match valid.payload::<Journal>() {
+            Ok(journal) => journal,
+            Err(problem) => {
+                return Err(StagedRecovery::NeedsHand(format!(
+                    "the publication record {} cannot be used: {problem:?}. Nothing was changed.",
+                    journal_path.display()
+                )))
+            }
+        },
+        JournalRead::Absent => {
+            return Err(StagedRecovery::NeedsHand(format!(
+                "{} disappeared while it was being read",
+                journal_path.display()
+            )))
+        }
+        other => {
+            return Err(StagedRecovery::NeedsHand(format!(
+                "the publication record {} cannot be used: {other:?}. Nothing was changed.",
+                journal_path.display()
+            )))
+        }
+    };
+    // A record that names neither of the folder's names was copied or moved here: not ours to act on.
+    if folder != journal.staging && folder != journal.final_dir {
+        return Err(StagedRecovery::NeedsHand(format!(
+            "{} holds a publication record for {}, so Agora cannot tell it is its own. Nothing was \
+             changed.",
+            folder.display(),
+            journal.final_dir.display()
+        )));
+    }
+    Ok((journal, read))
+}
+
+/// Settle the publication `journal` (read as `read`) in `folder`, under the lock of the instance
+/// it names.
+fn settle_locked(
+    lock: &LockGuard,
+    folder: &Path,
+    journal: Journal,
+    read: JournalRead<State>,
+    conn: Option<&rusqlite::Connection>,
+) -> StagedRecovery {
+    let journal_path = folder.join(JOURNAL);
+    let operation = journal.envelope.operation_id.clone();
+    let resource = LockResource::Instance(journal.instance_id.clone());
     let decision = recovery::decide_holding_reading(
-        &lock,
+        lock,
         &resource,
         Some(&journal_path),
         || read,
@@ -614,6 +661,71 @@ mod tests {
             1,
             "the disagreement is reported: {warnings:?}"
         );
+        assert_eq!(std::fs::read(final_dir.join("mods/a.jar")).unwrap(), b"a");
+    }
+
+    /// Mark the publication record in `folder` as written by a process that has ended, as the next
+    /// Agora finds it.
+    fn writer_gone(folder: &Path) {
+        let journal = folder.join(JOURNAL);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        value["writer"]["pid"] = serde_json::json!(u32::MAX - 1);
+        std::fs::write(&journal, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    /// A registered instance whose publication record needs a hand (the receipt is gone) refuses
+    /// every writer, sync and async, and keeps the record and the folder (review B).
+    #[test]
+    fn a_registered_instance_whose_record_needs_a_hand_refuses_every_writer() {
+        let (_dir, ctx, mut conn) = fixture();
+        let (staging, final_dir) = built(&ctx);
+        publish(&staging, &final_dir).unwrap();
+        let operation = commit_receipt(&final_dir, &mut conn, |tx| {
+            crate::db::upsert_instance(tx, "minecraft", &registered_row())
+                .map_err(|error| refused(error.to_string()))
+        })
+        .unwrap();
+        forget_receipt(&conn, &operation).unwrap();
+        writer_gone(&final_dir);
+        let journal = std::fs::read(final_dir.join(JOURNAL)).unwrap();
+
+        let refused = crate::instance_runtime::InstanceGuard::for_mutation(&ctx, "new", "a change")
+            .unwrap_err();
+        assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = runtime
+            .block_on(crate::instance_runtime::InstanceGuard::for_mutation_async(
+                &ctx, "new", "a change",
+            ))
+            .unwrap_err();
+        assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+
+        assert_eq!(std::fs::read(final_dir.join(JOURNAL)).unwrap(), journal);
+        assert!(final_dir.join(MARKER).exists());
+        assert_eq!(std::fs::read(final_dir.join("mods/a.jar")).unwrap(), b"a");
+    }
+
+    /// A registered instance whose record only needs clearing is finished by the next writer's
+    /// guard, under the lock the guard holds (never taken twice).
+    #[test]
+    fn the_next_writer_clears_the_record_of_a_registered_instance() {
+        let (_dir, ctx, mut conn) = fixture();
+        let (staging, final_dir) = built(&ctx);
+        publish(&staging, &final_dir).unwrap();
+        commit_receipt(&final_dir, &mut conn, register).unwrap();
+        writer_gone(&final_dir);
+
+        drop(
+            crate::instance_runtime::InstanceGuard::for_mutation(&ctx, "new", "a change").unwrap(),
+        );
+
+        assert!(!final_dir.join(JOURNAL).exists() && !final_dir.join(MARKER).exists());
+        assert_eq!(receipts(&conn), 0);
         assert_eq!(std::fs::read(final_dir.join("mods/a.jar")).unwrap(), b"a");
     }
 

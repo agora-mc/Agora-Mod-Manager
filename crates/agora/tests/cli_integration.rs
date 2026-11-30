@@ -9040,3 +9040,41 @@ fn instance_recover_explains_then_keeps_an_unsettled_change_aside() {
     assert!(again.status.success());
     assert!(String::from_utf8_lossy(&again.stdout).contains("no interrupted change"));
 }
+
+/// `--json instance recover` on a change it cannot settle prints exactly one JSON value on
+/// standard output (the resolution) and still exits non-zero; the error goes to standard error.
+#[test]
+fn instance_recover_json_prints_one_value_for_an_unsettled_change() {
+    let (_tmp, data_dir) = temp_data_dir();
+    run_agora(&data_dir, &["paths"]);
+    create_vanilla_instance(&data_dir, "stuck-json", "1.21");
+    let stage = data_dir
+        .join("instances")
+        .join("stuck-json")
+        .join(".agora_stage")
+        .join("op-without-journal");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("half.jar"), b"half").unwrap();
+
+    let asked = run_agora_json(&data_dir, &["instance", "recover", "stuck-json"]);
+
+    assert!(
+        !asked.status.success(),
+        "an unsettled change is not success"
+    );
+    let stdout = String::from_utf8_lossy(&asked.stdout);
+    let mut values = serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>();
+    let first = values
+        .next()
+        .expect("one JSON value on stdout")
+        .unwrap_or_else(|error| panic!("{error}: {stdout}"));
+    assert!(
+        values.next().is_none(),
+        "exactly one JSON value on stdout: {stdout}"
+    );
+    assert_eq!(
+        first["resolution"]["unresolved"].as_array().unwrap().len(),
+        1
+    );
+    assert!(stage.join("half.jar").exists());
+}
