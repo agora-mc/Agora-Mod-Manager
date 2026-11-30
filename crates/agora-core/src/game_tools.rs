@@ -2132,11 +2132,12 @@ fn wait_for_tree(dir: &Path, launched: &mut LaunchedGame, cancel: &CancellationT
                 code = status.code();
             }
         }
-        let running = game_launch::processes_running_from(dir);
-        if !running.is_empty() || !child_done {
+        // A process the scan could not identify may be part of the run: keep waiting.
+        let running = game_launch::processes_running_from(dir).may_be_running();
+        if running || !child_done {
             quiet_since = Instant::now();
         }
-        if child_done && running.is_empty() && quiet_since.elapsed() >= QUIET {
+        if child_done && !running && quiet_since.elapsed() >= QUIET {
             break;
         }
         std::thread::sleep(POLL);
@@ -2146,6 +2147,40 @@ fn wait_for_tree(dir: &Path, launched: &mut LaunchedGame, cancel: &CancellationT
         code,
         cancelled,
         output,
+    }
+}
+
+/// Wait until every process of the tool's job has ended: the positive evidence a swap needs that
+/// the run is over, because a process the tool started outside the install folder is seen by
+/// nothing else. A cancel ends the job. `Err` when that cannot be told (no job, or a job that
+/// cannot be asked). Where there are no jobs (not Windows), the direct process and the
+/// install-folder scan are all there is.
+fn wait_for_job(launched: &LaunchedGame, cancel: &CancellationToken) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let Some(job) = launched.identity.job.as_deref() else {
+            return Err(
+                "the tool was not started in a job, so what it started cannot be seen".into(),
+            );
+        };
+        let mut cancelled = false;
+        loop {
+            match crate::process_job::members(job) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(why) => return Err(format!("its job could not be asked ({why})")),
+            }
+            if !cancelled && cancel.is_cancelled() {
+                cancelled = true;
+                let _ = crate::process_job::terminate(job);
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (launched, cancel);
+        Ok(())
     }
 }
 
@@ -3861,6 +3896,7 @@ fn run_by_swap(
 
     game_tool_swap::preflight(
         &ctx.test_seams,
+        &*ctx.process_view(),
         &install,
         &real_data,
         &aside,
@@ -3908,9 +3944,13 @@ fn run_by_swap(
         copy_dir: copy.copy_dir.clone(),
         swap_dir: copy.location.swap_dir.clone(),
         processes: Vec::new(),
+        real_identity: None,
+        copy_identity: None,
     };
-    // The journal is written, and made durable, before the copy or the real Data is touched.
-    if let Err(e) = game_tool_swap::write_journal(ctx, &journal) {
+    // The journal is written, and made durable, with the real Data's identity and the ownership
+    // marker, before the copy or the real Data is touched.
+    if let Err(e) = game_tool_swap::begin(ctx, &mut journal) {
+        let _ = game_tool_swap::remove_journal(ctx, &journal);
         let _ = release_session_locked(ctx, &swap_lock, definition, &store, &swapped.launch_id);
         return Err(e.into());
     }
@@ -3929,6 +3969,19 @@ fn run_by_swap(
             ))
         }
     };
+    // The copy is made and carries this run's marker: its identity is recorded before anything is
+    // renamed, so recovery can tell this run's copy from any other folder.
+    if let Err(e) = game_tool_swap::record_copy(ctx, &mut journal) {
+        return Err(abandon_swap(
+            ctx,
+            &swap_lock,
+            definition,
+            &store,
+            &swapped.launch_id,
+            &journal,
+            e.into(),
+        ));
+    }
     if let Err(e) = game_tool_swap::engage(&journal) {
         return Err(abandon_swap(
             ctx,
@@ -4030,6 +4083,20 @@ fn run_by_swap(
     }
     let mut launched = match launcher.launch_capturing(&prepared_launch) {
         Ok(launched) => launched,
+        // The tool was started, but which process it is could not be recorded: it may be running
+        // on the copy right now. Putting the real Data back under it is the one thing not to do,
+        // so the swap, its journal (still spawning) and the user-files session are kept, and
+        // recovery needs a hand.
+        Err(LaunchError::ProcessCapture(detail)) => {
+            let _ = watch.finish();
+            return Err(ToolError::Other(format!(
+                "the tool was started, but Agora could not record its process ({detail}), so it \
+                 may still be running. The swap was kept: the copy stays in place of Data and the \
+                 swap journal says a tool was spawning. When no tool of instance {instance_id} \
+                 is running, run `agora games tools-swap restore`, which says what to check by \
+                 hand."
+            )));
+        }
         Err(e) => {
             let _ = watch.finish();
             return Err(put_back_after(
@@ -4072,6 +4139,17 @@ fn run_by_swap(
     }
 
     let exit = wait_for_tree(&install, &mut launched, cancel);
+    // The direct process has exited and nothing runs from the install folder, but a process the
+    // tool started elsewhere may still be at work on the copy. The real Data comes back only on
+    // positive evidence that the whole run ended: the tool's job is empty.
+    if let Err(why) = wait_for_job(&launched, cancel) {
+        let _ = watch.finish();
+        return Err(ToolError::Other(format!(
+            "the tool's own process has exited, but Agora cannot tell whether everything it \
+             started has ({why}). The swap was kept: the copy stays in place of Data. When no tool \
+             of instance {instance_id} is running, run `agora games tools-swap restore`."
+        )));
+    }
     let installed = watch.finish();
 
     // The tool has exited and the post-exit capture window is open (disengage, capture, finish,
@@ -4229,9 +4307,10 @@ fn outside_data(changes: InstallChanges) -> InstallChanges {
     }
 }
 
-/// A swap that did not get as far as the tool: the real Data is put back if it moved, the copy is
-/// discarded, and the journal goes last. If the real Data cannot be put back, the copy and the journal
-/// are kept for the next check and that error is returned instead.
+/// A swap that did not get as far as the tool: recovered exactly as a crash would be, under the
+/// lock the run holds, from the journal on disk (the real Data is put back if it moved, this run's
+/// copy is discarded, and the journal goes last). If the real Data cannot be put back, the copy and
+/// the journal are kept for the next check and that error is returned instead.
 #[allow(clippy::too_many_arguments)]
 fn abandon_swap(
     ctx: &Ctx,
@@ -4242,10 +4321,10 @@ fn abandon_swap(
     journal: &SwapJournal,
     error: ToolError,
 ) -> ToolError {
-    if let Err(e) = game_tool_swap::restore_and_discard(journal) {
+    debug_assert_eq!(journal.game, definition.id.as_str());
+    if let Err(e) = game_tool_swap::recover_store_unlocked(ctx, lock, &definition.id, store) {
         return e.into();
     }
-    let _ = game_tool_swap::remove_journal(ctx, journal);
     let _ = release_session_locked(ctx, lock, definition, store, launch_id);
     error
 }

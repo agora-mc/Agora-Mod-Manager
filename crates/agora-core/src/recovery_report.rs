@@ -182,7 +182,7 @@ pub fn report_with(paths: &AppPaths, view: &dyn ProcessView) -> RecoveryReport {
         &mut report,
         pending_claims_restore(paths, &pending),
     );
-    file_journals(paths, &mut report);
+    file_journals(paths, view, &mut report);
     recently_deleted(paths, &mut report);
     snapshot_object_migration(paths, view, &mut report);
     instance_journals(paths, &mut report);
@@ -201,7 +201,12 @@ fn instance_journals(paths: &AppPaths, report: &mut RecoveryReport) {
     let folders = match read_children(paths.instances_root(), None) {
         Ok(folders) => folders,
         Err(reason) => {
-            for kind in [JournalKind::StagedApply, JournalKind::NewInstance] {
+            for kind in [
+                JournalKind::StagedApply,
+                JournalKind::NewInstance,
+                JournalKind::ContentConvert,
+                JournalKind::SnapshotRestore,
+            ] {
                 report.not_searched.push(KindNotSearched {
                     kind,
                     reason: reason.clone(),
@@ -588,14 +593,14 @@ fn pending_claims_restore(_paths: &AppPaths, pending: &bool) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Tool swaps and user-files sessions: files, each with the game/store lock its writer holds.
-fn file_journals(paths: &AppPaths, report: &mut RecoveryReport) {
+fn file_journals(paths: &AppPaths, view: &dyn ProcessView, report: &mut RecoveryReport) {
     let locks = LockManager::new(paths.locks_root());
     match read_children(paths.tool_swaps_root(), Some("json")) {
         Ok(found) => {
             for path in found {
                 report
                     .entries
-                    .push(file_entry(JournalKind::ToolSwap, &path, &locks));
+                    .push(file_entry(JournalKind::ToolSwap, &path, &locks, view));
             }
         }
         Err(reason) => report.not_searched.push(KindNotSearched {
@@ -617,7 +622,7 @@ fn file_journals(paths: &AppPaths, report: &mut RecoveryReport) {
                 }
                 report
                     .entries
-                    .push(file_entry(JournalKind::UserFiles, &journal, &locks));
+                    .push(file_entry(JournalKind::UserFiles, &journal, &locks, view));
             }
         }
         Err(reason) => report.not_searched.push(KindNotSearched {
@@ -634,7 +639,12 @@ fn file_journals(paths: &AppPaths, report: &mut RecoveryReport) {
 /// those files, and that is busy whatever the journal says. No command is printed: the explicit
 /// restore commands for these kinds need a registered game, and this report does not get to promise
 /// a command it has not been able to run.
-fn file_entry(kind: JournalKind, path: &Path, locks: &LockManager) -> JournalEntry {
+fn file_entry(
+    kind: JournalKind,
+    path: &Path,
+    locks: &LockManager,
+    view: &dyn ProcessView,
+) -> JournalEntry {
     let mut entry = JournalEntry {
         kind,
         resource: path
@@ -697,7 +707,7 @@ fn file_entry(kind: JournalKind, path: &Path, locks: &LockManager) -> JournalEnt
                 return entry;
             }
             LockProbe::Free => {
-                decide_file_journal(&mut entry, path, &document, &resource, locks);
+                decide_file_journal(&mut entry, path, &document, &resource, locks, view);
                 return entry;
             }
         },
@@ -721,6 +731,7 @@ fn decide_file_journal(
     document: &serde_json::Value,
     resource: &LockResource,
     locks: &LockManager,
+    view: &dyn ProcessView,
 ) {
     let game = document
         .get("game")
@@ -765,28 +776,57 @@ fn decide_file_journal(
                 resource,
                 || crate::recovery::read_document(&bytes, &label),
                 &crate::recovery::NoContentProof,
-                &OsProcesses,
+                view,
             );
+            // A path whose proof did not match is one the recovery refuses to move.
+            if let crate::recovery::ReadOnlyDecision::WouldAct(_, left_alone) = &decision {
+                if let Some((owned, why)) = left_alone.first() {
+                    entry.outcome = RecoveryOutcome::NeedsHand;
+                    entry.reason = format!(
+                        "{} is not the folder this swap recorded ({why}), so recovery would not \
+                         move anything.",
+                        owned.display()
+                    );
+                    entry.command = Some(restore);
+                    return;
+                }
+            }
             if !settle_decision(entry, decision, &restore, &forced) {
                 return;
             }
-            match crate::game_tool_swap::read_journal(path) {
-                Ok(journal) if journal.spawning() => Some(
-                    "The run recorded that it was about to start the tool and no process it \
-                     recorded is provably gone, so a tool may be running that no record can see."
-                        .to_string(),
-                ),
-                Ok(journal) => {
-                    crate::game_tool_swap::recorded_process_running(&journal).map(|process| {
-                        format!(
-                            "The tool it started (pid {}) may still be running.",
-                            process.pid
-                        )
-                    })
-                }
+            let journal = match crate::game_tool_swap::parse_journal(&bytes, path) {
+                Ok(journal) => journal,
                 Err(error) => {
                     entry.outcome = RecoveryOutcome::NeedsHand;
                     entry.reason = error.to_string();
+                    return;
+                }
+            };
+            let marker = crate::game_tool_swap::owner_marker_for(path);
+            if journal.real_identity.is_none()
+                || journal.envelope.owned != journal.ownership(&marker)
+            {
+                entry.outcome = RecoveryOutcome::NeedsHand;
+                entry.reason = "The journal does not record which folder is the real Data (or \
+                                claims paths its own record does not name), so recovery would not \
+                                move anything."
+                    .into();
+                entry.command = Some(restore);
+                return;
+            }
+            // The same check the recovery makes before it moves anything.
+            match crate::game_tool_swap::run_check(&journal, view) {
+                crate::game_tool_swap::RunCheck::Over => None,
+                crate::game_tool_swap::RunCheck::StillGoing(why) => {
+                    Some(format!("The run may still be going: {why}."))
+                }
+                crate::game_tool_swap::RunCheck::NeedsHand(why) => {
+                    entry.outcome = RecoveryOutcome::NeedsHand;
+                    entry.reason = format!(
+                        "The swap journal: {why}. Recovery never restores that on its own; nothing \
+                         would be done automatically."
+                    );
+                    entry.command = Some(restore);
                     return;
                 }
             }
@@ -797,7 +837,7 @@ fn decide_file_journal(
                 resource,
                 || crate::recovery::read_document(&bytes, &label),
                 &crate::recovery::NoContentProof,
-                &OsProcesses,
+                view,
             );
             if !settle_decision(entry, decision, &restore, &forced) {
                 return;
@@ -813,12 +853,16 @@ fn decide_file_journal(
                     entry.command = Some(forced);
                     return;
                 }
+                // Recovery needs a hand here, never restores on its own (it cannot tell whether a
+                // tool it never recorded is running), and the forced restore is the way out.
                 Ok(journal) if crate::game_user_files::spawning_without_dead_process(&journal) => {
-                    Some(
-                        "The session recorded that it was about to start a tool and no process \
-                         it recorded is provably gone."
-                            .to_string(),
-                    )
+                    entry.outcome = RecoveryOutcome::NeedsHand;
+                    entry.reason = "The session recorded that it was about to start a tool and no \
+                                    process it recorded is provably gone, so a tool may be running \
+                                    that no record can see. Nothing would be done automatically."
+                        .into();
+                    entry.command = Some(forced);
+                    return;
                 }
                 Ok(journal) if crate::game_user_files::is_session_running(&journal) => Some(
                     "The game this session swapped the files in for may still be running."

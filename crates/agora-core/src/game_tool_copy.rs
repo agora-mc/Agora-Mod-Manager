@@ -8,8 +8,10 @@
 //! - **another volume**: `<install>\Data.agora-copy-<run>`, made for one run and deleted afterwards. Every
 //!   run copies everything in, and the changes come back out.
 //!
-//! Every copy holds `.agora-swap-copy.json` at its root, which says whose it is. A folder is deleted only
-//! when that marker matches the journal (or, for `remove-copy`, the instance). The kept copy's record,
+//! Every copy holds `.agora-swap-copy.json` at its root, which says whose it is: the instance, the kind
+//! and the run that last prepared it (a kept copy is rewritten with each run's id before that run
+//! touches it, so recovery can tell this run's copy from another's). A folder is deleted only when that
+//! marker matches the journal's run (or, for `remove-copy`, the instance). The kept copy's record,
 //! `swap-record.json`, sits beside it in the swap folder: what the copy held after the last plan, file by
 //! file, with the time of each copy and of each source, so the next run can tell what changed without
 //! reading the files.
@@ -34,9 +36,8 @@ use crate::game_tool_swap::{self, SpaceNeed, SwapError, SwapJournal, SwapLocatio
 pub const MARKER_FILE: &str = ".agora-swap-copy.json";
 /// The kept copy's record, beside the copy in the swap folder.
 pub const RECORD_FILE: &str = "swap-record.json";
-/// The copy's name inside the swap folder, and the run name of a kept copy's marker.
+/// The copy's name inside the swap folder.
 const KEPT_DIR: &str = "Data";
-const KEPT_RUN: &str = "kept";
 const FORMAT: u32 = 1;
 
 /// Whether a copy is kept between runs or made for one run.
@@ -52,14 +53,6 @@ impl CopyKind {
         match self {
             CopyKind::Kept => "kept",
             CopyKind::PerRun => "per_run",
-        }
-    }
-
-    /// What the marker's `run` names: `kept` for a kept copy, the run id for a per-run copy.
-    fn marker_run(self, run: &str) -> &str {
-        match self {
-            CopyKind::Kept => KEPT_RUN,
-            CopyKind::PerRun => run,
         }
     }
 }
@@ -190,23 +183,31 @@ fn is_current(
         && copy == Some((entry.size, entry.modified_unix_ms))
 }
 
-/// Whether a folder at `copy_dir` is the copy the marker names: `instance_id`, `kind` and the run.
-pub fn marker_matches(copy_dir: &Path, instance_id: &str, kind: CopyKind, run: &str) -> bool {
+/// The marker of the folder at `copy_dir`, when it is a plain folder with a marker Agora wrote.
+fn read_marker(copy_dir: &Path) -> Option<CopyMarker> {
     if game_tool_swap::is_reparse_point(copy_dir) || !copy_dir.is_dir() {
-        return false;
+        return None;
     }
-    let Ok(text) = std::fs::read_to_string(copy_dir.join(MARKER_FILE)) else {
-        return false;
-    };
-    let Ok(marker) = serde_json::from_str::<CopyMarker>(&text) else {
-        return false;
-    };
-    marker.format == FORMAT
-        && marker.instance_id == instance_id
-        && marker.kind == kind
-        && marker.run == kind.marker_run(run)
+    let text = std::fs::read_to_string(copy_dir.join(MARKER_FILE)).ok()?;
+    let marker = serde_json::from_str::<CopyMarker>(&text).ok()?;
+    (marker.format == FORMAT).then_some(marker)
 }
 
+/// Whether a folder at `copy_dir` is the copy of this run: its marker names `instance_id`, `kind`
+/// and `run`. This is the per-run proof recovery asks for before it moves or deletes a copy.
+pub fn marker_matches(copy_dir: &Path, instance_id: &str, kind: CopyKind, run: &str) -> bool {
+    read_marker(copy_dir)
+        .is_some_and(|m| m.instance_id == instance_id && m.kind == kind && m.run == run)
+}
+
+/// Whether a folder at `copy_dir` is a kept copy of `instance_id`, whichever run last prepared it:
+/// what a new run, `remove-copy` and an instance's deletion ask before they reuse or delete it. A
+/// run that holds the game's lock and has not moved the real `Data` may rebuild it.
+pub fn is_kept_copy_of(copy_dir: &Path, instance_id: &str) -> bool {
+    read_marker(copy_dir).is_some_and(|m| m.instance_id == instance_id && m.kind == CopyKind::Kept)
+}
+
+/// Write a copy's marker, durably: the bytes are on disk before the marker takes its name.
 fn write_marker(
     copy_dir: &Path,
     instance_id: &str,
@@ -217,11 +218,15 @@ fn write_marker(
         format: FORMAT,
         instance_id: instance_id.to_string(),
         kind,
-        run: kind.marker_run(run).to_string(),
+        run: run.to_string(),
     };
     let tmp = copy_dir.join(format!("{MARKER_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&marker)?)?;
-    std::fs::rename(&tmp, copy_dir.join(MARKER_FILE))?;
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&marker)?)?;
+        file.sync_all()?;
+    }
+    crate::recovery::durable_rename(&tmp, &copy_dir.join(MARKER_FILE), true)?;
     Ok(())
 }
 
@@ -277,7 +282,7 @@ fn make_writable(path: &Path) -> Result<(), SwapError> {
 }
 
 /// Clear read-only flags throughout a folder, then remove it. Only ever called on a marker-verified copy.
-fn remove_tree(dir: &Path) -> Result<(), SwapError> {
+pub(crate) fn remove_tree(dir: &Path) -> Result<(), SwapError> {
     fn clear(dir: &Path) -> Result<(), SwapError> {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
@@ -342,7 +347,7 @@ fn kept_record(instance_id: &str, swap_dir: &Path) -> Result<Option<CopyRecord>,
     if std::fs::symlink_metadata(&copy).is_err() {
         return Ok(None);
     }
-    if !marker_matches(&copy, instance_id, CopyKind::Kept, KEPT_RUN) {
+    if !is_kept_copy_of(&copy, instance_id) {
         return Err(SwapError::Refused(format!(
             "{} exists but is not Agora's kept copy of Data for instance {instance_id} (its marker does not match), so it was not touched. Nothing was changed. Move it away, then retry.",
             copy.display()
@@ -607,16 +612,26 @@ pub fn prepare(
 ) -> Result<(CopyRecord, CopyWork), SwapError> {
     match journal.copy_kind {
         CopyKind::Kept => match kept_record(&journal.instance_id, &journal.swap_dir)? {
-            Some(old) => update_kept(
-                ctx,
-                &journal.instance_id,
-                &journal.swap_dir,
-                &journal.copy_dir,
-                &old,
-                files,
-            ),
+            Some(old) => {
+                // The copy carries this run's id before this run changes it, so recovery can
+                // tell this run's copy from one another run left.
+                write_marker(
+                    &journal.copy_dir,
+                    &journal.instance_id,
+                    CopyKind::Kept,
+                    &journal.run,
+                )?;
+                update_kept(
+                    ctx,
+                    &journal.instance_id,
+                    &journal.swap_dir,
+                    &journal.copy_dir,
+                    &old,
+                    files,
+                )
+            }
             None => {
-                discard_copy(journal)?;
+                discard_kept(&journal.instance_id, &journal.swap_dir)?;
                 create_copy(
                     ctx,
                     CopyKind::Kept,
@@ -668,7 +683,7 @@ pub fn finish_copy(
                     Ok(work)
                 }
                 None => {
-                    discard_copy(journal)?;
+                    discard_kept(&journal.instance_id, &journal.swap_dir)?;
                     let (_, work) = create_copy(
                         ctx,
                         CopyKind::Kept,
@@ -685,8 +700,25 @@ pub fn finish_copy(
     }
 }
 
-/// Delete a copy the journal names, and the kept copy's record. Only a folder whose marker matches is
-/// deleted; a folder that is not Agora's copy stops the call with `Stuck`, and nothing is removed.
+/// Delete an instance's kept copy (whichever run last prepared it) and its record, before a run
+/// rebuilds it. A folder that is not this instance's kept copy refuses, and nothing is removed.
+fn discard_kept(instance_id: &str, swap_dir: &Path) -> Result<(), SwapError> {
+    let copy = swap_dir.join(KEPT_DIR);
+    if std::fs::symlink_metadata(&copy).is_ok() {
+        if !is_kept_copy_of(&copy, instance_id) {
+            return Err(SwapError::Stuck(format!(
+                "{} is not Agora's kept copy of Data for instance {instance_id} (its marker does not match), so Agora will not delete it. Nothing was deleted.",
+                copy.display()
+            )));
+        }
+        remove_tree(&copy)?;
+    }
+    remove_record(swap_dir)
+}
+
+/// Delete a copy the journal names, and the kept copy's record. Only a folder whose marker names the
+/// journal's run is deleted; a folder that is not this run's copy stops the call with `Stuck`, and
+/// nothing is removed.
 pub fn discard_copy(journal: &SwapJournal) -> Result<(), SwapError> {
     let copy = &journal.copy_dir;
     if std::fs::symlink_metadata(copy).is_ok() {
@@ -796,7 +828,7 @@ pub fn remove_kept_copy(
         return Ok(RemoveCopy::NothingToRemove);
     }
     if copy_exists {
-        if !marker_matches(&copy, instance_id, CopyKind::Kept, KEPT_RUN) {
+        if !is_kept_copy_of(&copy, instance_id) {
             return Err(SwapError::Refused(format!(
                 "{} is not Agora's kept copy of Data for instance {instance_id} (its marker does not match), so nothing was deleted.",
                 copy.display()
@@ -832,7 +864,7 @@ pub fn remove_deleted_instance_copy(
     }
     let copy = swap_dir.join(KEPT_DIR);
     if std::fs::symlink_metadata(&copy).is_ok() {
-        if !marker_matches(&copy, instance_id, CopyKind::Kept, KEPT_RUN) {
+        if !is_kept_copy_of(&copy, instance_id) {
             return Err(SwapError::Refused(format!(
                 "{} is not Agora's copy of Data for instance {instance_id}, so it was left in place.",
                 copy.display()

@@ -2371,13 +2371,18 @@ fn real_injection_a_32_bit_game_is_refused_cleanly() {
     std::env::remove_var("AGORA_VFS_DLL_X86");
     let game_dir = deployment_dir(&ctx, id).unwrap().unwrap();
     for _ in 0..40 {
-        if agora_core::game_launch::processes_running_from(&game_dir).is_empty() {
+        if agora_core::game_launch::processes_running_from(&game_dir)
+            .processes
+            .is_empty()
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        agora_core::game_launch::processes_running_from(&game_dir).is_empty(),
+        agora_core::game_launch::processes_running_from(&game_dir)
+            .processes
+            .is_empty(),
         "a suspended 32-bit game was left behind"
     );
     assert_eq!(
@@ -2462,13 +2467,18 @@ fn real_injection_a_bad_dll_ends_the_suspended_game_and_steps_down_or_fails() {
     );
     let game_dir = deployment_dir(&ctx, id).unwrap().unwrap();
     for _ in 0..40 {
-        if agora_core::game_launch::processes_running_from(&game_dir).is_empty() {
+        if agora_core::game_launch::processes_running_from(&game_dir)
+            .processes
+            .is_empty()
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        agora_core::game_launch::processes_running_from(&game_dir).is_empty(),
+        agora_core::game_launch::processes_running_from(&game_dir)
+            .processes
+            .is_empty(),
         "a suspended game was left behind"
     );
 

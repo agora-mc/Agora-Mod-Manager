@@ -21,7 +21,15 @@
 //! journal and its path is one the swap derives from trusted inputs (the instance's base and install,
 //! never the journal's own paths).
 //!
-//! The journal lives at `<data>/tool-swaps/<game>_<store>.json`.
+//! Before the real `Data` moves, the journal records what the OS says that folder *is* (its volume and
+//! file id), and once the copy is made, what the copy is; the copy's marker names the run. Recovery
+//! moves a folder only through the shared recovery capability (MASTER_SPEC §32.11), which re-checks
+//! those identities before every move and never replaces what it finds: a folder at the aside's name
+//! that is not the real `Data` the run moved there, or one in place of `Data` that is not this run's
+//! copy, needs a hand, and nothing moves.
+//!
+//! The journal lives at `<data>/tool-swaps/<game>_<store>.json`, its ownership marker beside it
+//! (`<game>_<store>.owner`).
 
 use std::path::{Path, PathBuf};
 
@@ -31,9 +39,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctx::Ctx;
 use crate::game_base::BaseManifest;
-use crate::game_launch::{processes_running_from, RunningGameProcess};
 use crate::game_tool_copy::{self, CopyKind};
 use crate::lock_manager::LockResource;
+use crate::process_identity::ProcessView;
+use crate::recovery::{OwnedPath, PathIdentity, PathProof};
 
 /// The name prefix of the folder the real `Data` is renamed to during a run.
 pub const ASIDE_PREFIX: &str = "Data.agora-aside-";
@@ -45,14 +54,17 @@ pub const LEGACY_JOURNAL_VERSION: u32 = 2;
 
 /// Where a tool swap had got to, the swap journal's state on the envelope (MASTER_SPEC §32.11).
 ///
-/// Recovery still checks the disk positions before every move (`restore_and_discard`); the state
-/// says which positions the run can have left, and when a tool may be running unseen.
+/// Recovery still checks the disk positions and their identities before every move; the state says
+/// which positions the run can have left, and when a tool may be running unseen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SwapState {
-    /// The journal is written; the real `Data` and the copy may be anywhere between untouched and
-    /// swapped (engage may have been cut off).
+    /// The journal is written with the real `Data`'s identity, and the copy is being made or brought
+    /// up to the plan. The real `Data` has not moved: recovery only discards this run's copy.
     Prepared,
+    /// The copy is made, its identity recorded and its marker names this run; the real `Data` and
+    /// the copy may be anywhere between untouched and swapped (engage may have been cut off).
+    Engaging,
     /// About to spawn the tool: until a process is recorded, a tool may be running that no record
     /// can see, so recovery needs a hand unless a recorded process is provably gone.
     Spawning,
@@ -126,6 +138,14 @@ pub struct SwapJournal {
     /// even when the tool runs from outside the install folder.
     #[serde(default)]
     pub processes: Vec<crate::process_identity::ProcessIdentity>,
+    /// What the OS said the real `Data` folder was before the run moved it: the only folder
+    /// recovery brings back from the aside. `None` proves nothing, and recovery needs a hand.
+    #[serde(default)]
+    pub real_identity: Option<PathIdentity>,
+    /// What the OS said this run's copy was once it was made: the only folder recovery moves home
+    /// from `Data` and deletes. `None` until the run is [`SwapState::Engaging`].
+    #[serde(default)]
+    pub copy_identity: Option<PathIdentity>,
 }
 
 impl SwapJournal {
@@ -135,6 +155,104 @@ impl SwapJournal {
     pub fn spawning(&self) -> bool {
         self.envelope.state == SwapState::Spawning
     }
+
+    /// The paths a recovery of this swap may move, each proven by the ownership marker beside the
+    /// journal and by the identities the run recorded: `Data` may hold the real folder or this run's
+    /// copy, the aside only the real folder, the copy's home only the copy. Empty when the journal
+    /// records no identity for the real `Data`, which proves nothing.
+    pub fn ownership(&self, marker: &Path) -> Vec<OwnedPath> {
+        let Some(real) = self.real_identity else {
+            return Vec::new();
+        };
+        let marked = |path: &Path, identities: Vec<PathIdentity>| OwnedPath {
+            path: path.to_path_buf(),
+            proof: PathProof::MarkedIdentity {
+                at: marker.to_path_buf(),
+                identities,
+            },
+        };
+        match self.copy_identity {
+            None => vec![
+                marked(&self.real_data, vec![real]),
+                marked(&self.aside, vec![real]),
+            ],
+            Some(copy) => vec![
+                marked(&self.real_data, vec![real, copy]),
+                marked(&self.aside, vec![real]),
+                marked(&self.copy_dir, vec![copy]),
+            ],
+        }
+    }
+}
+
+/// The ownership marker of a swap journal, beside it: `<game>_<store>.owner`.
+pub fn owner_marker_for(journal_path: &Path) -> PathBuf {
+    journal_path.with_extension("owner")
+}
+
+/// The identity of a plain folder at `path`, `None` when nothing is there.
+fn identity_at(path: &Path) -> Result<Option<PathIdentity>, SwapError> {
+    crate::recovery::path_identity(path).map_err(|e| {
+        SwapError::Stuck(format!(
+            "{} could not be identified ({e}), so Agora cannot prove what it is. Nothing was changed.",
+            path.display()
+        ))
+    })
+}
+
+/// Record, before the journal is first written, what the real `Data` folder is, write the
+/// ownership marker `marker` for this operation, and set the journal's owned paths from them. The
+/// journal is [`SwapState::Prepared`].
+pub fn record_real_data(journal: &mut SwapJournal, marker: &Path) -> Result<(), SwapError> {
+    let identity = identity_at(&journal.real_data)?.ok_or_else(|| {
+        SwapError::Refused(format!(
+            "the real Data folder {} is missing, so there is nothing to swap. Nothing was changed.",
+            journal.real_data.display()
+        ))
+    })?;
+    journal.real_identity = Some(identity);
+    journal.copy_identity = None;
+    journal.envelope.state = SwapState::Prepared;
+    crate::recovery::write_marker(marker, &journal.envelope.operation_id)
+        .map_err(|e| SwapError::Other(format!("the swap's ownership marker: {e}")))?;
+    journal.envelope.owned = journal.ownership(marker);
+    Ok(())
+}
+
+/// Step 1 of a run: the real `Data`'s identity and the ownership marker are recorded, and the
+/// journal is written durably, before the copy or the real `Data` is touched.
+pub fn begin(ctx: &Ctx, journal: &mut SwapJournal) -> Result<(), SwapError> {
+    let marker = owner_marker_for(&journal_path(ctx, &journal.game, &journal.store));
+    record_real_data(journal, &marker)?;
+    write_journal(ctx, journal)
+}
+
+/// Step 3 of a run, after the copy is made and before anything is renamed: the copy's identity is
+/// recorded, its marker is checked to name this run, and the journal moves to
+/// [`SwapState::Engaging`].
+pub fn record_copy(ctx: &Ctx, journal: &mut SwapJournal) -> Result<(), SwapError> {
+    if !game_tool_copy::marker_matches(
+        &journal.copy_dir,
+        &journal.instance_id,
+        journal.copy_kind,
+        &journal.run,
+    ) {
+        return Err(SwapError::Other(format!(
+            "the copy {} does not carry this run's marker, so the swap was not started",
+            journal.copy_dir.display()
+        )));
+    }
+    let identity = identity_at(&journal.copy_dir)?.ok_or_else(|| {
+        SwapError::Other(format!(
+            "the copy {} is missing after it was made",
+            journal.copy_dir.display()
+        ))
+    })?;
+    journal.copy_identity = Some(identity);
+    journal.envelope.state = SwapState::Engaging;
+    let marker = owner_marker_for(&journal_path(ctx, &journal.game, &journal.store));
+    journal.envelope.owned = journal.ownership(&marker);
+    write_journal(ctx, journal)
 }
 
 /// A journal found on disk, for `games tools-swap status`.
@@ -246,13 +364,16 @@ pub fn write_journal(ctx: &Ctx, journal: &SwapJournal) -> Result<(), SwapError> 
     Ok(())
 }
 
-/// Remove a journal, the last step of a swap. Only "not found" is already removed.
+/// Remove a journal, the last step of a swap, and then its ownership marker. Only "not found" is
+/// already removed.
 pub fn remove_journal(ctx: &Ctx, journal: &SwapJournal) -> Result<(), SwapError> {
     let path = journal_path(ctx, &journal.game, &journal.store);
-    match std::fs::remove_file(&path) {
-        Ok(()) => crate::recovery::sync_parent(&path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    for file in [path.clone(), owner_marker_for(&path)] {
+        match std::fs::remove_file(&file) {
+            Ok(()) => crate::recovery::sync_parent(&file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -260,28 +381,37 @@ pub fn remove_journal(ctx: &Ctx, journal: &SwapJournal) -> Result<(), SwapError>
 /// Read a journal. A version 1 journal (a junction swap, which this Agora no longer makes or reads) is
 /// refused by name, and nothing is changed.
 pub fn read_journal(path: &Path) -> Result<SwapJournal, SwapError> {
-    let text = std::fs::read_to_string(path)?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+    parse_journal(&std::fs::read(path)?, path)
+}
+
+/// Read a journal from the bytes already read from `path`. A journal on the envelope is validated
+/// by the shared reader (`recovery::read_document`), so a newer format, another kind or a journal
+/// without an operation is refused by name exactly as the recovery decision refuses it.
+pub fn parse_journal(bytes: &[u8], path: &Path) -> Result<SwapJournal, SwapError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
         SwapError::Stuck(format!(
             "the swap journal {} is unreadable ({e}), so Agora cannot tell what it changed. Nothing was changed. Find the real install's Data folder and any Data.agora-aside-* or Data.agora-copy-* folder next to it, and put them back by hand, then delete the journal.",
             path.display()
         ))
     })?;
     if value.get("format").is_some() {
-        let journal: SwapJournal = serde_json::from_value(value).map_err(|e| {
+        return match crate::recovery::read_document::<SwapState>(
+            bytes,
+            &path.display().to_string(),
+        ) {
+            crate::recovery::JournalRead::Valid(journal) => journal.payload::<SwapJournal>(),
+            crate::recovery::JournalRead::Unusable(problem) => Err(problem),
+            // `read_document` only reads what it is given; there is always a document here.
+            crate::recovery::JournalRead::Absent => Err(
+                crate::recovery::JournalProblem::Malformed("it is empty".into()),
+            ),
+        }
+        .map_err(|problem| {
             SwapError::Stuck(format!(
-                "the swap journal {} is unreadable ({e}). Nothing was changed.",
+                "the swap journal {} cannot be used: {problem}. Nothing was changed.",
                 path.display()
             ))
-        })?;
-        if journal.envelope.kind != crate::recovery::OperationKind::ToolSwap {
-            return Err(SwapError::Stuck(format!(
-                "the swap journal {} is a {} journal, not a tool swap's. Nothing was changed.",
-                path.display(),
-                journal.envelope.kind.as_str()
-            )));
-        }
-        return Ok(journal);
+        });
     }
     match value.get("version").and_then(serde_json::Value::as_u64) {
         Some(1) => {
@@ -458,15 +588,6 @@ pub fn steam_running() -> bool {
         .any(|process| process.name().eq_ignore_ascii_case("steam.exe"))
 }
 
-fn processes_list(procs: &[RunningGameProcess]) -> String {
-    procs
-        .iter()
-        .take(5)
-        .map(|p| format!("pid {} ({})", p.pid, p.exe.display()))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// The swap's location for one instance, from trusted inputs: the instance's pinned base manifest gives
 /// the install folder (its source) and the deployments folder (beside the base's own folder).
 pub fn swap_location(ctx: &Ctx, instance_id: &str) -> Result<SwapLocation, SwapError> {
@@ -515,6 +636,7 @@ pub struct SpaceNeed {
 /// volume lacks the space for what must be copied. Nothing is changed in any case.
 pub fn preflight(
     seams: &crate::test_seams::TestSeams,
+    view: &dyn ProcessView,
     install_dir: &Path,
     real_data: &Path,
     aside: &Path,
@@ -539,11 +661,17 @@ pub fn preflight(
             aside.display()
         )));
     }
-    let procs = processes_running_from(install_dir);
-    if !procs.is_empty() {
+    let procs = view.running_from(install_dir);
+    if !procs.processes.is_empty() {
         return Err(SwapError::Refused(format!(
             "a program is running from the game's install folder ({}). Close the game, its launcher and Steam, then retry. Nothing was changed.",
-            processes_list(&procs)
+            procs.describe()
+        )));
+    }
+    if !procs.unreadable.is_empty() {
+        return Err(SwapError::Refused(format!(
+            "Agora cannot tell whether a program is running from the game's install folder ({}). Nothing was changed; retry when it can.",
+            procs.describe()
         )));
     }
     match available_bytes(seams, &space.folder) {
@@ -563,10 +691,20 @@ pub fn preflight(
 }
 
 /// Steps 4 and 5 of a run: the real `Data` is renamed aside, and the copy is renamed into its place.
-/// The caller has written the journal, and runs [`restore_and_discard`] if this fails part way.
+/// The caller has recorded the copy ([`record_copy`]), and recovers the journal if this fails part
+/// way. Each rename refuses to replace anything and is durable before the next.
 pub fn engage(journal: &SwapJournal) -> Result<(), SwapError> {
-    std::fs::rename(&journal.real_data, &journal.aside)?;
-    std::fs::rename(&journal.copy_dir, &journal.real_data)?;
+    if journal.envelope.state != SwapState::Engaging
+        || journal.real_identity.is_none()
+        || identity_at(&journal.real_data)? != journal.real_identity
+    {
+        return Err(SwapError::Stuck(format!(
+            "the real Data folder {} is not the folder this run recorded, so it was not moved. Nothing was changed.",
+            journal.real_data.display()
+        )));
+    }
+    crate::recovery::durable_rename(&journal.real_data, &journal.aside, false)?;
+    crate::recovery::durable_rename(&journal.copy_dir, &journal.real_data, false)?;
     Ok(())
 }
 
@@ -605,8 +743,22 @@ pub fn disengage(journal: &SwapJournal) -> Result<(), SwapError> {
             journal.aside.display()
         )));
     }
-    std::fs::rename(&journal.real_data, &journal.copy_dir)?;
-    std::fs::rename(&journal.aside, &journal.real_data)?;
+    // The folders are the ones this run recorded, not only folders with the right names.
+    if journal.copy_identity.is_none()
+        || identity_at(&journal.real_data)? != journal.copy_identity
+        || journal.real_identity.is_none()
+        || identity_at(&journal.aside)? != journal.real_identity
+    {
+        return Err(SwapError::Stuck(format!(
+            "{} or {} is not the folder this run recorded, so Agora did not move either. Nothing was merged or deleted. Check them by hand, then delete the swap journal for {} ({}).",
+            journal.real_data.display(),
+            journal.aside.display(),
+            journal.game,
+            journal.store
+        )));
+    }
+    crate::recovery::durable_rename(&journal.real_data, &journal.copy_dir, false)?;
+    crate::recovery::durable_rename(&journal.aside, &journal.real_data, false)?;
     Ok(())
 }
 
@@ -626,18 +778,40 @@ fn both_present(journal: &SwapJournal) -> String {
     )
 }
 
-/// Put the real `Data` back, whatever state a swap was left in, and discard the copy's writes. The
-/// states are the ones a crash can leave (MASTER_SPEC §26.9, decision 5):
-/// - the real `Data` is in place and nothing was renamed aside: the copy is discarded;
-/// - the copy is in place of `Data` (its marker matches): it is moved home, then the aside comes back,
-///   then the copy is discarded;
-/// - the aside holds the real `Data` and nothing is in place: the aside comes back, then the copy is
-///   discarded.
+/// Put the real `Data` back, whatever state a swap was left in, and discard this run's copy, through
+/// the recovery capability (MASTER_SPEC §26.9, decision 5; §32.11). The states a crash can leave:
+/// - [`SwapState::Prepared`]: nothing was renamed. The real `Data` must be in place (the folder the
+///   run recorded) and nothing at the aside; this run's copy is discarded, a kept copy another run
+///   left is left alone (the next run rebuilds it);
+/// - later: the real `Data` is in place and nothing aside (the copy is discarded); the copy is in
+///   place of `Data` (it is moved home, then the aside comes back, then the copy is discarded); or
+///   the aside holds the real `Data` and nothing is in place (the aside comes back).
 ///
-/// Anything else is `Stuck`: nothing is merged, overwritten, or deleted. Does not remove the journal.
-pub fn restore_and_discard(journal: &SwapJournal) -> Result<(), SwapError> {
+/// Every folder is checked to be the one the run recorded (its identity) and the copy to carry this
+/// run's marker before anything moves; the moves refuse to replace anything. Anything else is
+/// `Stuck`: nothing is merged, overwritten, moved or deleted. Does not remove the journal.
+fn restore_with(
+    capability: &mut crate::recovery::RecoveryCapability<'_, SwapState>,
+    journal: &SwapJournal,
+) -> Result<(), SwapError> {
     let real = &journal.real_data;
     let aside = &journal.aside;
+    let copy = &journal.copy_dir;
+    let stuck = |what: String| {
+        SwapError::Stuck(format!(
+            "{what} Nothing was moved or deleted. Check {} and {} by hand, put the real Data folder back, then delete the swap journal for {} ({}).",
+            real.display(),
+            aside.display(),
+            journal.game,
+            journal.store
+        ))
+    };
+    if let Some((path, why)) = capability.left_alone().first() {
+        return Err(stuck(format!(
+            "{} is not the folder this swap recorded ({why}), so Agora cannot prove which folder is the game's Data.",
+            path.display()
+        )));
+    }
     if is_reparse_point(real) {
         return Err(SwapError::Stuck(format!(
             "the real Data folder {} is {}. A swap now makes a copy, not a link, so Agora did not change it. Check it by hand, then delete the swap journal for {} ({}).",
@@ -647,64 +821,104 @@ pub fn restore_and_discard(journal: &SwapJournal) -> Result<(), SwapError> {
             journal.store
         )));
     }
-    // A folder at the copy's home that is not the copy the journal made is refused before anything moves.
-    if std::fs::symlink_metadata(&journal.copy_dir).is_ok()
-        && !game_tool_copy::marker_matches(
-            &journal.copy_dir,
-            &journal.instance_id,
-            journal.copy_kind,
-            &journal.run,
-        )
-    {
-        return Err(SwapError::Stuck(format!(
-            "{} is not Agora's copy of Data for instance {} (its marker does not match the swap journal). Nothing was moved or deleted. Check it by hand, then delete the swap journal for {} ({}).",
-            journal.copy_dir.display(),
+    let Some(real_id) = journal.real_identity else {
+        return Err(stuck(
+            "The swap journal records no identity for the real Data folder, so Agora cannot prove which folder is the game's Data.".into(),
+        ));
+    };
+    let refused = |error: crate::error::LauncherError| stuck(format!("{error}."));
+    let this_runs_copy = |path: &Path| {
+        game_tool_copy::marker_matches(path, &journal.instance_id, journal.copy_kind, &journal.run)
+    };
+    let copy_home = std::fs::symlink_metadata(copy).is_ok();
+    let not_ours = || {
+        SwapError::Stuck(format!(
+            "{} is not Agora's copy of Data for this run of instance {} (its marker does not match the swap journal). Nothing was moved or deleted. Check it by hand, then delete the swap journal for {} ({}).",
+            copy.display(),
             journal.instance_id,
             journal.game,
             journal.store
-        )));
-    }
-    if real.is_dir() && !copy_is_in_place(journal) {
-        if aside.exists() {
-            return Err(SwapError::Stuck(both_present(journal)));
+        ))
+    };
+    let real_now = capability.verified_identity(real).map_err(refused)?;
+    let aside_now = capability.verified_identity(aside).map_err(refused)?;
+
+    if journal.envelope.state == SwapState::Prepared {
+        // A kept copy another run prepared is this instance's and may stay; anything else at the
+        // copy's home that is not this run's copy is refused before anything changes.
+        let others_kept = journal.copy_kind == CopyKind::Kept
+            && game_tool_copy::is_kept_copy_of(copy, &journal.instance_id);
+        if copy_home && !this_runs_copy(copy) && !others_kept {
+            return Err(not_ours());
         }
-        return game_tool_copy::discard_copy(journal);
+        if real_now != Some(real_id) || aside_now.is_some() {
+            return Err(stuck(format!(
+                "The swap had not moved the real Data folder yet, but {} is {} and {} is {}.",
+                real.display(),
+                describe_folder(real),
+                aside.display(),
+                describe_folder(aside)
+            )));
+        }
+        if !copy_home || this_runs_copy(copy) {
+            game_tool_copy::discard_copy(journal)?;
+        }
+        return Ok(());
     }
-    if copy_is_in_place(journal) {
-        if !aside.exists() {
+
+    let Some(copy_id) = journal.copy_identity else {
+        return Err(stuck(
+            "The swap journal records no identity for its copy, so Agora cannot prove which folder is the copy.".into(),
+        ));
+    };
+    if copy_home && !this_runs_copy(copy) {
+        return Err(not_ours());
+    }
+    match (real_now, aside_now) {
+        (Some(found), None) if found == real_id => {}
+        (Some(found), Some(original)) if found == copy_id && original == real_id => {
+            if !this_runs_copy(real) {
+                return Err(stuck(format!(
+                    "{} is the copy's folder, but its marker does not name this run.",
+                    real.display()
+                )));
+            }
+            if copy_home {
+                return Err(stuck(format!(
+                    "Both the copy's home {} and the copy in place of Data exist.",
+                    copy.display()
+                )));
+            }
+            capability.rename(real, copy).map_err(refused)?;
+            capability.rename(aside, real).map_err(refused)?;
+        }
+        (None, Some(original)) if original == real_id => {
+            capability.rename(aside, real).map_err(refused)?;
+        }
+        (Some(_), Some(_)) => return Err(SwapError::Stuck(both_present(journal))),
+        (None, None) => {
             return Err(SwapError::Stuck(format!(
-                "the copy is in place of the real Data folder {}, but the original {} is missing. Nothing was changed or deleted. Check both by hand, then delete the swap journal for {} ({}).",
+                "neither the real Data folder {} nor {} exists. Agora did not create or change anything. Check the install folder by hand, then delete the swap journal for {} ({}).",
                 real.display(),
                 aside.display(),
                 journal.game,
                 journal.store
-            )));
+            )))
         }
-        if std::fs::symlink_metadata(&journal.copy_dir).is_ok() {
-            return Err(SwapError::Stuck(format!(
-                "both the copy's home {} and the copy in place of Data exist. Nothing was changed or deleted.",
-                journal.copy_dir.display()
-            )));
+        _ => {
+            return Err(stuck(format!(
+                "The real Data path {} is {}, which is not a folder this swap recorded.",
+                real.display(),
+                describe_folder(real)
+            )))
         }
-        std::fs::rename(real, &journal.copy_dir)?;
-    } else if real.exists() {
-        return Err(SwapError::Stuck(format!(
-            "the real Data path {} is {}, which Agora does not recognise. Nothing was changed. Check it by hand.",
-            real.display(),
-            describe_folder(real)
-        )));
     }
-    if !aside.exists() {
-        return Err(SwapError::Stuck(format!(
-            "neither the real Data folder {} nor {} exists. Agora did not create or change anything. Check the install folder by hand, then delete the swap journal for {} ({}).",
-            real.display(),
-            aside.display(),
-            journal.game,
-            journal.store
-        )));
+    // The copy is home now, or gone: deleted only when it is the folder the run recorded.
+    match capability.verified_identity(copy).map_err(refused)? {
+        Some(found) if found == copy_id => game_tool_copy::discard_copy(journal),
+        Some(_) => Err(not_ours()),
+        None => game_tool_copy::discard_copy(journal),
     }
-    std::fs::rename(aside, real)?;
-    game_tool_copy::discard_copy(journal)
 }
 
 /// Whether the journal's paths are the shape a swap of its instance makes, checked against the
@@ -746,8 +960,66 @@ pub fn check_journal_shape(journal: &SwapJournal, loc: &SwapLocation) -> Result<
     Ok(())
 }
 
+/// Whether a swap's run may still be going, as recovery and `agora doctor` both decide it: the one
+/// read-only check of the run's processes, so the report says what the recovery would do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunCheck {
+    /// Nothing of the run is running, or could be.
+    Over,
+    /// A program runs from the install folder, one there cannot be identified, or a process the
+    /// swap recorded may still be running.
+    StillGoing(String),
+    /// The run recorded that it was about to spawn the tool and no recorded process is provably
+    /// gone: a tool may be running that no record can see. Never an automatic restore.
+    NeedsHand(String),
+}
+
+/// The one read-only check of whether a swap's run is over (see [`RunCheck`]).
+pub(crate) fn run_check(journal: &SwapJournal, view: &dyn ProcessView) -> RunCheck {
+    let running = view.running_from(&journal.install_dir);
+    if !running.processes.is_empty() {
+        return RunCheck::StillGoing(format!(
+            "a program is running from the game's install folder ({})",
+            running.describe()
+        ));
+    }
+    if !running.unreadable.is_empty() {
+        return RunCheck::StillGoing(format!(
+            "Agora cannot tell whether a program is running from the game's install folder ({})",
+            running.describe()
+        ));
+    }
+    if let Some(process) = recorded_process_running(journal, view) {
+        return RunCheck::StillGoing(format!(
+            "the tool it started (pid {}{}) may still be running",
+            process.pid,
+            process
+                .expected_exe
+                .as_ref()
+                .map(|exe| format!(" ({exe})"))
+                .unwrap_or_default()
+        ));
+    }
+    if journal.spawning()
+        && !journal.processes.iter().any(|process| {
+            crate::process_identity::check_with(process, view)
+                == crate::process_identity::ProcessCheck::Gone
+        })
+    {
+        return RunCheck::NeedsHand(
+            "it says a tool was spawning and records no provably dead process, so Agora cannot \
+             tell whether a tool is still running"
+                .into(),
+        );
+    }
+    RunCheck::Over
+}
+
 /// Recovery for one game and store, under the caller's user-files lock: a journal whose run is not
 /// alive is put back. Returns the journal that was put back, if there was one.
+///
+/// The journal is read once, under the lock; the decision, the checks and every move use that same
+/// record.
 pub fn recover_store_unlocked(
     ctx: &Ctx,
     lock: &crate::lock_manager::LockGuard,
@@ -755,10 +1027,17 @@ pub fn recover_store_unlocked(
     store: &StoreId,
 ) -> Result<Option<SwapJournal>, SwapError> {
     let path = journal_path(ctx, game.as_str(), store.as_str());
-    if !may_exist(&path) {
-        return Ok(None);
-    }
-    let journal = read_journal(&path)?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SwapError::Stuck(format!(
+                "the swap journal {} could not be read ({error}), so Agora cannot tell what it changed. Nothing was changed.",
+                path.display()
+            )))
+        }
+    };
+    let journal = parse_journal(&bytes, &path)?;
     // The one recovery decision (§32.11): the journal is a tool swap's, written under this lock,
     // and its writer is gone (or is this process, whose run released the lock it holds now).
     let resource = crate::lock_manager::LockResource::GameUserFiles(game.clone(), store.clone());
@@ -767,13 +1046,15 @@ pub fn recover_store_unlocked(
             && crate::process_identity::capture_self().as_ref() == Some(writer))
         .then(|| journal.envelope.operation_id.clone())
     });
-    let capability = match crate::recovery::decide_holding_reading::<SwapState>(
+    let view = ctx.process_view();
+    let label = path.display().to_string();
+    let mut capability = match crate::recovery::decide_holding_reading::<SwapState>(
         lock,
         &resource,
         Some(&path),
-        || crate::recovery::read(&path),
+        || crate::recovery::read_document(&bytes, &label),
         &crate::recovery::NoContentProof,
-        &crate::process_identity::OsProcesses,
+        &*view,
         self_writer.as_deref(),
     ) {
         crate::recovery::Decision::Nothing => return Ok(None),
@@ -792,6 +1073,13 @@ pub fn recover_store_unlocked(
         }
         crate::recovery::Decision::Act(capability) => capability,
     };
+    // The record the decision validated, not a second read of the file.
+    let journal: SwapJournal = capability.payload().map_err(|e| {
+        SwapError::Stuck(format!(
+            "the swap journal {} cannot be used: {e}. Nothing was changed.",
+            path.display()
+        ))
+    })?;
     let loc = swap_location(ctx, &journal.instance_id).map_err(|e| {
         SwapError::Stuck(format!(
             "the swap journal {} names instance {}, whose location Agora cannot read ({e}). Nothing was changed.",
@@ -805,46 +1093,34 @@ pub fn recover_store_unlocked(
             path.display()
         )));
     }
-    let procs = processes_running_from(&journal.install_dir);
-    if !procs.is_empty() {
-        return Err(SwapError::Refused(format!(
-            "a tool run for instance {} is still going ({}). Let it finish or close it, then retry. Nothing was changed.",
-            journal.instance_id,
-            processes_list(&procs)
-        )));
-    }
-    if let Some(process) = recorded_process_running(&journal) {
-        return Err(SwapError::Refused(format!(
-            "a tool run for instance {} is still going (pid {}{}). Let it finish or close it, then retry. Nothing was changed.",
-            journal.instance_id,
-            process.pid,
-            process
-                .expected_exe
-                .as_ref()
-                .map(|exe| format!(" ({exe})"))
-                .unwrap_or_default()
-        )));
-    }
-    // The journal says a tool was spawning and no recorded process is provably dead: the writer
-    // may have died between the spawn and recording the process, so a tool may be running that
-    // no record can prove dead. That is a needs-a-hand case, never an automatic restore.
-    if journal.spawning()
-        && !journal.processes.iter().any(|process| {
-            crate::process_identity::check(process) == crate::process_identity::ProcessCheck::Gone
-        })
-    {
+    // The paths the decision proved are exactly the ones the swap's own record names.
+    if journal.envelope.owned != journal.ownership(&owner_marker_for(&path)) {
         return Err(SwapError::Stuck(format!(
-            "the swap journal {} says a tool was spawning for instance {} and records no provably \
-             dead process, so Agora cannot tell whether a tool is still running. Nothing was \
-             changed. If no tool of that instance is running, check {} and {} by hand, put the \
-             real Data folder back, then delete the journal.",
-            path.display(),
-            journal.instance_id,
-            journal.real_data.display(),
-            journal.aside.display()
+            "the swap journal {} claims paths its own record does not name, so Agora will not act on it. Nothing was changed. Check the install's Data folder by hand, then delete the journal.",
+            path.display()
         )));
     }
-    restore_and_discard(&journal)?;
+    match run_check(&journal, &*view) {
+        RunCheck::Over => {}
+        RunCheck::StillGoing(why) => {
+            return Err(SwapError::Refused(format!(
+                "a tool run for instance {} is still going: {why}. Let it finish or close it, then retry. Nothing was changed.",
+                journal.instance_id
+            )))
+        }
+        RunCheck::NeedsHand(why) => {
+            return Err(SwapError::Stuck(format!(
+                "the swap journal {} for instance {}: {why}. Nothing was changed. If no tool of \
+                 that instance is running, check {} and {} by hand, put the real Data folder \
+                 back, then delete the journal.",
+                path.display(),
+                journal.instance_id,
+                journal.real_data.display(),
+                journal.aside.display()
+            )))
+        }
+    }
+    restore_with(&mut capability, &journal)?;
     // The journal and the operation's markers go together, durably.
     capability.finish()?;
     Ok(Some(journal))
@@ -852,18 +1128,17 @@ pub fn recover_store_unlocked(
 
 /// Whether a process the swap recorded may still be running. An external tool runs from outside
 /// the install folder, so the install-folder scan alone would miss it. A process whose liveness
-/// cannot be checked counts: refusing a restore is recoverable, restoring under a live tool is not.
-pub(crate) fn recorded_process_running(
-    journal: &SwapJournal,
-) -> Option<&crate::process_identity::ProcessIdentity> {
+/// cannot be checked counts, and so does one whose job still holds a process or cannot be asked:
+/// refusing a restore is recoverable, restoring under a live tool is not.
+pub(crate) fn recorded_process_running<'a>(
+    journal: &'a SwapJournal,
+    view: &dyn ProcessView,
+) -> Option<&'a crate::process_identity::ProcessIdentity> {
     journal.processes.iter().find(|process| {
         !matches!(
-            crate::process_identity::check(process),
+            crate::process_identity::check_with(process, view),
             crate::process_identity::ProcessCheck::Gone
-        ) || process
-            .job
-            .as_deref()
-            .is_some_and(|job| crate::process_job::active(job) > 0)
+        )
     })
 }
 
@@ -987,8 +1262,9 @@ pub fn pending(ctx: &Ctx) -> Vec<PendingSwap> {
             }
             match read_journal(&path) {
                 Ok(journal) => {
-                    let running = !processes_running_from(&journal.install_dir).is_empty()
-                        || recorded_process_running(&journal).is_some();
+                    let view = ctx.process_view();
+                    let running = view.running_from(&journal.install_dir).may_be_running()
+                        || recorded_process_running(&journal, &*view).is_some();
                     out.push(PendingSwap {
                         game: definition.id.to_string(),
                         store: store.to_string(),

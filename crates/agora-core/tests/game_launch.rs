@@ -609,14 +609,14 @@ fn launch_and_watch_standin_process() {
     // Check that processes_running_from detects the process in the base folder
     let running = processes_running_from(&manifest.location);
     assert!(
-        running.iter().any(|p| p.pid == pid),
+        running.processes.iter().any(|p| p.pid == pid),
         "processes_running_from must detect the launched process"
     );
 
     // Check that a process from outside the base is NOT counted in processes_running_from
     let outside_running = processes_running_from(&install_dir);
     assert!(
-        !outside_running.iter().any(|p| p.pid == pid),
+        !outside_running.processes.iter().any(|p| p.pid == pid),
         "outside directory must not count the base process"
     );
 

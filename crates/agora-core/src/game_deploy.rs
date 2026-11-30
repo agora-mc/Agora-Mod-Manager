@@ -1772,9 +1772,9 @@ fn deploy_locked_checked<E>(
 
     if target.game_dir.exists() {
         let running = crate::game_launch::processes_running_from(&target.game_dir);
-        if !running.is_empty() {
-            let pids: Vec<String> = running.iter().map(|p| p.pid.to_string()).collect();
-            return Ok(Err(DeployError::ProcessesRunning(pids.join(", "))));
+        // A process Agora could not identify may be running from the farm: refused the same way.
+        if running.may_be_running() {
+            return Ok(Err(DeployError::ProcessesRunning(running.describe())));
         }
     }
 
@@ -2451,9 +2451,8 @@ pub(crate) fn undeploy_locked(
 
     if game_dir.exists() {
         let running = crate::game_launch::processes_running_from(&game_dir);
-        if !running.is_empty() {
-            let pids: Vec<String> = running.iter().map(|p| p.pid.to_string()).collect();
-            return Err(DeployError::ProcessesRunning(pids.join(", ")));
+        if running.may_be_running() {
+            return Err(DeployError::ProcessesRunning(running.describe()));
         }
     }
 
