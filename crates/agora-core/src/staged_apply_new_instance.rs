@@ -35,13 +35,36 @@ pub const JOURNAL: &str = ".agora-new-instance.json";
 /// The ownership marker, beside it.
 pub(crate) const MARKER: &str = ".agora-new-instance.owner.json";
 
-/// Whether `name`, at the top of an instance folder, is one of the names Agora's own crash
-/// records use there (this protocol's journal and marker, staged apply's stage). Nothing an
-/// importer or a clone brings in may take one: it would overwrite, or impersonate, the record
-/// that decides what recovery does with the folder.
+/// Whether `name` — a name at the top of an instance folder, or an instance-relative path below
+/// it (`/` or `\` separated) — is, or is inside, one of the places Agora's own crash records use:
+/// this protocol's journal and marker, staged apply's stage, a snapshot restore's journal, marker
+/// and backup folder, and a content conversion's journal inside `.agora`. Nothing an importer or a
+/// clone brings in may take one: it would overwrite, or impersonate, the record that decides what
+/// recovery does with the folder (a copied restore journal would roll the new instance back).
 pub fn is_reserved_name(name: &str) -> bool {
-    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    name == JOURNAL || name == MARKER || name == super::STAGE_DIR
+    let fold = |part: &str| part.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let mut parts = name
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(fold);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let top = [
+        JOURNAL,
+        MARKER,
+        super::STAGE_DIR,
+        crate::snapshot::RESTORE_JOURNAL_FILE,
+        crate::snapshot::RESTORE_MARKER,
+        crate::snapshot::PRE_RESTORE_DIR,
+    ];
+    if top.contains(&first.as_str()) {
+        return true;
+    }
+    match parts.next() {
+        Some(second) => format!("{first}/{second}") == crate::content_store::convert::JOURNAL_DIR,
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -762,6 +785,15 @@ mod tests {
             ".agora_stage",
             ".AGORA_STAGE",
             ".agora-new-instance.json.",
+            // A snapshot restore's records and a conversion's journal (review batch 2, E).
+            ".agora_restore_journal.json",
+            ".agora_restore_in_progress",
+            ".AGORA_PRE_RESTORE.",
+            ".agora_pre_restore/saves/world/level.dat",
+            "./.agora_restore_journal.json",
+            ".agora/content-convert",
+            ".agora/content-convert/mods/a.jar",
+            ".agora\\Content-Convert\\mods\\a.jar",
         ] {
             assert!(is_reserved_name(name), "{name}");
         }
@@ -770,6 +802,10 @@ mod tests {
             ".agora",
             "options.txt",
             ".agora-new-instance.json.bak",
+            ".agora/instance-icon.png",
+            ".agora/moved-aside/mods/a.jar",
+            "saves/.agora_pre_restore",
+            "mods/a.jar",
         ] {
             assert!(!is_reserved_name(name), "{name}");
         }

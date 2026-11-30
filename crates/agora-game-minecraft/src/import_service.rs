@@ -1090,7 +1090,8 @@ fn remove_promoted(
 mod tests {
     use super::*;
     use agora_core::{
-        db, event_sink::CollectingProgressSink, operation_manager::OpStatus, startup_recovery,
+        db, event_sink::CollectingProgressSink, instance_runtime, operation_manager::OpStatus,
+        startup_recovery,
     };
     use std::io::Write;
 
@@ -1263,6 +1264,133 @@ mod tests {
         assert!(db::get_instance(&conn, &result.instance_id)
             .unwrap()
             .is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The crash records a snapshot restore and a content conversion keep in an instance, by
+    /// instance-relative path. A source that carries them was copied or exported mid-change.
+    const RESTORE_AND_CONVERSION_RECORDS: &[&str] = &[
+        ".agora_restore_journal.json",
+        ".agora_restore_in_progress",
+        ".agora_pre_restore",
+        ".agora/content-convert",
+    ];
+
+    /// Write every restore and conversion record into the instance folder `root` (an older world
+    /// in the restore's backup, a mod in the conversion's journal), beside the instance's own
+    /// world and an `.agora` file that is not a record.
+    fn write_records_into(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(root.join("mods").join("a.jar"), b"mod").unwrap();
+        std::fs::create_dir_all(root.join("saves").join("world")).unwrap();
+        std::fs::write(
+            root.join("saves").join("world").join("level.dat"),
+            b"the source's world",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".agora")).unwrap();
+        std::fs::write(root.join(".agora").join("instance-icon.png"), b"icon").unwrap();
+        std::fs::write(
+            root.join(".agora_restore_journal.json"),
+            br#"{"schema_version":2,"restore_id":"r","snapshot_id":"s","original":[{"name":"saves","state":"directory"}],"target":[{"name":"saves","state":"directory"}],"committed":false}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".agora_restore_in_progress"), b"r").unwrap();
+        let backup = root.join(".agora_pre_restore").join("saves").join("world");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("level.dat"), b"an older world").unwrap();
+        let journal = root.join(".agora").join("content-convert").join("mods");
+        std::fs::create_dir_all(&journal).unwrap();
+        std::fs::write(journal.join("b.jar"), b"journaled").unwrap();
+    }
+
+    /// None of the records reached the imported instance, the instance's own files did, and its
+    /// first writer is admitted with nothing to recover.
+    fn assert_imported_without_records(ctx: &Ctx, instance_id: &str) {
+        let dir = ctx.paths.instance_dir(instance_id).unwrap();
+        for record in RESTORE_AND_CONVERSION_RECORDS {
+            assert!(
+                std::fs::symlink_metadata(dir.join(record)).is_err(),
+                "{record} was brought in"
+            );
+        }
+        assert!(dir.join("mods").join("a.jar").is_file());
+        assert!(
+            dir.join(".agora").join("instance-icon.png").is_file(),
+            "an .agora file that is not a record still comes"
+        );
+        let guard = instance_runtime::InstanceGuard::for_mutation(ctx, instance_id, "a change")
+            .expect("nothing needs a hand");
+        assert!(guard.settled_conversion().is_empty());
+        drop(guard);
+        assert_eq!(
+            std::fs::read(dir.join("saves").join("world").join("level.dat")).unwrap(),
+            b"the source's world",
+            "nothing rolled the imported world back"
+        );
+    }
+
+    /// A folder being imported never brings in a snapshot restore's or a conversion's records:
+    /// with recovery automatic, a copied record would roll the new instance back to the source's
+    /// backup (review batch 2, E).
+    #[tokio::test]
+    async fn an_imported_folder_never_brings_in_restore_or_conversion_records() {
+        let ctx = test_ctx();
+        let svc = ImportService::new(ctx.clone());
+        let tmp = test_tmp("records");
+        let src = tmp.join("records-src");
+        write_records_into(&src);
+
+        let result = svc
+            .run_import(ImportRequest {
+                source: ImportSource::Directory(src),
+                symlink_saves: false,
+            })
+            .await
+            .unwrap();
+
+        assert_imported_without_records(&ctx, &result.instance_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The same for a Prism instance zip (review batch 2, E).
+    #[tokio::test]
+    async fn an_imported_prism_zip_never_brings_in_restore_or_conversion_records() {
+        let ctx = test_ctx();
+        let svc = ImportService::new(ctx.clone());
+        let tmp = test_tmp("records-zip");
+        let src = tmp.join("records-zip-src");
+        write_records_into(&src);
+        let zip_path = tmp.join("records.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("instance.cfg", options).unwrap();
+        writer.write_all(b"name=records-zip\n").unwrap();
+        let mut folders = vec![src.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let relative = path.strip_prefix(&src).unwrap().to_string_lossy();
+                let name = format!("minecraft/{}", relative.replace('\\', "/"));
+                writer.start_file(name, options).unwrap();
+                writer.write_all(&std::fs::read(&path).unwrap()).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+
+        let result = svc
+            .run_import(ImportRequest {
+                source: ImportSource::PrismZip(zip_path),
+                symlink_saves: false,
+            })
+            .await
+            .unwrap();
+
+        assert_imported_without_records(&ctx, &result.instance_id);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

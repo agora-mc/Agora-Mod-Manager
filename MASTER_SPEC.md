@@ -5905,6 +5905,16 @@ Most late review findings this week were one class: an error read as "nothing th
   the game: with a record present it is refused (`ERR_INSTANCE_NEEDS_ATTENTION`). (Startup and
   `instance recover` still settle a publication record under its own lock: it moves only Agora's
   two record files, or removes a folder no row names.)
+- **What settling may move, and through what** (2026-11-29): a restore or conversion recovery
+  moves only below a plain instance folder, through folders that are plain or absent (never a
+  link), with no-replace moves, and examines every path before the first move; otherwise it needs
+  a hand. A restore journal is evidence, not a plan: its root names pass `validate_scope_root`
+  (which now also applies the strict path rule), its marker names its `restore_id`, and a live root
+  is removed only when the journal recorded it, as the file on disk it still is, before promoting
+  it. Anything a restore's journal does not prove is its own (an unproven live root, an unnamed
+  entry in `.agora_pre_restore` or the displacement folder) is kept in `.agora_restore_kept_*` and
+  reported, never deleted. Importers never bring in a restore's records or `.agora/content-convert`
+  (`new_instance::is_reserved_name`).
 - **Guard:** in recovery, trust, lease, GC and staging code, `.exists()`, `.ok()` on a filesystem or
   parse result, and `unwrap_or_default()` on a read are counted and may only go down.
 

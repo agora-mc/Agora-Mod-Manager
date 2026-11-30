@@ -1092,6 +1092,13 @@ fn settle_through_guard_at_startup(
                     "Finished an interrupted snapshot restore in instance '{id}'."
                 ));
             }
+            if let Some(kept) = &settled.restore_kept {
+                warnings.push(format!(
+                    "Files in instance '{id}' that an interrupted snapshot restore did not make \
+                     were kept aside, not deleted: {}",
+                    kept.display()
+                ));
+            }
             if let Some(skipped) = &settled.conversion {
                 actions.push(format!(
                     "Finished an interrupted content conversion in instance '{id}'."
@@ -1150,6 +1157,8 @@ pub(crate) struct SettledRecords {
     pub(crate) publication_finished: bool,
     /// An interrupted snapshot restore was rolled back or finished.
     pub(crate) restore: bool,
+    /// Where settling the restore kept what its journal does not prove is the restore's.
+    pub(crate) restore_kept: Option<PathBuf>,
     /// An interrupted content conversion was finished, with what it kept aside.
     pub(crate) conversion: Option<Vec<crate::content_store::convert::ConvertSkip>>,
     /// The staged applies that were settled: [`StagedRecovery::RolledBack`] or
@@ -1239,12 +1248,14 @@ pub(crate) fn settle_under_new_guard(
         match crate::snapshot::recover_interrupted_restore(&root) {
             Ok(preserved) => {
                 done.restore = true;
-                if let Some(preserved) = preserved {
+                if let Some(preserved) = &preserved {
                     eprintln!(
-                        "[snapshot] a restore backup no journal explains was kept at {}",
+                        "[snapshot] what an interrupted restore's journal does not explain was \
+                         kept at {}",
                         preserved.display()
                     );
                 }
+                done.restore_kept = preserved;
             }
             Err(error) => left.push(format!(
                 "an interrupted snapshot restore could not be settled: {error}"

@@ -193,9 +193,15 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
     }
     if restoring {
         match crate::snapshot::recover_interrupted_restore(&root) {
-            Ok(_) => done.settled.push(format!(
-                "Settled an interrupted snapshot restore in instance '{folder}'."
-            )),
+            Ok(kept) => {
+                done.settled.push(format!(
+                    "Settled an interrupted snapshot restore in instance '{folder}'."
+                ));
+                // What the restore's journal did not prove was its own was kept, never deleted.
+                if let Some(kept) = kept {
+                    done.kept_at.push(kept.display().to_string());
+                }
+            }
             Err(_) if keep_aside => {
                 if let Some(kept) = keep_restore_aside(&lock, &root)? {
                     done.kept_at.push(kept.display().to_string());

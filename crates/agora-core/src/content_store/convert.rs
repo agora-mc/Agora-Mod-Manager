@@ -22,7 +22,7 @@ use crate::paths::sanitize_id;
 
 /// Where an interrupted conversion keeps the file it moved out of the way until the replacement
 /// is safely in place.
-const JOURNAL_DIR: &str = ".agora/content-convert";
+pub(crate) const JOURNAL_DIR: &str = ".agora/content-convert";
 /// Where a file is put when the journal cannot cleanly resolve it, never deleted.
 const MOVED_ASIDE_DIR: &str = ".agora/moved-aside";
 
@@ -746,21 +746,31 @@ fn recover_journal(
     expected: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<ConvertSkip>, crate::content_store::ContentError> {
     let mut skipped = Vec::new();
-    // Only "not found" is "no journal" (§32.13); a link or a file in its place is refused.
-    match std::fs::symlink_metadata(journal_root) {
-        Ok(kind) if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) => {}
-        Ok(_) => {
+    // Recovery writes only below a plain instance folder, never through a link: a junctioned
+    // `.agora` or content folder would carry its moves outside the instance. Only "not found" is
+    // "no journal" (§32.13); a link anywhere on the way, or a file in its place, is refused.
+    crate::staged_apply::plain_directory(instance_dir).map_err(contained)?;
+    match crate::recovery::examine_below(instance_dir, journal_root).map_err(contained)? {
+        Some(kind) if kind.is_dir() => {}
+        Some(_) => {
             return Err(crate::content_store::ContentError::Other(format!(
                 "{} is not a plain folder, so the conversion journal was not read",
                 journal_root.display()
             )))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(skipped),
-        Err(error) => return Err(error.into()),
+        None => return Ok(skipped),
+    }
+    let files = super::collect_folder_files(journal_root)?;
+    // Every path a move below writes through is examined before the first move, so a refusal
+    // leaves everything where it was.
+    for (relative, _) in &files {
+        let rel = relative.as_str();
+        crate::recovery::examine_below(instance_dir, &instance_dir.join(rel)).map_err(contained)?;
+        crate::recovery::examine_below(instance_dir, &instance_dir.join(MOVED_ASIDE_DIR).join(rel))
+            .map_err(contained)?;
     }
     // A journal left by an older build may hold links in a folder that lacks delete-child.
     super::place::ensure_delete_child(journal_root)?;
-    let files = super::collect_folder_files(journal_root)?;
     for (relative, journaled) in files {
         let rel = relative.as_str().to_string();
         if let Some(parent) = journaled.parent() {
@@ -768,17 +778,13 @@ fn recover_journal(
         }
         let target = instance_dir.join(&rel);
         // Only "not found" means the target is free (§32.13): a target that cannot be examined
-        // may be there, and a rename would replace it.
-        let free = match target.symlink_metadata() {
-            Ok(_) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error.into()),
-        };
+        // may be there, and a move would replace it.
+        let free = crate::recovery::examine_below(instance_dir, &target)
+            .map_err(contained)?
+            .is_none();
         if free {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&journaled, &target)?;
+            crate::recovery::move_file_below(instance_dir, &journaled, &target)
+                .map_err(contained)?;
             continue;
         }
         if let Some(expected_hash) = expected.get(&rel) {
@@ -800,12 +806,11 @@ fn recover_journal(
             }
             // A truncated or otherwise wrong target is not the file. Keep it (it may hold
             // something a person wrote) and restore the original from the journal.
-            let moved_to = unique_moved_aside(instance_dir, &rel);
-            if let Some(parent) = moved_to.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&target, &moved_to)?;
-            std::fs::rename(&journaled, &target)?;
+            let moved_to = unique_moved_aside(instance_dir, &rel)?;
+            crate::recovery::move_file_below(instance_dir, &target, &moved_to)
+                .map_err(contained)?;
+            crate::recovery::move_file_below(instance_dir, &journaled, &target)
+                .map_err(contained)?;
             skipped.push(ConvertSkip {
                 path: rel,
                 reason: ConvertSkipReason::MovedAside,
@@ -838,11 +843,8 @@ fn move_aside(
     rel: &str,
     file: &Path,
 ) -> Result<ConvertSkip, crate::content_store::ContentError> {
-    let moved_to = unique_moved_aside(instance_dir, rel);
-    if let Some(parent) = moved_to.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::rename(file, &moved_to)?;
+    let moved_to = unique_moved_aside(instance_dir, rel)?;
+    crate::recovery::move_file_below(instance_dir, file, &moved_to).map_err(contained)?;
     Ok(ConvertSkip {
         path: rel.to_string(),
         reason: ConvertSkipReason::MovedAside,
@@ -850,10 +852,25 @@ fn move_aside(
     })
 }
 
-fn unique_moved_aside(instance_dir: &Path, relative: &str) -> PathBuf {
+/// A refusal to move through a link (or a folder that is not plain), as this module's error.
+fn contained(error: crate::error::LauncherError) -> crate::content_store::ContentError {
+    crate::content_store::ContentError::Other(error.to_string())
+}
+
+/// A free place below `.agora/moved-aside/` for `relative`. Only "nothing is there" is free: a
+/// name that cannot be examined, or a link on the way, is never taken as free (§32.13).
+fn unique_moved_aside(
+    instance_dir: &Path,
+    relative: &str,
+) -> Result<PathBuf, crate::content_store::ContentError> {
     let base = instance_dir.join(MOVED_ASIDE_DIR).join(relative);
-    if base.symlink_metadata().is_err() {
-        return base;
+    let free = |candidate: &Path| {
+        crate::recovery::examine_below(instance_dir, candidate)
+            .map(|found| found.is_none())
+            .map_err(contained)
+    };
+    if free(&base)? {
+        return Ok(base);
     }
     for suffix in 1..1000 {
         let candidate = base.with_file_name(format!(
@@ -862,11 +879,15 @@ fn unique_moved_aside(instance_dir: &Path, relative: &str) -> PathBuf {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "file".into())
         ));
-        if candidate.symlink_metadata().is_err() {
-            return candidate;
+        if free(&candidate)? {
+            return Ok(candidate);
         }
     }
-    base
+    Err(crate::content_store::ContentError::Other(format!(
+        "no free name for {} below {}",
+        relative,
+        instance_dir.join(MOVED_ASIDE_DIR).display()
+    )))
 }
 
 /// Remove `dir` and every folder below it that is empty, deepest first; a folder that still holds

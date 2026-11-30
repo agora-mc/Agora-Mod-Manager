@@ -304,67 +304,14 @@ pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
 /// move with `ERR_RECOVERY_REFUSED`. Missing folders on the way to `to` are created. `base` itself
 /// is the caller's to have verified.
 pub(crate) fn move_file_below(base: &Path, from: &Path, to: &Path) -> LauncherResult<()> {
-    let relative = |path: &Path| -> LauncherResult<String> {
-        let relative = path
-            .strip_prefix(base)
-            .map_err(|_| refused(format!("{} is outside {}", path.display(), base.display())))?;
-        let spelling = relative
-            .to_str()
-            .ok_or_else(|| refused(format!("{} has a non-Unicode name", path.display())))?
-            .replace('\\', "/");
-        let checked = agora_game_api::RelPath::strict(spelling.as_str())
-            .map_err(|error| refused(format!("{}: {error}", path.display())))?;
-        if !agora_game_api::same_spelling(path, &base.join(checked.as_str())) {
-            return Err(refused(format!(
-                "{} changes under path validation",
-                path.display()
-            )));
-        }
-        Ok(checked.as_str().to_string())
-    };
-    let walk = |relative: &str, create: bool| -> LauncherResult<Option<std::fs::Metadata>> {
-        let mut current = base.to_path_buf();
-        let mut parts = relative.split('/').peekable();
-        while let Some(part) = parts.next() {
-            current.push(part);
-            let last = parts.peek().is_none();
-            let metadata = match std::fs::symlink_metadata(&current) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if last {
-                        return Ok(None);
-                    }
-                    if !create {
-                        return Ok(None);
-                    }
-                    std::fs::create_dir(&current).map_err(|error| path_error(&current, error))?;
-                    // The new folder's own entry, so a power cut cannot leave a move into a folder
-                    // its parent never recorded.
-                    sync_parent(&current).map_err(|error| path_error(&current, error))?;
-                    continue;
-                }
-                Err(error) => return Err(path_error(&current, error)),
-            };
-            if agora_game_api::is_a_reparse_point(&metadata) {
-                return Err(refused(format!("{} is a link", current.display())));
-            }
-            if last {
-                return Ok(Some(metadata));
-            }
-            if !metadata.is_dir() {
-                return Err(refused(format!("{} is not a folder", current.display())));
-            }
-        }
-        Ok(None)
-    };
-    let from_relative = relative(from)?;
-    let to_relative = relative(to)?;
-    match walk(&from_relative, false)? {
+    let from_relative = relative_below(base, from)?;
+    let to_relative = relative_below(base, to)?;
+    match walk_below(base, &from_relative, false)? {
         Some(metadata) if metadata.is_file() => {}
         Some(_) => return Err(refused(format!("{} is not a plain file", from.display()))),
         None => return Err(refused(format!("{} is not there", from.display()))),
     }
-    if walk(&to_relative, true)?.is_some() {
+    if walk_below(base, &to_relative, true)?.is_some() {
         return Err(refused(format!("{} is occupied", to.display())));
     }
     durable_rename(from, to, false).map_err(|error| {
@@ -376,6 +323,75 @@ pub(crate) fn move_file_below(base: &Path, from: &Path, to: &Path) -> LauncherRe
     })?;
     sync_parent(to).map_err(|error| path_error(to, error))?;
     sync_parent(from).map_err(|error| path_error(from, error))
+}
+
+/// What is at `path`, below `base`, looked at without following a link and without creating
+/// anything: `None` when it (or a folder on the way to it) is not there. A link (or junction) at
+/// any component, the last included, or a non-folder where a folder belongs is refused with
+/// `ERR_RECOVERY_REFUSED`, so a caller that plans its moves first can refuse before the first one.
+/// `base` itself is the caller's to have verified.
+pub(crate) fn examine_below(base: &Path, path: &Path) -> LauncherResult<Option<std::fs::Metadata>> {
+    walk_below(base, &relative_below(base, path)?, false)
+}
+
+/// `path` as a strict instance-relative spelling below `base`, or a refusal.
+fn relative_below(base: &Path, path: &Path) -> LauncherResult<String> {
+    let relative = path
+        .strip_prefix(base)
+        .map_err(|_| refused(format!("{} is outside {}", path.display(), base.display())))?;
+    let spelling = relative
+        .to_str()
+        .ok_or_else(|| refused(format!("{} has a non-Unicode name", path.display())))?
+        .replace('\\', "/");
+    let checked = agora_game_api::RelPath::strict(spelling.as_str())
+        .map_err(|error| refused(format!("{}: {error}", path.display())))?;
+    if !agora_game_api::same_spelling(path, &base.join(checked.as_str())) {
+        return Err(refused(format!(
+            "{} changes under path validation",
+            path.display()
+        )));
+    }
+    Ok(checked.as_str().to_string())
+}
+
+/// Walk `relative` below `base` one component at a time, refusing a link anywhere and a
+/// non-folder on the way; with `create`, missing folders on the way are made (and their entries
+/// persisted). The last component's metadata, or `None` when something on the way is not there.
+fn walk_below(
+    base: &Path,
+    relative: &str,
+    create: bool,
+) -> LauncherResult<Option<std::fs::Metadata>> {
+    let mut current = base.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let last = parts.peek().is_none();
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if last || !create {
+                    return Ok(None);
+                }
+                std::fs::create_dir(&current).map_err(|error| path_error(&current, error))?;
+                // The new folder's own entry, so a power cut cannot leave a move into a folder
+                // its parent never recorded.
+                sync_parent(&current).map_err(|error| path_error(&current, error))?;
+                continue;
+            }
+            Err(error) => return Err(path_error(&current, error)),
+        };
+        if agora_game_api::is_a_reparse_point(&metadata) {
+            return Err(refused(format!("{} is a link", current.display())));
+        }
+        if last {
+            return Ok(Some(metadata));
+        }
+        if !metadata.is_dir() {
+            return Err(refused(format!("{} is not a folder", current.display())));
+        }
+    }
+    Ok(None)
 }
 
 /// `rename`, refused by the OS itself when `to` exists: a check beforehand alone leaves a moment in
