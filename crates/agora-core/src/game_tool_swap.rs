@@ -724,7 +724,7 @@ pub fn engage(journal: &SwapJournal) -> Result<(), SwapError> {
             journal.instance_id
         )));
     }
-    crate::recovery::durable_rename(&journal.real_data, &journal.aside, false)?;
+    crate::recovery::durable_rename_no_replace(&journal.real_data, &journal.aside)?;
     if !copy_matches()? {
         return Err(SwapError::Stuck(format!(
             "{} changed before it could be moved into place of Data for instance {}. Check {} and {} by hand, then delete the swap journal for {} ({}).",
@@ -736,7 +736,7 @@ pub fn engage(journal: &SwapJournal) -> Result<(), SwapError> {
             journal.store
         )));
     }
-    crate::recovery::durable_rename(&journal.copy_dir, &journal.real_data, false)?;
+    crate::recovery::durable_rename_no_replace(&journal.copy_dir, &journal.real_data)?;
     Ok(())
 }
 
@@ -789,8 +789,8 @@ pub fn disengage(journal: &SwapJournal) -> Result<(), SwapError> {
             journal.store
         )));
     }
-    crate::recovery::durable_rename(&journal.real_data, &journal.copy_dir, false)?;
-    crate::recovery::durable_rename(&journal.aside, &journal.real_data, false)?;
+    crate::recovery::durable_rename_no_replace(&journal.real_data, &journal.copy_dir)?;
+    crate::recovery::durable_rename_no_replace(&journal.aside, &journal.real_data)?;
     Ok(())
 }
 
