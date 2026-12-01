@@ -248,6 +248,179 @@ pub fn clear_after_child_exit(
     clear_holding(paths, instance_id, Some(generation), Some(pid))
 }
 
+/// Release a `Running` lease whose recorded identity matches `identity` once that process and any
+/// job it belongs to are provably gone. Never clears a `Starting` or another launch's lease.
+pub fn clear_finished_launch(
+    paths: &AppPaths,
+    instance_id: &str,
+    identity: &ProcessIdentity,
+) -> LauncherResult<()> {
+    let _lock = LockManager::new(paths.locks_root()).acquire(
+        LockResource::Instance(instance_id.to_string()),
+        "clear-runtime-lease",
+    )?;
+    let Some(lease) = read(paths, instance_id)? else {
+        return Ok(());
+    };
+    if lease.state == RuntimeState::Running
+        && lease.identity.as_ref() == Some(identity)
+        && process_identity::check(identity) == ProcessCheck::Gone
+    {
+        remove_lease(paths, instance_id)?;
+    }
+    Ok(())
+}
+
+/// Summary of what [`clear_launch`] cleared for an instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearedLaunch {
+    pub instance_id: String,
+    pub cleared_lease: bool,
+    pub cleared_spawning: bool,
+    pub swapped_user_files: Option<(String, String)>,
+}
+
+fn live_identity_reason(
+    identity: &ProcessIdentity,
+    instance_id: &str,
+    view: &dyn process_identity::ProcessView,
+) -> Option<String> {
+    if let Some(job) = identity.job.as_deref() {
+        if let Ok(count) = view.job_members(job) {
+            if count > 0 {
+                return Some(format!(
+                    "The launch job '{job}' for '{instance_id}' still has {count} running \
+                     process(es). Close the game before clearing the launch state."
+                ));
+            }
+        }
+    }
+    if process_identity::check_with(identity, view) == ProcessCheck::Alive {
+        return Some(format!(
+            "The recorded process (pid {}) for '{instance_id}' is still running. Close the game \
+             before clearing the launch state.",
+            identity.pid
+        ));
+    }
+    None
+}
+
+/// User override (`agora instance clear-launch <id>`): clear a stuck `Starting` or unverified
+/// launch state once the player has checked that the game is closed.
+///
+/// Under the instance lock, still refuses whenever positive evidence shows a process is alive
+/// (a recorded identity that checks `Alive`, a job with running members, a process running from
+/// the instance folder, or positive live evidence in the user-files or sibling tool-swap journal),
+/// naming which. Otherwise removes the runtime lease and clears any stuck user-files `spawning`
+/// mark (`spawning` / `starting_launcher`).
+pub fn clear_launch(ctx: &Ctx, instance_id: &str) -> LauncherResult<ClearedLaunch> {
+    let _lock = LockManager::new(ctx.paths.locks_root()).acquire(
+        LockResource::Instance(instance_id.to_string()),
+        "clear-launch",
+    )?;
+    let view = ctx.process_view();
+
+    if let Ok(Some(lease)) = read(&ctx.paths, instance_id) {
+        if let Some(identity) = &lease.identity {
+            if let Some(message) = live_identity_reason(identity, instance_id, &*view) {
+                return Err(LauncherError::Generic {
+                    code: "ERR_INSTANCE_RUNNING".into(),
+                    message,
+                });
+            }
+        }
+    }
+
+    let instance_dir = ctx.paths.instance_dir(instance_id)?;
+    if fs::symlink_metadata(&instance_dir).is_ok() {
+        let from_dir = view.running_from(&instance_dir);
+        if !from_dir.processes.is_empty() {
+            let listed = from_dir
+                .processes
+                .iter()
+                .map(|p| format!("{} (pid {})", p.exe.display(), p.pid))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(LauncherError::Generic {
+                code: "ERR_INSTANCE_RUNNING".into(),
+                message: format!(
+                    "Process(es) {listed} are still running from '{}' for '{instance_id}'. \
+                     Close the game before clearing the launch state.",
+                    instance_dir.display()
+                ),
+            });
+        }
+    }
+
+    if let Ok(conn) = crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+        if let Ok(open) = crate::session_ledger::open_sessions_for_instance(&conn, instance_id) {
+            for session in &open {
+                if let Some(process) = &session.game_process {
+                    if let Some(message) = live_identity_reason(process, instance_id, &*view) {
+                        return Err(LauncherError::Generic {
+                            code: "ERR_INSTANCE_RUNNING".into(),
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cleared_spawning = false;
+    let mut swapped_user_files = None;
+    match instance_game_and_store(ctx, instance_id) {
+        Ok(Some((game, store))) => {
+            match crate::game_user_files::clear_spawning_for_instance(
+                ctx,
+                &game,
+                &store,
+                instance_id,
+            )
+            .map_err(|error| LauncherError::Generic {
+                code: "ERR_RUNTIME_LEASE".into(),
+                message: error.to_string(),
+            })? {
+                crate::game_user_files::ClearSpawningOutcome::Live(message) => {
+                    return Err(LauncherError::Generic {
+                        code: "ERR_INSTANCE_RUNNING".into(),
+                        message,
+                    });
+                }
+                crate::game_user_files::ClearSpawningOutcome::Cleared(cleared) => {
+                    cleared_spawning = cleared.cleared_spawning;
+                    if cleared.swapped_files {
+                        swapped_user_files = Some((game.to_string(), store.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(message) => {
+            return Err(LauncherError::Generic {
+                code: "ERR_RUNTIME_LEASE".into(),
+                message,
+            });
+        }
+    }
+
+    let lease_file = lease_path(&ctx.paths, instance_id)?;
+    let cleared_lease = if fs::symlink_metadata(&lease_file).is_ok() {
+        remove_lease(&ctx.paths, instance_id)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(ClearedLaunch {
+        instance_id: instance_id.to_string(),
+        cleared_lease,
+        cleared_spawning,
+        swapped_user_files,
+    })
+}
+
 /// Release a matching Starting lease when spawning fails. The launcher still holds the instance lock.
 pub fn clear_failed_start(
     paths: &AppPaths,
@@ -299,14 +472,19 @@ pub fn game_has_record(paths: &AppPaths, instance_id: &str) -> bool {
 /// What to do about a launch that was recorded but never verified. The same words reach the player
 /// from the `ERR_INSTANCE_LAUNCH_INDETERMINATE` refusal, from [`game_activity`]'s can't-tell answer
 /// and from [`ensure_game_not_running`], so the instruction cannot drift between them.
-const INDETERMINATE_GUIDANCE: &str =
-    "Make sure the game is closed, then clear the launch state for this instance and try again.";
+fn indeterminate_guidance(instance_id: &str) -> String {
+    format!(
+        "Make sure the game is closed, then clear the launch state for this instance with \
+         `agora instance clear-launch {instance_id}` and try again."
+    )
+}
 
 /// The whole indeterminate refusal for an instance: what was seen, and what to do about it.
 fn indeterminate_message(instance_id: &str) -> String {
+    let guidance = indeterminate_guidance(instance_id);
     format!(
         "A launch of '{instance_id}' was recorded but never finished starting, so it is not \
-         possible to tell whether Minecraft is running. {INDETERMINATE_GUIDANCE}"
+         possible to tell whether Minecraft is running. {guidance}"
     )
 }
 
@@ -329,21 +507,22 @@ pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
                              game before changing this instance.",
                             identity.pid
                         ),
-                    })
+                    });
                 }
                 // The recorded process is provably gone — pid, start time, and executable no
                 // longer match — so the lease is stale.
                 ProcessCheck::Gone => remove_lease(paths, instance_id)?,
                 ProcessCheck::CantTell(why) => {
+                    let guidance = indeterminate_guidance(instance_id);
                     return Err(LauncherError::Generic {
                         code: "ERR_RUNTIME_LEASE_UNREADABLE".into(),
                         message: format!(
                             "The launch record of '{instance_id}' records pid {}, which could not \
                              be checked ({why}), so it is not possible to tell whether the game is \
-                             running. {INDETERMINATE_GUIDANCE}",
+                             running. {guidance}",
                             identity.pid
                         ),
-                    })
+                    });
                 }
             }
             Ok(())
@@ -414,12 +593,17 @@ pub fn game_activity(ctx: &Ctx, instance_id: &str) -> GameActivity {
     match instance_game_and_store(ctx, instance_id) {
         Ok(Some((game, store))) => match crate::game_user_files::details(ctx, &game, &store) {
             Err(error) => return GameActivity::CouldNotTell(error.to_string()),
-            Ok(Some(details)) if details.instance == instance_id && details.running => {
-                return if details.starting {
-                    GameActivity::Starting
-                } else {
-                    GameActivity::Running
-                };
+            Ok(Some(details)) if details.instance == instance_id => {
+                if details.running {
+                    return if details.starting {
+                        GameActivity::Starting
+                    } else {
+                        GameActivity::Running
+                    };
+                }
+                if crate::game_user_files::details_spawning_without_dead_process(&details) {
+                    return GameActivity::Starting;
+                }
             }
             _ => {}
         },
@@ -441,7 +625,7 @@ pub fn game_activity(ctx: &Ctx, instance_id: &str) -> GameActivity {
 /// all refuse.
 ///
 /// The refusal says what the player can do about it: a verified game gets "close the game", while a
-/// launch that never finished starting gets the [`INDETERMINATE_GUIDANCE`] the
+/// launch that never finished starting gets the [`indeterminate_guidance`] the
 /// `ERR_INSTANCE_LAUNCH_INDETERMINATE` error gives, because there is no game to close.
 pub fn ensure_game_not_running(ctx: &Ctx, instance_id: &str, action: &str) -> Result<(), String> {
     match game_activity(ctx, instance_id) {
@@ -629,9 +813,22 @@ fn check_holding(
 /// when its game is provably not running, whatever the user allowed; see
 /// [`crate::staged_apply::settle_under_new_guard`]).
 fn admit(ctx: &Ctx, instance_id: &str, lock: LockGuard, allow_while_running: bool) -> MayMutate {
+    let resource = LockResource::Instance(instance_id.to_string());
+    if !lock.is_for_in(&ctx.paths.locks_root(), &resource) {
+        return MayMutate::CantTell {
+            error: LauncherError::Generic {
+                code: "ERR_INVALID_LOCK".into(),
+                message: format!(
+                    "cannot guard '{instance_id}' under lock {}, which is not this instance's lock",
+                    lock.path().display()
+                ),
+            },
+        };
+    }
     let mut guard = InstanceGuard {
         instance_id: instance_id.to_string(),
-        lock,
+        locks_root: ctx.paths.locks_root(),
+        lock: Box::new(lock),
         allow_while_running,
         settled: Box::default(),
     };
@@ -647,7 +844,18 @@ fn admit(ctx: &Ctx, instance_id: &str, lock: LockGuard, allow_while_running: boo
 /// session records), with a lease whose game is provably gone cleared first. Every path that
 /// settles or moves an instance's interrupted-change records asks this with the lock held, and
 /// acts only on [`Liveness::Free`].
-pub(crate) fn liveness_holding(ctx: &Ctx, instance_id: &str, _lock: &LockGuard) -> Liveness {
+pub(crate) fn liveness_holding(ctx: &Ctx, instance_id: &str, lock: &LockGuard) -> Liveness {
+    let resource = LockResource::Instance(instance_id.to_string());
+    if !lock.is_for_in(&ctx.paths.locks_root(), &resource) {
+        return Liveness::CantTell(LauncherError::Generic {
+            code: "ERR_INVALID_LOCK".into(),
+            message: format!(
+                "cannot check whether '{instance_id}' is running under lock {}, which is not this \
+                 instance's lock",
+                lock.path().display()
+            ),
+        });
+    }
     // Held, so this process is the one that may write: a lease whose game is provably gone is
     // stale, and clearing it here (rather than while asking) keeps the question read-only. A lease
     // that cannot be released is can't-tell, never permission.
@@ -707,15 +915,18 @@ fn lease_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
             // Provably gone: the lease is stale, and the holder of the lock clears it. Nothing is
             // known about anything else, so the next record is asked.
             ProcessCheck::Gone => Liveness::Free,
-            ProcessCheck::CantTell(why) => Liveness::CantTell(LauncherError::Generic {
-                code: "ERR_RUNTIME_LEASE_UNREADABLE".into(),
-                message: format!(
-                    "The launch record of '{instance_id}' records pid {}, which could not be \
-                     checked ({why}), so it is not possible to tell whether the game is running. \
-                     {INDETERMINATE_GUIDANCE}",
-                    identity.pid
-                ),
-            }),
+            ProcessCheck::CantTell(why) => {
+                let guidance = indeterminate_guidance(instance_id);
+                Liveness::CantTell(LauncherError::Generic {
+                    code: "ERR_RUNTIME_LEASE_UNREADABLE".into(),
+                    message: format!(
+                        "The launch record of '{instance_id}' records pid {}, which could not be \
+                         checked ({why}), so it is not possible to tell whether the game is \
+                         running. {guidance}",
+                        identity.pid
+                    ),
+                })
+            }
         },
         // Recorded as running but with nothing to verify: the same indeterminate case as Starting.
         (RuntimeState::Running, None) | (RuntimeState::Starting, _) => {
@@ -791,7 +1002,8 @@ fn activity_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
 #[derive(Debug)]
 pub struct InstanceGuard {
     instance_id: String,
-    lock: LockGuard,
+    locks_root: PathBuf,
+    lock: Box<LockGuard>,
     allow_while_running: bool,
     /// What settling the instance's interrupted changes did when this guard was taken.
     settled: Box<crate::staged_apply::SettledRecords>,
@@ -904,6 +1116,11 @@ impl InstanceGuard {
     pub fn lock(&self) -> &LockGuard {
         &self.lock
     }
+
+    /// The locks root under which this guard's lock was taken.
+    pub(crate) fn locks_root(&self) -> &std::path::Path {
+        &self.locks_root
+    }
 }
 
 fn instance_game_and_store(
@@ -1001,7 +1218,8 @@ pub fn stop_game(ctx: &Ctx, instance_id: &str) -> LauncherResult<u32> {
                 code: "ERR_GAME_IDENTITY_UNKNOWN".into(),
                 message: format!(
                     "A launch of '{instance_id}' was recorded without the game's process identity, \
-                     so Agora cannot safely tell which process to stop. Close the game yourself."
+                     so Agora cannot safely tell which process to stop. Close the game yourself, \
+                     then run `agora instance clear-launch {instance_id}`."
                 ),
             })
         }
@@ -1288,6 +1506,10 @@ mod tests {
             "an unfinished launch gets the indeterminate guidance: {refusal}"
         );
         assert!(
+            refusal.contains("agora instance clear-launch demo"),
+            "an unfinished launch refusal must name `agora instance clear-launch demo`: {refusal}"
+        );
+        assert!(
             !refusal.contains("close the game"),
             "there is no game to close: {refusal}"
         );
@@ -1360,6 +1582,10 @@ mod tests {
         assert!(
             refusal.contains("clear the launch state"),
             "an unfinished launch gets the indeterminate guidance: {refusal}"
+        );
+        assert!(
+            refusal.contains("agora instance clear-launch demo"),
+            "an unfinished launch refusal must name `agora instance clear-launch demo`: {refusal}"
         );
         assert!(
             !refusal.contains("close the game"),
@@ -1764,5 +1990,144 @@ mod tests {
             !lease.exists(),
             "the holder of the lock did not clear the stale lease"
         );
+    }
+
+    #[test]
+    fn liveness_holding_refuses_a_guard_for_another_resource_or_data_root() {
+        let (ctx, _tmp) = guard_ctx();
+        let other_lock = ctx
+            .lock_manager
+            .acquire(LockResource::Instance("other".into()), "wrong-instance")
+            .unwrap();
+        match liveness_holding(&ctx, "demo", &other_lock) {
+            Liveness::CantTell(error) => assert!(
+                error.to_string().contains("lock"),
+                "expected lock mismatch refusal: {error}"
+            ),
+            Liveness::Free => panic!("liveness_holding accepted a lock for another instance"),
+            Liveness::Busy(error) => panic!("expected CantTell, got Busy: {error}"),
+        }
+        drop(other_lock);
+
+        let (other_ctx, _other_tmp) = guard_ctx();
+        let foreign_root_lock = other_ctx
+            .lock_manager
+            .acquire(LockResource::Instance("demo".into()), "foreign-root")
+            .unwrap();
+        match liveness_holding(&ctx, "demo", &foreign_root_lock) {
+            Liveness::CantTell(error) => assert!(
+                error.to_string().contains("lock"),
+                "expected lock mismatch refusal: {error}"
+            ),
+            Liveness::Free => panic!("liveness_holding accepted a lock from another data root"),
+            Liveness::Busy(error) => panic!("expected CantTell, got Busy: {error}"),
+        }
+    }
+
+    #[test]
+    fn clear_launch_refuses_live_job_and_folder_and_clears_spawning() {
+        struct LiveEvidenceView {
+            job_members: usize,
+            running_in_folder: Option<PathBuf>,
+        }
+
+        impl process_identity::ProcessView for LiveEvidenceView {
+            fn lookup(&self, _pid: u32) -> process_identity::Lookup {
+                process_identity::Lookup::Absent
+            }
+
+            fn job_members(&self, _job: &str) -> Result<usize, String> {
+                Ok(self.job_members)
+            }
+
+            fn running_from(&self, folder: &std::path::Path) -> crate::game_launch::RunningFrom {
+                let mut result = crate::game_launch::RunningFrom::default();
+                if self
+                    .running_in_folder
+                    .as_ref()
+                    .is_some_and(|dir| dir == folder)
+                {
+                    result
+                        .processes
+                        .push(crate::game_launch::RunningGameProcess {
+                            pid: 4242,
+                            exe: folder.join("game.exe"),
+                        });
+                }
+                result
+            }
+        }
+
+        let (ctx, _tmp) = guard_ctx();
+        let generation = publish_starting(&ctx.paths, "demo").unwrap();
+        let dead_with_job = ProcessIdentity {
+            pid: u32::MAX,
+            start_time: 1,
+            expected_exe: None,
+            job: Some(r"Local\agora-session-live".into()),
+        };
+        publish_running(&ctx.paths, "demo", &generation, dead_with_job).unwrap();
+
+        // 1. Live job members refuse and name the job.
+        ctx.test_seams
+            .set_process_view(Some(std::sync::Arc::new(LiveEvidenceView {
+                job_members: 2,
+                running_in_folder: None,
+            })));
+        let err = clear_launch(&ctx, "demo").unwrap_err();
+        assert_eq!(err.code(), "ERR_INSTANCE_RUNNING");
+        assert!(
+            err.to_string().contains("Local\\agora-session-live"),
+            "refusal must name the live job: {err}"
+        );
+
+        // 2. Process running from the instance folder refuses and names it.
+        let instance_dir = ctx.paths.instance_dir("demo").unwrap();
+        fs::create_dir_all(&instance_dir).unwrap();
+        ctx.test_seams
+            .set_process_view(Some(std::sync::Arc::new(LiveEvidenceView {
+                job_members: 0,
+                running_in_folder: Some(instance_dir.clone()),
+            })));
+        let err = clear_launch(&ctx, "demo").unwrap_err();
+        assert_eq!(err.code(), "ERR_INSTANCE_RUNNING");
+        assert!(
+            err.to_string().contains("4242"),
+            "refusal must name the process running from the instance folder: {err}"
+        );
+        ctx.test_seams.set_process_view(None);
+
+        // 3. Clearing an unverified lease plus a user-files spawning mark clears both.
+        publish_starting(&ctx.paths, "generic-demo").unwrap();
+        write_generic_instance(&ctx, "generic-demo", "skyrim-se", "steam");
+        let journal = ctx.paths.user_files_journal_path("skyrim-se", "steam");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let mut record = crate::game_user_files::with_new_envelope(
+            serde_json::json!({
+                "game": "skyrim-se",
+                "store": "steam",
+                "instance_id": "generic-demo",
+                "created_at": "2026-01-01T00:00:00Z",
+                "running_from": ctx.paths.instance_dir("generic-demo").unwrap().join("no-such-folder"),
+                "processes": [],
+                "spawning": true,
+                "files": [],
+            }),
+            &agora_game_api::GameId::new("skyrim-se").unwrap(),
+            &agora_game_api::StoreId::steam(),
+            crate::game_user_files::SessionState::Swapped,
+        )
+        .unwrap();
+        record["spawning"] = serde_json::json!(true);
+        fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let cleared = clear_launch(&ctx, "generic-demo").unwrap();
+        assert!(cleared.cleared_lease);
+        assert!(cleared.cleared_spawning);
+        assert!(cleared.swapped_user_files.is_none());
+        let after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(after["spawning"], false);
+        assert!(!lease_path(&ctx.paths, "generic-demo").unwrap().exists());
     }
 }

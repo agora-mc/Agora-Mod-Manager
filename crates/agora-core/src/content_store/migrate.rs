@@ -453,6 +453,7 @@ fn run(ctx: &Ctx, mut restart: bool) -> LauncherResult<MigrationOutcome> {
         let decision = recovery::decide_holding_reading(
             &lock,
             &RESOURCE,
+            Some(&ctx.paths.locks_root()),
             Some(&path),
             || read,
             &proof,

@@ -374,6 +374,7 @@ pub enum LockProbe {
 /// it. The lock file stays on disk with the last holder's metadata.
 #[derive(Debug)]
 pub struct LockGuard {
+    resource: LockResource,
     lock_path: PathBuf,
     key: PathBuf,
     held: HeldLocks,
@@ -402,11 +403,21 @@ impl LockGuard {
     /// the one its work needs before it acts under it. A resource whose name is not usable is
     /// never held.
     pub fn is_for(&self, resource: &LockResource) -> bool {
-        resource.lock_name().is_ok_and(|name| {
-            self.lock_path
-                .file_name()
-                .is_some_and(|file| file == std::ffi::OsStr::new(&format!("{name}.lock")))
-        })
+        &self.resource == resource
+            && resource.lock_name().is_ok_and(|name| {
+                self.lock_path
+                    .file_name()
+                    .is_some_and(|file| file == std::ffi::OsStr::new(&format!("{name}.lock")))
+            })
+    }
+
+    /// Whether this guard holds `resource`'s exact lock under `locks_root`: both the resource
+    /// itself and the normalized lock file path under `locks_root` must match.
+    pub fn is_for_in(&self, locks_root: &Path, resource: &LockResource) -> bool {
+        self.is_for(resource)
+            && resource
+                .lock_name()
+                .is_ok_and(|name| self.key == lock_key(&locks_root.join(format!("{name}.lock"))))
     }
 }
 
@@ -781,7 +792,7 @@ impl LockManager {
                 }
             }
 
-            match self.try_acquire(&key, &lock_path, operation) {
+            match self.try_acquire(&resource, &key, &lock_path, operation) {
                 Ok(guard) => return Ok(self.with_change(guard, &resource, operation)),
                 Err(LockError::Contested(meta)) => {
                     let now = Instant::now();
@@ -859,7 +870,7 @@ impl LockManager {
                 }
             }
 
-            match self.try_acquire(&key, &lock_path, operation) {
+            match self.try_acquire(&resource, &key, &lock_path, operation) {
                 Ok(guard) => return Ok(self.with_change(guard, &resource, operation)),
                 Err(LockError::Contested(meta)) => {
                     let now = Instant::now();
@@ -932,6 +943,7 @@ impl LockManager {
     #[allow(clippy::result_large_err)]
     fn try_acquire(
         &self,
+        resource: &LockResource,
         key: &Path,
         lock_path: &Path,
         operation: &str,
@@ -971,6 +983,7 @@ impl LockManager {
                     },
                 );
                 Ok(LockGuard {
+                    resource: resource.clone(),
                     lock_path: lock_path.to_path_buf(),
                     key: key.to_path_buf(),
                     held: Arc::clone(&self.held),
@@ -1604,6 +1617,29 @@ mod tests {
             "should reacquire after failure-scope release"
         );
 
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn is_for_requires_the_exact_resource_not_just_the_lock_filename() {
+        let (mgr, dir) = test_manager();
+        let resource_a =
+            LockResource::GameUserFiles(GameId::new("a-b").unwrap(), StoreId::new("c").unwrap());
+        let resource_b =
+            LockResource::GameUserFiles(GameId::new("a").unwrap(), StoreId::new("b-c").unwrap());
+        assert_eq!(
+            resource_a.lock_name().unwrap(),
+            resource_b.lock_name().unwrap()
+        );
+
+        let guard = mgr.acquire(resource_a.clone(), "test").unwrap();
+        assert!(guard.is_for(&resource_a));
+        assert!(
+            !guard.is_for(&resource_b),
+            "guards for distinct resources must not match just because their lock filenames collide"
+        );
+
+        drop(guard);
         cleanup(&dir);
     }
 }

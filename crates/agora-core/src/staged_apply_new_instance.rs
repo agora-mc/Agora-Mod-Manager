@@ -304,7 +304,7 @@ pub(crate) fn settle(
             return StagedRecovery::NeedsHand(error.to_string())
         }
     };
-    settle_locked(&lock, folder, journal, read, conn)
+    settle_locked(&lock, locks.locks_root(), folder, journal, read, conn)
 }
 
 /// [`settle`] under the lock of instance `held` the caller already holds (an instance guard: the
@@ -312,6 +312,7 @@ pub(crate) fn settle(
 /// this lock's to settle, and needs a hand.
 pub(crate) fn settle_holding(
     lock: &LockGuard,
+    locks_root: &Path,
     held: &str,
     folder: &Path,
     conn: Option<&rusqlite::Connection>,
@@ -327,7 +328,7 @@ pub(crate) fn settle_holding(
             journal.instance_id
         ));
     }
-    settle_locked(lock, folder, journal, read, conn)
+    settle_locked(lock, locks_root, folder, journal, read, conn)
 }
 
 /// The publication record in `folder`, read once (the decision acts on this very read), or the
@@ -374,6 +375,7 @@ fn read_for_settle(folder: &Path) -> Result<(Journal, JournalRead<State>), Stage
 /// it names.
 fn settle_locked(
     lock: &LockGuard,
+    locks_root: &Path,
     folder: &Path,
     journal: Journal,
     read: JournalRead<State>,
@@ -385,6 +387,7 @@ fn settle_locked(
     let decision = recovery::decide_holding_reading(
         lock,
         &resource,
+        Some(locks_root),
         Some(&journal_path),
         || read,
         &NoContentProof,

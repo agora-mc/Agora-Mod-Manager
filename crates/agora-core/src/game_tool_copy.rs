@@ -700,11 +700,22 @@ pub fn finish_copy(
     }
 }
 
+fn copy_present(path: &Path) -> Result<bool, SwapError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(SwapError::Stuck(format!(
+            "{} could not be examined ({error}), so Agora cannot tell whether it is Agora's copy. Nothing was deleted.",
+            path.display()
+        ))),
+    }
+}
+
 /// Delete an instance's kept copy (whichever run last prepared it) and its record, before a run
 /// rebuilds it. A folder that is not this instance's kept copy refuses, and nothing is removed.
 fn discard_kept(instance_id: &str, swap_dir: &Path) -> Result<(), SwapError> {
     let copy = swap_dir.join(KEPT_DIR);
-    if std::fs::symlink_metadata(&copy).is_ok() {
+    if copy_present(&copy)? {
         if !is_kept_copy_of(&copy, instance_id) {
             return Err(SwapError::Stuck(format!(
                 "{} is not Agora's kept copy of Data for instance {instance_id} (its marker does not match), so Agora will not delete it. Nothing was deleted.",
@@ -721,7 +732,7 @@ fn discard_kept(instance_id: &str, swap_dir: &Path) -> Result<(), SwapError> {
 /// nothing is removed.
 pub fn discard_copy(journal: &SwapJournal) -> Result<(), SwapError> {
     let copy = &journal.copy_dir;
-    if std::fs::symlink_metadata(copy).is_ok() {
+    if copy_present(copy)? {
         if !marker_matches(copy, &journal.instance_id, journal.copy_kind, &journal.run) {
             return Err(SwapError::Stuck(format!(
                 "{} is not Agora's copy of Data for instance {} (its marker does not match the swap journal), so Agora will not delete it. Nothing was deleted. Check it by hand, then delete the swap journal for {} ({}).",

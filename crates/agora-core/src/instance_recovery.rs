@@ -259,7 +259,9 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
         }
     }
     let mut reasons = Vec::new();
-    for outcome in staged_apply::settle_holding(&lock, folder, &root, conn.as_ref()) {
+    for outcome in
+        staged_apply::settle_holding(&lock, &ctx.paths.locks_root(), folder, &root, conn.as_ref())
+    {
         match outcome {
             StagedRecovery::RolledBack { .. } => done.settled.push(format!(
                 "Put instance '{folder}' back as it was before an interrupted change."

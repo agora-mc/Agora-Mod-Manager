@@ -452,6 +452,9 @@ pub(crate) fn durable_rename(from: &Path, to: &Path, replace: bool) -> std::io::
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+        };
         use windows_sys::Win32::Storage::FileSystem::{
             MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         };
@@ -470,9 +473,24 @@ pub(crate) fn durable_rename(from: &Path, to: &Path, replace: bool) -> std::io::
             } else {
                 0
             };
-        // SAFETY: both paths are nul-terminated and live through the call.
-        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } == 0 {
-            return Err(std::io::Error::last_os_error());
+        // Antivirus/indexer scans or just-closed metadata handles can hold a directory
+        // transiently across a rename on Windows. Retry only those sharing/access errors.
+        let mut delay = std::time::Duration::from_millis(10);
+        for attempt in 0..6 {
+            // SAFETY: both paths are nul-terminated and live through the call.
+            if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } != 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            let transient = matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            );
+            if !transient || attempt == 5 {
+                return Err(error);
+            }
+            std::thread::sleep(delay);
+            delay *= 2;
         }
     }
     #[cfg(not(windows))]
@@ -729,11 +747,12 @@ pub(crate) fn path_identity(path: &Path) -> std::io::Result<Option<PathIdentity>
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES,
         };
-        // A directory can only be opened by handle with backup semantics; the handle is what names
-        // the file on disk, whatever its name is now.
+        // A directory can only be opened by handle with backup semantics; `FILE_READ_ATTRIBUTES`
+        // queries the volume/file identity without taking full read access across a subsequent rename.
         let file = match std::fs::OpenOptions::new()
-            .read(true)
+            .access_mode(FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
         {
@@ -1138,6 +1157,7 @@ pub fn decide_holding<'a, S: JournalState>(
     decide_holding_reading(
         lock,
         resource,
+        None,
         Some(journal_path),
         || read(journal_path),
         proof,
@@ -1146,15 +1166,31 @@ pub fn decide_holding<'a, S: JournalState>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_holding_reading<'a, S: JournalState>(
     lock: &'a LockGuard,
     resource: &LockResource,
+    locks_root: Option<&Path>,
     journal_path: Option<&Path>,
     read: impl FnOnce() -> JournalRead<S>,
     proof: &dyn ContentProof,
     view: &dyn crate::process_identity::ProcessView,
     writer_operation: Option<&str>,
 ) -> Decision<'a, S> {
+    let lock_ok = match locks_root {
+        Some(root) => lock.is_for_in(root, resource),
+        None => lock.is_for(resource),
+    };
+    if !lock_ok {
+        let expected = resource
+            .lock_name()
+            .unwrap_or_else(|_| format!("{resource:?}"));
+        return Decision::NeedsHand(format!(
+            "This Agora was asked to settle '{expected}' under lock {}, which is not that \
+             operation's lock. Nothing was changed; the journal was kept.",
+            lock.path().display()
+        ));
+    }
     match examine(resource, read(), proof, view, writer_operation) {
         Examined::Nothing => Decision::Nothing,
         // This caller holds the lock, so no live writer can be working on the same operation:
@@ -2616,5 +2652,34 @@ mod tests {
 
         assert_eq!(std::fs::read(old_temp).unwrap(), b"existing bytes");
         assert!(journal.is_file());
+    }
+
+    #[test]
+    fn decide_holding_refuses_a_guard_for_another_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = LockManager::new(dir.path().join("locks"));
+        let path = dir.path().join("journal.json");
+        let target = LockResource::Instance("target".into());
+        let mut envelope = crashed_envelope(Vec::new());
+        envelope.lock = target.lock_name().unwrap();
+        write(&path, &envelope).unwrap();
+
+        let wrong_lock = locks
+            .acquire(LockResource::Instance("other".into()), "wrong-lock")
+            .unwrap();
+        let decision = decide_holding::<TestState>(
+            &wrong_lock,
+            &target,
+            &path,
+            &NoContentProof,
+            &StandInTable::without_the_pid(),
+        );
+        match decision {
+            Decision::NeedsHand(reason) => assert!(
+                reason.contains("lock"),
+                "expected lock mismatch reason: {reason}"
+            ),
+            other => panic!("decide_holding accepted a guard for another resource: {other:?}"),
+        }
     }
 }

@@ -338,7 +338,14 @@ impl<'g> Stage<'g> {
     ) -> LauncherResult<Self> {
         plain_directory(root)?;
         plain_or_absent(&stage_root(root))?;
-        for outcome in settle(guard.lock(), guard.instance_id(), root, None, receipts) {
+        for outcome in settle(
+            guard.lock(),
+            guard.locks_root(),
+            guard.instance_id(),
+            root,
+            None,
+            receipts,
+        ) {
             if let StagedRecovery::NeedsHand(reason) | StagedRecovery::Busy(reason) = outcome {
                 return Err(refused(format!(
                     "An earlier change to this instance was interrupted and cannot be finished \
@@ -702,6 +709,7 @@ impl<'g> Stage<'g> {
                 let conn: &rusqlite::Connection = &*receipt.conn;
                 settle(
                     self.guard.lock(),
+                    self.guard.locks_root(),
                     self.guard.instance_id(),
                     &self.root,
                     cleanup_crash,
@@ -710,6 +718,7 @@ impl<'g> Stage<'g> {
             }
             None => settle(
                 self.guard.lock(),
+                self.guard.locks_root(),
                 self.guard.instance_id(),
                 &self.root,
                 cleanup_crash,
@@ -881,6 +890,7 @@ impl Drop for Stage<'_> {
         // Not committed: the instance never changed. Settling removes the stage and its journal.
         let _ = settle(
             self.guard.lock(),
+            self.guard.locks_root(),
             self.guard.instance_id(),
             &self.root,
             None,
@@ -1220,8 +1230,13 @@ pub(crate) fn settle_under_new_guard(
     // A new instance's creation cut off: a registered instance loses only the record, under the
     // lock this guard holds; one never registered is removed, so there is nothing to change.
     if publication {
-        match new_instance::settle_holding(guard.lock(), guard.instance_id(), &root, conn.as_ref())
-        {
+        match new_instance::settle_holding(
+            guard.lock(),
+            &ctx.paths.locks_root(),
+            guard.instance_id(),
+            &root,
+            conn.as_ref(),
+        ) {
             StagedRecovery::Finished { .. } => done.publication_finished = true,
             StagedRecovery::RolledBack { .. } => {
                 return Err(LauncherError::generic(
@@ -1278,6 +1293,7 @@ pub(crate) fn settle_under_new_guard(
     if has_stage(&root) {
         for outcome in settle(
             guard.lock(),
+            &ctx.paths.locks_root(),
             guard.instance_id(),
             &root,
             None,
@@ -1314,11 +1330,12 @@ pub(crate) fn settle_under_new_guard(
 /// Settle the instance at `root` under the instance lock the caller holds (the way out's entry).
 pub(crate) fn settle_holding(
     lock: &LockGuard,
+    locks_root: &Path,
     instance_id: &str,
     root: &Path,
     receipts: Option<&rusqlite::Connection>,
 ) -> Vec<StagedRecovery> {
-    settle(lock, instance_id, root, None, receipts)
+    settle(lock, locks_root, instance_id, root, None, receipts)
 }
 
 /// [`recover`] cut off after `moves` of its rollback moves, as a second crash would (test seam).
@@ -1363,19 +1380,36 @@ fn recover_inner(
             ))]
         }
     };
-    settle_inner(&lock, instance_id, root, crash_after, None, receipts)
+    settle_inner(
+        &lock,
+        locks.locks_root(),
+        instance_id,
+        root,
+        crash_after,
+        None,
+        receipts,
+    )
 }
 
 /// Settle under a lock the caller holds. `cleanup_crash` stops a committed cleanup after that many
 /// backup removals (test seam for [`Boundary::AfterCleanup`]).
 fn settle(
     lock: &LockGuard,
+    locks_root: &Path,
     instance_id: &str,
     root: &Path,
     cleanup_crash: Option<usize>,
     receipts: Option<&rusqlite::Connection>,
 ) -> Vec<StagedRecovery> {
-    settle_inner(lock, instance_id, root, None, cleanup_crash, receipts)
+    settle_inner(
+        lock,
+        locks_root,
+        instance_id,
+        root,
+        None,
+        cleanup_crash,
+        receipts,
+    )
 }
 
 pub(crate) fn has_stage(root: &Path) -> bool {
@@ -1387,6 +1421,7 @@ pub(crate) fn has_stage(root: &Path) -> bool {
 
 fn settle_inner(
     lock: &LockGuard,
+    locks_root: &Path,
     instance_id: &str,
     root: &Path,
     undo_crash: Option<usize>,
@@ -1471,6 +1506,7 @@ fn settle_inner(
     for journal in &journals {
         outcomes.push(settle_one(
             lock,
+            locks_root,
             instance_id,
             root,
             journal,
@@ -1552,6 +1588,7 @@ fn settle_inner(
 #[allow(clippy::too_many_arguments)]
 fn settle_one(
     lock: &LockGuard,
+    locks_root: &Path,
     instance_id: &str,
     root: &Path,
     journal_path: &Path,
@@ -1574,6 +1611,7 @@ fn settle_one(
     let decision = recovery::decide_holding_reading(
         lock,
         &resource,
+        Some(locks_root),
         Some(journal_path),
         || read,
         &NoContentProof,

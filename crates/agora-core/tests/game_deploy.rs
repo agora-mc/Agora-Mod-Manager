@@ -1381,7 +1381,7 @@ impl agora_core::game_launch::Launcher for FakeLauncher {
             child,
             identity: agora_core::process_identity::ProcessIdentity {
                 pid,
-                start_time: 0,
+                start_time: 1,
                 expected_exe: None,
                 job: None,
             },
@@ -3427,4 +3427,317 @@ fn a_base_location_outside_agoras_roots_is_refused_before_a_deploy_or_undeploy()
         "unexpected undeploy error: {error}"
     );
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+}
+
+/// S6: before starting the child, launch_with persists a spawn intent (both the runtime lease
+/// and, when user files are mapped, the user-files `spawning` flag); and an unverified spawn on
+/// a game with no user-file mappings still leaves a durable runtime record.
+#[test]
+fn launch_persists_spawn_intent_before_starting_and_keeps_unmapped_unverified_spawn() {
+    let _user_data = USER_DATA.lock().unwrap_or_else(|e| e.into_inner());
+    let user_root = TempDir::new().unwrap();
+    std::env::set_var("AGORA_TEST_USER_DATA_ROOT", user_root.path());
+    let real = user_root
+        .path()
+        .join("local")
+        .join("TestGame")
+        .join("config.txt");
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    std::fs::write(&real, b"the player's original").unwrap();
+
+    // Part 1: mapped user files -> spawning intent and runtime lease exist BEFORE Launcher::launch runs.
+    let mut mapped_def = make_test_definition();
+    mapped_def.user_files = vec![UserFileMapping {
+        source: GamePath::UserData {
+            location: UserDataLocation::LocalAppData,
+            path: RelPath::new("TestGame/config.txt").unwrap(),
+        },
+        instance_path: RelPath::new("user/config.txt").unwrap(),
+        strategy: UserFileStrategy::JournaledSwap,
+        stores: vec![StoreId::new("steam").unwrap()],
+    }];
+    let tmp1 = TempDir::new().unwrap();
+    let ctx1 = create_test_context(&tmp1, &mapped_def);
+    let install_dir1 = tmp1.path().join("install");
+    std::fs::create_dir_all(&install_dir1).unwrap();
+    setup_fake_install(&install_dir1);
+    let install1 = make_test_install(&install_dir1, true, true);
+    let inst1 = create(
+        &ctx1,
+        &install1,
+        &mapped_def,
+        "SpawnIntent",
+        None,
+        BaseMode::Copied,
+        &|_| {},
+    )
+    .expect("create instance");
+    let instance_copy = ctx1
+        .paths
+        .instance_dir(&inst1.instance_id)
+        .unwrap()
+        .join("user")
+        .join("config.txt");
+    std::fs::create_dir_all(instance_copy.parent().unwrap()).unwrap();
+    std::fs::write(&instance_copy, b"the instance's copy").unwrap();
+
+    struct InspectBeforeSpawn {
+        ctx: CoreContext,
+        instance_id: String,
+        journal_path: PathBuf,
+        saw_spawning: std::sync::Mutex<Option<bool>>,
+        saw_lease: std::sync::Mutex<Option<agora_core::instance_runtime::RuntimeState>>,
+    }
+    impl agora_core::game_launch::Launcher for InspectBeforeSpawn {
+        fn locate_vfs_dll(&self) -> Result<PathBuf, String> {
+            Err("no vfs".into())
+        }
+        fn launch(
+            &self,
+            _prepared: &agora_core::game_launch::PreparedLaunch,
+        ) -> Result<agora_core::game_launch::LaunchedGame, agora_core::game_launch::LaunchError>
+        {
+            let value: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&self.journal_path).unwrap_or_default(),
+            )
+            .unwrap_or_default();
+            *self.saw_spawning.lock().unwrap() = value["spawning"].as_bool();
+            *self.saw_lease.lock().unwrap() =
+                agora_core::instance_runtime::read(&self.ctx.paths, &self.instance_id)
+                    .ok()
+                    .flatten()
+                    .map(|l| l.state);
+            Err(agora_core::game_launch::LaunchError::ProcessCapture(
+                "simulated unverified".into(),
+            ))
+        }
+    }
+
+    let inspector = InspectBeforeSpawn {
+        ctx: ctx1.clone(),
+        instance_id: inst1.instance_id.clone(),
+        journal_path: ctx1
+            .paths
+            .user_files_journal_path(mapped_def.id.as_str(), "steam"),
+        saw_spawning: std::sync::Mutex::new(None),
+        saw_lease: std::sync::Mutex::new(None),
+    };
+    let _ = agora_core::game_instance::launch_with(
+        &ctx1,
+        &inst1.instance_id,
+        &mapped_def,
+        agora_core::game_instance::LaunchOptions {
+            launch_anyway: true,
+            plain: false,
+            deployment: Some(DeployMode::Copies),
+            on_vfs_failure: VfsFailure::FallBack,
+            before_launch: Default::default(),
+        },
+        &DiscoveryReport::default,
+        &inspector,
+    );
+    let saw_spawning = *inspector.saw_spawning.lock().unwrap();
+    let saw_lease = *inspector.saw_lease.lock().unwrap();
+
+    // Part 2: NO user-file mappings -> ProcessCapture still leaves a durable runtime record.
+    let unmapped_def = make_test_definition();
+    let tmp2 = TempDir::new().unwrap();
+    let ctx2 = create_test_context(&tmp2, &unmapped_def);
+    let install_dir2 = tmp2.path().join("install");
+    std::fs::create_dir_all(&install_dir2).unwrap();
+    setup_fake_install(&install_dir2);
+    let install2 = make_test_install(&install_dir2, true, true);
+    let inst2 = create(
+        &ctx2,
+        &install2,
+        &unmapped_def,
+        "UnmappedUnverified",
+        None,
+        BaseMode::Copied,
+        &|_| {},
+    )
+    .expect("create instance");
+    let inspector2 = InspectBeforeSpawn {
+        ctx: ctx2.clone(),
+        instance_id: inst2.instance_id.clone(),
+        journal_path: ctx2
+            .paths
+            .user_files_journal_path(unmapped_def.id.as_str(), "steam"),
+        saw_spawning: std::sync::Mutex::new(None),
+        saw_lease: std::sync::Mutex::new(None),
+    };
+    let launch2 = agora_core::game_instance::launch_with(
+        &ctx2,
+        &inst2.instance_id,
+        &unmapped_def,
+        agora_core::game_instance::LaunchOptions {
+            launch_anyway: true,
+            plain: false,
+            deployment: Some(DeployMode::Copies),
+            on_vfs_failure: VfsFailure::FallBack,
+            before_launch: Default::default(),
+        },
+        &DiscoveryReport::default,
+        &inspector2,
+    );
+    let activity2 = agora_core::instance_runtime::game_activity(&ctx2, &inst2.instance_id);
+
+    std::env::remove_var("AGORA_TEST_USER_DATA_ROOT");
+    drop(tmp1);
+    drop(tmp2);
+
+    assert_eq!(
+        saw_spawning,
+        Some(true),
+        "user-files spawning intent must be persisted before starting the child"
+    );
+    assert_eq!(
+        saw_lease,
+        Some(agora_core::instance_runtime::RuntimeState::Starting),
+        "runtime Starting lease must be persisted before starting the child"
+    );
+    assert_eq!(
+        activity2,
+        agora_core::instance_runtime::GameActivity::Starting,
+        "an unverified spawn with no user-file mappings must still keep a durable record"
+    );
+    let err2 = match launch2 {
+        Ok(_) => panic!("expected ProcessCapture error"),
+        Err(err) => err.to_string(),
+    };
+    let expected_cmd = format!("agora instance clear-launch {}", inst2.instance_id);
+    assert!(
+        err2.contains(&expected_cmd),
+        "unverified launch error must name `{expected_cmd}`, got: {err2}"
+    );
+}
+
+/// Regression for Item 3: VFS fallback (`VfsFailure::FallBack`) re-deploys after `publish_starting`,
+/// and both that fallback path and `VfsFailure::Ask` / spawn failures must never leak a `Starting`
+/// lease (tested end-to-end with `rung_fixture` outside the sandbox).
+#[test]
+fn vfs_fallback_launch_upgrades_lease_and_leaves_idle_after_exit() {
+    let def = make_test_definition();
+    let (_tmp, ctx, inst) = rung_fixture("FallbackLease", &def);
+    let id = &inst.instance_id;
+
+    let ask_launcher = FakeLauncher::new(
+        Ok("C:/Agora/agora_vfs.dll".into()),
+        Some("the game process could not load agora_vfs.dll"),
+    );
+    let err = launch_with_fake(&ctx, id, &def, None, &ask_launcher)
+        .err()
+        .expect("asking must fail");
+    assert!(
+        matches!(err, InstanceError::VfsUnavailable { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        agora_core::instance_runtime::game_activity(&ctx, id),
+        agora_core::instance_runtime::GameActivity::Idle
+    );
+
+    let fallback_launcher = FakeLauncher::new(
+        Ok("C:/Agora/agora_vfs.dll".into()),
+        Some("the game process could not load agora_vfs.dll"),
+    );
+    let mut launched = launch_with_fake_policy(
+        &ctx,
+        id,
+        &def,
+        None,
+        VfsFailure::FallBack,
+        &fallback_launcher,
+    )
+    .expect("VFS fallback launch must not trip on its own Starting lease");
+    close_fake_session(&ctx, &mut launched);
+    assert_eq!(
+        agora_core::instance_runtime::game_activity(&ctx, id),
+        agora_core::instance_runtime::GameActivity::Idle
+    );
+    agora_core::game_deploy::set_deployment(&ctx, id, Some(DeployMode::Virtual)).unwrap();
+}
+
+/// Sandbox-runnable test of `launch_with` exit paths (ordinary spawn failure and successful launch):
+/// neither leaks a `Starting` lease, and a later `set_deployment` succeeds once the game ends.
+#[test]
+fn launch_with_error_and_normal_exit_never_leak_starting_lease() {
+    struct FailLaunch;
+
+    impl agora_core::game_launch::Launcher for FailLaunch {
+        fn locate_vfs_dll(&self) -> Result<PathBuf, String> {
+            Err("no vfs".into())
+        }
+
+        fn launch(
+            &self,
+            prepared: &agora_core::game_launch::PreparedLaunch,
+        ) -> Result<agora_core::game_launch::LaunchedGame, agora_core::game_launch::LaunchError>
+        {
+            Err(agora_core::game_launch::LaunchError::ProgramMissing {
+                path: prepared.resolved.program.clone(),
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create(
+        &ctx,
+        &install,
+        &def,
+        "CopyLaunch",
+        None,
+        BaseMode::Copied,
+        &|_| {},
+    )
+    .expect("create instance");
+    let id = &inst.instance_id;
+
+    let options = agora_core::game_instance::LaunchOptions {
+        launch_anyway: true,
+        plain: false,
+        deployment: Some(DeployMode::Copies),
+        on_vfs_failure: VfsFailure::FallBack,
+        before_launch: Default::default(),
+    };
+
+    let err = agora_core::game_instance::launch_with(
+        &ctx,
+        id,
+        &def,
+        options.clone(),
+        &DiscoveryReport::default,
+        &FailLaunch,
+    )
+    .err()
+    .expect("missing program must fail");
+    assert!(matches!(err, InstanceError::LaunchError(_)), "{err:?}");
+    assert_eq!(
+        agora_core::instance_runtime::game_activity(&ctx, id),
+        agora_core::instance_runtime::GameActivity::Idle
+    );
+    agora_core::game_deploy::set_deployment(&ctx, id, Some(DeployMode::Copies)).unwrap();
+
+    let fake = FakeLauncher::new(Err("no vfs".into()), None);
+    let mut launched = agora_core::game_instance::launch_with(
+        &ctx,
+        id,
+        &def,
+        options,
+        &DiscoveryReport::default,
+        &fake,
+    )
+    .expect("copies launch succeeds");
+    close_fake_session(&ctx, &mut launched);
+    assert_eq!(
+        agora_core::instance_runtime::game_activity(&ctx, id),
+        agora_core::instance_runtime::GameActivity::Idle
+    );
+    agora_core::game_deploy::set_deployment(&ctx, id, Some(DeployMode::Copies)).unwrap();
 }
