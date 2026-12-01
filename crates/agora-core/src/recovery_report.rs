@@ -844,31 +844,23 @@ fn decide_file_journal(
             }
             let text = String::from_utf8_lossy(&bytes);
             match crate::game_user_files::parse_journal(&text, path) {
-                Ok(journal) if crate::game_user_files::liveness_unknown(&journal) => {
-                    entry.outcome = RecoveryOutcome::NeedsHand;
-                    entry.reason = "The session records no process to check, so Agora cannot \
-                                    tell whether its game is running. Nothing would be done \
-                                    automatically."
-                        .into();
-                    entry.command = Some(forced);
-                    return;
-                }
-                // Recovery needs a hand here, never restores on its own (it cannot tell whether a
-                // tool it never recorded is running), and the forced restore is the way out.
-                Ok(journal) if crate::game_user_files::spawning_without_dead_process(&journal) => {
-                    entry.outcome = RecoveryOutcome::NeedsHand;
-                    entry.reason = "The session recorded that it was about to start a tool and no \
-                                    process it recorded is provably gone, so a tool may be running \
-                                    that no record can see. Nothing would be done automatically."
-                        .into();
-                    entry.command = Some(forced);
-                    return;
-                }
-                Ok(journal) if crate::game_user_files::is_session_running(&journal) => Some(
-                    "The game this session swapped the files in for may still be running."
-                        .to_string(),
-                ),
-                Ok(_) => None,
+                Ok(journal) => match crate::game_user_files::run_check(&journal, view) {
+                    crate::process_identity::RunLiveness::Over => None,
+                    crate::process_identity::RunLiveness::Running(why)
+                    | crate::process_identity::RunLiveness::IndeterminateRunning(why) => {
+                        Some(format!(
+                            "The game this session swapped the files in for may still be running \
+                             ({why})."
+                        ))
+                    }
+                    crate::process_identity::RunLiveness::NeedsHand(why) => {
+                        entry.outcome = RecoveryOutcome::NeedsHand;
+                        entry.reason =
+                            format!("The session: {why}. Nothing would be done automatically.");
+                        entry.command = Some(forced);
+                        return;
+                    }
+                },
                 Err(error) => {
                     entry.outcome = RecoveryOutcome::NeedsHand;
                     entry.reason = error.to_string();

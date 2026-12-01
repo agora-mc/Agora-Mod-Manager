@@ -3063,6 +3063,7 @@ fn journal_of(f: &Fixture, run: &str, kind: CopyKind) -> SwapJournal {
         copy_dir: game_tool_copy::copy_dir_for(kind, &loc, run),
         swap_dir: loc.swap_dir.clone(),
         processes: Vec::new(),
+        process_groups: Vec::new(),
         real_identity: None,
         copy_identity: None,
     }
@@ -8349,5 +8350,114 @@ fn discard_copy_refuses_when_copy_metadata_cannot_be_read() {
     assert!(
         matches!(err, SwapError::Stuck(_)),
         "expected SwapError::Stuck, got {err:?}"
+    );
+}
+
+/// S5: after Agora crashes, a Running swap whose recorded leader has exited must still refuse
+/// recovery and report Busy in doctor while a child of that run survives outside the install
+/// folder.
+#[cfg(windows)]
+#[test]
+fn s5_swap_recovery_and_doctor_refuse_while_a_child_survives_outside_install_after_leader_exits() {
+    use agora_core::process_identity::{self, ProcessCheck};
+
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    let mut journal = crash_after(&f, 5, CopyKind::Kept, "s5-child");
+
+    // Start a parent cmd outside the install folder that launches a long-lived child (`more`
+    // blocked on an open stdin pipe) and exits immediately.
+    let mut parent = std::process::Command::new("cmd.exe")
+        .args(["/c", "start", "/b", "cmd.exe", "/c", "more"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn parent");
+    let stdin_keepalive = parent.stdin.take().unwrap();
+    let leader = process_identity::capture(parent.id()).expect("capture leader");
+    parent.wait().expect("parent exits");
+
+    // Wait for the leader PID to disappear from the OS process table.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while process_identity::check(&leader) != ProcessCheck::Gone
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        process_identity::check(&leader),
+        ProcessCheck::Gone,
+        "test setup: leader must have exited"
+    );
+
+    // Ensure the child spawned before we inspect.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    journal.envelope.state = swap::SwapState::Running;
+    journal.envelope.writer = Some(process_identity::ProcessIdentity {
+        pid: u32::MAX - 2,
+        start_time: 1,
+        expected_exe: None,
+        job: None,
+    });
+    journal.processes = vec![leader.clone()];
+    swap::write_journal(&f.ctx, &journal).unwrap();
+
+    // Clean up all spawned processes at test end via sysinfo if needed.
+    struct CleanupChild {
+        _pipe: std::process::ChildStdin,
+        parent_pid: u32,
+    }
+    impl Drop for CleanupChild {
+        fn drop(&mut self) {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes();
+            let mut to_kill = Vec::new();
+            for (pid, proc_) in sys.processes() {
+                if proc_
+                    .parent()
+                    .is_some_and(|p| p.as_u32() == self.parent_pid)
+                {
+                    to_kill.push(*pid);
+                }
+            }
+            for pid in to_kill {
+                if let Some(p) = sys.process(pid) {
+                    let _ = p.kill();
+                }
+            }
+            // Also kill any grandchild of those children if `cmd /c more` spawned `more.com`.
+            sys.refresh_processes();
+            for proc_ in sys.processes().values() {
+                if proc_.name().eq_ignore_ascii_case("more.com") {
+                    if let Some(ppid) = proc_.parent() {
+                        if sys.process(ppid).is_none() {
+                            let _ = proc_.kill();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _cleanup = CleanupChild {
+        _pipe: stdin_keepalive,
+        parent_pid: leader.pid,
+    };
+
+    let recovered = swap::recover_game(&f.ctx, &f.def);
+    assert!(
+        matches!(recovered, Err(SwapError::Refused(_))),
+        "swap recovery must refuse while a child of the exited leader survives outside install: {recovered:?}"
+    );
+    let doctor = agora_core::recovery_report::report(&f.ctx.paths);
+    let entry = doctor
+        .entries
+        .iter()
+        .find(|e| e.kind == agora_core::recovery_report::JournalKind::ToolSwap)
+        .expect("tool-swap entry in doctor");
+    assert_eq!(
+        entry.outcome,
+        agora_core::recovery_report::RecoveryOutcome::Busy,
+        "doctor must report Busy while child survives: {entry:?}"
     );
 }

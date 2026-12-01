@@ -138,6 +138,10 @@ pub struct SwapJournal {
     /// even when the tool runs from outside the install folder.
     #[serde(default)]
     pub processes: Vec<crate::process_identity::ProcessIdentity>,
+    /// Unix process groups led by the tools this swap started (`LaunchedGame.own_group`), recorded
+    /// at spawn so recovery can still check whether any member survives after an Agora restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_groups: Vec<u32>,
     /// What the OS said the real `Data` folder was before the run moved it: the only folder
     /// recovery brings back from the aside. `None` proves nothing, and recovery needs a hand.
     #[serde(default)]
@@ -1011,45 +1015,31 @@ pub(crate) enum RunCheck {
     NeedsHand(String),
 }
 
+fn liveness_evidence(journal: &SwapJournal) -> crate::process_identity::RunEvidence<'_> {
+    crate::process_identity::RunEvidence {
+        running_from: &journal.install_dir,
+        check_running_from: true,
+        processes: &journal.processes,
+        process_groups: &journal.process_groups,
+        starting_launcher: None,
+        spawning: journal.spawning(),
+        require_evidence: matches!(
+            journal.envelope.state,
+            SwapState::Running | SwapState::Restoring
+        ),
+    }
+}
+
 /// The one read-only check of whether a swap's run is over (see [`RunCheck`]).
 pub(crate) fn run_check(journal: &SwapJournal, view: &dyn ProcessView) -> RunCheck {
-    let running = view.running_from(&journal.install_dir);
-    if !running.processes.is_empty() {
-        return RunCheck::StillGoing(format!(
-            "a program is running from the game's install folder ({})",
-            running.describe()
-        ));
+    match crate::process_identity::check_run_liveness(&liveness_evidence(journal), view) {
+        crate::process_identity::RunLiveness::Over => RunCheck::Over,
+        crate::process_identity::RunLiveness::Running(why)
+        | crate::process_identity::RunLiveness::IndeterminateRunning(why) => {
+            RunCheck::StillGoing(why)
+        }
+        crate::process_identity::RunLiveness::NeedsHand(why) => RunCheck::NeedsHand(why),
     }
-    if !running.unreadable.is_empty() {
-        return RunCheck::StillGoing(format!(
-            "Agora cannot tell whether a program is running from the game's install folder ({})",
-            running.describe()
-        ));
-    }
-    if let Some(process) = recorded_process_running(journal, view) {
-        return RunCheck::StillGoing(format!(
-            "the tool it started (pid {}{}) may still be running",
-            process.pid,
-            process
-                .expected_exe
-                .as_ref()
-                .map(|exe| format!(" ({exe})"))
-                .unwrap_or_default()
-        ));
-    }
-    if journal.spawning()
-        && !journal.processes.iter().any(|process| {
-            crate::process_identity::check_with(process, view)
-                == crate::process_identity::ProcessCheck::Gone
-        })
-    {
-        return RunCheck::NeedsHand(
-            "it says a tool was spawning and records no provably dead process, so Agora cannot \
-             tell whether a tool is still running"
-                .into(),
-        );
-    }
-    RunCheck::Over
 }
 
 /// Recovery for one game and store, under the caller's user-files lock: a journal whose run is not
@@ -1164,22 +1154,6 @@ pub fn recover_store_unlocked(
     Ok(Some(journal))
 }
 
-/// Whether a process the swap recorded may still be running. An external tool runs from outside
-/// the install folder, so the install-folder scan alone would miss it. A process whose liveness
-/// cannot be checked counts, and so does one whose job still holds a process or cannot be asked:
-/// refusing a restore is recoverable, restoring under a live tool is not.
-pub(crate) fn recorded_process_running<'a>(
-    journal: &'a SwapJournal,
-    view: &dyn ProcessView,
-) -> Option<&'a crate::process_identity::ProcessIdentity> {
-    journal.processes.iter().find(|process| {
-        !matches!(
-            crate::process_identity::check_with(process, view),
-            crate::process_identity::ProcessCheck::Gone
-        )
-    })
-}
-
 /// What the sibling tool-swap journal of `(game, store)` proves about whether a tool is running,
 /// read under the shared `GameUserFiles(game, store)` lock.
 pub(crate) enum SiblingSwapRun {
@@ -1211,31 +1185,14 @@ pub(crate) fn sibling_run_state(ctx: &Ctx, game: &GameId, store: &StoreId) -> Si
         Err(error) => return SiblingSwapRun::CantTell(error.to_string()),
     };
     let view = ctx.process_view();
-    let running = view.running_from(&journal.install_dir);
-    if !running.processes.is_empty() {
-        return SiblingSwapRun::Running(journal.instance_id);
+    match crate::process_identity::check_run_liveness(&liveness_evidence(&journal), &*view) {
+        crate::process_identity::RunLiveness::Over => SiblingSwapRun::Idle,
+        crate::process_identity::RunLiveness::Running(_) => {
+            SiblingSwapRun::Running(journal.instance_id)
+        }
+        crate::process_identity::RunLiveness::IndeterminateRunning(why)
+        | crate::process_identity::RunLiveness::NeedsHand(why) => SiblingSwapRun::CantTell(why),
     }
-    if journal.processes.iter().any(|process| {
-        crate::process_identity::check_with(process, &*view)
-            == crate::process_identity::ProcessCheck::Alive
-    }) {
-        return SiblingSwapRun::Running(journal.instance_id);
-    }
-    if !running.unreadable.is_empty() {
-        return SiblingSwapRun::CantTell(format!(
-            "Agora cannot tell whether a program is running from {} ({})",
-            journal.install_dir.display(),
-            running.describe()
-        ));
-    }
-    if let Some(process) = recorded_process_running(&journal, &*view) {
-        return SiblingSwapRun::CantTell(format!(
-            "the tool recorded by {} (pid {}) could not be checked",
-            path.display(),
-            process.pid
-        ));
-    }
-    SiblingSwapRun::Idle
 }
 
 /// How long a recovery pass waits for the game's user-files lock before giving up on a store.
@@ -1359,8 +1316,7 @@ pub fn pending(ctx: &Ctx) -> Vec<PendingSwap> {
             match read_journal(&path) {
                 Ok(journal) => {
                     let view = ctx.process_view();
-                    let running = view.running_from(&journal.install_dir).may_be_running()
-                        || recorded_process_running(&journal, &*view).is_some();
+                    let running = !matches!(run_check(&journal, &*view), RunCheck::Over);
                     out.push(PendingSwap {
                         game: definition.id.to_string(),
                         store: store.to_string(),
@@ -1456,6 +1412,7 @@ mod tests {
             copy_dir: PathBuf::from("invalid\0copy"),
             swap_dir,
             processes: Vec::new(),
+            process_groups: Vec::new(),
             real_identity: None,
             copy_identity: None,
         };
