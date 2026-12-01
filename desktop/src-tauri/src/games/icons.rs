@@ -111,12 +111,14 @@ fn icon_for_exe(path: &Path) -> Option<GameIcon> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn png_data_url(png: &[u8]) -> String {
     format!("data:image/png;base64,{}", base64_encode(png))
 }
 
 /// Standard base64 with padding. Hand-written because the desktop crate has no
 /// direct `base64` dependency and this brief only allowed `windows-sys` and `png`.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

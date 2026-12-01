@@ -2186,20 +2186,10 @@ fn wait_for_tree(dir: &Path, launched: &mut LaunchedGame, cancel: &CancellationT
 }
 
 /// The process group a tool run leads, where groups are the evidence (not Windows): the tool was
-/// started as the leader of its own group (`game_launch::launch_capturing`), checked here while
-/// Agora still holds its process, so a group id is only trusted when it is the tool's own.
-#[cfg(unix)]
+/// started as the leader of its own group (`game_launch::launch_capturing`), recorded at the
+/// spawn, so a group id is only trusted when it is the tool's own.
 fn own_group(launched: &LaunchedGame) -> Option<u32> {
-    let pid = launched.child.id();
-    // SAFETY: getpgid has no memory preconditions. The process is Agora's unreaped child, so
-    // its id still names it (a zombie keeps its group until it is reaped).
-    let group = unsafe { libc::getpgid(pid as libc::pid_t) };
-    (group >= 0 && group as u32 == pid).then_some(pid)
-}
-
-#[cfg(not(unix))]
-fn own_group(_launched: &LaunchedGame) -> Option<u32> {
-    None
+    launched.own_group
 }
 
 /// Wait until every process the tool started has ended: the positive evidence a swap, or a
@@ -5539,7 +5529,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tool_run_without_its_own_group_is_not_called_over() {
-        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
         child.wait().unwrap();
         let launched = LaunchedGame {
             identity: crate::process_identity::ProcessIdentity {
@@ -5549,8 +5539,9 @@ mod tests {
                 job: None,
             },
             child,
-            program: PathBuf::from("/bin/true"),
+            program: PathBuf::from("true"),
             output: None,
+            own_group: None,
         };
 
         assert!(wait_for_job(&launched, None, &CancellationToken::new()).is_err());

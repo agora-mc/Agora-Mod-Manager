@@ -344,6 +344,7 @@ mod windows {
             identity,
             program: resolved.program.clone(),
             output,
+            own_group: None,
         })
     }
 

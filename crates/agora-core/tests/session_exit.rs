@@ -99,6 +99,7 @@ fn start(exe: &Path, args: &[String]) -> LaunchedGame {
         identity,
         program: exe.to_path_buf(),
         output: None,
+        own_group: None,
     }
 }
 
