@@ -135,6 +135,10 @@ pub struct Journal {
     pub created_at: String,
     pub running_from: PathBuf,
     pub processes: Vec<ProcessIdentity>,
+    /// Unix process groups led by tools this session started (`LaunchedGame.own_group`), recorded
+    /// at spawn so recovery can still check whether any member survives after an Agora restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_groups: Vec<u32>,
     /// The Agora process that swapped these files in and has not yet recorded the game's process.
     /// While it is alive the session counts as running: a launch between the swap and the spawn is
     /// still a launch. A crash leaves a dead identity, so recovery is not blocked.
@@ -205,6 +209,22 @@ pub struct JournaledFile {
     /// longer resolves there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub real_resolved_path: Option<PathBuf>,
+    /// Whether Agora created the real file during this session (only set after writing to an
+    /// originally-absent path succeeded).
+    #[serde(default)]
+    pub created: bool,
+    /// Identity of the real file Agora created when `!existed`, recorded only after creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_identity: Option<crate::game_base::FileIdentity>,
+    /// Identity of the backup file at `backup_path`, recorded when the backup was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_identity: Option<crate::game_base::FileIdentity>,
+    /// Temp backup file created before renaming to `backup_path`, with its identity, so crash
+    /// cleanup removes only a temp backup this session created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_backup_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_backup_identity: Option<crate::game_base::FileIdentity>,
 }
 
 /// Status of an active or recoverable user-file session.
@@ -748,7 +768,10 @@ fn write_conflict_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, UserFilesEr
 /// writable, so without this check the file would be silently replaced and lose its mode. A file
 /// that is replaced keeps its permissions, so another attribute Agora has no business changing is
 /// not lost on either platform.
-fn write_user_file(path: &Path, bytes: &[u8]) -> Result<(), UserFilesError> {
+fn write_user_file(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Option<crate::game_base::FileIdentity>, UserFilesError> {
     // A symlinked user file is the player's setup: write through to the file it points at so the
     // link stays a link. The atomic rename below would otherwise replace the link itself with a
     // regular file. A dangling or cyclic link is refused with the reason and left as it is.
@@ -802,11 +825,13 @@ fn write_user_file(path: &Path, bytes: &[u8]) -> Result<(), UserFilesError> {
         ".{name}.agora-{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
+    let mut created_identity = None;
     let written = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        created_identity = crate::game_base::get_file_identity_from_file(&file);
         Ok(())
     })();
     if let Err(source) = written {
@@ -833,7 +858,7 @@ fn write_user_file(path: &Path, bytes: &[u8]) -> Result<(), UserFilesError> {
         });
     }
     sync_directory(parent);
-    Ok(())
+    Ok(created_identity.or_else(|| crate::game_base::get_file_identity(path)))
 }
 
 /// Flush a directory entry where the platform supports it, so a rename is durable.
@@ -1108,16 +1133,39 @@ impl Drop for StartingMarkGuard<'_> {
 // Running session detection
 // ---------------------------------------------------------------------------
 
+fn liveness_evidence(journal: &Journal) -> process_identity::RunEvidence<'_> {
+    process_identity::RunEvidence {
+        running_from: &journal.running_from,
+        check_running_from: !matches!(probe(&journal.running_from), Probe::Absent),
+        processes: &journal.processes,
+        process_groups: &journal.process_groups,
+        starting_launcher: journal.starting_launcher.as_ref(),
+        spawning: journal.spawning,
+        require_evidence: true,
+    }
+}
+
+/// The one shared run-liveness verdict for a user-files session, used by recovery, `agora doctor`,
+/// and status checks.
+pub(crate) fn run_check(
+    journal: &Journal,
+    view: &dyn process_identity::ProcessView,
+) -> process_identity::RunLiveness {
+    process_identity::check_run_liveness(&liveness_evidence(journal), view)
+}
+
 /// Check whether a journal's session is still running.
-/// A session is running if any recorded process identity is still alive
-/// (`process_identity::check`, where anything but `Gone` counts) or any process runs from the
-/// recorded folder
-/// (`processes_running_from`).
+/// A session is running if any recorded process, job, Unix process group, or descendant may still
+/// be alive, or if any process runs from (or cannot be identified in) the recorded folder.
 pub fn is_session_running(journal: &Journal) -> bool {
-    if session_running_apart_from_starting(journal) {
+    is_session_running_with(journal, &process_identity::OsProcesses)
+}
+
+fn is_session_running_with(journal: &Journal, view: &dyn process_identity::ProcessView) -> bool {
+    if session_running_apart_from_starting_with(journal, view) {
         return true;
     }
-    starting_launcher_verifies(journal)
+    starting_launcher_verifies_with(journal, view)
 }
 
 fn starting_launcher_verifies_with(
@@ -1134,51 +1182,20 @@ fn starting_launcher_verifies_with(
     })
 }
 
-/// Whether the launcher that swapped these files in is still alive. It is the only record of a
-/// launch that has not spawned the game yet, so it says "starting", not "a game is running".
-fn starting_launcher_verifies(journal: &Journal) -> bool {
-    starting_launcher_verifies_with(journal, &process_identity::OsProcesses)
-}
-
-/// The session's own processes, and any process running from its game folder. A launch that has
-/// swapped in but has not recorded its game yet is not counted here.
-fn session_running_apart_from_starting(journal: &Journal) -> bool {
-    session_running_apart_from_starting_with(journal, &process_identity::OsProcesses)
-}
-
+/// The session's own processes, process groups, descendants, and any process running from its game
+/// folder. A launch that has swapped in but has not recorded its game yet is not counted here.
 fn session_running_apart_from_starting_with(
     journal: &Journal,
     view: &dyn process_identity::ProcessView,
 ) -> bool {
-    for proc in &journal.processes {
-        // "May still be running": a process that cannot be checked counts, because recovering
-        // files underneath a live game is the failure this whole check exists to prevent.
-        if !matches!(
-            process_identity::check_with(proc, view),
-            process_identity::ProcessCheck::Gone
-        ) {
-            return true;
-        }
-        // The launcher may be gone while a game it started lives on: the job it was launched in
-        // still holds everything that descends from it.
-        if proc
-            .job
-            .as_deref()
-            .is_some_and(|job| !matches!(view.job_members(job), Ok(0)))
-        {
-            return true;
-        }
-    }
-    // Anything but a proven-absent folder may have a process running from it. The scan compares
-    // process executables, so it does not need the folder to be readable — and skipping it on a
-    // probe that could not tell would be the same error-read-as-absent bug as `exists()`.
-    if !matches!(probe(&journal.running_from), Probe::Absent) {
-        // A process the scan could not identify may be the game: "may still be running".
-        if view.running_from(&journal.running_from).may_be_running() {
-            return true;
-        }
-    }
-    false
+    let mut evidence = liveness_evidence(journal);
+    evidence.starting_launcher = None;
+    evidence.spawning = false;
+    evidence.require_evidence = false;
+    !matches!(
+        process_identity::check_run_liveness(&evidence, view),
+        process_identity::RunLiveness::Over
+    )
 }
 
 /// Positive evidence in `journal` that a game, tool or starting launcher is alive right now
@@ -1187,76 +1204,30 @@ fn positive_live_evidence_reason(
     journal: &Journal,
     view: &dyn process_identity::ProcessView,
 ) -> Option<String> {
-    for proc in &journal.processes {
-        if let Some(job) = proc.job.as_deref() {
-            if let Ok(count) = view.job_members(job) {
-                if count > 0 {
-                    return Some(format!("job '{job}' still has {count} running process(es)"));
-                }
-            }
-        }
-        if process_identity::check_with(proc, view) == process_identity::ProcessCheck::Alive {
-            return Some(format!(
-                "recorded process (pid {}) is still running",
-                proc.pid
-            ));
-        }
+    match run_check(journal, view) {
+        process_identity::RunLiveness::Running(reason) => Some(reason),
+        process_identity::RunLiveness::Over
+        | process_identity::RunLiveness::IndeterminateRunning(_)
+        | process_identity::RunLiveness::NeedsHand(_) => None,
     }
-    if let Some(launcher) = journal.starting_launcher.as_ref() {
-        if let Some(job) = launcher.job.as_deref() {
-            if let Ok(count) = view.job_members(job) {
-                if count > 0 {
-                    return Some(format!(
-                        "starting launcher job '{job}' still has {count} running process(es)"
-                    ));
-                }
-            }
-        }
-        if process_identity::check_with(launcher, view) == process_identity::ProcessCheck::Alive {
-            return Some(format!(
-                "starting launcher (pid {}) is still running",
-                launcher.pid
-            ));
-        }
-    }
-    if !matches!(probe(&journal.running_from), Probe::Absent) {
-        let from_dir = view.running_from(&journal.running_from);
-        if !from_dir.processes.is_empty() {
-            let pids = from_dir
-                .processes
-                .iter()
-                .map(|p| format!("{} (pid {})", p.exe.display(), p.pid))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Some(format!(
-                "process(es) running from '{}': {pids}",
-                journal.running_from.display()
-            ));
-        }
-    }
-    None
 }
 
-/// Positive evidence in `journal` that a game, tool or starting launcher is alive right now
-/// (never waived by `--force`).
-fn session_has_positive_live_process(
-    journal: &Journal,
-    view: &dyn process_identity::ProcessView,
-) -> bool {
-    positive_live_evidence_reason(journal, view).is_some()
-}
-
-/// Whether a journal records no process identity at all: no starting launcher and no recorded
-/// process. That is a legacy journal or a self-capture that failed, and it means liveness is
-/// unknown — a launch between its swap and its spawn looks exactly like this — so automatic
-/// recovery must not act on the journal; it is reported as needing a hand.
+/// Whether a journal records no process identity at all: no starting launcher, no recorded
+/// process, and no recorded Unix process group. That is a legacy journal or a self-capture that
+/// failed, and it means liveness is unknown — a launch between its swap and its spawn looks
+/// exactly like this — so automatic recovery must not act on the journal; it is reported as needing
+/// a hand.
 pub fn liveness_unknown(journal: &Journal) -> bool {
-    journal.starting_launcher.is_none() && journal.processes.is_empty()
+    journal.starting_launcher.is_none()
+        && journal.processes.is_empty()
+        && journal.process_groups.is_empty()
 }
 
 /// [`liveness_unknown`] for session details read without the full journal.
 pub fn details_liveness_unknown(details: &SessionDetails) -> bool {
-    details.starting_launcher.is_none() && details.processes.is_empty()
+    details.starting_launcher.is_none()
+        && details.processes.is_empty()
+        && details.process_groups.is_empty()
 }
 
 /// Whether a journal is in its "spawning" window with no provably dead recorded process: the
@@ -1264,11 +1235,17 @@ pub fn details_liveness_unknown(details: &SessionDetails) -> bool {
 /// so a tool may be running that no record can see. Automatic recovery treats that as needing a
 /// hand, never as a dead session.
 pub fn spawning_without_dead_process(journal: &Journal) -> bool {
+    spawning_without_dead_process_with(journal, &process_identity::OsProcesses)
+}
+
+fn spawning_without_dead_process_with(
+    journal: &Journal,
+    view: &dyn process_identity::ProcessView,
+) -> bool {
     journal.spawning
-        && !journal
-            .processes
-            .iter()
-            .any(|process| process_identity::check(process) == process_identity::ProcessCheck::Gone)
+        && !journal.processes.iter().any(|process| {
+            process_identity::check_with(process, view) == process_identity::ProcessCheck::Gone
+        })
 }
 
 /// [`spawning_without_dead_process`] for session details read without the full journal.
@@ -1278,6 +1255,20 @@ pub fn details_spawning_without_dead_process(details: &SessionDetails) -> bool {
             .processes
             .iter()
             .any(|process| process_identity::check(process) == process_identity::ProcessCheck::Gone)
+}
+
+fn uncertain_liveness_message(journal_path: &Path, journal: &Journal, why: &str) -> String {
+    format!(
+        "the user-files journal {} of instance {} ({}/{}) could not prove the session is over \
+         ({why}); it was left alone and nothing was changed. If no game or tool of {} is running, \
+         put the files back with `{}`",
+        journal_path.display(),
+        journal.instance_id,
+        journal.game,
+        journal.store,
+        journal.game,
+        restore_instruction_forced(journal.game.as_str(), journal.store.as_str())
+    )
 }
 
 /// The needs-a-hand line for a session in its spawning window.
@@ -1385,43 +1376,38 @@ pub fn swap_in_locked(
             &existing,
             false,
         )?;
-        if decided && is_session_running(&existing) {
-            let store_display = match store.as_str() {
-                "steam" => "Steam",
-                "gog" => "GOG",
-                other => other,
-            };
-            let game_display = if definition.name.is_empty() {
-                definition.id.as_str()
-            } else {
-                &definition.name
-            };
-            return Err(UserFilesError::SessionRunning(format!(
-                "{} ({}) is running as instance {}; close it first",
-                game_display, store_display, existing.instance_id
-            )));
-        }
-        // Not running: recover/restore the previous session before proceeding. A journal that
-        // records no process identity at all (a legacy journal, or a self-capture that failed)
-        // has unknown liveness: another process's launch between its swap and its spawn looks
-        // exactly like this, so this launch must not restore under it. It refuses and names the
-        // command that can decide once nothing is running.
-        if decided && liveness_unknown(&existing) {
-            return Err(UserFilesError::Other(needs_hand_message(
-                &journal_path,
-                &existing,
-            )));
-        }
-        // In its spawning window with no provably dead process, a tool may be running that no
-        // record can see: this launch must not restore under it.
-        if decided && spawning_without_dead_process(&existing) {
-            return Err(UserFilesError::Other(spawning_needs_hand_message(
-                &journal_path,
-                &existing,
-            )));
-        }
-        // A new launch's catch-up is automatic recovery, so it is strict.
         if decided {
+            let view = ctx.process_view();
+            match run_check(&existing, &*view) {
+                process_identity::RunLiveness::Over => {}
+                process_identity::RunLiveness::Running(_)
+                | process_identity::RunLiveness::IndeterminateRunning(_) => {
+                    let store_display = match store.as_str() {
+                        "steam" => "Steam",
+                        "gog" => "GOG",
+                        other => other,
+                    };
+                    let game_display = if definition.name.is_empty() {
+                        definition.id.as_str()
+                    } else {
+                        &definition.name
+                    };
+                    return Err(UserFilesError::SessionRunning(format!(
+                        "{} ({}) is running as instance {}; close it first",
+                        game_display, store_display, existing.instance_id
+                    )));
+                }
+                process_identity::RunLiveness::NeedsHand(why) => {
+                    return Err(UserFilesError::Other(if liveness_unknown(&existing) {
+                        needs_hand_message(&journal_path, &existing)
+                    } else if spawning_without_dead_process_with(&existing, &*view) {
+                        spawning_needs_hand_message(&journal_path, &existing)
+                    } else {
+                        uncertain_liveness_message(&journal_path, &existing, &why)
+                    }));
+                }
+            }
+            // A new launch's catch-up is automatic recovery, so it is strict.
             let _ = restore_journal_internal(ctx, definition, store, &existing, true, false)?;
         }
     }
@@ -1506,6 +1492,11 @@ pub fn swap_in_locked(
             state: Some(FileState::BackingUp),
             restored: false,
             real_resolved_path: None,
+            created: false,
+            created_identity: None,
+            backup_identity: None,
+            temp_backup_path: None,
+            temp_backup_identity: None,
         })
         .collect();
 
@@ -1517,6 +1508,7 @@ pub fn swap_in_locked(
         created_at: chrono::DateTime::<chrono::Utc>::from(ctx.clock.now()).to_rfc3339(),
         running_from: running_from.to_path_buf(),
         processes: Vec::new(),
+        process_groups: Vec::new(),
         starting_launcher: process_identity::capture_self(),
         launch_id: Some(launch_id.clone()),
         spawning: false,
@@ -1555,17 +1547,27 @@ pub fn swap_in_locked(
                 journal.files[i].real_resolved_path = resolved_path_for(&real_path);
                 write_journal(&ctx.test_seams, &journal_path, &journal)?;
 
-                // Copy to a temp name, make it durable, verify it, and only then give it the final
-                // name. A torn copy never becomes the backup restore trusts.
-                let _ = std::fs::remove_file(&temp_backup);
-                {
+                // Copy to a new temp file, make it durable, verify it, record it, and only then
+                // move it to the final name. A torn copy never becomes the backup restore trusts,
+                // and an unrelated file already at the temp or final name is never overwritten.
+                if present(&temp_backup)? {
+                    return Err(UserFilesError::Other(format!(
+                        "cannot create backup '{}' because a file already exists there",
+                        temp_backup.display()
+                    )));
+                }
+                let temp_identity = {
                     // A fresh file, not a permission-preserving copy: a read-only player file must
                     // not make its backup read-only, because the backup is verified and then used.
                     let mut source = std::fs::File::open(&real_path)?;
-                    let mut copy = std::fs::File::create(&temp_backup)?;
+                    let mut copy = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp_backup)?;
                     std::io::copy(&mut source, &mut copy)?;
                     copy.sync_all()?;
-                }
+                    crate::game_base::get_file_identity_from_file(&copy)
+                };
                 let backup_bytes = std::fs::read(&temp_backup)?;
                 let b_hash = hash_bytes(&backup_bytes);
                 if b_hash != orig_hash {
@@ -1577,10 +1579,26 @@ pub fn swap_in_locked(
                         actual: b_hash,
                     });
                 }
-                let _ = std::fs::remove_file(&final_backup);
-                std::fs::rename(&temp_backup, &final_backup)?;
+                journal.files[i].temp_backup_path = Some(temp_backup.clone());
+                journal.files[i].temp_backup_identity = temp_identity;
+                write_journal(&ctx.test_seams, &journal_path, &journal)?;
+
+                if present(&final_backup)? {
+                    let _ = std::fs::remove_file(&temp_backup);
+                    return Err(UserFilesError::Other(format!(
+                        "cannot create backup '{}' because a file already exists there",
+                        final_backup.display()
+                    )));
+                }
+                crate::recovery::durable_rename(&temp_backup, &final_backup, false)
+                    .map_err(|error| UserFilesError::Other(error.to_string()))?;
+                let backup_identity =
+                    temp_identity.or_else(|| crate::game_base::get_file_identity(&final_backup));
 
                 journal.files[i].backup_path = Some(final_backup);
+                journal.files[i].backup_identity = backup_identity;
+                journal.files[i].temp_backup_path = None;
+                journal.files[i].temp_backup_identity = None;
                 journal.files[i].state = Some(FileState::BackedUp);
                 write_journal(&ctx.test_seams, &journal_path, &journal)?;
 
@@ -1615,17 +1633,20 @@ pub fn swap_in_locked(
                     None => String::new(),
                 };
 
-                // The file is NOT marked swapped yet. There is no backup that could prove what
-                // happened, so the mark is written only once Agora has actually created the
-                // real file: a stop in between leaves a journal that says the real file was
-                // never touched, and recovery then never treats a file the player made in the
-                // meantime as Agora's own write.
+                // The file is NOT marked created or swapped yet. When there is no instance copy,
+                // Agora writes nothing and leaves the entry unswapped; when there is one,
+                // `created` and its file identity are recorded only once Agora's create succeeded.
                 journal.files[i].existed = false;
                 journal.files[i].backup_path = None;
+                journal.files[i].backup_identity = None;
+                journal.files[i].temp_backup_path = None;
+                journal.files[i].temp_backup_identity = None;
                 journal.files[i].original_sha256 = None;
                 journal.files[i].written_sha256 = written_hash;
                 journal.files[i].swapped = false;
                 journal.files[i].state = Some(FileState::BackingUp);
+                journal.files[i].created = false;
+                journal.files[i].created_identity = None;
                 journal.files[i].restored = false;
                 journal.files[i].real_resolved_path = resolved_path_for(&real_path);
                 write_journal(&ctx.test_seams, &journal_path, &journal)?;
@@ -1634,12 +1655,13 @@ pub fn swap_in_locked(
                     if let Some(parent) = real_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    write_user_file(&real_path, &instance_bytes)?;
+                    let created_identity = write_user_file(&real_path, &instance_bytes)?;
+                    journal.files[i].created = true;
+                    journal.files[i].created_identity = created_identity;
+                    journal.files[i].swapped = true;
+                    journal.files[i].state = Some(FileState::Swapped);
+                    write_journal(&ctx.test_seams, &journal_path, &journal)?;
                 }
-
-                journal.files[i].swapped = true;
-                journal.files[i].state = Some(FileState::Swapped);
-                write_journal(&ctx.test_seams, &journal_path, &journal)?;
             }
         }
         // Every file is in: the swap hands the session over. The lock is released when this
@@ -1808,10 +1830,11 @@ fn restore_locked_mode(
     };
 
     let view = ctx.process_view();
+    let run = run_check(&journal, &*view);
     // Positive evidence of a live process in either this journal or the sibling tool-swap journal
     // for this game and store always refuses, even under `--force`: force overrides uncertainty,
     // never a running game or tool.
-    if session_has_positive_live_process(&journal, &*view) {
+    if matches!(run, process_identity::RunLiveness::Running(_)) {
         return Err(UserFilesError::CannotRestoreRunning {
             instance: journal.instance_id.clone(),
         });
@@ -1838,21 +1861,32 @@ fn restore_locked_mode(
     }
 
     if !force {
-        if session_running_apart_from_starting_with(&journal, &*view)
-            || starting_launcher_verifies_with(&journal, &*view)
-        {
-            return Err(UserFilesError::CannotRestoreRunning {
-                instance: journal.instance_id.clone(),
-            });
-        }
-        // In its spawning window with no provably dead process, a tool may be running that no record
-        // can see: the same rule startup and catch-up follow. The forced restore is the explicit
-        // override, where a person vouches that no tool runs.
-        if spawning_without_dead_process(&journal) {
-            return Err(UserFilesError::Other(spawning_needs_hand_message(
-                &journal_path,
-                &journal,
-            )));
+        match run {
+            process_identity::RunLiveness::Over => {}
+            process_identity::RunLiveness::Running(_)
+            | process_identity::RunLiveness::IndeterminateRunning(_) => {
+                return Err(UserFilesError::CannotRestoreRunning {
+                    instance: journal.instance_id.clone(),
+                });
+            }
+            process_identity::RunLiveness::NeedsHand(why) => {
+                if spawning_without_dead_process_with(&journal, &*view) {
+                    return Err(UserFilesError::Other(spawning_needs_hand_message(
+                        &journal_path,
+                        &journal,
+                    )));
+                }
+                // The explicit `restore` command is the manual override for a journal that records
+                // no process identity at all (legacy / uncaptured); any other uncertainty
+                // (unqueriable group or unreadable process table) requires `--force`.
+                if !liveness_unknown(&journal) {
+                    return Err(UserFilesError::Other(uncertain_liveness_message(
+                        &journal_path,
+                        &journal,
+                        &why,
+                    )));
+                }
+            }
         }
     }
 
@@ -2115,24 +2149,23 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             error,
             kept: Vec::new(),
         };
-        if is_session_running(&journal) {
-            return unusable;
-        }
-        // Unknown liveness (no recorded identity): automatic recovery must not act on it; the
-        // report says it needs a hand instead.
-        if liveness_unknown(&journal) {
-            return Some(report(
-                Some(needs_hand_message(&journal_path, &journal)),
-                0,
-                0,
-            ));
-        }
-        if spawning_without_dead_process(&journal) {
-            return Some(report(
-                Some(spawning_needs_hand_message(&journal_path, &journal)),
-                0,
-                0,
-            ));
+        let view = ctx.process_view();
+        match run_check(&journal, &*view) {
+            process_identity::RunLiveness::Over => {}
+            process_identity::RunLiveness::Running(_)
+            | process_identity::RunLiveness::IndeterminateRunning(_) => {
+                return unusable;
+            }
+            process_identity::RunLiveness::NeedsHand(why) => {
+                let msg = if liveness_unknown(&journal) {
+                    needs_hand_message(&journal_path, &journal)
+                } else if spawning_without_dead_process_with(&journal, &*view) {
+                    spawning_needs_hand_message(&journal_path, &journal)
+                } else {
+                    uncertain_liveness_message(&journal_path, &journal, &why)
+                };
+                return Some(report(Some(msg), 0, 0));
+            }
         }
         let Some(definition) = ctx.games.game(&journal.game) else {
             return Some(report(
@@ -2263,7 +2296,12 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
             ));
             continue;
         }
-        if is_session_running(&journal) {
+        let view = ctx.process_view();
+        if matches!(
+            run_check(&journal, &*view),
+            process_identity::RunLiveness::Running(_)
+                | process_identity::RunLiveness::IndeterminateRunning(_)
+        ) {
             continue;
         }
         let Some(definition) = ctx.games.game(&journal.game) else {
@@ -2340,13 +2378,28 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
                 continue;
             }
         }
-        if liveness_unknown(&journal) {
-            warnings.push(needs_hand_message(&journal_path, &journal));
-            continue;
-        }
-        if spawning_without_dead_process(&journal) {
-            warnings.push(spawning_needs_hand_message(&journal_path, &journal));
-            continue;
+        match run_check(&journal, &*view) {
+            process_identity::RunLiveness::Over => {}
+            process_identity::RunLiveness::Running(_)
+            | process_identity::RunLiveness::IndeterminateRunning(_) => {
+                warnings.push(format!(
+                    "the user-files session of instance {} ({}/{}) was left alone: it may still \
+                     be going",
+                    journal.instance_id, journal.game, journal.store
+                ));
+                continue;
+            }
+            process_identity::RunLiveness::NeedsHand(why) => {
+                let msg = if liveness_unknown(&journal) {
+                    needs_hand_message(&journal_path, &journal)
+                } else if spawning_without_dead_process_with(&journal, &*view) {
+                    spawning_needs_hand_message(&journal_path, &journal)
+                } else {
+                    uncertain_liveness_message(&journal_path, &journal, &why)
+                };
+                warnings.push(msg);
+                continue;
+            }
         }
         match restore_locked_recovery(ctx, &lock, definition, &journal.store) {
             Ok(report) => {
@@ -2753,10 +2806,22 @@ fn restore_journal_internal(
                 )));
             }
         }
+        if let Some(ref tp) = file.temp_backup_path {
+            let expected_tmp = destination.backup.with_extension("tmp");
+            if !paths_eq_case_insensitive(tp, &expected_tmp) {
+                return Err(UserFilesError::Other(format!(
+                    "journal temp backup path '{:?}' does not match expected temp backup path '{:?}'",
+                    tp, expected_tmp
+                )));
+            }
+        }
 
-        // A backup on disk proves the real file was there, even when a stop happened before the
-        // journal said so. It is only usable when its hash matches the recorded original.
-        let has_backup = file_presence(&destination.backup, "the backup")?;
+        // A backup on disk only counts when this entry actually recorded an original file
+        // (existed, original_sha256, or backup_path); an unrelated file sitting at backup/<index>
+        // for an originally-absent entry must never flip `existed` to true or block restore.
+        let may_have_backup =
+            file.existed || file.original_sha256.is_some() || file.backup_path.is_some();
+        let has_backup = may_have_backup && file_presence(&destination.backup, "the backup")?;
         let existed = file.existed || has_backup || file.original_sha256.is_some();
         // Resolving the present destinations also proves their parents resolve. An absent backup
         // has nothing to resolve and is harmless.
@@ -2855,10 +2920,15 @@ fn restore_journal_internal(
         // files: if the instance copy is a link to the real file (or a hard link to it), both
         // sides read the same changed bytes, and putting the backup over the shared target
         // would lose the edit, so that is a needs-a-hand case too.
+        //
+        // For an originally-absent entry (`!existed`), this check applies only when Agora created
+        // the real file during this session and it is not a symlink: otherwise the player's own
+        // file or link is left in place.
         if !file.restored
             && file_state(file) == FileState::Swapped
             && !real_is_original
             && !real_matches_backup
+            && (existed || (file.created && symlink_target(&destination.real).is_none()))
         {
             let real_changed = real_hash
                 .as_deref()
@@ -2915,13 +2985,21 @@ fn restore_journal_internal(
         }
 
         // Strict mode is crash recovery, not a human at the restore command: a file Agora
-        // created during the session (no original existed) whose content no longer matches
-        // what the session wrote may have been made by the player after the crash. Recovery
-        // never overwrites the instance's copy with such bytes and never deletes the file, so
-        // the whole restore stops here, before anything is modified, and asks for a hand.
-        if strict && !existed && file_state(file) == FileState::Swapped {
+        // created during the session (no original existed) is deleted only when both its
+        // recorded identity and its content still match what the session created and wrote. If
+        // either its identity or its bytes changed, recovery leaves the file and the instance's
+        // copy untouched, keeps the journal, and asks for a hand (the explicit ordinary restore
+        // command is the override).
+        if strict
+            && !existed
+            && file.created
+            && file_state(file) == FileState::Swapped
+            && symlink_target(&destination.real).is_none()
+        {
             if let Some(bytes) = &real_bytes {
-                if hash_bytes(bytes) != file.written_sha256 {
+                if !proven_created_by_agora(file, &destination.real)
+                    || hash_bytes(bytes) != file.written_sha256
+                {
                     return Err(UserFilesError::Other(format!(
                         "the user file '{}' changed since the swap (it does not match what the \
                          session wrote), so recovery left it and the instance's copy '{}' exactly \
@@ -2983,8 +3061,15 @@ fn restore_journal_internal(
 
         let real_bytes = read_recovery_file(&entry.destination.real, "user file")?;
         let real_hash = real_bytes.as_ref().map(|bytes| hash_bytes(bytes));
-        let backup_bytes = read_recovery_file(&entry.destination.backup, "backup")?;
+        let backup_bytes = if entry.existed || entry.file.backup_path.is_some() {
+            read_recovery_file(&entry.destination.backup, "backup")?
+        } else {
+            None
+        };
         let backup_hash = backup_bytes.as_ref().map(|bytes| hash_bytes(bytes));
+        let fallback_backup =
+            (entry.existed && entry.original_sha256.is_some() && entry.file.backup_path.is_none())
+                .then_some(entry.destination.backup.as_path());
 
         // The real file still holding the recorded original means the swap never changed it (or an
         // earlier run already restored it). With no recorded hash, a backup byte-identical to the
@@ -2997,10 +3082,8 @@ fn restore_journal_internal(
         // By design: a session that ends on exactly the player's original bytes has no changed
         // bytes to save, so the instance copy is left as it was.
         if real_is_original || real_matches_backup {
-            if file_presence(&entry.destination.backup, "the backup")? {
-                let _ = std::fs::remove_file(&entry.destination.backup);
-            }
-            let _ = std::fs::remove_file(entry.destination.backup.with_extension("tmp"));
+            let mut scratch = Vec::new();
+            let _ = cleanup_entry_backups(&entry.file, fallback_backup, &mut scratch);
             journal.files[entry.index].restored = true;
             write_journal(&ctx.test_seams, &journal_path, &journal)?;
             restored_files.push(RestoredFile {
@@ -3017,7 +3100,9 @@ fn restore_journal_internal(
             // The journal records that no write reached the real file. A backup that matches it was
             // already handled; one that does not may be the only copy of the player's file, so it
             // is kept and reported instead of removed.
-            if file_presence(&entry.destination.backup, "the backup")? {
+            if (entry.existed || entry.file.backup_path.is_some())
+                && file_presence(&entry.destination.backup, "the backup")?
+            {
                 return Err(unmatched_backup(&entry.destination));
             }
             // A stop between Agora's write and the "swapped" mark leaves a file with the bytes
@@ -3034,7 +3119,8 @@ fn restore_journal_internal(
                     entry.destination.real.display()
                 ));
             }
-            let _ = std::fs::remove_file(entry.destination.backup.with_extension("tmp"));
+            let mut scratch = Vec::new();
+            let _ = cleanup_entry_backups(&entry.file, fallback_backup, &mut scratch);
             journal.files[entry.index].restored = true;
             write_journal(&ctx.test_seams, &journal_path, &journal)?;
             continue;
@@ -3069,21 +3155,48 @@ fn restore_journal_internal(
                 std::fs::create_dir_all(parent)?;
             }
             write_user_file(&entry.destination.real, &backup_bytes)?;
-        } else {
-            // Agora created this file during the session; the session's copy goes back and the real
-            // file goes. (Crash recovery never reaches a file whose content changed since the
-            // swap: the strict check in the validation above stops the whole restore first.)
-            if let Some(current) = &real_bytes {
-                if real_hash.as_deref() != Some(entry.file.written_sha256.as_str()) {
-                    if let Some(parent) = entry.destination.instance_copy.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    write_user_file(&entry.destination.instance_copy, current)?;
+        } else if symlink_target(&entry.destination.real).is_some() {
+            kept.push(format!(
+                "'{}' is a symbolic link rather than a file created by Agora, so it was left in place",
+                entry.destination.real.display()
+            ));
+            journal.files[entry.index].restored = true;
+            write_journal(&ctx.test_seams, &journal_path, &journal)?;
+            continue;
+        } else if let Some(current) = &real_bytes {
+            if !entry.file.created {
+                kept.push(format!(
+                    "'{}' was not created by Agora, so it was left in place",
+                    entry.destination.real.display()
+                ));
+                journal.files[entry.index].restored = true;
+                write_journal(&ctx.test_seams, &journal_path, &journal)?;
+                continue;
+            }
+            if strict
+                && (!proven_created_by_agora(&entry.file, &entry.destination.real)
+                    || real_hash.as_deref() != Some(entry.file.written_sha256.as_str()))
+            {
+                return Err(UserFilesError::Other(format!(
+                    "the user file '{}' changed since the swap (it does not match what the \
+                     session wrote), so recovery left it and the instance's copy '{}' exactly \
+                     as they are and changed nothing. Check the file by hand, then run `{}`",
+                    entry.destination.real.display(),
+                    entry.destination.instance_copy.display(),
+                    restore_instruction(journal.game.as_str(), journal.store.as_str())
+                )));
+            }
+            // Agora created the file during this session: save changed bytes to the instance copy
+            // first (even if the game replaced the file via an atomic save with a new identity),
+            // then remove the real file. Strict recovery only reaches here when identity and bytes
+            // still match what Agora created.
+            if real_hash.as_deref() != Some(entry.file.written_sha256.as_str()) {
+                if let Some(parent) = entry.destination.instance_copy.parent() {
+                    std::fs::create_dir_all(parent)?;
                 }
+                write_user_file(&entry.destination.instance_copy, current)?;
             }
-            if file_presence(&entry.destination.real, "the user file")? {
-                std::fs::remove_file(&entry.destination.real)?;
-            }
+            std::fs::remove_file(&entry.destination.real)?;
         }
 
         let final_sha256 = read_recovery_file(&entry.destination.real, "user file")?
@@ -3093,8 +3206,8 @@ fn restore_journal_internal(
         // second time.
         journal.files[entry.index].restored = true;
         write_journal(&ctx.test_seams, &journal_path, &journal)?;
-        let _ = std::fs::remove_file(&entry.destination.backup);
-        let _ = std::fs::remove_file(entry.destination.backup.with_extension("tmp"));
+        let mut scratch = Vec::new();
+        let _ = cleanup_entry_backups(&entry.file, fallback_backup, &mut scratch);
 
         restored_files.push(RestoredFile {
             real_path: entry.destination.real.clone(),
@@ -3105,24 +3218,17 @@ fn restore_journal_internal(
         });
     }
 
-    // Every file is back. Only the backups the journal lists go; anything else in the folder is
-    // not Agora's to remove. The journal goes only once every listed backup is gone: one that
-    // stays keeps the journal, so the next restore finishes the cleanup.
+    // Every file is back. Only the backups the journal records as created go, proven by identity
+    // (or original hash for legacy entries); anything else in the folder is not Agora's to remove.
+    // The journal goes only once every recorded backup is removed: one that fails to remove keeps
+    // the journal, so the next restore finishes the cleanup.
     let mut cleanup_failed = false;
-    for index in 0..journal.files.len() {
-        let listed = backup_dir.join(index.to_string());
-        for path in [listed.with_extension("tmp"), listed] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    cleanup_failed = true;
-                    kept.push(format!(
-                        "the backup '{}' could not be removed ({error})",
-                        path.display()
-                    ));
-                }
-            }
+    for entry in &validated_entries {
+        let fallback_backup =
+            (entry.existed && entry.original_sha256.is_some() && entry.file.backup_path.is_none())
+                .then_some(entry.destination.backup.as_path());
+        if cleanup_entry_backups(&entry.file, fallback_backup, &mut kept) {
+            cleanup_failed = true;
         }
     }
     let _ = std::fs::remove_dir(&backup_dir);
@@ -3201,6 +3307,110 @@ fn unmatched_backup(destination: &RestoreDestination) -> UserFilesError {
     ))
 }
 
+fn proven_created_by_agora(file: &JournaledFile, real_path: &Path) -> bool {
+    if !file.created {
+        return false;
+    }
+    let Some(expected) = file.created_identity else {
+        return false;
+    };
+    if symlink_target(real_path).is_some() {
+        return false;
+    }
+    crate::game_base::get_file_identity(real_path) == Some(expected)
+}
+
+/// Remove the backup files this journal entry actually recorded (`backup_path` / `temp_backup_path`,
+/// or `fallback_backup` for an entry whose swap crashed after renaming its verified backup and
+/// before writing `backup_path`). Returns `true` if a removal failed with an I/O error so the
+/// journal must be kept for retry.
+fn cleanup_entry_backups(
+    file: &JournaledFile,
+    fallback_backup: Option<&Path>,
+    kept: &mut Vec<String>,
+) -> bool {
+    let mut failed = false;
+    if let Some(ref bp) = file.backup_path {
+        if remove_recorded_backup(
+            bp,
+            file.backup_identity,
+            file.original_sha256.as_deref(),
+            kept,
+        ) {
+            failed = true;
+        }
+    } else if let Some(bp) = fallback_backup {
+        if remove_recorded_backup(bp, None, file.original_sha256.as_deref(), kept) {
+            failed = true;
+        }
+    }
+    if let Some(ref tp) = file.temp_backup_path {
+        if remove_recorded_backup(tp, file.temp_backup_identity, None, kept) {
+            failed = true;
+        }
+    }
+    failed
+}
+
+/// Remove one recorded backup file only if it is a plain file whose identity matches
+/// `recorded_identity` (or for a legacy entry without `recorded_identity`, whose bytes match
+/// `original_sha256`). Returns `true` when an OS error prevents removal so cleanup keeps the
+/// journal.
+fn remove_recorded_backup(
+    path: &Path,
+    recorded_identity: Option<crate::game_base::FileIdentity>,
+    original_sha256: Option<&str>,
+    kept: &mut Vec<String>,
+) -> bool {
+    match probe(path) {
+        Probe::Absent => false,
+        Probe::CantTell(error) => {
+            kept.push(format!(
+                "the backup '{}' could not be examined ({error}), so it was left in place",
+                path.display()
+            ));
+            true
+        }
+        Probe::Present(kind) if kind != agora_game_api::PresentKind::File => {
+            kept.push(format!(
+                "'{}' is not a plain backup file created by Agora, so it was left in place",
+                path.display()
+            ));
+            false
+        }
+        Probe::Present(_) => {
+            let proven = match recorded_identity {
+                Some(expected) => crate::game_base::get_file_identity(path) == Some(expected),
+                None => match original_sha256 {
+                    Some(expected_hash) => match std::fs::read(path) {
+                        Ok(bytes) => hash_bytes(&bytes) == expected_hash,
+                        Err(_) => false,
+                    },
+                    None => false,
+                },
+            };
+            if !proven {
+                kept.push(format!(
+                    "'{}' could not be proven to be a backup Agora created, so it was left in place",
+                    path.display()
+                ));
+                return false;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    kept.push(format!(
+                        "the backup '{}' could not be removed ({error})",
+                        path.display()
+                    ));
+                    true
+                }
+            }
+        }
+    }
+}
+
 /// Record a launched process identity into the session journal.
 pub fn record_process(
     ctx: &Ctx,
@@ -3222,6 +3432,18 @@ pub fn record_process_locked(
     store: &StoreId,
     identity: ProcessIdentity,
 ) -> Result<(), UserFilesError> {
+    record_process_with_group_locked(ctx, game, store, identity, None)
+}
+
+/// Record a launched process identity and its optional Unix process group (`LaunchedGame.own_group`)
+/// under the game/store user-files lock.
+pub(crate) fn record_process_with_group_locked(
+    ctx: &Ctx,
+    game: &GameId,
+    store: &StoreId,
+    identity: ProcessIdentity,
+    process_group: Option<u32>,
+) -> Result<(), UserFilesError> {
     let journal_path = ctx
         .paths
         .user_files_journal_path(game.as_str(), store.as_str());
@@ -3238,6 +3460,11 @@ pub fn record_process_locked(
     let text = std::fs::read_to_string(&journal_path)?;
     let mut journal = parse_journal(&text, &journal_path)?;
     journal.processes.push(identity);
+    if let Some(group) = process_group {
+        if !journal.process_groups.contains(&group) {
+            journal.process_groups.push(group);
+        }
+    }
     // The game now has an identity that says whether it is alive; the launcher mark is done, and
     // the spawn is recorded, so the spawning window is over.
     journal.starting_launcher = None;
@@ -3328,7 +3555,7 @@ pub fn status(
         ))
     })?;
     let journal = parse_journal(&text, &journal_path)?;
-    let running = is_session_running(&journal);
+    let running = is_session_running_with(&journal, &*ctx.process_view());
     Ok(Some(SessionStatus {
         instance: journal.instance_id,
         running,
@@ -3349,6 +3576,7 @@ pub struct SessionDetails {
     pub created_at: String,
     pub running_from: PathBuf,
     pub processes: Vec<ProcessIdentity>,
+    pub process_groups: Vec<u32>,
     pub starting_launcher: Option<ProcessIdentity>,
     pub spawning: bool,
 }
@@ -3366,12 +3594,14 @@ pub fn details(
         return Ok(None);
     };
     let journal = parse_journal(&text, &journal_path)?;
-    let running_apart_from_starting = session_running_apart_from_starting(&journal);
+    let view = ctx.process_view();
+    let running_apart_from_starting = session_running_apart_from_starting_with(&journal, &*view);
     // A launch the player cannot close: only the launcher that was about to spawn the game is still
     // alive, or the session recorded an unresolved spawn intent (`spawning` with no provably dead
     // process), and nothing in the journal records the game itself.
     let starting = !running_apart_from_starting
-        && (starting_launcher_verifies(&journal) || spawning_without_dead_process(&journal));
+        && (starting_launcher_verifies_with(&journal, &*view)
+            || spawning_without_dead_process_with(&journal, &*view));
     Ok(Some(SessionDetails {
         instance: journal.instance_id,
         running: running_apart_from_starting || starting,
@@ -3379,6 +3609,7 @@ pub fn details(
         created_at: journal.created_at,
         running_from: journal.running_from,
         processes: journal.processes,
+        process_groups: journal.process_groups,
         starting_launcher: journal.starting_launcher,
         spawning: journal.spawning,
     }))
@@ -3448,7 +3679,7 @@ pub fn list_statuses(
                 continue;
             }
         }
-        let running = is_session_running(&journal);
+        let running = is_session_running_with(&journal, &*ctx.process_view());
         results.push((
             journal.game,
             journal.store,
@@ -3545,6 +3776,11 @@ mod tests {
             state: None,
             restored: false,
             real_resolved_path: Some(recorded.clone()),
+            created: false,
+            created_identity: None,
+            backup_identity: None,
+            temp_backup_path: None,
+            temp_backup_identity: None,
         };
         let destination = super::restore_destination(
             &file,
@@ -3655,6 +3891,11 @@ mod tests {
             state: None,
             restored: false,
             real_resolved_path: Some(PathBuf::from("/home/player/elsewhere/Plugins.txt")),
+            created: false,
+            created_identity: None,
+            backup_identity: None,
+            temp_backup_path: None,
+            temp_backup_identity: None,
         };
         let text = serde_json::to_string(&file).unwrap();
         assert!(text.contains("real_resolved_path"), "{text}");

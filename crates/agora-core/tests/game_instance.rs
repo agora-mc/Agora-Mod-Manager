@@ -501,6 +501,7 @@ fn delete_refuses_while_the_instances_session_is_starting_or_running() {
         } else {
             vec![process_identity::capture_self().unwrap()]
         },
+        process_groups: Vec::new(),
         starting_launcher: if starting {
             process_identity::capture_self()
         } else {

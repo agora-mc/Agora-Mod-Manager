@@ -161,6 +161,18 @@ pub enum Lookup {
     CantTell(String),
 }
 
+/// One entry from a full process-table scan, used to check whether a recorded process still has
+/// live descendants after its own process exited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTableEntry {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub start_time: u64,
+    pub exe: Option<String>,
+    /// Whether the process has exited (zombie on Unix, or exited with an open handle on Windows).
+    pub exited: bool,
+}
+
 /// The OS view a check is answered from.
 ///
 /// It exists so every source of "can't tell" can be made to happen in a test — a failed lookup of
@@ -176,6 +188,70 @@ pub trait ProcessView: Send + Sync {
     fn running_from(&self, dir: &Path) -> crate::game_launch::RunningFrom {
         crate::game_launch::processes_running_from(dir)
     }
+    /// Whether the Unix process group `group` still has any live member.
+    fn group_members(&self, group: u32) -> Result<bool, String> {
+        group_has_members(group)
+    }
+    /// All processes currently in the OS process table, or an error if the table gave no answer.
+    fn list_processes(&self) -> Result<Vec<ProcessTableEntry>, String> {
+        os_list_processes()
+    }
+}
+
+/// Whether Unix process group `group` still has any member. Signal 0 sends nothing; it only asks.
+pub(crate) fn group_has_members(group: u32) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        let Ok(pgid) = libc::pid_t::try_from(group) else {
+            return Err(format!("process group {group} is outside pid_t range"));
+        };
+        if pgid <= 0 {
+            return Err(format!("process group {group} is not a positive group id"));
+        }
+        // SAFETY: kill with signal 0 sends nothing; it only asks whether the group has a member.
+        if unsafe { libc::kill(-pgid, 0) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(false),
+            // A member exists that this user may not signal: it is still a member.
+            Some(libc::EPERM) => Ok(true),
+            _ => Err(error.to_string()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Err(format!(
+            "Unix process group {group} cannot be queried on this operating system"
+        ))
+    }
+}
+
+fn os_list_processes() -> Result<Vec<ProcessTableEntry>, String> {
+    let mut system = System::new();
+    system.refresh_processes();
+    if system.processes().is_empty() {
+        return Err("the operating system listed no processes".into());
+    }
+    let mut entries = Vec::with_capacity(system.processes().len());
+    for (pid, process) in system.processes() {
+        let pid_u32 = pid.as_u32();
+        #[cfg(unix)]
+        let exited = process.status() == sysinfo::ProcessStatus::Zombie;
+        #[cfg(windows)]
+        let exited = has_exited(pid_u32);
+        #[cfg(not(any(unix, windows)))]
+        let exited = false;
+        entries.push(ProcessTableEntry {
+            pid: pid_u32,
+            parent_pid: process.parent().map(|p| p.as_u32()),
+            start_time: process.start_time(),
+            exe: process.exe().map(|p| p.to_string_lossy().into_owned()),
+            exited,
+        });
+    }
+    Ok(entries)
 }
 
 /// The real process table.
@@ -510,6 +586,288 @@ pub struct ProcessIdentity {
 }
 
 // ---------------------------------------------------------------------------
+// Shared run-liveness verdict (tool swaps, user-files sessions, doctor)
+// ---------------------------------------------------------------------------
+
+/// Recorded evidence of a tool or game run, checked uniformly by tool-swap recovery, user-files
+/// recovery, and `agora doctor` (`recovery_report`).
+pub struct RunEvidence<'a> {
+    pub running_from: &'a Path,
+    /// When `false` (for example, a user-files `running_from` folder that is proven absent on disk),
+    /// the folder scan is skipped.
+    pub check_running_from: bool,
+    pub processes: &'a [ProcessIdentity],
+    /// Unix process groups led by the run (`LaunchedGame.own_group`), recorded at spawn.
+    pub process_groups: &'a [u32],
+    /// For user-files sessions: the Agora launcher process that swapped files in before recording
+    /// the game's process. Checked for its own liveness/job, never as a descendant-tree root.
+    pub starting_launcher: Option<&'a ProcessIdentity>,
+    pub spawning: bool,
+    /// When `true`, having no recorded process, process group, or starting launcher at all is
+    /// reported as [`RunLiveness::NeedsHand`] instead of [`RunLiveness::Over`].
+    pub require_evidence: bool,
+}
+
+/// What the OS says about whether a recorded run is over, running, or needs a hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunLiveness {
+    /// Nothing recorded is running, nor could any process of the run still be alive.
+    Over,
+    /// Positive evidence proves a process of the run is still alive right now. Even `--force`
+    /// and `clear-launch` must refuse this.
+    Running(String),
+    /// A targeted liveness check (`running_from` unreadable, `Lookup::CantTell`, or
+    /// `job_members` error) could not answer, so the run may still be going. Refuses ordinary
+    /// restore and swap recovery; `--force` overrides uncertainty.
+    IndeterminateRunning(String),
+    /// Recovery cannot tell whether the run is over (`spawning`, no process evidence, or a
+    /// process-group / process-table query failure): needs a hand (`--force` or explicit manual
+    /// verification is the override).
+    NeedsHand(String),
+}
+
+fn format_pid_exe(pid: u32, exe: Option<&str>) -> String {
+    match exe {
+        Some(exe) => format!("pid {pid} ({exe})"),
+        None => format!("pid {pid}"),
+    }
+}
+
+/// Check whether a recorded run may still have a live process — directly, inside its job or Unix
+/// process group, running from its folder, or descended from a recorded process.
+///
+/// Positive live evidence is always checked across all sources before any uncertainty is returned,
+/// so a live process in one place is never masked by an inconclusive check in another.
+pub fn check_run_liveness(evidence: &RunEvidence<'_>, view: &dyn ProcessView) -> RunLiveness {
+    let running_from = evidence
+        .check_running_from
+        .then(|| view.running_from(evidence.running_from));
+    if let Some(ref rf) = running_from {
+        if !rf.processes.is_empty() {
+            return RunLiveness::Running(format!(
+                "a program is running from '{}' ({})",
+                evidence.running_from.display(),
+                rf.describe()
+            ));
+        }
+    }
+
+    let mut indeterminate: Option<String> = None;
+    for proc in evidence.processes.iter().chain(evidence.starting_launcher) {
+        if let Some(job) = proc.job.as_deref() {
+            match view.job_members(job) {
+                Ok(count) if count > 0 => {
+                    return RunLiveness::Running(format!(
+                        "job '{job}' still has {count} running process(es)"
+                    ));
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    if indeterminate.is_none() {
+                        indeterminate = Some(format!(
+                            "the job object '{job}' could not be queried ({why})"
+                        ));
+                    }
+                }
+            }
+        }
+        match check_pid(proc, view, false) {
+            ProcessCheck::Alive => {
+                return RunLiveness::Running(format!(
+                    "recorded process ({}) is still running",
+                    format_pid_exe(proc.pid, proc.expected_exe.as_deref())
+                ));
+            }
+            ProcessCheck::Gone => {}
+            ProcessCheck::CantTell(why) => {
+                if indeterminate.is_none() {
+                    indeterminate = Some(format!(
+                        "recorded process ({}) could not be checked ({why})",
+                        format_pid_exe(proc.pid, proc.expected_exe.as_deref())
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut group_error: Option<String> = None;
+    for &group in evidence.process_groups {
+        match view.group_members(group) {
+            Ok(true) => {
+                return RunLiveness::Running(format!(
+                    "process group {group} still has running member(s)"
+                ));
+            }
+            Ok(false) => {}
+            Err(why) => {
+                if group_error.is_none() {
+                    group_error = Some(format!(
+                        "process group {group} could not be checked ({why})"
+                    ));
+                }
+            }
+        }
+    }
+
+    let descendant_result = if evidence.processes.is_empty() {
+        Ok(None)
+    } else {
+        match view.list_processes() {
+            Ok(entries) => find_live_descendant(evidence.processes, &entries),
+            Err(why) => Err(format!(
+                "the process table could not be read to check for child processes ({why})"
+            )),
+        }
+    };
+    if let Ok(Some((root_pid, child))) = &descendant_result {
+        return RunLiveness::Running(format!(
+            "child process ({}) descended from recorded pid {root_pid} is still running",
+            format_pid_exe(child.pid, child.exe.as_deref())
+        ));
+    }
+
+    if let Some(ref rf) = running_from {
+        if !rf.unreadable.is_empty() {
+            return RunLiveness::IndeterminateRunning(format!(
+                "Agora cannot tell whether a program is running from '{}' ({})",
+                evidence.running_from.display(),
+                rf.describe()
+            ));
+        }
+    }
+
+    if evidence.spawning
+        && !evidence
+            .processes
+            .iter()
+            .any(|process| check_with(process, view) == ProcessCheck::Gone)
+    {
+        return RunLiveness::NeedsHand(
+            "it says a launch or tool was spawning and records no provably dead process, so Agora \
+             cannot tell whether it is still running"
+                .into(),
+        );
+    }
+
+    if let Some(why) = indeterminate {
+        return RunLiveness::IndeterminateRunning(why);
+    }
+    if let Some(why) = group_error {
+        return RunLiveness::NeedsHand(why);
+    }
+    if let Err(why) = descendant_result {
+        return RunLiveness::NeedsHand(why);
+    }
+    if evidence.require_evidence
+        && evidence.processes.is_empty()
+        && evidence.process_groups.is_empty()
+        && evidence.starting_launcher.is_none()
+    {
+        return RunLiveness::NeedsHand(
+            "no process or process group was recorded to check, so Agora cannot tell whether it is \
+             still running"
+                .into(),
+        );
+    }
+
+    RunLiveness::Over
+}
+
+/// Find any live process in `table` descended from any recorded `root` via `parent_pid` chains
+/// where each child started at or after its parent (and before any observed PID reuse).
+fn find_live_descendant(
+    roots: &[ProcessIdentity],
+    table: &[ProcessTableEntry],
+) -> Result<Option<(u32, ProcessTableEntry)>, String> {
+    use std::collections::VecDeque;
+
+    let mut uncertain: Option<String> = None;
+
+    for root in roots {
+        if root.pid == 0 || root.start_time == 0 {
+            if uncertain.is_none() {
+                uncertain = Some(format!(
+                    "recorded pid {} has no start time, so its child processes cannot be verified",
+                    root.pid
+                ));
+            }
+            continue;
+        }
+
+        let reused_after = match table.iter().find(|entry| entry.pid == root.pid) {
+            Some(entry) if entry.start_time == 0 => {
+                if uncertain.is_none() {
+                    uncertain = Some(format!(
+                        "pid {} in the process table has no start time",
+                        root.pid
+                    ));
+                }
+                continue;
+            }
+            Some(entry) if entry.start_time > root.start_time => Some(entry.start_time),
+            Some(entry) if entry.start_time == root.start_time => {
+                match (&root.expected_exe, &entry.exe) {
+                    (Some(expected), Some(observed))
+                        if compare_executable(Path::new(expected), Path::new(observed))
+                            == agora_game_api::PathRelation::Different =>
+                    {
+                        if uncertain.is_none() {
+                            uncertain = Some(format!(
+                                "pid {} was reused within the same second, so its child processes \
+                                 cannot be told apart",
+                                root.pid
+                            ));
+                        }
+                        continue;
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        let mut queue: VecDeque<(u32, u64, Option<u64>)> = VecDeque::new();
+        let mut visited: HashSet<u32> = HashSet::new();
+        queue.push_back((root.pid, root.start_time, reused_after));
+
+        while let Some((ppid, pstart, reused_at)) = queue.pop_front() {
+            if !visited.insert(ppid) {
+                continue;
+            }
+            for entry in table {
+                if entry.pid == ppid || entry.parent_pid != Some(ppid) {
+                    continue;
+                }
+                if entry.start_time == 0 {
+                    if uncertain.is_none() {
+                        uncertain = Some(format!(
+                            "child candidate pid {} has no start time",
+                            entry.pid
+                        ));
+                    }
+                    continue;
+                }
+                if entry.start_time < pstart {
+                    continue;
+                }
+                if reused_at.is_some_and(|reuse_t| entry.start_time >= reuse_t) {
+                    continue;
+                }
+                if !entry.exited {
+                    return Ok(Some((root.pid, entry.clone())));
+                }
+                queue.push_back((entry.pid, entry.start_time, None));
+            }
+        }
+    }
+
+    match uncertain {
+        Some(why) => Err(why),
+        None => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -783,5 +1141,147 @@ mod tests {
         child.wait().expect("reap the child");
         assert_eq!(before, ProcessCheck::Alive);
         assert_eq!(after, ProcessCheck::Gone);
+    }
+
+    #[test]
+    fn check_run_liveness_tracks_descendants_pid_reuse_and_groups() {
+        struct TableView {
+            table: Result<Vec<ProcessTableEntry>, String>,
+            group_result: Result<bool, String>,
+        }
+
+        impl ProcessView for TableView {
+            fn lookup(&self, _pid: u32) -> Lookup {
+                Lookup::Absent
+            }
+            fn job_members(&self, _job: &str) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn running_from(&self, _dir: &Path) -> crate::game_launch::RunningFrom {
+                crate::game_launch::RunningFrom::default()
+            }
+            fn group_members(&self, _group: u32) -> Result<bool, String> {
+                self.group_result.clone()
+            }
+            fn list_processes(&self) -> Result<Vec<ProcessTableEntry>, String> {
+                self.table.clone()
+            }
+        }
+
+        let root = ProcessIdentity {
+            pid: 1000,
+            start_time: 100,
+            expected_exe: Some("/opt/tool".into()),
+            job: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence = |groups: &'static [u32]| RunEvidence {
+            running_from: tmp.path(),
+            check_running_from: true,
+            processes: std::slice::from_ref(&root),
+            process_groups: groups,
+            starting_launcher: None,
+            spawning: false,
+            require_evidence: true,
+        };
+
+        // 1. Live child of exited leader is Running.
+        let view = TableView {
+            table: Ok(vec![ProcessTableEntry {
+                pid: 1001,
+                parent_pid: Some(1000),
+                start_time: 101,
+                exe: Some("/usr/bin/helper".into()),
+                exited: false,
+            }]),
+            group_result: Ok(false),
+        };
+        assert!(matches!(
+            check_run_liveness(&evidence(&[]), &view),
+            RunLiveness::Running(msg) if msg.contains("1001")
+        ));
+
+        // 2. Live grandchild through an exited intermediate child is Running.
+        let view = TableView {
+            table: Ok(vec![
+                ProcessTableEntry {
+                    pid: 1001,
+                    parent_pid: Some(1000),
+                    start_time: 101,
+                    exe: Some("/usr/bin/mid".into()),
+                    exited: true,
+                },
+                ProcessTableEntry {
+                    pid: 1002,
+                    parent_pid: Some(1001),
+                    start_time: 102,
+                    exe: Some("/usr/bin/leaf".into()),
+                    exited: false,
+                },
+            ]),
+            group_result: Ok(false),
+        };
+        assert!(matches!(
+            check_run_liveness(&evidence(&[]), &view),
+            RunLiveness::Running(msg) if msg.contains("1002")
+        ));
+
+        // 3. PID 1000 reused at t=200 and spawned pid 1003 at t=201, plus an unrelated older
+        //    process with ppid 1000 started at t=90: neither belongs to root -> Over.
+        let view = TableView {
+            table: Ok(vec![
+                ProcessTableEntry {
+                    pid: 1000,
+                    parent_pid: Some(1),
+                    start_time: 200,
+                    exe: Some("/usr/bin/stranger".into()),
+                    exited: false,
+                },
+                ProcessTableEntry {
+                    pid: 1003,
+                    parent_pid: Some(1000),
+                    start_time: 201,
+                    exe: Some("/usr/bin/stranger-child".into()),
+                    exited: false,
+                },
+                ProcessTableEntry {
+                    pid: 1004,
+                    parent_pid: Some(1000),
+                    start_time: 90,
+                    exe: Some("/usr/bin/older".into()),
+                    exited: false,
+                },
+            ]),
+            group_result: Ok(false),
+        };
+        assert_eq!(check_run_liveness(&evidence(&[]), &view), RunLiveness::Over);
+
+        // 4. Process group with live member is Running even when table is empty/error.
+        let view = TableView {
+            table: Err("table failed".into()),
+            group_result: Ok(true),
+        };
+        assert!(matches!(
+            check_run_liveness(&evidence(&[1000]), &view),
+            RunLiveness::Running(msg) if msg.contains("1000")
+        ));
+
+        // 5. Unqueriable group or unreadable process table -> NeedsHand.
+        let view = TableView {
+            table: Ok(Vec::new()),
+            group_result: Err("group query failed".into()),
+        };
+        assert!(matches!(
+            check_run_liveness(&evidence(&[1000]), &view),
+            RunLiveness::NeedsHand(_)
+        ));
+        let view = TableView {
+            table: Err("table unreadable".into()),
+            group_result: Ok(false),
+        };
+        assert!(matches!(
+            check_run_liveness(&evidence(&[1000]), &view),
+            RunLiveness::NeedsHand(_)
+        ));
     }
 }

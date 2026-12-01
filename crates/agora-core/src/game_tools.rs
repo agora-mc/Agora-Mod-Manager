@@ -2239,7 +2239,7 @@ fn wait_for_job(
         };
         let mut cancelled = false;
         loop {
-            match group_has_members(group) {
+            match crate::process_identity::group_has_members(group) {
                 Ok(false) => return Ok(()),
                 Ok(true) => {}
                 Err(why) => return Err(format!("its process group could not be asked ({why})")),
@@ -2256,22 +2256,6 @@ fn wait_for_job(
     {
         let _ = (launched, group, cancel);
         Err("this system has no way to see what the tool started".into())
-    }
-}
-
-/// Whether process group `group` still has a member. Signal 0 sends nothing; it only asks.
-#[cfg(unix)]
-fn group_has_members(group: u32) -> Result<bool, String> {
-    // SAFETY: kill with signal 0 has no effect and no memory preconditions.
-    if unsafe { libc::kill(-(group as libc::pid_t), 0) } == 0 {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ESRCH) => Ok(false),
-        // A member exists that this user may not signal: it is still a member.
-        Some(libc::EPERM) => Ok(true),
-        _ => Err(error.to_string()),
     }
 }
 
@@ -3725,14 +3709,15 @@ fn run_under_vfs(
             });
         }
     };
-    let _ = game_user_files::record_process_locked(
+    let group = own_group(&launched);
+    let _ = game_user_files::record_process_with_group_locked(
         ctx,
         &definition.id,
         &store,
         launched.identity.clone(),
+        group,
     );
 
-    let group = own_group(&launched);
     let exit = wait_for_tree(&game_dir, &mut launched, cancel);
     // A process the tool started outside the game folder may still be writing through the VFS or
     // using the player's files: they go back only once everything the run started has ended.
@@ -3912,14 +3897,15 @@ fn run_from_links(
             return Err(ToolError::Launch(e));
         }
     };
-    let _ = game_user_files::record_process_locked(
+    let group = own_group(&launched);
+    let _ = game_user_files::record_process_with_group_locked(
         ctx,
         &definition.id,
         &store,
         launched.identity.clone(),
+        group,
     );
 
-    let group = own_group(&launched);
     let exit = wait_for_tree(&game_dir, &mut launched, cancel);
     // A process the tool started outside the game folder may still be at work in the farm or on
     // the player's files: they go back only once everything the run started has ended.
@@ -4061,6 +4047,7 @@ fn run_by_swap(
         copy_dir: copy.copy_dir.clone(),
         swap_dir: copy.location.swap_dir.clone(),
         processes: Vec::new(),
+        process_groups: Vec::new(),
         real_identity: None,
         copy_identity: None,
     };
@@ -4234,17 +4221,24 @@ fn run_by_swap(
         Some(&journal),
         game_tool_swap::RunHookPoint::AfterSpawnBeforeRecord,
     );
-    let _ = game_user_files::record_process_locked(
+    let group = own_group(&launched);
+    let _ = game_user_files::record_process_with_group_locked(
         ctx,
         &definition.id,
         &store,
         launched.identity.clone(),
+        group,
     );
 
-    // Record the tool's identity in the swap journal too, so recovery can tell a run is still going
-    // when the tool runs from outside the install folder. The spawn is recorded, so the spawning
-    // window is over.
+    // Record the tool's identity and Unix process group in the swap journal too, so recovery can
+    // tell a run is still going when the tool runs from outside the install folder or leaves a
+    // child behind after an Agora crash. The spawn is recorded, so the spawning window is over.
     journal.processes.push(launched.identity.clone());
+    if let Some(pgid) = group {
+        if !journal.process_groups.contains(&pgid) {
+            journal.process_groups.push(pgid);
+        }
+    }
     journal.envelope.state = game_tool_swap::SwapState::Running;
     // The tool is already running, so a failed write cannot stop it: the journal on disk keeps
     // saying Spawning, which recovery treats as needing a hand rather than restoring under it.
@@ -4255,7 +4249,6 @@ fn run_by_swap(
         );
     }
 
-    let group = own_group(&launched);
     let exit = wait_for_tree(&install, &mut launched, cancel);
     // The direct process has exited and nothing runs from the install folder, but a process the
     // tool started elsewhere may still be at work on the copy. The real Data comes back only on
@@ -5545,6 +5538,103 @@ mod tests {
         };
 
         assert!(wait_for_job(&launched, None, &CancellationToken::new()).is_err());
+    }
+
+    /// S5 (Unix, portable Linux + macOS): when the leader process of a tool run exits after
+    /// recording `own_group`, swap recovery, user-files recovery, and `agora doctor` all still see
+    /// the surviving child in the journaled `process_groups` until it finishes.
+    #[cfg(unix)]
+    #[test]
+    fn s5_unix_recorded_own_group_keeps_recovery_and_doctor_busy_after_leader_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("install");
+        let real_data = install.join("Data");
+        let swap_dir = tmp.path().join("swap");
+        std::fs::create_dir_all(&real_data).unwrap();
+        std::fs::create_dir_all(&swap_dir).unwrap();
+
+        let resolved = game_launch::ResolvedLaunch {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 2 >/dev/null 2>&1 &".into()],
+            env: BTreeMap::new(),
+            cwd: tmp.path().to_path_buf(),
+        };
+        let prepared = PreparedLaunch::undeployed(resolved, Vec::new(), None);
+        let mut launched = game_launch::launch_capturing(&prepared).expect("the tool starts");
+        let group = own_group(&launched).expect("own_group set on unix capture");
+        launched.child.wait().unwrap();
+        let _ = launched.finish_output();
+
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("app_data"));
+        let resource = crate::lock_manager::LockResource::GameUserFiles(
+            GameId::new("test-game").unwrap(),
+            StoreId::steam(),
+        );
+        let swap_path = game_tool_swap::journal_path(&ctx, "test-game", "steam");
+        let marker_path = game_tool_swap::owner_marker_for(&swap_path);
+        std::fs::create_dir_all(swap_path.parent().unwrap()).unwrap();
+        let mut envelope = game_tool_swap::new_envelope(&resource).unwrap();
+        envelope.writer = Some(crate::process_identity::ProcessIdentity {
+            pid: u32::MAX - 2,
+            start_time: 1,
+            expected_exe: None,
+            job: None,
+        });
+        let mut swap_journal = SwapJournal {
+            envelope,
+            game: "test-game".into(),
+            store: "steam".into(),
+            instance_id: "inst".into(),
+            tool: "nemesis".into(),
+            run: "s5-unix".into(),
+            started_unix_ms: 0,
+            install_dir: install.clone(),
+            real_data,
+            aside: install.join("Data.agora-aside-s5-unix"),
+            copy_kind: game_tool_copy::CopyKind::PerRun,
+            copy_dir: install.join("Data.agora-copy-s5-unix"),
+            swap_dir,
+            processes: vec![launched.identity.clone()],
+            process_groups: vec![group],
+            real_identity: None,
+            copy_identity: None,
+        };
+        game_tool_swap::record_real_data(&mut swap_journal, &marker_path).unwrap();
+        swap_journal.envelope.state = game_tool_swap::SwapState::Running;
+        game_tool_swap::write_journal(&ctx, &swap_journal).unwrap();
+
+        let view = crate::process_identity::OsProcesses;
+        assert!(
+            matches!(
+                game_tool_swap::run_check(&swap_journal, &view),
+                game_tool_swap::RunCheck::StillGoing(_)
+            ),
+            "swap run_check must see the live group member"
+        );
+        assert!(
+            matches!(
+                game_tool_swap::sibling_run_state(
+                    &ctx,
+                    &GameId::new("test-game").unwrap(),
+                    &StoreId::steam()
+                ),
+                game_tool_swap::SiblingSwapRun::Running(_)
+            ),
+            "sibling_run_state must treat the live group as positive Running evidence"
+        );
+        let doctor = crate::recovery_report::report(&ctx.paths);
+        let entry = doctor
+            .entries
+            .iter()
+            .find(|e| e.kind == crate::recovery_report::JournalKind::ToolSwap)
+            .expect("swap entry in doctor");
+        assert_eq!(entry.outcome, crate::recovery_report::RecoveryOutcome::Busy);
+
+        wait_for_job(&launched, Some(group), &CancellationToken::new()).unwrap();
+        assert_eq!(
+            game_tool_swap::run_check(&swap_journal, &view),
+            game_tool_swap::RunCheck::Over
+        );
     }
 
     #[test]

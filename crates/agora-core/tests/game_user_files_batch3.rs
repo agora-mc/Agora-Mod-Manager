@@ -772,6 +772,7 @@ fn a_forced_restore_refuses_when_the_sibling_swap_journal_proves_a_live_tool() {
         copy_dir: swap_dir.join("Data"),
         swap_dir,
         processes: vec![tool_identity],
+        process_groups: Vec::new(),
         real_identity: None,
         copy_identity: None,
     };
@@ -905,7 +906,300 @@ fn restore_refuses_when_job_members_fails_and_force_overrides_it() {
 
     let restored = restore_forced(&ctx, &def, &StoreId::steam())
         .expect("forced restore must override an unreadable job query");
-    assert_eq!(restored.files.len(), 2);
+    assert_eq!(restored.files.len(), 1);
+    assert_eq!(read(&h.plugins()), "Player original\n");
+    ctx.test_seams.set_process_view(None);
+}
+
+/// S3a (no instance copy): an originally absent file with no instance copy is never marked
+/// created/swapped, so a player-created file at that path is neither saved to the instance nor
+/// deleted on restore.
+#[test]
+fn s3_absent_file_without_instance_copy_is_not_deleted_on_restore() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    assert!(!h.plugins().exists());
+
+    swap_in(&ctx, "instance-a", &def, &StoreId::steam(), &h.running_from).unwrap();
+    record_process(&ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
+
+    // Player (or another program) creates Plugins.txt when Agora wrote nothing there.
+    put(&h.plugins(), "Player created after swap\n");
+
+    let report = restore(&ctx, &def, &StoreId::steam()).expect("restore completes");
+    assert_eq!(
+        read(&h.plugins()),
+        "Player created after swap\n",
+        "restore must not delete a file Agora never created"
+    );
+    assert!(
+        !h.instance_dir("instance-a")
+            .join("user/Plugins.txt")
+            .exists(),
+        "restore must not copy an uncreated player file into the instance"
+    );
+    let _ = report;
+}
+
+/// S3a rule 1 (ordinary restore, `created == true`): if the game saved atomically (temp file +
+/// rename, or remove + write), changing the created file's identity and bytes, ordinary restore
+/// still copies the new bytes back into the instance, removes the real file, and retires the journal.
+#[test]
+fn s3_ordinary_restore_saves_and_removes_atomically_replaced_created_file() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    let inst_plugins = h.instance_dir("instance-a").join("user/Plugins.txt");
+    put(&inst_plugins, "Instance copy\n");
+
+    swap_in(&ctx, "instance-a", &def, &StoreId::steam(), &h.running_from).unwrap();
+    record_process(&ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
+
+    // Game saves atomically by writing a temp file and renaming it over Plugins.txt, giving it
+    // both new bytes and a new file identity.
+    let temp = h.plugins().with_file_name("Plugins.tmp");
+    put(&temp, "Game atomic save\n");
+    std::fs::rename(&temp, h.plugins()).unwrap();
+
+    restore(&ctx, &def, &StoreId::steam()).expect("ordinary restore completes");
+
+    assert_eq!(
+        read(&inst_plugins),
+        "Game atomic save\n",
+        "ordinary restore must save the game's atomic replacement back to the instance copy"
+    );
+    assert!(
+        !h.plugins().exists(),
+        "ordinary restore must remove the created real file after saving its bytes"
+    );
+    let journal_path = ctx.paths.user_files_journal_path(def.id.as_str(), "steam");
+    assert!(
+        !journal_path.exists(),
+        "ordinary restore must retire the journal"
+    );
+}
+
+/// S3a rule 2 (strict/startup restore, `created == true`): even when the bytes at the real path
+/// equal what Agora wrote, if the file's identity no longer matches the file Agora created,
+/// strict/startup restore refuses with "changed since the swap", keeping the journal and leaving
+/// both the real file and the instance copy untouched.
+#[test]
+fn s3_strict_restore_refuses_created_file_with_same_bytes_but_new_identity() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    let inst_plugins = h.instance_dir("instance-a").join("user/Plugins.txt");
+    put(&inst_plugins, "Instance copy\n");
+
+    swap_in(&ctx, "instance-a", &def, &StoreId::steam(), &h.running_from).unwrap();
+    record_process(&ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
+
+    // Remove the file Agora created and create a distinct file (new identity) holding the exact
+    // same bytes Agora wrote.
+    std::fs::remove_file(h.plugins()).unwrap();
+    let hold = h.plugins().with_file_name("hold-slot.txt");
+    put(&hold, "hold-slot");
+    let fresh = h.plugins().with_file_name("fresh.txt");
+    put(&fresh, "Instance copy\n");
+    std::fs::rename(&fresh, h.plugins()).unwrap();
+    let _ = std::fs::remove_file(&hold);
+
+    let err = agora_core::game_user_files::restore_for_recovery(&ctx, &def, &StoreId::steam())
+        .expect_err("strict restore must refuse when created file identity changed")
+        .to_string();
+
+    assert!(
+        err.contains("changed since the swap"),
+        "expected needs-a-hand 'changed since the swap' refusal, got: {err}"
+    );
+    assert_eq!(read(&h.plugins()), "Instance copy\n");
+    assert_eq!(read(&inst_plugins), "Instance copy\n");
+    let journal_path = ctx.paths.user_files_journal_path(def.id.as_str(), "steam");
+    assert!(
+        journal_path.exists(),
+        "strict refusal must keep the journal"
+    );
+}
+
+/// S3b: cleanup removes only the backup files the journal records as created, never by index name
+/// (including `<index>` when `!existed` and `<index>.tmp` left by someone else).
+#[test]
+fn s3_cleanup_removes_only_recorded_backups_never_by_index_name() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    put(&h.plugins(), "Player original\n");
+    let inst_plugins = h.instance_dir("instance-a").join("user/Plugins.txt");
+    put(&inst_plugins, "Instance plugins\n");
+    let inst_ini = h.instance_dir("instance-a").join("user/Skyrim.ini");
+    put(&inst_ini, "Instance ini\n");
+    // Note: Skyrim.ini (index 1) does NOT exist originally, so no backup "1" is created.
+
+    swap_in(&ctx, "instance-a", &def, &StoreId::steam(), &h.running_from).unwrap();
+    record_process(&ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
+
+    let backups = ctx.paths.user_files_backup_dir("skyrim-se", "steam");
+    // Unrelated files matching index names that this journal never created as backups.
+    put(&backups.join("0.tmp"), "player temp 0");
+    put(&backups.join("1"), "player file 1");
+    put(&backups.join("1.tmp"), "player temp 1");
+
+    let report = restore(&ctx, &def, &StoreId::steam()).expect("restore completes");
+
+    assert!(!backups.join("0").exists(), "the recorded backup 0 goes");
+    assert_eq!(
+        read(&backups.join("0.tmp")),
+        "player temp 0",
+        "unrecorded 0.tmp must not be removed by index name"
+    );
+    assert_eq!(
+        read(&backups.join("1")),
+        "player file 1",
+        "unrecorded backup 1 must not be removed by index name"
+    );
+    assert_eq!(
+        read(&backups.join("1.tmp")),
+        "player temp 1",
+        "unrecorded 1.tmp must not be removed by index name"
+    );
+    assert!(
+        report
+            .kept
+            .iter()
+            .any(|line| line.contains(&backups.display().to_string())),
+        "unremoved files in backup dir must be reported: {:?}",
+        report.kept
+    );
+    assert!(!journal_path(&ctx).exists());
+}
+
+/// S5: user-files recovery, `--force`, `clear-launch`, and `agora doctor` all share one run-check
+/// verdict: a live Unix process group or live descendant of an exited leader refuses even `--force`
+/// and reports `Busy`, while an unqueriable group or unreadable process table needs a hand (and
+/// `--force` overrides that uncertainty).
+#[test]
+fn s5_user_files_recovery_and_doctor_agree_on_group_descendant_and_unreadable_table() {
+    struct MockView {
+        table: Result<Vec<process_identity::ProcessTableEntry>, String>,
+        group_result: Result<bool, String>,
+    }
+
+    impl process_identity::ProcessView for MockView {
+        fn lookup(&self, _pid: u32) -> process_identity::Lookup {
+            process_identity::Lookup::Absent
+        }
+        fn job_members(&self, _job: &str) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn running_from(&self, _dir: &Path) -> agora_core::game_launch::RunningFrom {
+            agora_core::game_launch::RunningFrom::default()
+        }
+        fn group_members(&self, _group: u32) -> Result<bool, String> {
+            self.group_result.clone()
+        }
+        fn list_processes(&self) -> Result<Vec<process_identity::ProcessTableEntry>, String> {
+            self.table.clone()
+        }
+    }
+
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+
+    let mut value = journal_value(&ctx);
+    value["processes"] = serde_json::json!([ProcessIdentity {
+        pid: 41000,
+        start_time: 100,
+        expected_exe: Some("tool.exe".into()),
+        job: None,
+    }]);
+    value["process_groups"] = serde_json::json!([41000u32]);
+    value["starting_launcher"] = serde_json::Value::Null;
+    value["spawning"] = false.into();
+    write_journal_value(&ctx, &value);
+
+    // 1. Live member in recorded process group -> ordinary restore, --force, and doctor all see it live.
+    let live_group = Arc::new(MockView {
+        table: Ok(Vec::new()),
+        group_result: Ok(true),
+    });
+    ctx.test_seams.set_process_view(Some(live_group.clone()));
+    assert!(matches!(
+        restore(&ctx, &def, &StoreId::steam()),
+        Err(agora_core::game_user_files::UserFilesError::CannotRestoreRunning { .. })
+    ));
+    assert!(matches!(
+        restore_forced(&ctx, &def, &StoreId::steam()),
+        Err(agora_core::game_user_files::UserFilesError::CannotRestoreRunning { .. })
+    ));
+    let doctor = agora_core::recovery_report::report_with(&ctx.paths, &*live_group);
+    let entry = doctor
+        .entries
+        .iter()
+        .find(|e| e.kind == agora_core::recovery_report::JournalKind::UserFiles)
+        .unwrap();
+    assert_eq!(
+        entry.outcome,
+        agora_core::recovery_report::RecoveryOutcome::Busy
+    );
+
+    // 2. Group empty, but a descendant of exited pid 41000 is alive -> --force still refuses, doctor Busy.
+    value["process_groups"] = serde_json::json!([]);
+    write_journal_value(&ctx, &value);
+    let live_descendant = Arc::new(MockView {
+        table: Ok(vec![process_identity::ProcessTableEntry {
+            pid: 41001,
+            parent_pid: Some(41000),
+            start_time: 105,
+            exe: Some("/outside/helper".into()),
+            exited: false,
+        }]),
+        group_result: Ok(false),
+    });
+    ctx.test_seams
+        .set_process_view(Some(live_descendant.clone()));
+    assert!(matches!(
+        restore(&ctx, &def, &StoreId::steam()),
+        Err(agora_core::game_user_files::UserFilesError::CannotRestoreRunning { .. })
+    ));
+    assert!(matches!(
+        restore_forced(&ctx, &def, &StoreId::steam()),
+        Err(agora_core::game_user_files::UserFilesError::CannotRestoreRunning { .. })
+    ));
+    let doctor = agora_core::recovery_report::report_with(&ctx.paths, &*live_descendant);
+    let entry = doctor
+        .entries
+        .iter()
+        .find(|e| e.kind == agora_core::recovery_report::JournalKind::UserFiles)
+        .unwrap();
+    assert_eq!(
+        entry.outcome,
+        agora_core::recovery_report::RecoveryOutcome::Busy
+    );
+
+    // 3. Process table unreadable -> doctor says NeedsHand, ordinary restore refuses, `--force` overrides.
+    let unreadable_table = Arc::new(MockView {
+        table: Err("process table denied".into()),
+        group_result: Ok(false),
+    });
+    ctx.test_seams
+        .set_process_view(Some(unreadable_table.clone()));
+    let doctor = agora_core::recovery_report::report_with(&ctx.paths, &*unreadable_table);
+    let entry = doctor
+        .entries
+        .iter()
+        .find(|e| e.kind == agora_core::recovery_report::JournalKind::UserFiles)
+        .unwrap();
+    assert_eq!(
+        entry.outcome,
+        agora_core::recovery_report::RecoveryOutcome::NeedsHand
+    );
+    assert!(restore(&ctx, &def, &StoreId::steam()).is_err());
+    let restored = restore_forced(&ctx, &def, &StoreId::steam())
+        .expect("--force overrides an unreadable process table");
+    assert_eq!(restored.files.len(), 1);
     assert_eq!(read(&h.plugins()), "Player original\n");
     ctx.test_seams.set_process_view(None);
 }

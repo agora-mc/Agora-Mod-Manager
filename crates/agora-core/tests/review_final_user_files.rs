@@ -221,6 +221,7 @@ fn bug_crash_between_overwrite_and_journal_loses_the_original_file() {
         created_at: "2026-11-01T00:00:00Z".to_string(),
         running_from: h.running_from.clone(),
         processes: vec![],
+        process_groups: vec![],
         starting_launcher: None,
         launch_id: None,
         spawning: false,
@@ -241,6 +242,11 @@ fn bug_crash_between_overwrite_and_journal_loses_the_original_file() {
                 real_resolved_path: std::fs::canonicalize(h.plugins().parent().unwrap())
                     .ok()
                     .map(|p| p.join(h.plugins().file_name().unwrap())),
+                created: false,
+                created_identity: None,
+                backup_identity: None,
+                temp_backup_path: None,
+                temp_backup_identity: None,
             },
             JournaledFile {
                 real_path: h.ini(),
@@ -256,6 +262,11 @@ fn bug_crash_between_overwrite_and_journal_loses_the_original_file() {
                 real_resolved_path: std::fs::canonicalize(h.ini().parent().unwrap())
                     .ok()
                     .map(|p| p.join(h.ini().file_name().unwrap())),
+                created: false,
+                created_identity: None,
+                backup_identity: None,
+                temp_backup_path: None,
+                temp_backup_identity: None,
             },
         ],
     };

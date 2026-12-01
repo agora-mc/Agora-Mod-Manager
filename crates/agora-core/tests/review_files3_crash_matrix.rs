@@ -260,6 +260,11 @@ fn build(h: &TestHarness, def: &GameDefinition, id: &str, stages: &[Stage]) {
             // The production writer records where the real path resolves (the file exists in
             // this fixture, so its canonical path).
             real_resolved_path: std::fs::canonicalize(&real).ok(),
+            created: false,
+            created_identity: None,
+            backup_identity: None,
+            temp_backup_path: None,
+            temp_backup_identity: None,
         };
         if *st != Initial {
             f.existed = true;
@@ -340,6 +345,7 @@ fn build(h: &TestHarness, def: &GameDefinition, id: &str, stages: &[Stage]) {
         created_at: "2026-01-01T00:00:00Z".into(),
         running_from: h.running_from.clone(),
         processes: vec![],
+        process_groups: vec![],
         starting_launcher: None,
         launch_id: None,
         spawning: false,
@@ -535,10 +541,9 @@ fn a_shortened_new_real_file_after_swap_in_is_kept_as_the_instance_copy() {
     let ic = inst_of(&h, "n", 0);
     let x = inst(0);
     put(&ic, &x);
-    // The real file's folder exists (as it does once the swap has written anything under it).
-    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
-    // journal: existed=false, swapped, written = hash(x). The game left a shorter file, which is a
-    // real change: an Agora write is atomic, so a prefix is not a torn write.
+    // The real file was created by Agora during swap-in, then shortened in place by the game.
+    put(&real, &x);
+    let created_identity = agora_core::game_base::get_file_identity(&real);
     let journal = Journal {
         envelope: agora_core::game_user_files::new_envelope(
             &def.id,
@@ -552,6 +557,7 @@ fn a_shortened_new_real_file_after_swap_in_is_kept_as_the_instance_copy() {
         created_at: "2026-01-01T00:00:00Z".into(),
         running_from: h.running_from.clone(),
         processes: vec![],
+        process_groups: vec![],
         starting_launcher: None,
         launch_id: None,
         spawning: false,
@@ -571,12 +577,17 @@ fn a_shortened_new_real_file_after_swap_in_is_kept_as_the_instance_copy() {
             real_resolved_path: std::fs::canonicalize(real.parent().unwrap())
                 .ok()
                 .map(|p| p.join(real.file_name().unwrap())),
+            created: true,
+            created_identity,
+            backup_identity: None,
+            temp_backup_path: None,
+            temp_backup_identity: None,
         }],
     };
     let jp = journal_path_of(&h, &def);
     std::fs::create_dir_all(jp.parent().unwrap()).unwrap();
     std::fs::write(&jp, serde_json::to_string(&journal).unwrap()).unwrap();
-    put(&real, &x[..6]);
+    std::fs::write(&real, &x[..6]).unwrap();
     restore(&h.ctx, &def, &StoreId::steam()).unwrap();
     assert!(!real.exists());
     assert_eq!(

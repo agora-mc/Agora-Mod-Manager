@@ -1301,6 +1301,7 @@ fn swap_journal(paths: &AppPaths, writer_gone: bool) -> PathBuf {
         copy_dir: paths.root().join("swap").join("Data"),
         swap_dir: paths.root().join("swap"),
         processes: Vec::new(),
+        process_groups: Vec::new(),
         real_identity: None,
         copy_identity: None,
     };
@@ -1334,6 +1335,7 @@ fn session_journal(paths: &AppPaths, game_running: bool) -> PathBuf {
         created_at: "2026-11-29T00:00:00Z".into(),
         running_from: paths.root().join("game"),
         processes: vec![process],
+        process_groups: Vec::new(),
         starting_launcher: None,
         launch_id: None,
         spawning: false,

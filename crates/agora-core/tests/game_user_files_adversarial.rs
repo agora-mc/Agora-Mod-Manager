@@ -404,6 +404,7 @@ fn a_hash_mismatch_names_the_real_file_and_its_backup() {
         created_at: "2026-11-01T00:00:00Z".to_string(),
         running_from: h.running_from.clone(),
         processes: Vec::new(),
+        process_groups: Vec::new(),
         starting_launcher: None,
         launch_id: None,
         spawning: false,
@@ -422,6 +423,11 @@ fn a_hash_mismatch_names_the_real_file_and_its_backup() {
             restored: false,
             // The production writer records where the real path resolves.
             real_resolved_path: std::fs::canonicalize(&real).ok(),
+            created: false,
+            created_identity: None,
+            backup_identity: None,
+            temp_backup_path: None,
+            temp_backup_identity: None,
         }],
     };
     let journal_path = journal_path_of(&h, &def);

@@ -835,6 +835,7 @@ fn interrupted_swap_restores_correctly() {
         created_at: "2026-10-05T00:00:00Z".to_string(),
         running_from: harness.running_from.clone(),
         processes: vec![],
+        process_groups: vec![],
         starting_launcher: None,
         launch_id: None,
         spawning: false,
@@ -852,6 +853,11 @@ fn interrupted_swap_restores_correctly() {
                 restored: false,
                 // The production writer records where the real path resolves.
                 real_resolved_path: std::fs::canonicalize(&real_plugin_file).ok(),
+                created: false,
+                created_identity: None,
+                backup_identity: None,
+                temp_backup_path: None,
+                temp_backup_identity: None,
             },
             JournaledFile {
                 real_path: real_ini_file.clone(),
@@ -865,6 +871,11 @@ fn interrupted_swap_restores_correctly() {
                 state: None,
                 restored: false,
                 real_resolved_path: std::fs::canonicalize(&real_ini_file).ok(),
+                created: false,
+                created_identity: None,
+                backup_identity: None,
+                temp_backup_path: None,
+                temp_backup_identity: None,
             },
         ],
     };
