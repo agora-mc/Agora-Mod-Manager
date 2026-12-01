@@ -2611,68 +2611,193 @@ pub fn launch_with(
 
     // 3. Swap in user files
     let swapped = crate::game_user_files::swap_in(ctx, id, definition, &store, &running_from)?;
+    let undo_user_files = || {
+        let _ = crate::game_user_files::finish_starting_launch(
+            ctx,
+            &definition.id,
+            &store,
+            &swapped.launch_id,
+        )
+        .and_then(|()| crate::game_user_files::restore(ctx, definition, &store));
+    };
 
-    // 4. Spawn game process
-    let (launched, prepared) = match spawn_prepared(
-        ctx, id, definition, prepared, options, launcher,
-    ) {
-        Ok(l) => l,
-        // The game was started, but which process it is could not be recorded: it may be running
-        // on the swapped files right now. They are not put back under it: the journal says a
-        // launch was spawning, so recovery needs a hand, and the error says what to check.
-        Err(InstanceError::LaunchError(LaunchError::ProcessCapture(detail))) => {
-            let kept = crate::game_user_files::keep_unverified_launch(
-                ctx,
-                &definition.id,
-                &store,
-                &swapped.launch_id,
-            );
-            let restore = crate::game_user_files::restore_instruction_forced(
-                definition.id.as_str(),
-                store.as_str(),
-            );
-            return Err(InstanceError::Other(match kept {
-                Ok(false) => {
-                    return Err(InstanceError::LaunchError(LaunchError::ProcessCapture(
-                        detail,
-                    )))
-                }
-                Ok(true) => format!(
-                    "the game was started, but Agora could not record its process ({detail}), \
-                     so it may still be running. The player's files stay swapped in and their \
-                     journal says a launch was spawning. Once the game has closed, run \
-                     `{restore}` to put them back."
-                ),
-                Err(error) => format!(
-                    "the game was started, but Agora could not record its process ({detail}), \
-                     so it may still be running, and the journal could not say so ({error}). \
-                     The player's files stay swapped in. Once the game has closed, run \
-                     `{restore}` to put them back."
-                ),
-            }));
+    // Persist a spawn intent before starting the child: a durable runtime Starting lease (covering
+    // games with no user-file mappings too) and, when user files were swapped, the journal's
+    // `spawning` mark. If persisting either fails, undo the swap and refuse to launch.
+    let lease_generation = match crate::instance_runtime::publish_starting(&ctx.paths, id) {
+        Ok(generation) => generation,
+        Err(error) => {
+            undo_user_files();
+            return Err(InstanceError::Other(error.to_string()));
         }
-        Err(e) => {
-            // "If spawning fails, restore immediately." This launch swapped the files in and may
-            // give up its own start; another launch's restore would have to refuse. A restore that
-            // also fails is reported rather than swallowed: the journal stays, and the next launch
-            // or a restore finishes it.
-            let put_back = crate::game_user_files::finish_starting_launch(
-                ctx,
-                &definition.id,
-                &store,
-                &swapped.launch_id,
-            )
-            .and_then(|()| crate::game_user_files::restore(ctx, definition, &store));
-            return Err(match put_back {
-                Ok(_) | Err(crate::game_user_files::UserFilesError::NoSession { .. }) => e,
-                Err(restore_error) => InstanceError::Other(format!(
-                    "{e}; putting the player's files back also failed: {restore_error}. The journal was kept, and the next launch will finish restoring it."
-                )),
-            });
+    };
+    if swapped.swapped_files > 0 {
+        if let Err(error) = crate::game_user_files::mark_spawning_for_launch(
+            ctx,
+            &definition.id,
+            &store,
+            &swapped.launch_id,
+        ) {
+            let _ = crate::instance_runtime::clear(&ctx.paths, id, Some(&lease_generation));
+            undo_user_files();
+            return Err(error.into());
+        }
+    }
+
+    // 4. Spawn game process. VFS fallback re-deploys through `prepare_deployed`, which takes
+    //    `InstanceGuard::for_mutation`, so clear the unspawned Starting intent first and re-publish
+    //    a fresh one before launching the fallback rung.
+    let (launched, prepared, lease_generation) = {
+        let mut current_prepared = prepared;
+        let mut current_gen = lease_generation;
+        loop {
+            match launcher.launch(&current_prepared) {
+                Ok(launched) => break (launched, current_prepared, current_gen),
+                Err(crate::game_launch::LaunchError::VfsUnavailable { reason }) => {
+                    let next = match step_down(id, &options, reason.clone()) {
+                        Ok(next) => next,
+                        Err(e) => {
+                            let _ =
+                                crate::instance_runtime::clear(&ctx.paths, id, Some(&current_gen));
+                            undo_user_files();
+                            return Err(e);
+                        }
+                    };
+                    let BaseReference::Pinned { id: base_id, .. } = &record.base else {
+                        let _ = crate::instance_runtime::clear(&ctx.paths, id, Some(&current_gen));
+                        undo_user_files();
+                        return Err(
+                            crate::game_launch::LaunchError::VfsUnavailable { reason }.into()
+                        );
+                    };
+                    let _ = crate::instance_runtime::clear(&ctx.paths, id, Some(&current_gen));
+                    if swapped.swapped_files > 0 {
+                        if let Err(error) = crate::game_user_files::finish_starting_launch(
+                            ctx,
+                            &definition.id,
+                            &store,
+                            &swapped.launch_id,
+                        ) {
+                            let _ = crate::game_user_files::restore(ctx, definition, &store);
+                            return Err(error.into());
+                        }
+                    }
+                    current_prepared = match prepare_deployed(
+                        ctx,
+                        id,
+                        definition,
+                        &options,
+                        base_id,
+                        Rung {
+                            mode: next.mode,
+                            chosen: false,
+                            vfs_dll: None,
+                            notice: Some(next.notice),
+                        },
+                    ) {
+                        Ok(fallback) => fallback,
+                        Err(e) => {
+                            undo_user_files();
+                            return Err(e);
+                        }
+                    };
+                    current_gen = match crate::instance_runtime::publish_starting(&ctx.paths, id) {
+                        Ok(gen_id) => gen_id,
+                        Err(error) => {
+                            undo_user_files();
+                            return Err(InstanceError::Other(error.to_string()));
+                        }
+                    };
+                    if swapped.swapped_files > 0 {
+                        if let Err(error) = crate::game_user_files::mark_spawning_for_launch(
+                            ctx,
+                            &definition.id,
+                            &store,
+                            &swapped.launch_id,
+                        ) {
+                            let _ =
+                                crate::instance_runtime::clear(&ctx.paths, id, Some(&current_gen));
+                            undo_user_files();
+                            return Err(error.into());
+                        }
+                    }
+                }
+                // The game was started, but which process it is could not be recorded: it may be running
+                // on the swapped files right now. They are not put back under it: the journal says a
+                // launch was spawning and the runtime lease stays indeterminate, so recovery needs a hand,
+                // and the error says what to check.
+                Err(crate::game_launch::LaunchError::ProcessCapture(detail)) => {
+                    let _ = crate::instance_runtime::publish_running_unverified(
+                        &ctx.paths,
+                        id,
+                        &current_gen,
+                    );
+                    let kept = crate::game_user_files::keep_unverified_launch(
+                        ctx,
+                        &definition.id,
+                        &store,
+                        &swapped.launch_id,
+                    );
+                    let restore = crate::game_user_files::restore_instruction_forced(
+                        definition.id.as_str(),
+                        store.as_str(),
+                    );
+                    return Err(InstanceError::Other(match kept {
+                        Ok(false) => format!(
+                            "the game was started, but Agora could not record its process ({detail}), \
+                             so it may still be running. Its launch state was kept as starting. Once the \
+                             game has closed, clear the launch state with `agora instance clear-launch {id}` \
+                             and try again."
+                        ),
+                        Ok(true) => format!(
+                            "the game was started, but Agora could not record its process ({detail}), \
+                             so it may still be running. The player's files stay swapped in and their \
+                             journal says a launch was spawning. Once the game has closed, run \
+                             `agora instance clear-launch {id}` and `{restore}` to put them back."
+                        ),
+                        Err(error) => format!(
+                            "the game was started, but Agora could not record its process ({detail}), \
+                             so it may still be running, and the journal could not say so ({error}). \
+                             The player's files stay swapped in. Once the game has closed, run \
+                             `agora instance clear-launch {id}` and `{restore}` to put them back."
+                        ),
+                    }));
+                }
+                Err(e) => {
+                    let _ = crate::instance_runtime::clear(&ctx.paths, id, Some(&current_gen));
+                    // "If spawning fails, restore immediately." This launch swapped the files in and may
+                    // give up its own start; another launch's restore would have to refuse. A restore that
+                    // also fails is reported rather than swallowed: the journal stays, and the next launch
+                    // or a restore finishes it.
+                    let put_back = crate::game_user_files::finish_starting_launch(
+                        ctx,
+                        &definition.id,
+                        &store,
+                        &swapped.launch_id,
+                    )
+                    .and_then(|()| crate::game_user_files::restore(ctx, definition, &store));
+                    let err: InstanceError = e.into();
+                    return Err(match put_back {
+                        Ok(_) | Err(crate::game_user_files::UserFilesError::NoSession { .. }) => {
+                            err
+                        }
+                        Err(restore_error) => InstanceError::Other(format!(
+                            "{err}; putting the player's files back also failed: {restore_error}. The journal was kept, and the next launch will finish restoring it."
+                        )),
+                    });
+                }
+            }
         }
     };
 
-    // 5. Record spawned process identity in journal
+    // 5. Record spawned process identity in the runtime lease and user-files journal.
+    //    If either write fails, the Starting / spawning intent stays on disk so it is never Idle.
+    let _ = crate::instance_runtime::publish_running(
+        &ctx.paths,
+        id,
+        &lease_generation,
+        launched.identity.clone(),
+    );
     let _ = crate::game_user_files::record_process(
         ctx,
         &definition.id,

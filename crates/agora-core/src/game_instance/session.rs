@@ -56,6 +56,8 @@ pub fn watch_session(
     let images = crate::game_launch::session_images(definition, &launched.program);
     let report =
         crate::game_launch::wait_for_exit_watching(running_from, launched, &images, poll, grace);
+    let _ =
+        crate::instance_runtime::clear_finished_launch(&ctx.paths, instance_id, &launched.identity);
     if let Some(session_id) = session_id {
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let verdict =

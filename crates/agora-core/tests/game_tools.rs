@@ -8306,3 +8306,48 @@ fn a_process_agora_cannot_identify_refuses_a_swap_and_its_recovery() {
     );
     f.ctx.test_seams.set_process_view(None);
 }
+
+/// S4a: `game_tool_swap::engage` rechecks the copy's recorded identity and marker before moving it.
+#[test]
+fn engage_refuses_when_the_copy_was_replaced_or_lost_its_marker() {
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    let mut journal = journal_of(&f, "engage-check", CopyKind::Kept);
+    swap::begin(&f.ctx, &mut journal).unwrap();
+    let files = planned_files(&f);
+    game_tool_copy::prepare(&f.ctx, &journal, &files).unwrap();
+    swap::record_copy(&f.ctx, &mut journal).unwrap();
+
+    // Replace copy_dir with a different folder (new OS identity, even if it has no marker).
+    std::fs::remove_dir_all(&journal.copy_dir).unwrap();
+    std::fs::create_dir_all(&journal.copy_dir).unwrap();
+    std::fs::write(journal.copy_dir.join("tampered.txt"), b"wrong folder").unwrap();
+
+    let before_real = snapshot(&real_data(&f));
+    let err = swap::engage(&journal).expect_err("engage must refuse a replaced copy folder");
+    assert!(
+        matches!(err, SwapError::Stuck(_)),
+        "expected SwapError::Stuck, got {err:?}"
+    );
+    assert_eq!(
+        snapshot(&real_data(&f)),
+        before_real,
+        "engage must not move real Data when the copy does not match"
+    );
+    assert!(!journal.aside.exists(), "aside must not be created");
+}
+
+/// Fail-open read: `discard_copy` must refuse with `Stuck` when the copy's metadata cannot be read,
+/// rather than treating an unreadable path as absent.
+#[test]
+fn discard_copy_refuses_when_copy_metadata_cannot_be_read() {
+    let f = swap_fixture(vec![writes_and_deletes("nemesis")]);
+    let mut journal = journal_of(&f, "discard-err", CopyKind::PerRun);
+    journal.copy_dir = PathBuf::from("invalid\0copy");
+
+    let err = game_tool_copy::discard_copy(&journal)
+        .expect_err("an unreadable copy path must refuse rather than be treated as absent");
+    assert!(
+        matches!(err, SwapError::Stuck(_)),
+        "expected SwapError::Stuck, got {err:?}"
+    );
+}

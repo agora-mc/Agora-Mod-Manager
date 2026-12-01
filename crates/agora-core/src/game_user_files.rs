@@ -1012,7 +1012,9 @@ pub fn with_new_envelope(
 /// running vouches for the writer, so a journal whose writer cannot be told, or whose writer lives
 /// on with the lock free, can still be put back. A journal of another kind or another lock is
 /// never acted on.
+#[allow(clippy::too_many_arguments)]
 fn decide_session(
+    ctx: &Ctx,
     lock: &crate::lock_manager::LockGuard,
     game: &GameId,
     store: &StoreId,
@@ -1035,10 +1037,11 @@ fn decide_session(
     match crate::recovery::decide_holding_reading::<SessionState>(
         lock,
         &resource,
+        Some(&ctx.paths.locks_root()),
         Some(journal_path),
         || crate::recovery::read_document(text.as_bytes(), &journal_path.display().to_string()),
         &crate::recovery::NoContentProof,
-        &process_identity::OsProcesses,
+        &*ctx.process_view(),
         vouched.as_deref(),
     ) {
         crate::recovery::Decision::Nothing => Ok(false),
@@ -1117,27 +1120,41 @@ pub fn is_session_running(journal: &Journal) -> bool {
     starting_launcher_verifies(journal)
 }
 
-/// Whether the launcher that swapped these files in is still alive. It is the only record of a
-/// launch that has not spawned the game yet, so it says "starting", not "a game is running".
-fn starting_launcher_verifies(journal: &Journal) -> bool {
+fn starting_launcher_verifies_with(
+    journal: &Journal,
+    view: &dyn process_identity::ProcessView,
+) -> bool {
     // A launcher whose liveness cannot be checked may still be starting the game, so only a
     // provably gone one stops counting.
     journal.starting_launcher.as_ref().is_some_and(|launcher| {
         !matches!(
-            process_identity::check(launcher),
+            process_identity::check_with(launcher, view),
             process_identity::ProcessCheck::Gone
         )
     })
 }
 
+/// Whether the launcher that swapped these files in is still alive. It is the only record of a
+/// launch that has not spawned the game yet, so it says "starting", not "a game is running".
+fn starting_launcher_verifies(journal: &Journal) -> bool {
+    starting_launcher_verifies_with(journal, &process_identity::OsProcesses)
+}
+
 /// The session's own processes, and any process running from its game folder. A launch that has
 /// swapped in but has not recorded its game yet is not counted here.
 fn session_running_apart_from_starting(journal: &Journal) -> bool {
+    session_running_apart_from_starting_with(journal, &process_identity::OsProcesses)
+}
+
+fn session_running_apart_from_starting_with(
+    journal: &Journal,
+    view: &dyn process_identity::ProcessView,
+) -> bool {
     for proc in &journal.processes {
         // "May still be running": a process that cannot be checked counts, because recovering
         // files underneath a live game is the failure this whole check exists to prevent.
         if !matches!(
-            process_identity::check(proc),
+            process_identity::check_with(proc, view),
             process_identity::ProcessCheck::Gone
         ) {
             return true;
@@ -1147,7 +1164,7 @@ fn session_running_apart_from_starting(journal: &Journal) -> bool {
         if proc
             .job
             .as_deref()
-            .is_some_and(|job| crate::process_job::active(job) > 0)
+            .is_some_and(|job| !matches!(view.job_members(job), Ok(0)))
         {
             return true;
         }
@@ -1157,11 +1174,76 @@ fn session_running_apart_from_starting(journal: &Journal) -> bool {
     // probe that could not tell would be the same error-read-as-absent bug as `exists()`.
     if !matches!(probe(&journal.running_from), Probe::Absent) {
         // A process the scan could not identify may be the game: "may still be running".
-        if crate::game_launch::processes_running_from(&journal.running_from).may_be_running() {
+        if view.running_from(&journal.running_from).may_be_running() {
             return true;
         }
     }
     false
+}
+
+/// Positive evidence in `journal` that a game, tool or starting launcher is alive right now
+/// (never waived by `--force`), naming which evidence proved it.
+fn positive_live_evidence_reason(
+    journal: &Journal,
+    view: &dyn process_identity::ProcessView,
+) -> Option<String> {
+    for proc in &journal.processes {
+        if let Some(job) = proc.job.as_deref() {
+            if let Ok(count) = view.job_members(job) {
+                if count > 0 {
+                    return Some(format!("job '{job}' still has {count} running process(es)"));
+                }
+            }
+        }
+        if process_identity::check_with(proc, view) == process_identity::ProcessCheck::Alive {
+            return Some(format!(
+                "recorded process (pid {}) is still running",
+                proc.pid
+            ));
+        }
+    }
+    if let Some(launcher) = journal.starting_launcher.as_ref() {
+        if let Some(job) = launcher.job.as_deref() {
+            if let Ok(count) = view.job_members(job) {
+                if count > 0 {
+                    return Some(format!(
+                        "starting launcher job '{job}' still has {count} running process(es)"
+                    ));
+                }
+            }
+        }
+        if process_identity::check_with(launcher, view) == process_identity::ProcessCheck::Alive {
+            return Some(format!(
+                "starting launcher (pid {}) is still running",
+                launcher.pid
+            ));
+        }
+    }
+    if !matches!(probe(&journal.running_from), Probe::Absent) {
+        let from_dir = view.running_from(&journal.running_from);
+        if !from_dir.processes.is_empty() {
+            let pids = from_dir
+                .processes
+                .iter()
+                .map(|p| format!("{} (pid {})", p.exe.display(), p.pid))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "process(es) running from '{}': {pids}",
+                journal.running_from.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Positive evidence in `journal` that a game, tool or starting launcher is alive right now
+/// (never waived by `--force`).
+fn session_has_positive_live_process(
+    journal: &Journal,
+    view: &dyn process_identity::ProcessView,
+) -> bool {
+    positive_live_evidence_reason(journal, view).is_some()
 }
 
 /// Whether a journal records no process identity at all: no starting launcher and no recorded
@@ -1263,6 +1345,16 @@ pub fn swap_in_locked(
     store: &StoreId,
     running_from: &Path,
 ) -> Result<SwapOutcome, UserFilesError> {
+    let resource = LockResource::GameUserFiles(definition.id.clone(), store.clone());
+    if !lock.is_for_in(&ctx.paths.locks_root(), &resource) {
+        return Err(UserFilesError::Other(format!(
+            "the swap-in of {} ({}) was asked to run under the lock {}, which is not this game \
+             and store's; nothing was changed",
+            definition.id,
+            store,
+            lock.path().display()
+        )));
+    }
     // This launch's own identity, recorded in the journal before any real file is touched. Only
     // the launch that made the swap may give up its start; a restore from the same process but a
     // different launch (the previous session's exit watcher, the Restore command) must not.
@@ -1284,6 +1376,7 @@ pub fn swap_in_locked(
         // The one recovery decision first (§32.11), under the lock this swap holds; the session's
         // own liveness rules run after it.
         let decided = decide_session(
+            ctx,
             lock,
             &definition.id,
             store,
@@ -1661,7 +1754,7 @@ fn restore_locked_mode(
     // The guard the caller hands over must be this game and store's: under any other lock a
     // writer of this session could be working right now.
     let resource = LockResource::GameUserFiles(definition.id.clone(), store.clone());
-    if !lock.is_for(&resource) {
+    if !lock.is_for_in(&ctx.paths.locks_root(), &resource) {
         return Err(UserFilesError::Other(format!(
             "the restore of {} ({}) was asked to run under the lock {}, which is not this game and \
              store's; nothing was changed",
@@ -1686,6 +1779,7 @@ fn restore_locked_mode(
             // The one recovery decision first (§32.11), under the lock the caller holds; the
             // session's own liveness rules below run only once it says act.
             if !decide_session(
+                ctx,
                 lock,
                 &definition.id,
                 store,
@@ -1713,34 +1807,53 @@ fn restore_locked_mode(
         Err(refused) => return Err(refused),
     };
 
-    if session_running_apart_from_starting(&journal) {
+    let view = ctx.process_view();
+    // Positive evidence of a live process in either this journal or the sibling tool-swap journal
+    // for this game and store always refuses, even under `--force`: force overrides uncertainty,
+    // never a running game or tool.
+    if session_has_positive_live_process(&journal, &*view) {
         return Err(UserFilesError::CannotRestoreRunning {
             instance: journal.instance_id.clone(),
         });
     }
-    // A launch that has swapped the files in and not yet recorded the game is still a launch,
-    // whoever asks to restore. The desktop is one process for every launch, so a matching pid
-    // proves nothing: the previous session's exit watcher or the Restore command would put the
-    // player's files back under the next launch. Only that launch may give up its own start, with
-    // `finish_starting_launch`, when its spawn fails.
-    if journal.starting_launcher.as_ref().is_some_and(|launcher| {
-        !matches!(
-            process_identity::check(launcher),
-            process_identity::ProcessCheck::Gone
-        )
-    }) {
-        return Err(UserFilesError::CannotRestoreRunning {
-            instance: journal.instance_id.clone(),
-        });
+    let sibling_swap = crate::game_tool_swap::sibling_run_state(ctx, &definition.id, store);
+    match &sibling_swap {
+        crate::game_tool_swap::SiblingSwapRun::Running(instance) => {
+            return Err(UserFilesError::CannotRestoreRunning {
+                instance: instance.clone(),
+            });
+        }
+        crate::game_tool_swap::SiblingSwapRun::CantTell(why) if !force => {
+            return Err(UserFilesError::Other(format!(
+                "the sibling tool-swap record for {}/{} could not prove no tool is running ({why}), \
+                 so nothing was changed. If no game or tool of {} is running, put the files back \
+                 with `{}`",
+                definition.id,
+                store,
+                journal.game,
+                restore_instruction_forced(definition.id.as_str(), store.as_str())
+            )));
+        }
+        _ => {}
     }
-    // In its spawning window with no provably dead process, a tool may be running that no record
-    // can see: the same rule startup and catch-up follow. The forced restore is the explicit
-    // override, where a person vouches that no tool runs.
-    if !force && spawning_without_dead_process(&journal) {
-        return Err(UserFilesError::Other(spawning_needs_hand_message(
-            &journal_path,
-            &journal,
-        )));
+
+    if !force {
+        if session_running_apart_from_starting_with(&journal, &*view)
+            || starting_launcher_verifies_with(&journal, &*view)
+        {
+            return Err(UserFilesError::CannotRestoreRunning {
+                instance: journal.instance_id.clone(),
+            });
+        }
+        // In its spawning window with no provably dead process, a tool may be running that no record
+        // can see: the same rule startup and catch-up follow. The forced restore is the explicit
+        // override, where a person vouches that no tool runs.
+        if spawning_without_dead_process(&journal) {
+            return Err(UserFilesError::Other(spawning_needs_hand_message(
+                &journal_path,
+                &journal,
+            )));
+        }
     }
 
     restore_journal_internal(ctx, definition, store, &journal, strict, force)
@@ -1828,17 +1941,123 @@ fn unreadable_session(
     })
 }
 
+fn unreadable_root_catch_up(ctx: &Ctx, instance_id: &str, error: String) -> FinishedRestore {
+    let (game, store) = match crate::game_instance::get_manifest(ctx, instance_id) {
+        Ok(manifest) => {
+            let store = crate::game_instance::session_store(&manifest.base, &manifest)
+                .unwrap_or_else(|| StoreId::new("unknown").expect("valid fallback store id"));
+            (manifest.game, store)
+        }
+        Err(_) => (
+            GameId::new("unknown").expect("valid fallback game id"),
+            StoreId::new("unknown").expect("valid fallback store id"),
+        ),
+    };
+    FinishedRestore {
+        game,
+        store,
+        instance_id: instance_id.to_string(),
+        restored: 0,
+        changed: 0,
+        error: Some(error),
+        kept: Vec::new(),
+    }
+}
+
 pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<FinishedRestore> {
     let root = ctx.paths.user_files_root();
-    let entries = std::fs::read_dir(&root).ok()?;
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(unreadable_root_catch_up(
+                ctx,
+                instance_id,
+                format!(
+                    "the user-files folder {} cannot be listed ({error}), so whether this \
+                     instance's files are still swapped in cannot be told; nothing was changed.",
+                    root.display()
+                ),
+            ))
+        }
+    };
     // The first journal that cannot be used, reported only when no folder holds this instance's
     // session that restores: the order folders come in must not decide the answer.
     let mut unusable: Option<FinishedRestore> = None;
-    for entry in entries.flatten() {
-        if !entry.file_type().ok().is_some_and(|kind| kind.is_dir()) {
-            continue;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if unusable.is_none() {
+                    unusable = Some(unreadable_root_catch_up(
+                        ctx,
+                        instance_id,
+                        format!(
+                            "an entry of the user-files folder {} cannot be read ({error}), so \
+                             whether this instance's files are still swapped in cannot be told; \
+                             nothing was changed.",
+                            root.display()
+                        ),
+                    ));
+                }
+                continue;
+            }
+        };
+        let entry_path = entry.path();
+        match presence_following(&entry_path) {
+            Presence::Present(metadata) if metadata.is_dir() => {}
+            Presence::Present(_) | Presence::Absent => continue,
+            Presence::CantTell(why) => {
+                if unusable.is_none() {
+                    unusable = Some(
+                        unreadable_session(
+                            &entry.file_name(),
+                            instance_id,
+                            &entry_path,
+                            &format!("cannot be examined ({why})"),
+                        )
+                        .unwrap_or_else(|| {
+                            unreadable_root_catch_up(
+                                ctx,
+                                instance_id,
+                                format!(
+                                    "the user-files session folder {} cannot be examined ({why}), \
+                                     so whether this instance's files are still swapped in cannot \
+                                     be told; nothing was changed.",
+                                    entry_path.display()
+                                ),
+                            )
+                        }),
+                    );
+                }
+                continue;
+            }
         }
-        let journal_path = entry.path().join("journal.json");
+        let journal_path = entry_path.join("journal.json");
+        match presence_following(&journal_path) {
+            Presence::Present(_) => {}
+            Presence::Absent => continue,
+            Presence::CantTell(why) => {
+                if unusable.is_none() {
+                    unusable = Some(
+                        unreadable_session(&entry.file_name(), instance_id, &journal_path, &why)
+                            .unwrap_or_else(|| {
+                                unreadable_root_catch_up(
+                                    ctx,
+                                    instance_id,
+                                    format!(
+                                        "the user-files journal {} cannot be examined ({why}), so \
+                                         whether it is this instance's session cannot be told; \
+                                         nothing was changed.",
+                                        journal_path.display()
+                                    ),
+                                )
+                            }),
+                    );
+                }
+                continue;
+            }
+        }
         // A session folder with no journal holds no session. A journal that cannot be read or used
         // may be this instance's: its files were not put back, and the caller is told so (never
         // "nothing to do", which would read as a clean catch-up).
@@ -2096,6 +2315,7 @@ pub fn recover_finished_sessions(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
         // The one recovery decision first (§32.11): busy or needing a hand is reported, and
         // only then do the session's own liveness rules decide.
         match decide_session(
+            ctx,
             &lock,
             &definition.id,
             &locked_store,
@@ -2268,7 +2488,7 @@ pub fn finish_starting_locked(
     }
     let text = std::fs::read_to_string(&journal_path)?;
     let mut journal = parse_journal(&text, &journal_path)?;
-    if journal.starting_launcher.is_some() {
+    if journal.starting_launcher.is_some() || journal.spawning {
         journal.starting_launcher = None;
         journal.spawning = false;
         write_journal(&ctx.test_seams, &journal_path, &journal)?;
@@ -2292,7 +2512,78 @@ pub fn finish_starting_launch(
     finish_starting_launch_locked(ctx, game, store, launch_id)
 }
 
-/// [`finish_starting_launch`] for a caller that already holds the game/store user-files lock.
+/// What [`clear_spawning_for_instance`] found and cleared.
+pub(crate) struct ClearedUserFilesLaunch {
+    pub cleared_spawning: bool,
+    pub swapped_files: bool,
+}
+
+/// Outcome of [`clear_spawning_for_instance`].
+pub(crate) enum ClearSpawningOutcome {
+    Cleared(ClearedUserFilesLaunch),
+    /// Positive live evidence was found, naming which process or job proved it.
+    Live(String),
+}
+
+/// Clear an instance's stuck `spawning` / `starting_launcher` mark when the user vouches the game
+/// is closed (`agora instance clear-launch`), refusing if there is positive live evidence in either
+/// the user-files journal or the sibling tool-swap journal.
+pub(crate) fn clear_spawning_for_instance(
+    ctx: &Ctx,
+    game: &GameId,
+    store: &StoreId,
+    instance_id: &str,
+) -> Result<ClearSpawningOutcome, UserFilesError> {
+    let _lock = ctx.lock_manager.acquire(
+        LockResource::GameUserFiles(game.clone(), store.clone()),
+        "clear-launch",
+    )?;
+    let journal_path = ctx
+        .paths
+        .user_files_journal_path(game.as_str(), store.as_str());
+    let Some(text) = read_journal(&journal_path)? else {
+        return Ok(ClearSpawningOutcome::Cleared(ClearedUserFilesLaunch {
+            cleared_spawning: false,
+            swapped_files: false,
+        }));
+    };
+    let mut journal = parse_journal(&text, &journal_path)?;
+    if journal.instance_id != instance_id {
+        return Ok(ClearSpawningOutcome::Cleared(ClearedUserFilesLaunch {
+            cleared_spawning: false,
+            swapped_files: false,
+        }));
+    }
+    let view = ctx.process_view();
+    if let Some(reason) = positive_live_evidence_reason(&journal, &*view) {
+        return Ok(ClearSpawningOutcome::Live(format!(
+            "the user-files session for '{instance_id}' ({game}/{store}) still has a live \
+             process ({reason}); close it before clearing the launch state"
+        )));
+    }
+    if let crate::game_tool_swap::SiblingSwapRun::Running(tool_instance) =
+        crate::game_tool_swap::sibling_run_state(ctx, game, store)
+    {
+        return Ok(ClearSpawningOutcome::Live(format!(
+            "a tool run for '{tool_instance}' ({game}/{store}) still has a running process; \
+             close it before clearing the launch state"
+        )));
+    }
+    let cleared_spawning = if journal.spawning || journal.starting_launcher.is_some() {
+        journal.spawning = false;
+        journal.starting_launcher = None;
+        write_journal(&ctx.test_seams, &journal_path, &journal)?;
+        true
+    } else {
+        false
+    };
+    Ok(ClearSpawningOutcome::Cleared(ClearedUserFilesLaunch {
+        cleared_spawning,
+        swapped_files: !journal.files.is_empty(),
+    }))
+}
+
+/// [`restore_finished_for_instance`] / `keep_unverified_launch` helper...
 pub fn finish_starting_launch_locked(
     ctx: &Ctx,
     game: &GameId,
@@ -2307,7 +2598,7 @@ pub fn finish_starting_launch_locked(
     }
     let text = std::fs::read_to_string(&journal_path)?;
     let mut journal = parse_journal(&text, &journal_path)?;
-    if journal.starting_launcher.is_none() {
+    if journal.starting_launcher.is_none() && !journal.spawning {
         return Ok(());
     }
     if journal.launch_id.as_deref() != Some(launch_id) {
@@ -2955,6 +3246,41 @@ pub fn record_process_locked(
     Ok(())
 }
 
+/// Mark a launch's own journal as about to spawn its child, written durably before spawning.
+/// `Ok(false)` when there is no session (no user-file mappings).
+pub fn mark_spawning_for_launch(
+    ctx: &Ctx,
+    game: &GameId,
+    store: &StoreId,
+    launch_id: &str,
+) -> Result<bool, UserFilesError> {
+    let _lock = ctx.lock_manager.acquire(
+        LockResource::GameUserFiles(game.clone(), store.clone()),
+        "mark-spawning-launch",
+    )?;
+    let journal_path = ctx
+        .paths
+        .user_files_journal_path(game.as_str(), store.as_str());
+    let text = match std::fs::read_to_string(&journal_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut journal = parse_journal(&text, &journal_path)?;
+    if journal.launch_id.as_deref() != Some(launch_id) {
+        return Err(UserFilesError::Other(
+            "the per-user files were swapped in by a different launch, so this launch could not \
+             record its spawn intent"
+                .to_string(),
+        ));
+    }
+    if !journal.spawning {
+        journal.spawning = true;
+        write_journal(&ctx.test_seams, &journal_path, &journal)?;
+    }
+    Ok(true)
+}
+
 /// Mark the session as spawning a tool, written (durably) before the spawn. For a caller that
 /// already holds the game/store user-files lock. While the mark is set and no recorded process
 /// is provably dead, automatic recovery treats the session as needing a hand (see
@@ -3042,8 +3368,10 @@ pub fn details(
     let journal = parse_journal(&text, &journal_path)?;
     let running_apart_from_starting = session_running_apart_from_starting(&journal);
     // A launch the player cannot close: only the launcher that was about to spawn the game is still
-    // alive, and nothing in the journal records the game itself.
-    let starting = !running_apart_from_starting && starting_launcher_verifies(&journal);
+    // alive, or the session recorded an unresolved spawn intent (`spawning` with no provably dead
+    // process), and nothing in the journal records the game itself.
+    let starting = !running_apart_from_starting
+        && (starting_launcher_verifies(&journal) || spawning_without_dead_process(&journal));
     Ok(Some(SessionDetails {
         instance: journal.instance_id,
         running: running_apart_from_starting || starting,

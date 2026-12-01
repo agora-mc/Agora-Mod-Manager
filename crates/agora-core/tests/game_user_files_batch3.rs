@@ -709,3 +709,203 @@ fn startup_warns_about_a_session_folder_it_cannot_examine() {
         "the folder is named: {warnings:?}"
     );
 }
+
+/// S7: `--force` waives uncertainty (`spawning`), never positive evidence of a live process in
+/// either the user-files journal or the sibling tool-swap journal of the same game and store.
+#[test]
+fn a_forced_restore_refuses_when_the_sibling_swap_journal_proves_a_live_tool() {
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+    // Simulate record_process_locked failing on the user-files journal while spawning stays true.
+    let mut value = journal_value(&ctx);
+    value["processes"] = serde_json::json!([]);
+    value["starting_launcher"] = serde_json::Value::Null;
+    value["spawning"] = true.into();
+    write_journal_value(&ctx, &value);
+
+    // Spawn a process that blocks on stdin (no network needed) so it stays alive in any sandbox.
+    let sleeper = Sleeper(if cfg!(windows) {
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "more"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a sleeper process")
+    } else {
+        std::process::Command::new("sleep")
+            .arg("120")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a sleeper process")
+    });
+    let tool_identity = process_identity::capture(sleeper.0.id()).expect("sleeper identity");
+    assert_eq!(
+        process_identity::check(&tool_identity),
+        process_identity::ProcessCheck::Alive,
+        "test setup: sleeper must be alive before calling restore_forced"
+    );
+    let install_dir = h._data_dir.path().join("install");
+    std::fs::create_dir_all(install_dir.join("Data")).unwrap();
+    let swap_dir = h._data_dir.path().join("swap");
+    std::fs::create_dir_all(&swap_dir).unwrap();
+    let swap_journal = agora_core::game_tool_swap::SwapJournal {
+        envelope: agora_core::recovery::Envelope::new(
+            &LockResource::GameUserFiles(def.id.clone(), StoreId::steam()),
+            agora_core::game_tool_swap::SwapState::Running,
+            Vec::new(),
+        )
+        .unwrap(),
+        game: def.id.as_str().to_string(),
+        store: "steam".to_string(),
+        instance_id: "instance-a".to_string(),
+        tool: "nemesis".to_string(),
+        run: "run-1".to_string(),
+        started_unix_ms: 0,
+        install_dir: install_dir.clone(),
+        real_data: install_dir.join("Data"),
+        aside: install_dir.join("Data.agora-aside-run-1"),
+        copy_kind: agora_core::game_tool_copy::CopyKind::Kept,
+        copy_dir: swap_dir.join("Data"),
+        swap_dir,
+        processes: vec![tool_identity],
+        real_identity: None,
+        copy_identity: None,
+    };
+    let swap_path = agora_core::game_tool_swap::journal_path(&ctx, def.id.as_str(), "steam");
+    std::fs::create_dir_all(swap_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &swap_path,
+        serde_json::to_vec_pretty(&swap_journal).unwrap(),
+    )
+    .unwrap();
+
+    let refused = restore_forced(&ctx, &def, &StoreId::steam());
+    drop(sleeper);
+
+    assert!(
+        matches!(
+            refused,
+            Err(agora_core::game_user_files::UserFilesError::CannotRestoreRunning { .. })
+        ),
+        "forced restore must refuse when the sibling swap journal proves a live tool: {refused:?}"
+    );
+    assert_eq!(
+        read(&h.plugins()),
+        "Instance copy\n",
+        "the swapped file stays"
+    );
+    assert!(journal_path(&ctx).exists(), "the user-files journal stays");
+}
+
+/// Fail-open catch-up scan: an unreadable user-files root or an unexaminable session entry must be
+/// reported as an error rather than returning `None` ("nothing to do").
+#[test]
+fn catch_up_reports_an_unreadable_user_files_root_and_unreadable_entry() {
+    let h = TestHarness::new();
+    let root = h.ctx.paths.user_files_root();
+    std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+    std::fs::write(&root, b"not a directory").unwrap();
+
+    let found = restore_finished_for_instance(&h.ctx, "instance-a")
+        .expect("an unreadable user-files root must not return None");
+    assert!(
+        found.error.is_some(),
+        "an unreadable user-files root must report an error: {found:?}"
+    );
+
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    // An unreadable journal.json inside a session folder (a directory where a file should be).
+    let broken_session = root.join("fallout4_steam");
+    std::fs::create_dir_all(broken_session.join("journal.json")).unwrap();
+
+    let found_unreadable = restore_finished_for_instance(&h.ctx, "instance-a")
+        .expect("an unreadable session journal must not return None");
+    assert!(
+        found_unreadable.error.is_some(),
+        "an unreadable session journal must report an error: {found_unreadable:?}"
+    );
+    std::fs::remove_dir_all(&broken_session).unwrap();
+
+    // Also test a dangling link at the session folder when link creation is permitted.
+    let gone = h.user_data_dir.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let folder = root.join("fallout4_steam");
+    #[cfg(windows)]
+    let linked = junction::create(&gone, &folder).is_ok();
+    #[cfg(not(windows))]
+    let linked = std::os::unix::fs::symlink(&gone, &folder).is_ok();
+    std::fs::remove_dir_all(&gone).unwrap();
+    if linked {
+        let found_entry = restore_finished_for_instance(&h.ctx, "instance-a")
+            .expect("a dangling session folder link must not return None");
+        assert!(
+            found_entry.error.is_some(),
+            "a dangling session folder link must report an error: {found_entry:?}"
+        );
+    }
+}
+
+/// Follow-up 3: when `job_members` returns `Err` for a recorded process's job, ordinary
+/// `restore` must treat it as uncertain ("may still be running") and refuse, while
+/// `restore_forced` overrides that uncertainty because `Err` is not positive evidence.
+#[test]
+fn restore_refuses_when_job_members_fails_and_force_overrides_it() {
+    struct UnreadableJobView;
+
+    impl process_identity::ProcessView for UnreadableJobView {
+        fn lookup(&self, _pid: u32) -> process_identity::Lookup {
+            process_identity::Lookup::Absent
+        }
+
+        fn running_from(&self, _folder: &Path) -> agora_core::game_launch::RunningFrom {
+            agora_core::game_launch::RunningFrom::default()
+        }
+
+        fn job_members(&self, _job: &str) -> Result<usize, String> {
+            Err("the job object could not be opened".into())
+        }
+    }
+
+    let h = TestHarness::new();
+    let def = test_skyrim_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    swap_one_file(&h, &def, "instance-a", &ctx);
+
+    let mut value = journal_value(&ctx);
+    value["processes"] = serde_json::json!([ProcessIdentity {
+        pid: u32::MAX,
+        start_time: 1,
+        expected_exe: None,
+        job: Some(r"Local\agora-session-unreadable".into()),
+    }]);
+    value["starting_launcher"] = serde_json::Value::Null;
+    value["spawning"] = false.into();
+    write_journal_value(&ctx, &value);
+
+    ctx.test_seams
+        .set_process_view(Some(Arc::new(UnreadableJobView)));
+
+    let refused = restore(&ctx, &def, &StoreId::steam());
+    assert!(
+        matches!(
+            refused,
+            Err(agora_core::game_user_files::UserFilesError::CannotRestoreRunning { .. })
+        ),
+        "ordinary restore must refuse when job_members fails: {refused:?}"
+    );
+    assert!(
+        ctx.test_seams.process_view_hits() >= 1,
+        "ProcessView seam must have been consulted"
+    );
+
+    let restored = restore_forced(&ctx, &def, &StoreId::steam())
+        .expect("forced restore must override an unreadable job query");
+    assert_eq!(restored.files.len(), 2);
+    assert_eq!(read(&h.plugins()), "Player original\n");
+    ctx.test_seams.set_process_view(None);
+}

@@ -767,6 +767,7 @@ fn decide_holding<'a>(
     recovery::decide_holding_reading(
         lock,
         &LockResource::PluginInstall,
+        Some(&paths.locks_root()),
         None,
         || read_locked(conn, paths, id),
         &NoContentProof,

@@ -520,3 +520,48 @@ fn a_save_choice_is_refused_by_a_live_session_unless_overridden() {
     agora_core::game_saves::set_choice_while_running(&h.ctx, "live", &def, SavesChoice::Own, true)
         .expect("the override must allow the save choice");
 }
+
+/// S6: an unverified spawn (`spawning: true`, no `starting_launcher`, no recorded process) must
+/// read as `Starting` in `game_activity` and refuse mutation, never `Idle`.
+#[test]
+fn a_spawning_user_files_session_is_starting_not_idle() {
+    use agora_core::instance_runtime::{game_activity, may_mutate, GameActivity, MayMutate};
+
+    let h = Harness::new();
+    h.make_instance("demo");
+    let journal = h.ctx.paths.user_files_journal_path("skyrim-se", "steam");
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    let mut record = agora_core::game_user_files::with_new_envelope(
+        serde_json::json!({
+            "game": "skyrim-se",
+            "store": "steam",
+            "instance_id": "demo",
+            "created_at": "2026-01-01T00:00:00Z",
+            "running_from": h.ctx.paths.instance_dir("demo").unwrap().join("no-such-folder"),
+            "processes": [],
+            "spawning": true,
+            "files": [],
+        }),
+        &GameId::new("skyrim-se").unwrap(),
+        &StoreId::steam(),
+        agora_core::game_user_files::SessionState::Swapped,
+    )
+    .unwrap();
+    record["writer"] = serde_json::json!({
+        "pid": u32::MAX - 2,
+        "start_time": 1,
+        "expected_exe": null,
+        "job": null
+    });
+    std::fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    assert_eq!(
+        game_activity(&h.ctx, "demo"),
+        GameActivity::Starting,
+        "a spawning session must not read as Idle"
+    );
+    match may_mutate(&h.ctx, "demo", "test") {
+        MayMutate::CantTell { .. } => {}
+        other => panic!("expected CantTell for a spawning session, got {other:?}"),
+    }
+}

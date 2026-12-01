@@ -278,6 +278,7 @@ const NESTED_COMMANDS: &[&[&str]] = &[
     &["instance", "repair-loader"],
     &["instance", "recommend-memory"],
     &["instance", "recover"],
+    &["instance", "clear-launch"],
     &["instance", "delete"],
     &["instance", "deleted"],
     &["instance", "restore"],
@@ -9115,4 +9116,83 @@ fn instance_recover_json_prints_one_value_for_an_unsettled_change() {
         1
     );
     assert!(stage.join("half.jar").exists());
+}
+
+#[test]
+fn instance_clear_launch_refuses_while_live_and_clears_stuck_launch() {
+    let (_tmp, data_dir) = temp_data_dir();
+    run_agora(&data_dir, &["paths"]);
+    create_vanilla_instance(&data_dir, "clear-test", "1.21");
+
+    // Seed a live process in the runtime lease using a sleeper that stays open cleanly.
+    let mut sleeper = if cfg!(windows) {
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "more"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("sleeper")
+    } else {
+        std::process::Command::new("sleep")
+            .arg("120")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("sleeper")
+    };
+    let ctx = agora_core::ctx::CoreContext::for_testing(data_dir.clone());
+    let live_pid = sleeper.id();
+    let live_id = agora_core::process_identity::capture(live_pid).expect("capture sleeper");
+    let live_gen =
+        agora_core::instance_runtime::publish_starting(&ctx.paths, "clear-test").expect("starting");
+    agora_core::instance_runtime::publish_running(&ctx.paths, "clear-test", &live_gen, live_id)
+        .expect("publish_running");
+    let lease_path = data_dir
+        .join("locks")
+        .join("instance-clear-test.runtime.json");
+    assert!(lease_path.exists());
+
+    let refused = run_agora(&data_dir, &["instance", "clear-launch", "clear-test"]);
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert!(
+        !refused.status.success(),
+        "clear-launch must refuse while the recorded process is alive: stdout={} stderr={}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains(&live_pid.to_string()),
+        "refusal must name the live pid ({live_pid}): {refused_err}"
+    );
+    assert!(lease_path.exists(), "refused clear-launch must keep lease");
+
+    // Now seed an unverified Running lease (no identity) so recovery sees Starting.
+    let generation = agora_core::instance_runtime::publish_starting(&ctx.paths, "clear-test")
+        .expect("publish_starting");
+    agora_core::instance_runtime::publish_running_unverified(&ctx.paths, "clear-test", &generation)
+        .expect("publish_running_unverified");
+    assert_eq!(
+        agora_core::instance_runtime::game_activity(&ctx, "clear-test"),
+        agora_core::instance_runtime::GameActivity::Starting
+    );
+
+    let cleared = run_agora(&data_dir, &["instance", "clear-launch", "clear-test"]);
+    assert!(
+        cleared.status.success(),
+        "clear-launch with nothing alive must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cleared.stdout),
+        String::from_utf8_lossy(&cleared.stderr)
+    );
+    let cleared_out = String::from_utf8_lossy(&cleared.stdout);
+    assert!(
+        cleared_out.contains("clear-test"),
+        "clear-launch must print what it cleared: {cleared_out}"
+    );
+    assert_eq!(
+        agora_core::instance_runtime::game_activity(&ctx, "clear-test"),
+        agora_core::instance_runtime::GameActivity::Idle
+    );
 }

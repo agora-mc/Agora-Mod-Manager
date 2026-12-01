@@ -703,7 +703,35 @@ pub fn engage(journal: &SwapJournal) -> Result<(), SwapError> {
             journal.real_data.display()
         )));
     }
+    let copy_matches = || -> Result<bool, SwapError> {
+        Ok(journal.copy_identity.is_some()
+            && identity_at(&journal.copy_dir)? == journal.copy_identity
+            && game_tool_copy::marker_matches(
+                &journal.copy_dir,
+                &journal.instance_id,
+                journal.copy_kind,
+                &journal.run,
+            ))
+    };
+    if !copy_matches()? {
+        return Err(SwapError::Stuck(format!(
+            "{} is not Agora's copy of Data for this run of instance {} (it changed or its marker does not match the swap journal), so nothing was moved. Nothing was changed.",
+            journal.copy_dir.display(),
+            journal.instance_id
+        )));
+    }
     crate::recovery::durable_rename(&journal.real_data, &journal.aside, false)?;
+    if !copy_matches()? {
+        return Err(SwapError::Stuck(format!(
+            "{} changed before it could be moved into place of Data for instance {}. Check {} and {} by hand, then delete the swap journal for {} ({}).",
+            journal.copy_dir.display(),
+            journal.instance_id,
+            journal.real_data.display(),
+            journal.aside.display(),
+            journal.game,
+            journal.store
+        )));
+    }
     crate::recovery::durable_rename(&journal.copy_dir, &journal.real_data, false)?;
     Ok(())
 }
@@ -830,7 +858,16 @@ fn restore_with(
     let this_runs_copy = |path: &Path| {
         game_tool_copy::marker_matches(path, &journal.instance_id, journal.copy_kind, &journal.run)
     };
-    let copy_home = std::fs::symlink_metadata(copy).is_ok();
+    let copy_home = match std::fs::symlink_metadata(copy) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(stuck(format!(
+                "{} could not be examined ({error}), so Agora cannot tell what is there.",
+                copy.display()
+            )))
+        }
+    };
     let not_ours = || {
         SwapError::Stuck(format!(
             "{} is not Agora's copy of Data for this run of instance {} (its marker does not match the swap journal). Nothing was moved or deleted. Check it by hand, then delete the swap journal for {} ({}).",
@@ -1051,6 +1088,7 @@ pub fn recover_store_unlocked(
     let mut capability = match crate::recovery::decide_holding_reading::<SwapState>(
         lock,
         &resource,
+        Some(&ctx.paths.locks_root()),
         Some(&path),
         || crate::recovery::read_document(&bytes, &label),
         &crate::recovery::NoContentProof,
@@ -1140,6 +1178,64 @@ pub(crate) fn recorded_process_running<'a>(
             crate::process_identity::ProcessCheck::Gone
         )
     })
+}
+
+/// What the sibling tool-swap journal of `(game, store)` proves about whether a tool is running,
+/// read under the shared `GameUserFiles(game, store)` lock.
+pub(crate) enum SiblingSwapRun {
+    Absent,
+    Idle,
+    /// Positive evidence of a live tool (either in `install_dir` or a `ProcessCheck::Alive`
+    /// recorded process): even a forced user-files restore must refuse.
+    Running(String),
+    /// The swap journal or its processes could not be checked cleanly.
+    CantTell(String),
+}
+
+pub(crate) fn sibling_run_state(ctx: &Ctx, game: &GameId, store: &StoreId) -> SiblingSwapRun {
+    let path = journal_path(ctx, game.as_str(), store.as_str());
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SiblingSwapRun::Absent
+        }
+        Err(error) => {
+            return SiblingSwapRun::CantTell(format!(
+                "the sibling swap journal {} could not be read ({error})",
+                path.display()
+            ))
+        }
+    };
+    let journal = match parse_journal(&bytes, &path) {
+        Ok(journal) => journal,
+        Err(error) => return SiblingSwapRun::CantTell(error.to_string()),
+    };
+    let view = ctx.process_view();
+    let running = view.running_from(&journal.install_dir);
+    if !running.processes.is_empty() {
+        return SiblingSwapRun::Running(journal.instance_id);
+    }
+    if journal.processes.iter().any(|process| {
+        crate::process_identity::check_with(process, &*view)
+            == crate::process_identity::ProcessCheck::Alive
+    }) {
+        return SiblingSwapRun::Running(journal.instance_id);
+    }
+    if !running.unreadable.is_empty() {
+        return SiblingSwapRun::CantTell(format!(
+            "Agora cannot tell whether a program is running from {} ({})",
+            journal.install_dir.display(),
+            running.describe()
+        ));
+    }
+    if let Some(process) = recorded_process_running(&journal, &*view) {
+        return SiblingSwapRun::CantTell(format!(
+            "the tool recorded by {} (pid {}) could not be checked",
+            path.display(),
+            process.pid
+        ));
+    }
+    SiblingSwapRun::Idle
 }
 
 /// How long a recovery pass waits for the game's user-files lock before giving up on a store.
@@ -1326,6 +1422,73 @@ mod tests {
         assert_eq!(
             human_bytes(5 * 1024 * 1024 * 1024 + 512 * 1024 * 1024),
             "5.5 GB"
+        );
+    }
+
+    #[test]
+    fn prepared_restore_refuses_when_copy_metadata_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("install");
+        let real_data = install_dir.join("Data");
+        let swap_dir = tmp.path().join("swap");
+        std::fs::create_dir_all(&real_data).unwrap();
+        std::fs::create_dir_all(&swap_dir).unwrap();
+
+        let locks = crate::lock_manager::LockManager::new(tmp.path().join("locks"));
+        let resource =
+            LockResource::GameUserFiles(GameId::new("skyrim-se").unwrap(), StoreId::steam());
+        let lock = locks.acquire(resource.clone(), "test").unwrap();
+
+        let journal_path = tmp.path().join("swap.json");
+        let marker_path = owner_marker_for(&journal_path);
+        let mut journal = SwapJournal {
+            envelope: new_envelope(&resource).unwrap(),
+            game: "skyrim-se".into(),
+            store: "steam".into(),
+            instance_id: "inst".into(),
+            tool: "nemesis".into(),
+            run: "run-1".into(),
+            started_unix_ms: 0,
+            install_dir: install_dir.clone(),
+            real_data: real_data.clone(),
+            aside: install_dir.join("Data.agora-aside-run-1"),
+            copy_kind: CopyKind::PerRun,
+            copy_dir: PathBuf::from("invalid\0copy"),
+            swap_dir,
+            processes: Vec::new(),
+            real_identity: None,
+            copy_identity: None,
+        };
+        record_real_data(&mut journal, &marker_path).unwrap();
+        // Make envelope writer dead so decide_holding_reading returns Decision::Act.
+        journal.envelope.writer = Some(crate::process_identity::ProcessIdentity {
+            pid: u32::MAX - 2,
+            start_time: 1,
+            expected_exe: None,
+            job: None,
+        });
+        crate::recovery::write(&journal_path, &journal).unwrap();
+
+        let view = crate::process_identity::OsProcesses;
+        let mut capability = match crate::recovery::decide_holding_reading::<SwapState>(
+            &lock,
+            &resource,
+            Some(locks.locks_root()),
+            Some(&journal_path),
+            || crate::recovery::read(&journal_path),
+            &crate::recovery::NoContentProof,
+            &view,
+            None,
+        ) {
+            crate::recovery::Decision::Act(cap) => cap,
+            other => panic!("expected Decision::Act, got {other:?}"),
+        };
+
+        let err = restore_with(&mut capability, &journal)
+            .expect_err("Prepared recovery must refuse when copy metadata cannot be examined");
+        assert!(
+            matches!(err, SwapError::Stuck(_)),
+            "expected SwapError::Stuck, got {err:?}"
         );
     }
 }

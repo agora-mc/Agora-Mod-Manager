@@ -1544,6 +1544,12 @@ enum InstanceCmd {
         #[arg(long, requires = "keep_aside", help = "Confirm --keep-aside")]
         yes: bool,
     },
+    /// Clear a stuck Starting or unverified launch state once you know the game is closed.
+    #[command(name = "clear-launch")]
+    ClearLaunch {
+        /// Instance ID (the instance's folder name).
+        id: String,
+    },
     #[command(flatten)]
     Parity(cli_content_parity::InstanceParityCmd),
     /// Check installed content for newer versions. With --apply, plan the updates
@@ -5311,6 +5317,32 @@ async fn run_instance_command(
                     ),
                 )
                 .into());
+            }
+        }
+        InstanceCmd::ClearLaunch { id } => {
+            let cleared = agora_core::instance_runtime::clear_launch(ctx, &id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cleared)?);
+            } else {
+                match (cleared.cleared_lease, cleared.cleared_spawning) {
+                    (true, true) => println!(
+                        "Cleared the launch record and user-files spawning mark for '{id}'."
+                    ),
+                    (true, false) => println!("Cleared the launch record for '{id}'."),
+                    (false, true) => {
+                        println!("Cleared the user-files spawning mark for '{id}'.")
+                    }
+                    (false, false) => {
+                        println!("Instance '{id}' has no stuck launch state to clear.")
+                    }
+                }
+                if let Some((game, store)) = cleared.swapped_user_files {
+                    println!(
+                        "Per-user files for '{id}' ({game}/{store}) are still swapped in. Run \
+                         `agora games user-files restore {game} {store} --force` once you have \
+                         checked them."
+                    );
+                }
             }
         }
         InstanceCmd::RecommendMemory { id } => {
