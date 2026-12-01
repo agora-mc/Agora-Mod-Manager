@@ -5875,6 +5875,7 @@ pub async fn import_modrinth_pack_by_url(
 }
 
 /// Read the Windows personalization accent color. Returns HSL string or null.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_accent_abgr_to_hsl(val: u32) -> String {
     // DWM stores AccentColor as ABGR, despite reg.exe displaying the value as
     // one hexadecimal DWORD.

@@ -339,6 +339,10 @@ pub struct LaunchedGame {
     pub program: PathBuf,
     /// The child's output, when the launch was asked to keep it.
     pub output: Option<OutputCapture>,
+    /// The process group the child leads, where it was started as the leader of its own group
+    /// (a tool run off Windows, see `launch_capturing`); `None` otherwise. Recorded at the spawn,
+    /// because asking the OS later fails on macOS once the child has exited unreaped.
+    pub own_group: Option<u32>,
 }
 
 impl LaunchedGame {
@@ -900,6 +904,9 @@ fn spawn(prepared: &PreparedLaunch, capture: bool) -> Result<LaunchedGame, Launc
         None
     };
     let pid = child.id();
+    // `process_group(0)` makes the child its own group's leader before it runs, and the spawn
+    // fails if that fails, so the group is the child's id.
+    let own_group = (cfg!(unix) && capture).then_some(pid);
     let mut identity =
         process_identity::capture(pid).map_err(|e| LaunchError::ProcessCapture(format!("{e}")))?;
     identity.job = job;
@@ -909,6 +916,7 @@ fn spawn(prepared: &PreparedLaunch, capture: bool) -> Result<LaunchedGame, Launc
         identity,
         program: prepared.resolved.program.clone(),
         output,
+        own_group,
     })
 }
 

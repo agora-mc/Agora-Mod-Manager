@@ -270,6 +270,7 @@ impl Launcher for CrasherLauncher {
             identity,
             program,
             output: None,
+            own_group: None,
         })
     }
 }

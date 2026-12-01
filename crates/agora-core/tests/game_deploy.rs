@@ -1387,6 +1387,7 @@ impl agora_core::game_launch::Launcher for FakeLauncher {
             },
             program: prepared.resolved.program.clone(),
             output: None,
+            own_group: None,
         })
     }
 }
