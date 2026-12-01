@@ -397,7 +397,7 @@ fn run(ctx: &Ctx, mut restart: bool) -> LauncherResult<MigrationOutcome> {
                 ));
             }
             let archive = path.with_extension(format!("{}.json", uuid::Uuid::new_v4()));
-            recovery::durable_rename(&path, &archive, false)
+            recovery::durable_rename_no_replace(&path, &archive)
                 .map_err(|error| file_error(&path, error))?;
             restart = false;
             continue;

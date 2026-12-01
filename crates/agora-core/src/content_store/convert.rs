@@ -301,6 +301,8 @@ fn convert_instance_dir(
     }
 
     let journal_root = instance_dir.join(JOURNAL_DIR);
+    crate::staged_apply::plain_directory(instance_dir).map_err(contained)?;
+    crate::recovery::examine_below(instance_dir, &journal_root).map_err(contained)?;
     let expected = expected_hashes(&manifest);
     let mut summary = ConversionSummary::default();
     // Finish whatever an earlier run left half-done before touching anything new. Taking the guard
@@ -388,24 +390,13 @@ fn convert_entry(
     if entry.content_type == "world" {
         return Ok(false);
     }
-    let Some((target, rel)) = resolve_target(instance_dir, entry) else {
+    let Some((target, rel, metadata)) = resolve_checked_target(instance_dir, entry)? else {
         summary.skipped.push(ConvertSkip {
             path: display_path(entry),
             reason: ConvertSkipReason::Missing,
             moved_to: None,
         });
         return Ok(false);
-    };
-    let metadata = match std::fs::metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            summary.skipped.push(ConvertSkip {
-                path: rel.clone(),
-                reason: ConvertSkipReason::Missing,
-                moved_to: None,
-            });
-            return Ok(false);
-        }
     };
     if !metadata.is_file() {
         summary.skipped.push(ConvertSkip {
@@ -521,11 +512,14 @@ fn update_object_hash(entry: &mut InstalledMod, sha256: &str) -> bool {
     }
 }
 
-/// The file's path inside the instance (`mods/example.jar` or its `.disabled` name), and the
-/// manifest's plain name when it is disabled.
-fn resolve_target(instance_dir: &Path, entry: &InstalledMod) -> Option<(PathBuf, String)> {
+/// The file's path inside the instance (`mods/example.jar` or its `.disabled` name), checked
+/// without following links on any component below `instance_dir`.
+fn resolve_checked_target(
+    instance_dir: &Path,
+    entry: &InstalledMod,
+) -> Result<Option<(PathBuf, String, std::fs::Metadata)>, crate::content_store::ContentError> {
     if !safe_filename(&entry.filename) {
-        return None;
+        return Ok(None);
     }
     let folder = content_subdir(&entry.content_type);
     let effective = if entry.enabled {
@@ -540,14 +534,20 @@ fn resolve_target(instance_dir: &Path, entry: &InstalledMod) -> Option<(PathBuf,
     };
     for name in [effective, other] {
         let path = instance_dir.join(folder).join(&name);
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() => {
-                return Some((path, format!("{folder}/{name}")));
+        match crate::recovery::examine_below(instance_dir, &path) {
+            Ok(Some(metadata)) if metadata.is_file() => {
+                return Ok(Some((path, format!("{folder}/{name}"), metadata)));
             }
-            _ => {}
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) if error.code() == "ERR_RECOVERY_REFUSED" => {
+                return Err(crate::content_store::ContentError::Other(format!(
+                    "{error}; unlink the folder or convert it by hand"
+                )));
+            }
+            Err(error) => return Err(contained(error)),
         }
     }
-    None
+    Ok(None)
 }
 
 fn safe_filename(filename: &str) -> bool {
@@ -628,6 +628,7 @@ fn replace_with(
         Ok(actual) => actual.eq_ignore_ascii_case(sha256),
         Err(error) => {
             return Err(restore_journaled(
+                instance_dir,
                 &journaled,
                 target,
                 crate::content_store::ContentError::Io(error),
@@ -635,8 +636,10 @@ fn replace_with(
         }
     };
     if !still_matches {
-        // Never over a file that appeared at the target meanwhile (F3).
-        return match crate::recovery::durable_rename(&journaled, target, false) {
+        // Never over a file that appeared at the target meanwhile (F3), and never through a link.
+        return match crate::staged_apply::plain_directory(instance_dir).and_then(|()| {
+            crate::recovery::move_file_below(instance_dir, &journaled, target)
+        }) {
             Ok(()) => Ok(Replacement::Changed),
             Err(restore) => Err(crate::content_store::ContentError::Other(format!(
                 "the file changed while it was being converted and could not be put back: {restore}; \
@@ -645,6 +648,20 @@ fn replace_with(
             ))),
         };
     }
+    let target_ready = crate::staged_apply::plain_directory(instance_dir)
+        .and_then(
+            |()| match crate::recovery::examine_below(instance_dir, target)? {
+                None => Ok(()),
+                Some(_) => Err(crate::error::LauncherError::Generic {
+                    code: "ERR_RECOVERY_REFUSED".into(),
+                    message: format!("{} is occupied", target.display()),
+                }),
+            },
+        )
+        .map_err(contained);
+    if let Err(error) = target_ready {
+        return Err(restore_journaled(instance_dir, &journaled, target, error));
+    }
     match place_object_at(ctx, sha256, target, mode) {
         Ok(placed) => {
             // The moved original is now verified and no longer needed.
@@ -652,23 +669,23 @@ fn replace_with(
             prune_empty_dirs(journaled.parent().unwrap_or(journal_root), journal_root);
             Ok(Replacement::Replaced(placed))
         }
-        Err(error) => Err(restore_journaled(&journaled, target, error)),
+        Err(error) => Err(restore_journaled(instance_dir, &journaled, target, error)),
     }
 }
 
 /// Put a journaled file back at its target, returning `error` when it succeeds and a combined
 /// error (naming the journal path, so the file is still findable) when it cannot.
 fn restore_journaled(
+    instance_dir: &Path,
     journaled: &Path,
     target: &Path,
     error: crate::content_store::ContentError,
 ) -> crate::content_store::ContentError {
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    // No-replace: a partial file the failed placement left, or one another program put there, is
-    // not overwritten; the original then stays in the journal for recovery to settle.
-    match crate::recovery::durable_rename(journaled, target, false) {
+    // No-replace and contained below `instance_dir`: a partial file or a link put at `target`
+    // meanwhile is never overwritten or followed; the original stays in the journal for recovery.
+    match crate::staged_apply::plain_directory(instance_dir)
+        .and_then(|()| crate::recovery::move_file_below(instance_dir, journaled, target))
+    {
         Ok(()) => error,
         Err(restore) => crate::content_store::ContentError::Other(format!(
             "{error}; the original file is kept at {} because it could not be put back: {restore}",
@@ -682,6 +699,16 @@ fn move_to_journal(
     journal_root: &Path,
     target: &Path,
 ) -> Result<PathBuf, crate::content_store::ContentError> {
+    crate::staged_apply::plain_directory(instance_dir).map_err(contained)?;
+    match crate::recovery::examine_below(instance_dir, target).map_err(contained)? {
+        Some(meta) if meta.is_file() => {}
+        _ => {
+            return Err(crate::content_store::ContentError::InvalidPath {
+                path: target.display().to_string(),
+                reason: "target is not a plain file inside the instance folder".into(),
+            })
+        }
+    }
     let relative = target.strip_prefix(instance_dir).map_err(|_| {
         crate::content_store::ContentError::InvalidPath {
             path: target.display().to_string(),
@@ -689,21 +716,24 @@ fn move_to_journal(
         }
     })?;
     let journaled = journal_root.join(relative);
+    if crate::recovery::examine_below(instance_dir, &journaled)
+        .map_err(contained)?
+        .is_some()
+    {
+        return Err(crate::content_store::ContentError::Other(format!(
+            "a previous conversion already keeps a file at {}; run it again to finish it first",
+            journaled.display()
+        )));
+    }
     if let Some(parent) = journaled.parent() {
+        // Every existing ancestor of `journaled` was just verified plain by `examine_below`.
         std::fs::create_dir_all(parent)?;
         // A link to a protected object cannot be deleted from a folder that lacks
         // FILE_DELETE_CHILD. Grant it here, before the link is moved in, and never ignore a
         // refusal: the journal could not be cleaned up later otherwise.
         super::place::ensure_delete_child(parent)?;
     }
-    if journaled.symlink_metadata().is_ok() {
-        return Err(crate::content_store::ContentError::Other(format!(
-            "a previous conversion already keeps a file at {}; run it again to finish it first",
-            journaled.display()
-        )));
-    }
-    // No-replace, so a file that appears in the journal after the check above is never lost.
-    crate::recovery::durable_rename(target, &journaled, false)?;
+    crate::recovery::move_file_below(instance_dir, target, &journaled).map_err(contained)?;
     Ok(journaled)
 }
 
@@ -781,85 +811,88 @@ fn recover_journal(
         let target = instance_dir.join(&rel);
         // Only "not found" means the target is free (§32.13): a target that cannot be examined
         // may be there, and a move would replace it.
-        let free = crate::recovery::examine_below(instance_dir, &target)
-            .map_err(contained)?
-            .is_none();
+        let target_meta =
+            crate::recovery::examine_below(instance_dir, &target).map_err(contained)?;
+        let free = target_meta.is_none();
         crate::recovery::examine_below(
             instance_dir,
             &instance_dir.join(MOVED_ASIDE_DIR).join(&rel),
         )
         .map_err(contained)?;
-        let recorded = match expected.get(&rel) {
+        let action = match expected.get(&rel) {
             // Only the recorded file goes live: the journal copy is proven by its bytes, and a
             // target that cannot be read is "can't tell", never a mismatch.
-            Some(hash) => Some(RecordedCheck {
+            Some(hash) => PlanAction::Recorded(RecordedCheck {
                 journal_is_recorded: hashes_to(&journaled, hash)?,
                 target_is_recorded: !free && hashes_to(&target, hash)?,
             }),
-            None => None,
+            None => match target_meta {
+                None => PlanAction::UnlistedKeepAside,
+                Some(meta) if !meta.is_file() => PlanAction::UnlistedKeepAside,
+                Some(_) => {
+                    // An unlisted target whose bytes cannot be read is "can't tell", never
+                    // unequal: stop before moving anything so the journal stays intact.
+                    let left = read_hash_for_recovery(&journaled)?;
+                    let right = read_hash_for_recovery(&target)?;
+                    if left.eq_ignore_ascii_case(&right) {
+                        PlanAction::UnlistedRemoveJournal
+                    } else {
+                        PlanAction::UnlistedKeepAside
+                    }
+                }
+            },
         };
-        plans.push((rel, journaled, target, free, recorded));
+        plans.push((rel, journaled, target, free, action));
     }
     // A journal left by an older build may hold links in a folder that lacks delete-child.
     super::place::ensure_delete_child(journal_root)?;
-    for (rel, journaled, target, free, recorded) in plans {
+    for (rel, journaled, target, free, action) in plans {
         if let Some(parent) = journaled.parent() {
             super::place::ensure_delete_child(parent)?;
         }
-        if let Some(check) = recorded {
-            match (free, check.target_is_recorded, check.journal_is_recorded) {
-                // The mod is missing and the journal holds exactly the recorded file: put it back.
-                (true, _, true) => {
-                    crate::recovery::move_file_below(instance_dir, &journaled, &target)
-                        .map_err(contained)?;
+        match action {
+            PlanAction::Recorded(check) => {
+                match (free, check.target_is_recorded, check.journal_is_recorded) {
+                    // The mod is missing and the journal holds exactly the recorded file: put it back.
+                    (true, _, true) => {
+                        crate::recovery::move_file_below(instance_dir, &journaled, &target)
+                            .map_err(contained)?;
+                    }
+                    // The replacement completed; the journal copy is the original and no longer
+                    // needed.
+                    (false, true, true) => std::fs::remove_file(&journaled)?,
+                    // A truncated or otherwise wrong target is not the file. Keep it (it may hold
+                    // something a person wrote) and restore the original from the journal.
+                    (false, false, true) => {
+                        let moved_to = unique_moved_aside(instance_dir, &rel)?;
+                        crate::recovery::move_file_below(instance_dir, &target, &moved_to)
+                            .map_err(contained)?;
+                        crate::recovery::move_file_below(instance_dir, &journaled, &target)
+                            .map_err(contained)?;
+                        skipped.push(ConvertSkip {
+                            path: rel,
+                            reason: ConvertSkipReason::MovedAside,
+                            moved_to: Some(moved_to.display().to_string()),
+                        });
+                    }
+                    // The journal copy is not the recorded file, so nothing proves it is the mod:
+                    // it never goes live, and whatever is at the target stays. It is kept aside.
+                    (_, _, false) => skipped.push(move_aside(instance_dir, &rel, &journaled)?),
                 }
-                // The replacement completed; the journal copy is the original and no longer
-                // needed.
-                (false, true, true) => std::fs::remove_file(&journaled)?,
-                // A truncated or otherwise wrong target is not the file. Keep it (it may hold
-                // something a person wrote) and restore the original from the journal.
-                (false, false, true) => {
-                    let moved_to = unique_moved_aside(instance_dir, &rel)?;
-                    crate::recovery::move_file_below(instance_dir, &target, &moved_to)
-                        .map_err(contained)?;
-                    crate::recovery::move_file_below(instance_dir, &journaled, &target)
-                        .map_err(contained)?;
-                    skipped.push(ConvertSkip {
-                        path: rel,
-                        reason: ConvertSkipReason::MovedAside,
-                        moved_to: Some(moved_to.display().to_string()),
-                    });
-                }
-                // The journal copy is not the recorded file, so nothing proves it is the mod:
-                // it never goes live, and whatever is at the target stays. It is kept aside.
-                (_, _, false) => skipped.push(move_aside(instance_dir, &rel, &journaled)?),
             }
-            continue;
-        }
-        if free {
-            // No manifest record, and nothing at its place: nothing proves the file is the
-            // instance's, so it is kept aside rather than made live.
-            skipped.push(move_aside(instance_dir, &rel, &journaled)?);
-            continue;
-        }
-        // No manifest record (for example, a file removed from the manifest since). When the
-        // bytes agree the journal copy is a leftover from before the final cleanup.
-        let same_bytes = match (
-            hash_file_sha256(&journaled),
-            std::fs::metadata(&target).map(|meta| meta.is_file()),
-        ) {
-            (Ok(left), Ok(true)) => hash_file_sha256(&target)
-                .map(|right| left.eq_ignore_ascii_case(&right))
-                .unwrap_or(false),
-            _ => false,
-        };
-        if same_bytes {
-            std::fs::remove_file(&journaled)?;
-        } else {
-            skipped.push(move_aside(instance_dir, &rel, &journaled)?);
+            PlanAction::UnlistedRemoveJournal => std::fs::remove_file(&journaled)?,
+            PlanAction::UnlistedKeepAside => {
+                skipped.push(move_aside(instance_dir, &rel, &journaled)?);
+            }
         }
     }
     Ok(skipped)
+}
+
+enum PlanAction {
+    Recorded(RecordedCheck),
+    UnlistedKeepAside,
+    UnlistedRemoveJournal,
 }
 
 /// What recovery learned about a recorded file before it moved anything.
@@ -868,17 +901,19 @@ struct RecordedCheck {
     target_is_recorded: bool,
 }
 
+fn read_hash_for_recovery(path: &Path) -> Result<String, crate::content_store::ContentError> {
+    hash_file_sha256(path).map_err(|error| {
+        crate::content_store::ContentError::Other(format!(
+            "{} could not be read ({error}), so the interrupted conversion was left as it is",
+            path.display()
+        ))
+    })
+}
+
 /// Whether `path` holds exactly the bytes `expected` names. A file that cannot be read is an
 /// error, never "different": recovery then stops with everything where it was.
 fn hashes_to(path: &Path, expected: &str) -> Result<bool, crate::content_store::ContentError> {
-    hash_file_sha256(path)
-        .map(|actual| actual.eq_ignore_ascii_case(expected))
-        .map_err(|error| {
-            crate::content_store::ContentError::Other(format!(
-                "{} could not be read ({error}), so the interrupted conversion was left as it is",
-                path.display()
-            ))
-        })
+    read_hash_for_recovery(path).map(|actual| actual.eq_ignore_ascii_case(expected))
 }
 
 fn move_aside(
@@ -981,17 +1016,25 @@ fn preview_manifest(
         if entry.content_type == "world" {
             continue;
         }
-        let Some((target, rel)) = resolve_target(instance_dir, entry) else {
-            summary.skipped.push(ConvertSkip {
-                path: display_path(entry),
-                reason: ConvertSkipReason::Missing,
-                moved_to: None,
-            });
-            continue;
+        let (target, rel, size) = match resolve_checked_target(instance_dir, entry) {
+            Ok(Some((target, rel, meta))) => (target, rel, meta.len()),
+            Ok(None) => {
+                summary.skipped.push(ConvertSkip {
+                    path: display_path(entry),
+                    reason: ConvertSkipReason::Missing,
+                    moved_to: None,
+                });
+                continue;
+            }
+            Err(_) => {
+                summary.skipped.push(ConvertSkip {
+                    path: display_path(entry),
+                    reason: ConvertSkipReason::Unsupported,
+                    moved_to: None,
+                });
+                continue;
+            }
         };
-        let size = std::fs::metadata(&target)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
         let Some(recorded) = recorded_hash(entry) else {
             summary.skipped.push(ConvertSkip {
                 path: rel,

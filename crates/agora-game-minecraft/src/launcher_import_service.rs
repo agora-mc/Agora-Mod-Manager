@@ -43,6 +43,7 @@ use agora_core::instance_runtime;
 use agora_core::lock_manager::LockResource;
 use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow};
 use agora_core::network::NetworkPolicy;
+use agora_core::recovery::{path_identity, PathIdentity};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -2463,49 +2464,219 @@ fn write_import_owner_marker(dir: &Path, job_id: &str) -> LauncherResult<()> {
     })
 }
 
-fn import_owns(dir: &Path, job_id: &str) -> bool {
-    std::fs::read_to_string(dir.join(IMPORT_OWNER_MARKER))
-        .ok()
-        .and_then(|text| serde_json::from_str::<ImportOwnerMarker>(&text).ok())
-        .is_some_and(|marker| marker.job_id == job_id)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedDir {
+    path: PathBuf,
+    identity: PathIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlainDirState {
+    Absent,
+    Present,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QuarantineState {
+    Absent,
+    Present(OwnedDir),
+}
+
+/// Confirm `base` and every folder component down to `dir` are plain directories (never a link,
+/// junction, or non-directory), without following links. Returns `Absent` only when `dir` (or a
+/// missing intermediate directory below `base`) is `NotFound`; any link, non-directory, or
+/// metadata error is `Err`.
+fn plain_dir_below_with(
+    base: &Path,
+    dir: &Path,
+    metadata: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<PlainDirState, String> {
+    let mut chain = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if path == base {
+            break;
+        }
+        chain.push(path);
+        cursor = path.parent();
+    }
+    if cursor != Some(base) || chain.is_empty() {
+        return Err(format!(
+            "{} is not strictly inside {}",
+            dir.display(),
+            base.display()
+        ));
+    }
+    chain.reverse();
+
+    match metadata(base) {
+        Ok(meta) if meta.is_dir() && !agora_game_api::is_a_reparse_point(&meta) => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a plain folder (a link or a file)",
+                base.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PlainDirState::Absent)
+        }
+        Err(error) => return Err(format!("cannot examine {}: {error}", base.display())),
+    }
+
+    for (index, part) in chain.iter().enumerate() {
+        let is_last = index + 1 == chain.len();
+        match metadata(part) {
+            Ok(meta) if meta.is_dir() && !agora_game_api::is_a_reparse_point(&meta) => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} is not a plain folder (a link or a file)",
+                    part.display()
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = is_last;
+                return Ok(PlainDirState::Absent);
+            }
+            Err(error) => return Err(format!("cannot examine {}: {error}", part.display())),
+        }
+    }
+    Ok(PlainDirState::Present)
+}
+
+fn read_import_owner_marker(
+    dir: &Path,
+    metadata: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<String>, String> {
+    let marker_path = dir.join(IMPORT_OWNER_MARKER);
+    match metadata(&marker_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot examine {}: {error}", marker_path.display())),
+        Ok(meta) if !meta.is_file() || agora_game_api::is_a_reparse_point(&meta) => {
+            return Err(format!(
+                "{} is not a plain marker file",
+                marker_path.display()
+            ))
+        }
+        Ok(_) => {}
+    }
+    let text = std::fs::read_to_string(&marker_path)
+        .map_err(|error| format!("cannot read {}: {error}", marker_path.display()))?;
+    let marker: ImportOwnerMarker = serde_json::from_str(&text)
+        .map_err(|error| format!("cannot parse {}: {error}", marker_path.display()))?;
+    Ok(Some(marker.job_id))
+}
+
+fn verify_owned_dir_with(
+    base: &Path,
+    dir: &Path,
+    job_id: &str,
+    metadata: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<OwnedDir>, String> {
+    match plain_dir_below_with(base, dir, metadata)? {
+        PlainDirState::Absent => return Ok(None),
+        PlainDirState::Present => {}
+    }
+    match read_import_owner_marker(dir, metadata)? {
+        Some(owner) if owner == job_id => {}
+        Some(_) | None => {
+            return Err(format!("{} is not marked as this job's", dir.display()));
+        }
+    }
+    match path_identity(dir) {
+        Ok(Some(identity)) => Ok(Some(OwnedDir {
+            path: dir.to_path_buf(),
+            identity,
+        })),
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!(
+            "cannot verify the identity of {}: {error}",
+            dir.display()
+        )),
+    }
 }
 
 fn remove_import_owner_marker(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(IMPORT_OWNER_MARKER));
 }
 
-/// Remove a folder this job owns, its ownership marker last: a removal that stops part way leaves
-/// the marker, so the next start still knows the folder is the job's and finishes it. A folder
-/// that is already gone is done. `Err` names the folder and why it is still there.
-fn remove_owned_dir(dir: &Path) -> Result<(), String> {
+fn remove_plain_dir_children(dir: &Path, skip_marker: bool) -> Result<(), String> {
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("{}: {error}", dir.display())),
+        Err(error) => return Err(failed(dir, error)),
     };
-    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     for entry in entries {
         let entry = entry.map_err(|error| failed(dir, error))?;
-        if entry.file_name() == IMPORT_OWNER_MARKER {
+        if skip_marker && entry.file_name() == IMPORT_OWNER_MARKER {
             continue;
         }
         let path = entry.path();
-        let kind = entry.file_type().map_err(|error| failed(&path, error))?;
-        let removed = if kind.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        match removed {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(failed(&path, error)),
+        };
+        if agora_game_api::is_a_reparse_point(&meta) {
+            return Err(format!(
+                "{} is a link, so cleanup left it alone",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            remove_plain_dir_children(&path, false)?;
+            match std::fs::remove_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed(&path, error)),
+            }
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed(&path, error)),
+            }
         }
     }
-    match std::fs::remove_dir_all(dir) {
+    Ok(())
+}
+
+/// Remove a folder this job owns, verifying its ancestors, ownership marker, and directory
+/// identity before enumerating, and removing its ownership marker last: a removal that stops
+/// part way leaves the marker, so the next start still knows the folder is the job's and finishes
+/// it. A folder that is already gone is done. `Err` names the folder and why it is still there.
+fn remove_owned_dir(base: &Path, owned: &OwnedDir, job_id: &str) -> Result<(), String> {
+    let dir = &owned.path;
+    match plain_dir_below_with(base, dir, &|path| std::fs::symlink_metadata(path))? {
+        PlainDirState::Absent => return Ok(()),
+        PlainDirState::Present => {}
+    }
+    match path_identity(dir) {
+        Ok(None) => return Ok(()),
+        Ok(Some(current)) if current == owned.identity => {}
+        Ok(Some(_)) => {
+            return Err(format!(
+                "{} changed before cleanup (its directory identity no longer matches)",
+                dir.display()
+            ))
+        }
+        Err(error) => return Err(format!("{}: {error}", dir.display())),
+    }
+    match read_import_owner_marker(dir, &|path| std::fs::symlink_metadata(path))? {
+        Some(owner) if owner == job_id => {}
+        Some(_) | None => return Err(format!("{} is not marked as this job's", dir.display())),
+    }
+    remove_plain_dir_children(dir, true)?;
+    let marker_path = dir.join(IMPORT_OWNER_MARKER);
+    match std::fs::remove_file(&marker_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", marker_path.display())),
+    }
+    match std::fs::remove_dir(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(failed(dir, error)),
+        Err(error) => Err(format!("{}: {error}", dir.display())),
     }
 }
 
@@ -2519,10 +2690,10 @@ fn remove_owned_dir(dir: &Path) -> Result<(), String> {
 pub fn recover_interrupted_jobs(ctx: &Ctx) -> Vec<String> {
     let mut warnings = Vec::new();
     let paths = &ctx.paths;
-    let Ok(connection) = agora_core::db::local_state_connection(&paths.local_state_db()) else {
+    let Ok(connection) = db::local_state_connection(&paths.local_state_db()) else {
         return warnings;
     };
-    let Ok(jobs) = agora_core::db::list_instance_import_jobs(&connection) else {
+    let Ok(jobs) = db::list_instance_import_jobs(&connection) else {
         return warnings;
     };
     for job in &jobs {
@@ -2597,15 +2768,20 @@ fn recover_one_job(
         ));
     }
 
-    // Every directory this recovery deletes or moves must carry this job's marker. Absence of a
-    // marker means someone else may own the folder, so keep it and report rather than guess.
-    if staging.exists() && !import_owns(&staging, &job.job_id) {
-        return Some(format!(
-            "The interrupted import for {} was left alone: its staging folder is not marked as \
-             this job's. Nothing was changed.",
-            job.instance_id
-        ));
-    }
+    // Every directory this recovery deletes or moves must be a plain folder under the data root
+    // carrying this job's marker. Absence of a marker, a link, or an unreadable path means
+    // someone else may own the folder, so keep it and report rather than guess.
+    let staging_owned = match verify_owned_dir_with(paths.root(), &staging, &job.job_id, &|path| {
+        std::fs::symlink_metadata(path)
+    }) {
+        Ok(owned) => owned,
+        Err(reason) => {
+            return Some(format!(
+                "The interrupted import for {} was left alone: {reason}. Nothing was changed.",
+                job.instance_id
+            ));
+        }
+    };
 
     // The job committed if, and only if, its receipt (its own id, written in the registration's
     // transaction) is there. The import record's fingerprint is not proof: two updates of one
@@ -2647,7 +2823,7 @@ fn recover_one_job(
     // new one possibly in place) is undecided unless the import record rules the commit out: the
     // record carries the job's fingerprint only once the update committed.
     if !job.receipts && !committed && job.state.contains("update") {
-        if let Some(quarantine) = &quarantine {
+        if let QuarantineState::Present(quarantine) = &quarantine {
             let ruled_out = match db::get_instance_import(connection, &job.instance_id) {
                 Ok(Some(record)) => record.source_fingerprint != job.plan_fingerprint,
                 Ok(None) => true,
@@ -2662,9 +2838,9 @@ fn recover_one_job(
                      place of the instance folder to go back. The next start then clears the \
                      record.",
                     job.instance_id,
-                    quarantine.display(),
+                    quarantine.path.display(),
                     final_dir.display(),
-                    quarantine.display()
+                    quarantine.path.display()
                 ));
             }
         }
@@ -2672,9 +2848,13 @@ fn recover_one_job(
     let line = if committed {
         // The job (and its receipt) is retired below only when both folders are gone: one left
         // behind keeps the job, so the next start tries the cleanup again.
-        let cleaned = remove_owned_dir(&staging).and_then(|()| match &quarantine {
-            Some(quarantine) => remove_owned_dir(quarantine),
+        let cleaned = match &staging_owned {
+            Some(owned) => remove_owned_dir(paths.root(), owned, &job.job_id),
             None => Ok(()),
+        }
+        .and_then(|()| match &quarantine {
+            QuarantineState::Present(owned) => remove_owned_dir(paths.root(), owned, &job.job_id),
+            QuarantineState::Absent => Ok(()),
         });
         if let Err(left) = cleaned {
             return Some(format!(
@@ -2688,7 +2868,7 @@ fn recover_one_job(
             job.instance_id
         )
     } else if job.state.contains("update") {
-        let line = if let Some(quarantine) = quarantine {
+        let line = if let QuarantineState::Present(quarantine) = quarantine {
             // The instance guard is already held. Keep the returning tree in one of the two
             // locations a collector sees throughout its scan, including a rollback of this move.
             let _locations = match ctx.lock_manager.try_instance_locations("import-recover") {
@@ -2700,18 +2880,68 @@ fn recover_one_job(
                     ));
                 }
             };
-            if final_dir.exists() && !import_owns(&final_dir, &job.job_id) {
+            let final_owned = match verify_owned_dir_with(
+                paths.root(),
+                &final_dir,
+                &job.job_id,
+                &|path| std::fs::symlink_metadata(path),
+            ) {
+                Ok(owned) => owned,
+                Err(reason) => {
+                    return Some(format!(
+                        "The interrupted import for {} was left alone: {reason}. Nothing was changed.",
+                        job.instance_id
+                    ));
+                }
+            };
+            // Verify quarantine identity and plain ancestors before moving anything.
+            if let Err(reason) = plain_dir_below_with(paths.root(), &quarantine.path, &|path| {
+                std::fs::symlink_metadata(path)
+            }) {
                 return Some(format!(
-                    "The interrupted import for {} was left alone: its final directory is not \
-                     marked as this job's. Nothing was changed.",
+                    "The interrupted import for {} was left alone: {reason}. Nothing was changed.",
                     job.instance_id
                 ));
+            }
+            match path_identity(&quarantine.path) {
+                Ok(Some(id)) if id == quarantine.identity => {}
+                Ok(_) => {
+                    return Some(format!(
+                        "The interrupted import for {} was left alone: {} changed before recovery. Nothing was changed.",
+                        job.instance_id,
+                        quarantine.path.display()
+                    ));
+                }
+                Err(error) => {
+                    return Some(format!(
+                        "The interrupted import for {} was left alone: cannot examine {} ({error}). Nothing was changed.",
+                        job.instance_id,
+                        quarantine.path.display()
+                    ));
+                }
             }
             // The promoted tree may have been launched after the writer crashed and the OS
             // released its lock, so the player may have made saves in it. Never delete it: move it
             // aside next to the instance, mark it as this job's, and say where it went.
             let mut promoted_aside: Option<PathBuf> = None;
-            if final_dir.exists() {
+            if let Some(owned_final) = &final_owned {
+                match path_identity(&owned_final.path) {
+                    Ok(Some(id)) if id == owned_final.identity => {}
+                    Ok(_) => {
+                        return Some(format!(
+                            "The interrupted import for {} was left alone: {} changed before recovery. Nothing was changed.",
+                            job.instance_id,
+                            final_dir.display()
+                        ));
+                    }
+                    Err(error) => {
+                        return Some(format!(
+                            "The interrupted import for {} was left alone: cannot examine {} ({error}). Nothing was changed.",
+                            job.instance_id,
+                            final_dir.display()
+                        ));
+                    }
+                }
                 let parent = match final_dir.parent() {
                     Some(parent) => parent.to_path_buf(),
                     None => paths.instances_root(),
@@ -2757,7 +2987,7 @@ fn recover_one_job(
                 }
                 promoted_aside = Some(aside);
             }
-            if std::fs::rename(&quarantine, &final_dir).is_err() {
+            if std::fs::rename(&quarantine.path, &final_dir).is_err() {
                 if let Some(aside) = &promoted_aside {
                     let _ = std::fs::rename(aside, &final_dir);
                 }
@@ -2765,7 +2995,7 @@ fn recover_one_job(
                     "Could not restore interrupted update for {} from {}; the promoted folder was \
                      put back. Nothing was deleted.",
                     job.instance_id,
-                    quarantine.display()
+                    quarantine.path.display()
                 ));
             }
             remove_import_owner_marker(&final_dir);
@@ -2786,11 +3016,13 @@ fn recover_one_job(
         };
         // The job is retired only once its staging folder is gone: one left behind keeps the
         // job, so the next start removes it rather than leaving a folder no job explains.
-        if let Err(left) = remove_owned_dir(&staging) {
-            return Some(format!(
-                "{line}, but cleaning up after it did not finish ({left}); the next start tries \
-                 again."
-            ));
+        if let Some(owned) = &staging_owned {
+            if let Err(left) = remove_owned_dir(paths.root(), owned, &job.job_id) {
+                return Some(format!(
+                    "{line}, but cleaning up after it did not finish ({left}); the next start tries \
+                     again."
+                ));
+            }
         }
         line
     } else {
@@ -2806,31 +3038,39 @@ fn recover_one_job(
                 ));
             }
         };
-        if final_dir.exists() && !instance_exists {
-            if !import_owns(&final_dir, &job.job_id) {
-                // Keep the whole job — staging and row included — when any part of it is
-                // ambiguous. Deleting staging here would strand the row with no staged payload
-                // and make the "Nothing was changed" report a lie.
-                return Some(format!(
-                    "The interrupted import for {} was left alone: its final directory is not \
-                     marked as this job's. Nothing was changed.",
-                    job.instance_id
-                ));
-            }
-            if let Err(left) = remove_owned_dir(&final_dir) {
-                return Some(format!(
-                    "The interrupted import for {} was rolled back, but its unfinished instance \
-                     folder could not be removed ({left}); the next start tries again.",
-                    job.instance_id
-                ));
+        if !instance_exists {
+            let final_owned = match verify_owned_dir_with(
+                paths.root(),
+                &final_dir,
+                &job.job_id,
+                &|path| std::fs::symlink_metadata(path),
+            ) {
+                Ok(owned) => owned,
+                Err(reason) => {
+                    return Some(format!(
+                        "The interrupted import for {} was left alone: {reason}. Nothing was changed.",
+                        job.instance_id
+                    ));
+                }
+            };
+            if let Some(owned) = &final_owned {
+                if let Err(left) = remove_owned_dir(paths.root(), owned, &job.job_id) {
+                    return Some(format!(
+                        "The interrupted import for {} was rolled back, but its unfinished instance \
+                         folder could not be removed ({left}); the next start tries again.",
+                        job.instance_id
+                    ));
+                }
             }
         }
-        if let Err(left) = remove_owned_dir(&staging) {
-            return Some(format!(
-                "The interrupted import for {} was rolled back, but its staging folder could not \
-                 be removed ({left}); the next start tries again.",
-                job.instance_id
-            ));
+        if let Some(owned) = &staging_owned {
+            if let Err(left) = remove_owned_dir(paths.root(), owned, &job.job_id) {
+                return Some(format!(
+                    "The interrupted import for {} was rolled back, but its staging folder could not \
+                     be removed ({left}); the next start tries again.",
+                    job.instance_id
+                ));
+            }
         }
         format!("Rolled back interrupted import for {}", job.instance_id)
     };
@@ -2849,22 +3089,27 @@ fn recover_one_job(
 fn resolve_import_quarantine(
     paths: &agora_core::app_paths::AppPaths,
     job: &InstanceImportJob,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<QuarantineState, String> {
+    resolve_import_quarantine_with(paths, job, &|path| std::fs::symlink_metadata(path))
+}
+
+fn resolve_import_quarantine_with(
+    paths: &agora_core::app_paths::AppPaths,
+    job: &InstanceImportJob,
+    metadata: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<QuarantineState, String> {
     if let Some(recorded) = &job.quarantine_path {
         let path = PathBuf::from(recorded);
-        if !path.starts_with(paths.staging_root()) {
+        if !path.starts_with(paths.staging_root()) || path == paths.staging_root() {
             return Err(format!(
                 "its journal names a quarantine outside the staging folder ({})",
                 path.display()
             ));
         }
-        if path.exists() && !import_owns(&path, &job.job_id) {
-            return Err(format!(
-                "its recorded quarantine ({}) is not marked as this job's",
-                path.display()
-            ));
-        }
-        return Ok(path.exists().then_some(path));
+        return match verify_owned_dir_with(paths.root(), &path, &job.job_id, metadata)? {
+            Some(owned) => Ok(QuarantineState::Present(owned)),
+            None => Ok(QuarantineState::Absent),
+        };
     }
     find_import_quarantine(paths, &job.instance_id, &job.job_id)
 }
@@ -2873,23 +3118,35 @@ fn find_import_quarantine(
     paths: &agora_core::app_paths::AppPaths,
     instance_id: &str,
     job_id: &str,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<QuarantineState, String> {
+    let staging_root = paths.staging_root();
+    let meta_fn = |path: &Path| std::fs::symlink_metadata(path);
+    match plain_dir_below_with(paths.root(), &staging_root, &meta_fn)? {
+        PlainDirState::Absent => return Ok(QuarantineState::Absent),
+        PlainDirState::Present => {}
+    }
     let prefix = format!(".agora-quarantine-{instance_id}-");
-    let read = match std::fs::read_dir(paths.staging_root()) {
+    let read = match std::fs::read_dir(&staging_root) {
         Ok(read) => read,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(QuarantineState::Absent)
+        }
         Err(error) => return Err(format!("the staging folder could not be read ({error})")),
     };
-    let named: Vec<PathBuf> = read
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix(&prefix))
-                .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok())
-        })
-        .collect();
+    let mut named = Vec::new();
+    for entry in read {
+        let entry =
+            entry.map_err(|error| format!("the staging folder could not be read ({error})"))?;
+        let path = entry.path();
+        let matches = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(&prefix))
+            .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok());
+        if matches {
+            named.push(path);
+        }
+    }
     let format_paths = |paths: &[PathBuf]| {
         paths
             .iter()
@@ -2897,24 +3154,42 @@ fn find_import_quarantine(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let owned: Vec<PathBuf> = named
-        .iter()
-        .filter(|path| import_owns(path, job_id))
-        .cloned()
-        .collect();
+    let mut owned = Vec::new();
+    for path in &named {
+        match plain_dir_below_with(paths.root(), path, &meta_fn)? {
+            PlainDirState::Absent => continue,
+            PlainDirState::Present => {}
+        }
+        match read_import_owner_marker(path, &meta_fn)? {
+            Some(owner) if owner == job_id => {
+                if let Some(identity) = path_identity(path).map_err(|error| {
+                    format!("cannot verify the identity of {}: {error}", path.display())
+                })? {
+                    owned.push(OwnedDir {
+                        path: path.clone(),
+                        identity,
+                    });
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
     match owned.len() {
-        0 if named.is_empty() => Ok(None),
+        0 if named.is_empty() => Ok(QuarantineState::Absent),
         0 => Err(format!(
             "quarantine folders exist for instance {instance_id} but none is marked as this \
              job's ({}); none was touched",
             format_paths(&named)
         )),
-        1 => Ok(Some(owned[0].clone())),
-        _ => Err(format!(
-            "more than one quarantine folder is marked as this job's for instance {instance_id} \
-             ({}); none was touched",
-            format_paths(&owned)
-        )),
+        1 => Ok(QuarantineState::Present(owned.swap_remove(0))),
+        _ => {
+            let paths: Vec<PathBuf> = owned.into_iter().map(|dir| dir.path).collect();
+            Err(format!(
+                "more than one quarantine folder is marked as this job's for instance \
+                 {instance_id} ({}); none was touched",
+                format_paths(&paths)
+            ))
+        }
     }
 }
 
@@ -5393,6 +5668,242 @@ name=Dup Instance
         assert!(
             error.contains(candidate.to_string_lossy().as_ref()),
             "{error}"
+        );
+    }
+
+    fn folder_link_for_test(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        junction::create(target, link).expect("a junction");
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(target, link).expect("a symlink");
+        assert!(std::fs::symlink_metadata(link)
+            .is_ok_and(|metadata| agora_game_api::is_a_reparse_point(&metadata)));
+    }
+
+    /// S2: a committed update whose recorded quarantine was replaced by a directory link to a
+    /// marked folder outside must never traverse the link and delete the target's children.
+    #[test]
+    fn test_recover_interrupted_refuses_junctioned_quarantine_and_keeps_target() {
+        let ctx = test_ctx();
+        let id = "linked-quarantine";
+        let job_id = "linked-quarantine-job";
+        let staging = ctx.paths.staging_root().join("linked-quarantine-staging");
+        let final_dir = ctx.paths.instances_root().join(id);
+        let quarantine = ctx
+            .paths
+            .staging_root()
+            .join(format!(".agora-quarantine-{id}-{}", Uuid::new_v4()));
+        let outside = test_tmp("outside-quarantine");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&final_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        mark_owner(&staging, job_id);
+        mark_owner(&outside, job_id);
+        std::fs::write(outside.join("precious.txt"), b"outside data").unwrap();
+        folder_link_for_test(&outside, &quarantine);
+
+        let connection = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let request = crate::instance_service::CreateInstanceRequest {
+            name: id.into(),
+            instance_id: id.into(),
+            minecraft_version: "1.21".into(),
+            loader: "vanilla".into(),
+            loader_version: String::new(),
+            jvm_memory_mb: None,
+            jvm_memory_mode: None,
+            jvm_gc: None,
+            jvm_custom_args: None,
+            jvm_always_pre_touch: None,
+            is_modpack: None,
+            pack_icon_url: None,
+            template_id: None,
+        };
+        db::commit_instance_import(
+            &connection,
+            crate::GAME_ID,
+            &crate::instance_service::prepare_row(id, &request),
+            &InstanceImportRecord {
+                instance_id: id.into(),
+                launcher_kind: "prism".into(),
+                installation_key: "prism:linked-quarantine".into(),
+                source_instance_key: "source".into(),
+                source_path: "/src".into(),
+                source_metadata_json: "{}".into(),
+                imported_settings_json: "{}".into(),
+                source_fingerprint: "plan".into(),
+                imported_at: now.clone(),
+                updated_at: now.clone(),
+                last_result: "updated".into(),
+            },
+            &[],
+            None,
+            Some(job_id),
+        )
+        .unwrap();
+        db::upsert_instance_import_job(
+            &connection,
+            &InstanceImportJob {
+                job_id: job_id.into(),
+                instance_id: id.into(),
+                launcher_kind: "prism".into(),
+                source_instance_key: "source".into(),
+                staging_path: staging.to_string_lossy().into_owned(),
+                final_path: final_dir.to_string_lossy().into_owned(),
+                quarantine_path: Some(quarantine.to_string_lossy().into_owned()),
+                state: "promoted_update".into(),
+                plan_fingerprint: "plan".into(),
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+                receipts: true,
+            },
+        )
+        .unwrap();
+        drop(connection);
+
+        let warnings = recover_interrupted_jobs(&ctx);
+
+        assert_eq!(
+            std::fs::read(outside.join("precious.txt")).unwrap(),
+            b"outside data",
+            "linked quarantine target's children must never be deleted: {warnings:?}"
+        );
+        assert_eq!(
+            job_rows(&ctx),
+            1,
+            "the job must be kept on link ambiguity: {warnings:?}"
+        );
+    }
+
+    /// S2: a junctioned staging ancestor (`staging/` itself) must refuse cleanup and keep the
+    /// target's children and the job row.
+    #[test]
+    fn test_recover_interrupted_refuses_junctioned_staging_ancestor() {
+        let ctx = test_ctx();
+        let job_id = "linked-staging-root-job";
+        let outside_staging = test_tmp("outside-staging");
+        let staging_dir = outside_staging.join("staging-dir");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        mark_owner(&staging_dir, job_id);
+        std::fs::write(staging_dir.join("precious.txt"), b"outside staging data").unwrap();
+        std::fs::create_dir_all(ctx.paths.root()).unwrap();
+        folder_link_for_test(&outside_staging, &ctx.paths.staging_root());
+
+        let staging = ctx.paths.staging_root().join("staging-dir");
+        let final_dir = ctx.paths.instances_root().join("linked-staging-inst");
+        let connection = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db::upsert_instance_import_job(
+            &connection,
+            &InstanceImportJob {
+                job_id: job_id.into(),
+                instance_id: "linked-staging-inst".into(),
+                launcher_kind: "prism".into(),
+                source_instance_key: "source".into(),
+                staging_path: staging.to_string_lossy().into_owned(),
+                final_path: final_dir.to_string_lossy().into_owned(),
+                quarantine_path: None,
+                state: "staging".into(),
+                plan_fingerprint: "plan".into(),
+                error: None,
+                created_at: now.clone(),
+                updated_at: now,
+                receipts: true,
+            },
+        )
+        .unwrap();
+        drop(connection);
+
+        let warnings = recover_interrupted_jobs(&ctx);
+
+        assert_eq!(
+            std::fs::read(staging_dir.join("precious.txt")).unwrap(),
+            b"outside staging data",
+            "junctioned staging ancestor must not be traversed: {warnings:?}"
+        );
+        assert_eq!(job_rows(&ctx), 1, "the job must be kept: {warnings:?}");
+    }
+
+    /// S2: a recorded quarantine whose metadata cannot be read is an error (keeping the job), never
+    /// `Absent` (which used to skip cleanup and retire a committed job).
+    #[test]
+    fn test_resolve_import_quarantine_refuses_metadata_error_and_keeps_job() {
+        let ctx = test_ctx();
+        std::fs::create_dir_all(ctx.paths.staging_root()).unwrap();
+        let quarantine = ctx
+            .paths
+            .staging_root()
+            .join(format!(".agora-quarantine-perm-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&quarantine).unwrap();
+        mark_owner(&quarantine, "perm-job");
+        let now = chrono::Utc::now().to_rfc3339();
+        let job = InstanceImportJob {
+            job_id: "perm-job".into(),
+            instance_id: "perm".into(),
+            launcher_kind: "prism".into(),
+            source_instance_key: "source".into(),
+            staging_path: ctx
+                .paths
+                .staging_root()
+                .join("s")
+                .to_string_lossy()
+                .into_owned(),
+            final_path: ctx
+                .paths
+                .instances_root()
+                .join("perm")
+                .to_string_lossy()
+                .into_owned(),
+            quarantine_path: Some(quarantine.to_string_lossy().into_owned()),
+            state: "promoted_update".into(),
+            plan_fingerprint: "plan".into(),
+            error: None,
+            created_at: now.clone(),
+            updated_at: now,
+            receipts: true,
+        };
+
+        let err = resolve_import_quarantine_with(&ctx.paths, &job, &|path| {
+            if path == quarantine {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            } else {
+                std::fs::symlink_metadata(path)
+            }
+        })
+        .expect_err("metadata error on recorded quarantine must not become Absent");
+        assert!(err.contains("cannot examine"), "{err}");
+    }
+
+    /// S2: `remove_owned_dir` binds to the verified directory identity and refuses if the folder at
+    /// that path was replaced before enumeration.
+    #[test]
+    fn test_remove_owned_dir_refuses_identity_mismatch_and_keeps_contents() {
+        let ctx = test_ctx();
+        let staging = ctx.paths.staging_root().join("swap-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        mark_owner(&staging, "swap-job");
+        let verified = verify_owned_dir_with(ctx.paths.root(), &staging, "swap-job", &|path| {
+            std::fs::symlink_metadata(path)
+        })
+        .unwrap()
+        .unwrap();
+
+        // Replace `staging` with a new directory carrying the same marker.
+        std::fs::remove_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        mark_owner(&staging, "swap-job");
+        std::fs::write(staging.join("keep.txt"), b"replacement folder").unwrap();
+
+        let err = remove_owned_dir(ctx.paths.root(), &verified, "swap-job")
+            .expect_err("changed directory identity must refuse cleanup");
+        assert!(err.contains("identity"), "{err}");
+        assert_eq!(
+            std::fs::read(staging.join("keep.txt")).unwrap(),
+            b"replacement folder"
         );
     }
 

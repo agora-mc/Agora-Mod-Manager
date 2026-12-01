@@ -15,6 +15,7 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 pub(crate) const RESTORE_MARKER: &str = ".agora_restore_in_progress";
+const PRE_RESTORE_OWNER_FILE: &str = ".agora_restore_owner";
 const SNAPSHOT_PENDING_MARKER: &str = ".agora_snapshot_pending";
 const SNAPSHOT_FAILED_MARKER: &str = ".agora_snapshot_failed";
 // Marker reads and transitions must not overlap within the owning process.
@@ -2076,13 +2077,14 @@ fn restore_snapshot_impl(
     // Everything below this point is validated before a single live file
     // moves: a corrupt blob or an out-of-scope path must leave the instance
     // untouched.
-    let manifest = match extract_and_verify(instance_dir, snapshot_id, &extract_dir) {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&extract_dir);
-            return Err(error);
-        }
-    };
+    let (manifest, extracted_files) =
+        match extract_and_verify(instance_dir, snapshot_id, &extract_dir) {
+            Ok(extracted) => extracted,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&extract_dir);
+                return Err(error);
+            }
+        };
     let coverage = match resolve_restore_coverage(&manifest) {
         Ok(coverage) => coverage,
         Err(error) => {
@@ -2131,6 +2133,14 @@ fn restore_snapshot_impl(
         }
     }
     fs::create_dir_all(&pre_dir).map_err(|e| format!("failed to create pre-restore dir: {e}"))?;
+    atomic_write(&pre_dir.join(PRE_RESTORE_OWNER_FILE), restore_id.as_bytes())
+        .map_err(|e| format!("failed to write pre-restore owner marker: {e}"))?;
+
+    // Write the ownership marker before the journal so every journal on disk has a matching
+    // ownership proof from the moment it is created until after it is retired.
+    let marker_path = instance_dir.join(RESTORE_MARKER);
+    atomic_write(&marker_path, restore_id.as_bytes())
+        .map_err(|e| format!("failed to write restore marker: {e}"))?;
 
     // The journal is durable before the first destructive step, so an
     // interruption at any point below can be reconstructed.
@@ -2142,11 +2152,9 @@ fn restore_snapshot_impl(
         target: coverage.roots().to_vec(),
         committed: false,
         promoted: Vec::new(),
+        backups: Vec::new(),
     };
     journal.write(instance_dir)?;
-    let marker_path = instance_dir.join(RESTORE_MARKER);
-    fs::write(&marker_path, restore_id.as_bytes())
-        .map_err(|e| format!("failed to write restore marker: {e}"))?;
     // What a failure below has to make way for: every root moved aside or promoted so far.
     let displace = |promoted: &[String], moved: &[String]| -> Vec<String> {
         promoted.iter().chain(moved).cloned().collect()
@@ -2177,7 +2185,7 @@ fn restore_snapshot_impl(
                     &restore_id,
                 );
                 let _ = fs::remove_dir_all(&extract_dir);
-                clear_journal_unless_failed(instance_dir, &rollback);
+                finish_rollback_records(instance_dir, &pre_dir, &rollback);
                 return Err(combine_restore_error(
                     format!(
                         "cannot tell whether {entry_name} is there, so it was not replaced: {error}"
@@ -2188,7 +2196,20 @@ fn restore_snapshot_impl(
         };
         if present {
             let dst = pre_dir.join(entry_name);
-            if let Err(error) = move_entry(&src, &dst) {
+            let backup_result = entry_identity(&src)
+                .map_err(|e| format!("cannot tell which file {entry_name} is: {e}"))
+                .and_then(|identity| {
+                    identity.ok_or_else(|| format!("{entry_name} vanished before backup"))
+                })
+                .and_then(|identity| {
+                    journal.backups.push(BackupRoot {
+                        name: entry_name.clone(),
+                        identity,
+                    });
+                    journal.write(instance_dir)
+                })
+                .and_then(|()| move_entry(&src, &dst));
+            if let Err(error) = backup_result {
                 let rollback = undo_restore(
                     instance_dir,
                     &pre_dir,
@@ -2198,7 +2219,7 @@ fn restore_snapshot_impl(
                     &restore_id,
                 );
                 let _ = fs::remove_dir_all(&extract_dir);
-                clear_journal_unless_failed(instance_dir, &rollback);
+                finish_rollback_records(instance_dir, &pre_dir, &rollback);
                 return Err(combine_restore_error(
                     format!("failed to move current {entry_name} into backup: {error}"),
                     rollback,
@@ -2218,8 +2239,17 @@ fn restore_snapshot_impl(
 
         let src = extract_dir.join(entry_name);
         let dst = instance_dir.join(entry_name);
-        // The root is recorded (as the file on disk it is: the move keeps it) before it is moved
-        // in, so a rollback after a crash can tell it from anything else that later takes the name.
+        let root_prefix = format!("{entry_name}/");
+        let root_files: Vec<PromotedFile> = extracted_files
+            .iter()
+            .filter(|file| {
+                file.relative_path == *entry_name || file.relative_path.starts_with(&root_prefix)
+            })
+            .cloned()
+            .collect();
+        // The root is recorded (as the file on disk it is, together with its extracted file list
+        // and hashes) before it is moved in, so a rollback after a crash never deletes player
+        // edits inside a promoted folder.
         let promote_result = identity_of(&src)
             .map_err(|e| format!("cannot tell which file the staged {entry_name} is: {e}"))
             .and_then(|identity| {
@@ -2229,6 +2259,7 @@ fn restore_snapshot_impl(
                 journal.promoted.push(PromotedRoot {
                     name: entry_name.clone(),
                     identity,
+                    files: root_files,
                 });
                 journal.write(instance_dir)
             })
@@ -2249,7 +2280,7 @@ fn restore_snapshot_impl(
                 &restore_id,
             );
             let _ = fs::remove_dir_all(&extract_dir);
-            clear_journal_unless_failed(instance_dir, &rollback);
+            finish_rollback_records(instance_dir, &pre_dir, &rollback);
             return Err(combine_restore_error(
                 format!("failed to promote restored {entry_name}: {error}"),
                 rollback,
@@ -2317,31 +2348,34 @@ fn restore_snapshot_impl(
 /// already restored, and telling the caller the restore failed would invite a
 /// retry of an operation that has already succeeded.
 ///
-/// Only the backups the journal records (the roots it moved aside) are deleted: anything else in
-/// the backup folder is not the restore's, so it is kept aside and the folder it went to returned.
+/// Only backups proven to belong to this restore (by `.agora_pre_restore`'s owner marker and
+/// `journal.backups` identities) are deleted: anything else in the backup folder is kept aside.
+/// The journal is retired before removing the last ownership proof (`RESTORE_MARKER`).
 fn finish_committed_restore(
     instance_dir: &Path,
     journal: &RestoreJournal,
 ) -> Result<RestoreRecovery, String> {
     crate::staged_apply::plain_directory(instance_dir).map_err(|e| e.to_string())?;
-    let recorded: Vec<&str> = journal
-        .original
-        .iter()
-        .filter(|root| root.state != RootState::Absent)
-        .map(|root| root.name.as_str())
-        .collect();
+    let pre_dir = pre_restore_dir(instance_dir);
     let mut kept = Kept::new(instance_dir);
-    clear_restore_folder(
-        &pre_restore_dir(instance_dir),
-        &recorded,
-        &mut kept,
-        "backup",
-    )
-    .map_err(|e| format!("restore applied, but backup cleanup failed: {e}"))?;
-    remove_record(&instance_dir.join(RESTORE_MARKER))
-        .map_err(|e| format!("restore applied, but marker cleanup failed: {e}"))?;
+    if folder_present(&pre_dir)
+        .map_err(|e| format!("restore applied, but backup cleanup failed: {e}"))?
+    {
+        verify_pre_restore_owner(&pre_dir, &journal.restore_id)
+            .map_err(|e| format!("restore applied, but backup cleanup failed: {e}"))?;
+        let recorded: Vec<&str> = journal
+            .original
+            .iter()
+            .filter(|root| root.state != RootState::Absent)
+            .map(|root| root.name.as_str())
+            .collect();
+        clear_pre_restore_folder(&pre_dir, &recorded, &journal.backups, &mut kept)
+            .map_err(|e| format!("restore applied, but backup cleanup failed: {e}"))?;
+    }
     remove_record(&restore_journal_path(instance_dir))
         .map_err(|e| format!("restore applied, but journal cleanup failed: {e}"))?;
+    remove_record(&instance_dir.join(RESTORE_MARKER))
+        .map_err(|e| format!("restore applied, but marker cleanup failed: {e}"))?;
     Ok(kept.into_recovery())
 }
 
@@ -2425,11 +2459,33 @@ pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Restore
         .chain(&journal.target)
         .map(|root| &root.name)
         .chain(journal.promoted.iter().map(|root| &root.name))
+        .chain(journal.backups.iter().map(|root| &root.name))
     {
         validate_scope_root(name).map_err(|error| nothing_moved(format!("names {error}")))?;
     }
-    // The marker, when it is there, names the restore it belongs to. It is written just after the
-    // journal and cleared just before it, so a journal without one is still this instance's.
+    // The marker MUST be present as a plain file and name this restore: a missing marker cannot
+    // prove ownership and needs a hand rather than being accepted silently.
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() && !agora_game_api::is_a_reparse_point(&meta) => {}
+        Ok(_) => {
+            return Err(nothing_moved(format!(
+                "has a marker {} that is not a plain file",
+                marker.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(nothing_moved(format!(
+                "is missing its restore marker {}, so ownership cannot be verified",
+                marker.display()
+            )))
+        }
+        Err(error) => {
+            return Err(nothing_moved(format!(
+                "has a marker {} that cannot be examined ({error})",
+                marker.display()
+            )))
+        }
+    }
     match fs::read(&marker) {
         Ok(bytes) if bytes == journal.restore_id.as_bytes() => {}
         Ok(_) => {
@@ -2439,7 +2495,6 @@ pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Restore
                 marker.display()
             )))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(nothing_moved(format!(
                 "has a marker {} that cannot be read ({error})",
@@ -2447,7 +2502,10 @@ pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Restore
             )))
         }
     }
-    folder_present(&pre_dir).map_err(nothing_moved)?;
+    let has_pre_dir = folder_present(&pre_dir).map_err(nothing_moved)?;
+    if has_pre_dir {
+        verify_pre_restore_owner(&pre_dir, &journal.restore_id).map_err(nothing_moved)?;
+    }
 
     if journal.committed {
         // The restore landed; only cleanup was interrupted. Finishing it is
@@ -2476,8 +2534,19 @@ pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Restore
         .iter()
         .filter(|root| root.state != RootState::Absent)
     {
-        match agora_game_api::probe(pre_dir.join(&root.name)) {
-            agora_game_api::Probe::Present(_) => backed_up.push(root.name.clone()),
+        let backup_path = pre_dir.join(&root.name);
+        match agora_game_api::probe(&backup_path) {
+            agora_game_api::Probe::Present(_) => {
+                if !backup_is_proven(&pre_dir, &root.name, &journal.backups)
+                    .map_err(nothing_moved)?
+                {
+                    return Err(nothing_moved(format!(
+                        "has a backup for '{}' without matching operation-bound proof",
+                        root.name
+                    )));
+                }
+                backed_up.push(root.name.clone());
+            }
             // A root with no backup had not moved when the process stopped; nothing to put back.
             agora_game_api::Probe::Absent => {}
             agora_game_api::Probe::CantTell(error) => {
@@ -2503,10 +2572,10 @@ pub(crate) fn recover_interrupted_restore(instance_dir: &Path) -> Result<Restore
         &mut kept,
     )?;
     // Every backup went back: whatever the backup folder still holds is not the restore's.
-    clear_restore_folder(&pre_dir, &[], &mut kept, "backup")
+    clear_pre_restore_folder(&pre_dir, &[], &[], &mut kept)
         .map_err(|e| format!("failed to clean recovered restore backup: {e}"))?;
-    remove_record(&marker).map_err(|e| format!("failed to clear restore marker: {e}"))?;
     remove_record(&journal_path).map_err(|e| format!("failed to clear restore journal: {e}"))?;
+    remove_record(&marker).map_err(|e| format!("failed to clear restore marker: {e}"))?;
     Ok(kept.into_recovery())
 }
 
@@ -2536,7 +2605,7 @@ fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
     for folder in [from.parent(), to.parent()].into_iter().flatten() {
         crate::staged_apply::plain_directory(folder).map_err(|e| e.to_string())?;
     }
-    crate::recovery::durable_rename(from, to, false)
+    crate::recovery::durable_rename_no_replace(from, to)
         .map_err(|e| format!("could not move {} to {}: {e}", from.display(), to.display()))
 }
 
@@ -2562,15 +2631,149 @@ fn identity_of(path: &Path) -> std::io::Result<Option<crate::recovery::PathIdent
     }
 }
 
-/// Whether the live `name` is provably the root this restore promoted: the journal recorded it, as
-/// this file on disk, before moving it in. Anything else (a folder the player made after a crash,
-/// one that cannot be examined) is not, and is never deleted.
+/// Identity of an entry moved into `.agora_pre_restore` (links allowed as entries, never followed).
+fn entry_identity(path: &Path) -> std::io::Result<Option<crate::recovery::PathIdentity>> {
+    crate::recovery::entry_identity(path)
+}
+
+/// Verify `.agora_pre_restore` carries this restore's operation-bound owner marker as a plain file.
+fn verify_pre_restore_owner(pre_dir: &Path, restore_id: &str) -> Result<(), String> {
+    let owner_path = pre_dir.join(PRE_RESTORE_OWNER_FILE);
+    match fs::symlink_metadata(&owner_path) {
+        Ok(meta) if meta.is_file() && !agora_game_api::is_a_reparse_point(&meta) => {}
+        Ok(_) => {
+            return Err(format!(
+                "backup folder {} has an owner marker that is not a plain file",
+                pre_dir.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "backup folder {} is missing its restore owner marker",
+                pre_dir.display()
+            ))
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot examine backup owner marker {}: {error}",
+                owner_path.display()
+            ))
+        }
+    }
+    let bytes = fs::read(&owner_path).map_err(|e| {
+        format!(
+            "cannot read backup owner marker {}: {e}",
+            owner_path.display()
+        )
+    })?;
+    if bytes != restore_id.as_bytes() {
+        return Err(format!(
+            "backup folder {} belongs to another restore",
+            pre_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the entry `name` inside `.agora_pre_restore` matches the identity recorded in
+/// `backups` before the restore moved it aside.
+fn backup_is_proven(pre_dir: &Path, name: &str, backups: &[BackupRoot]) -> Result<bool, String> {
+    let Some(recorded) = backups.iter().find(|backup| backup.name == name) else {
+        return Ok(false);
+    };
+    match entry_identity(&pre_dir.join(name)) {
+        Ok(Some(identity)) => Ok(identity == recorded.identity),
+        Ok(None) => Ok(false),
+        Err(error) => Err(format!("cannot verify backup '{name}': {error}")),
+    }
+}
+
+/// Whether the live `name` is provably the root this restore promoted AND every file and folder
+/// inside it still matches what the restore extracted (`proof.files`). Anything else (a file the
+/// player added or edited after a crash, a link, an unreadable entry, or a journal without file
+/// proofs) returns `false`, so rollback preserves it instead of deleting it.
 fn promoted_by_the_restore(path: &Path, name: &str, proofs: &[PromotedRoot]) -> bool {
-    let recorded = proofs.iter().find(|proof| proof.name == name);
-    matches!(
-        (recorded, identity_of(path)),
-        (Some(proof), Ok(Some(identity))) if proof.identity == identity
-    )
+    let Some(proof) = proofs.iter().find(|proof| proof.name == name) else {
+        return false;
+    };
+    if proof.files.is_empty() {
+        return false;
+    }
+    match identity_of(path) {
+        Ok(Some(identity)) if identity == proof.identity => {}
+        _ => return false,
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) if !agora_game_api::is_a_reparse_point(&meta) => meta,
+        _ => return false,
+    };
+    if meta.is_file() {
+        if proof.files.len() != 1 || proof.files[0].relative_path != name {
+            return false;
+        }
+        return matches!(
+            check_blob_file(path, &proof.files[0].sha256, proof.files[0].size),
+            Ok(true)
+        );
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    let expected_files: std::collections::HashMap<&str, &PromotedFile> = proof
+        .files
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect();
+    let mut expected_dirs: HashSet<String> = HashSet::new();
+    for file in &proof.files {
+        let mut cursor = file.relative_path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            expected_dirs.insert(parent.to_string());
+            cursor = parent;
+        }
+    }
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut stack = vec![(path.to_path_buf(), name.to_string())];
+    while let Some((dir, dir_rel)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => return false,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let entry_path = entry.path();
+            let Some(entry_name) = entry.file_name().to_str().map(str::to_owned) else {
+                return false;
+            };
+            let entry_meta = match fs::symlink_metadata(&entry_path) {
+                Ok(m) if !agora_game_api::is_a_reparse_point(&m) => m,
+                _ => return false,
+            };
+            let rel = format!("{dir_rel}/{entry_name}");
+            if entry_meta.is_dir() {
+                if !expected_dirs.contains(&rel) {
+                    return false;
+                }
+                stack.push((entry_path, rel));
+            } else if entry_meta.is_file() {
+                let Some(expected) = expected_files.get(rel.as_str()) else {
+                    return false;
+                };
+                if !matches!(
+                    check_blob_file(&entry_path, &expected.sha256, expected.size),
+                    Ok(true)
+                ) {
+                    return false;
+                }
+                seen_files.insert(rel);
+            } else {
+                return false;
+            }
+        }
+    }
+    seen_files.len() == expected_files.len()
 }
 
 /// What settling an interrupted restore left that the user should hear about.
@@ -2638,14 +2841,34 @@ impl<'a> Kept<'a> {
     }
 }
 
-/// Empty the restore's own folder `folder` and remove it: an entry `proven` names (a root the
-/// journal recorded there) is deleted, anything else is kept aside, never deleted. A folder that
-/// is not there is fine; one that is not a plain folder is refused before anything is touched.
-fn clear_restore_folder(
+/// Remove a proven backup entry without ever following links (a link itself is unlinked as a link;
+/// a plain directory is walked and removed entry by entry).
+fn remove_plain_backup_entry(path: &Path) -> Result<(), String> {
+    let kind = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot examine {}: {e}", path.display()))?;
+    if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) {
+        let entries = fs::read_dir(path)
+            .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+            .map_err(|e| format!("cannot list {}: {e}", path.display()))?;
+        for entry in entries {
+            remove_plain_backup_entry(&entry.path())?;
+        }
+        fs::remove_dir(path).map_err(|e| format!("could not remove {}: {e}", path.display()))
+    } else {
+        fs::remove_file(path)
+            .or_else(|_| fs::remove_dir(path))
+            .map_err(|e| format!("could not remove {}: {e}", path.display()))
+    }
+}
+
+/// Empty `.agora_pre_restore` and remove it: an entry `proven_names` names whose on-disk identity
+/// matches `backups` is deleted without following links; anything else is kept aside, never
+/// deleted. A folder that is not there is fine; one that is not a plain folder is refused.
+fn clear_pre_restore_folder(
     folder: &Path,
-    proven: &[&str],
+    proven_names: &[&str],
+    backups: &[BackupRoot],
     kept: &mut Kept<'_>,
-    group: &str,
 ) -> Result<(), String> {
     if !folder_present(folder)? {
         return Ok(());
@@ -2655,24 +2878,61 @@ fn clear_restore_folder(
         .map_err(|e| format!("cannot list {}: {e}", folder.display()))?;
     for entry in entries {
         let path = entry.path();
-        let recorded = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| proven.contains(&name));
-        if !recorded {
-            kept.keep(&path, group)?;
+        if entry.file_name() == PRE_RESTORE_OWNER_FILE {
             continue;
         }
-        let kind = fs::symlink_metadata(&path)
-            .map_err(|e| format!("cannot examine {}: {e}", path.display()))?;
-        let removed = if kind.is_dir() && !agora_game_api::is_a_reparse_point(&kind) {
-            fs::remove_dir_all(&path)
-        } else {
-            // A link is removed as a link (a folder link needs remove_dir on Windows); its
-            // target is never touched.
-            fs::remove_file(&path).or_else(|_| fs::remove_dir(&path))
-        };
-        removed.map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+        let proven = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| proven_names.contains(&name))
+            && entry
+                .file_name()
+                .to_str()
+                .map(|name| backup_is_proven(folder, name, backups))
+                .transpose()?
+                .unwrap_or(false);
+        if !proven {
+            kept.keep(&path, "backup")?;
+            continue;
+        }
+        remove_plain_backup_entry(&path)?;
+    }
+    remove_record(&folder.join(PRE_RESTORE_OWNER_FILE)).map_err(|e| {
+        format!(
+            "could not remove {}: {e}",
+            folder.join(PRE_RESTORE_OWNER_FILE).display()
+        )
+    })?;
+    fs::remove_dir(folder).map_err(|e| format!("could not remove {}: {e}", folder.display()))?;
+    crate::recovery::sync_parent(folder).map_err(|e| format!("{}: {e}", folder.display()))
+}
+
+/// Empty the rollback displacement folder `.agora_failed_restore_<id>` and remove it: only
+/// displaced promoted roots whose contents still match `proofs` are deleted file-by-file; anything
+/// else is kept aside, never deleted.
+fn clear_failed_restore_dir(
+    folder: &Path,
+    displaced: &[&str],
+    proofs: &[PromotedRoot],
+    kept: &mut Kept<'_>,
+) -> Result<(), String> {
+    if !folder_present(folder)? {
+        return Ok(());
+    }
+    let entries = fs::read_dir(folder)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| format!("cannot list {}: {e}", folder.display()))?;
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_str().map(str::to_owned);
+        let proven = name
+            .as_deref()
+            .is_some_and(|n| displaced.contains(&n) && promoted_by_the_restore(&path, n, proofs));
+        if !proven {
+            kept.keep(&path, "displaced")?;
+            continue;
+        }
+        remove_plain_backup_entry(&path)?;
     }
     fs::remove_dir(folder).map_err(|e| format!("could not remove {}: {e}", folder.display()))?;
     crate::recovery::sync_parent(folder).map_err(|e| format!("{}: {e}", folder.display()))
@@ -2682,11 +2942,12 @@ fn extract_and_verify(
     instance_dir: &Path,
     snapshot_id: &str,
     extract_dir: &Path,
-) -> Result<SnapshotManifest, String> {
+) -> Result<(SnapshotManifest, Vec<PromotedFile>), String> {
     let manifest_path = snapshot_manifest_path(instance_dir, snapshot_id);
     if manifest_path.is_file() {
         let manifest = read_manifest_file(&manifest_path, snapshot_id)?;
         let mut seen = HashSet::new();
+        let mut extracted = Vec::new();
         for file_entry in &manifest.files {
             if file_entry.absent {
                 continue;
@@ -2775,8 +3036,13 @@ fn extract_and_verify(
                     ));
                 }
             }
+            extracted.push(PromotedFile {
+                relative_path: file_entry.relative_path.clone(),
+                size,
+                sha256: actual_hash,
+            });
         }
-        return Ok(manifest);
+        return Ok((manifest, extracted));
     }
 
     let zip_path = snapshot_zip_path(instance_dir, snapshot_id);
@@ -2787,6 +3053,7 @@ fn extract_and_verify(
     let manifest = read_manifest(&mut archive, snapshot_id)?;
 
     let mut seen = HashSet::new();
+    let mut extracted = Vec::new();
     for file_entry in &manifest.files {
         validate_relative_path(&file_entry.relative_path)?;
         if !seen.insert(file_entry.relative_path.clone()) {
@@ -2845,9 +3112,14 @@ fn extract_and_verify(
         output_file
             .sync_all()
             .map_err(|e| format!("failed to sync {}: {e}", file_entry.relative_path))?;
+        extracted.push(PromotedFile {
+            relative_path: file_entry.relative_path.clone(),
+            size: contents.len() as u64,
+            sha256: actual_hash,
+        });
     }
 
-    Ok(manifest)
+    Ok((manifest, extracted))
 }
 
 fn read_manifest_file(path: &Path, snapshot_id: &str) -> Result<SnapshotManifest, String> {
@@ -3234,16 +3506,36 @@ struct RestoreJournal {
     /// Set once every promotion has landed. Before this, recovery rolls back;
     /// after it, recovery only finishes cleanup.
     committed: bool,
-    /// Each root the restore promoted, recorded just before it was moved in. Rollback removes a
-    /// live root only when it is still the file recorded here; a journal written before this
-    /// field proves nothing, so its live roots are kept aside instead.
+    /// Each root the restore promoted, recorded just before it was moved in, together with the
+    /// extracted files and hashes. Rollback removes a live root only when it is still the file
+    /// recorded here and every entry inside it matches `files`; anything else is preserved.
     #[serde(default)]
     promoted: Vec<PromotedRoot>,
+    /// Each pre-restore root moved into `.agora_pre_restore`, recorded just before moving it.
+    #[serde(default)]
+    backups: Vec<BackupRoot>,
+}
+
+/// One file a restore extracted into a promoted root, with its verified size and SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PromotedFile {
+    relative_path: String,
+    size: u64,
+    sha256: String,
 }
 
 /// A root a restore promoted, as the file on disk it is (a move keeps a file's identity).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PromotedRoot {
+    name: String,
+    identity: crate::recovery::PathIdentity,
+    #[serde(default)]
+    files: Vec<PromotedFile>,
+}
+
+/// A pre-restore root backed up into `.agora_pre_restore`, recorded before moving it aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BackupRoot {
     name: String,
     identity: crate::recovery::PathIdentity,
 }
@@ -3437,11 +3729,10 @@ fn rollback_restore(
     }
 
     if errors.is_empty() {
-        // Only what this rollback displaced as proven is deleted with its folder.
-        if let Err(error) = clear_restore_folder(&failed_dir, &displaced, kept, "displaced") {
+        // Only what this rollback displaced as proven (and still matching `proofs`) is deleted.
+        if let Err(error) = clear_failed_restore_dir(&failed_dir, &displaced, proofs, kept) {
             eprintln!("[snapshot] the rollback's displacement folder was not cleared: {error}");
         }
-        let _ = remove_record(&instance_dir.join(RESTORE_MARKER));
         Ok(())
     } else {
         Err(format!(
@@ -3515,14 +3806,23 @@ pub(crate) fn recovery_notes(recovery: &RestoreRecovery) -> Vec<String> {
     notes
 }
 
-/// Clear the restore journal once the transaction is over without leaving work behind.
+/// Clean up `.agora_pre_restore` (keeping anything unexpected aside), then retire the restore
+/// journal BEFORE removing the last ownership proof (`RESTORE_MARKER`).
 ///
-/// A rollback that could not finish keeps it: the journal names the pre-restore state, so recovery
-/// — or the person, with the paths the error printed — can still act on what is left (MASTER_SPEC
-/// §32.11). Removing it would make the failed transaction look like one that never started.
-fn clear_journal_unless_failed<T>(instance_dir: &Path, rollback: &Result<T, String>) {
+/// A rollback that could not finish keeps all of them: the journal names the pre-restore state, so
+/// recovery — or the person, with the paths the error printed — can still act on what is left
+/// (MASTER_SPEC §32.11). Removing it would make the failed transaction look like one that never
+/// started.
+fn finish_rollback_records(
+    instance_dir: &Path,
+    pre_dir: &Path,
+    rollback: &Result<RestoreRecovery, String>,
+) {
     if rollback.is_ok() {
-        let _ = fs::remove_file(restore_journal_path(instance_dir));
+        let mut kept = Kept::new(instance_dir);
+        let _ = clear_pre_restore_folder(pre_dir, &[], &[], &mut kept);
+        let _ = remove_record(&restore_journal_path(instance_dir));
+        let _ = remove_record(&instance_dir.join(RESTORE_MARKER));
     }
 }
 
@@ -4891,6 +5191,7 @@ mod tests {
         let inst = make_instance(&tmp);
         let pre = pre_restore_dir(&inst);
         fs::create_dir_all(pre.join("characters")).unwrap();
+        fs::write(pre.join(PRE_RESTORE_OWNER_FILE), b"interrupted").unwrap();
         fs::write(pre.join("characters").join("hero.sav"), b"level 1").unwrap();
         fs::create_dir_all(inst.join("characters")).unwrap();
         fs::write(inst.join("characters").join("hero.sav"), b"partial").unwrap();
@@ -4916,6 +5217,10 @@ mod tests {
             }],
             committed: false,
             promoted: Vec::new(),
+            backups: vec![BackupRoot {
+                name: "characters".into(),
+                identity: entry_identity(&pre.join("characters")).unwrap().unwrap(),
+            }],
         }
         .write(&inst)
         .unwrap();
@@ -5098,6 +5403,7 @@ mod tests {
         .unwrap();
         let pre = pre_restore_dir(&inst);
         fs::create_dir_all(&pre).unwrap();
+        fs::write(pre.join(PRE_RESTORE_OWNER_FILE), b"interrupted").unwrap();
         fs::rename(inst.join("mods"), pre.join("mods")).unwrap();
         fs::create_dir_all(inst.join("mods")).unwrap();
         fs::write(
@@ -5120,6 +5426,10 @@ mod tests {
             }],
             committed: false,
             promoted: Vec::new(),
+            backups: vec![BackupRoot {
+                name: "mods".into(),
+                identity: entry_identity(&pre.join("mods")).unwrap().unwrap(),
+            }],
         }
         .write(&inst)
         .unwrap();
@@ -5525,10 +5835,26 @@ mod tests {
             state: RootState::Directory,
         });
         // The fixture's `mods` is the partial restore's too: recorded as it was promoted.
-        for name in ["mods", "shaderpacks"] {
+        for (name, rel, bytes) in [
+            (
+                "mods",
+                "mods/test.jar",
+                b"partial snapshot state".as_slice(),
+            ),
+            (
+                "shaderpacks",
+                "shaderpacks/from-snapshot.zip",
+                b"x".as_slice(),
+            ),
+        ] {
             journal.promoted.push(PromotedRoot {
                 name: name.into(),
                 identity: identity_of(&inst.join(name)).unwrap().unwrap(),
+                files: vec![PromotedFile {
+                    relative_path: rel.into(),
+                    size: bytes.len() as u64,
+                    sha256: sha256_hex(bytes),
+                }],
             });
         }
         journal.write(&inst).unwrap();
@@ -5628,6 +5954,7 @@ mod tests {
 
         let pre = pre_restore_dir(&inst);
         fs::create_dir_all(&pre).unwrap();
+        fs::write(pre.join(PRE_RESTORE_OWNER_FILE), b"interrupted").unwrap();
         fs::rename(inst.join("mods"), pre.join("mods")).unwrap();
         fs::create_dir_all(inst.join("mods")).unwrap();
         fs::write(
@@ -5650,6 +5977,10 @@ mod tests {
             }],
             committed: false,
             promoted: Vec::new(),
+            backups: vec![BackupRoot {
+                name: "mods".into(),
+                identity: entry_identity(&pre.join("mods")).unwrap().unwrap(),
+            }],
         }
         .write(&inst)
         .unwrap();
@@ -5681,6 +6012,7 @@ mod tests {
         fs::write(inst.join("shaderpacks").join("from-snapshot.zip"), b"x").unwrap();
         let pre = pre_restore_dir(&inst);
         fs::create_dir_all(&pre).unwrap();
+        fs::write(pre.join(PRE_RESTORE_OWNER_FILE), b"crashed").unwrap();
         fs::write(inst.join(RESTORE_MARKER), b"crashed").unwrap();
         RestoreJournal {
             schema_version: RESTORE_JOURNAL_SCHEMA_VERSION,
@@ -5699,7 +6031,13 @@ mod tests {
             promoted: vec![PromotedRoot {
                 name: "shaderpacks".into(),
                 identity: identity_of(&inst.join("shaderpacks")).unwrap().unwrap(),
+                files: vec![PromotedFile {
+                    relative_path: "shaderpacks/from-snapshot.zip".into(),
+                    size: 1,
+                    sha256: sha256_hex(b"x"),
+                }],
             }],
+            backups: Vec::new(),
         }
         .write(&inst)
         .unwrap();
@@ -5878,6 +6216,299 @@ mod tests {
         // A path mapped inside a folder does not own that folder: `user` is not tracked just
         // because `user/Plugins.txt` is (MASTER_SPEC §32.7).
         assert!(!scope_contains(&["user/Plugins.txt"], "user"));
+    }
+
+    // -- Review batch 6 (S1): promoted tree content proof, backup proof, marker & retirement order
+
+    /// S1: if the player adds or edits files inside a promoted directory after a crash, its root
+    /// identity still matches, so rollback must preserve the modified tree aside and report it
+    /// rather than deleting it recursively.
+    #[test]
+    fn rollback_preserves_promoted_root_when_player_adds_or_edits_files_inside() {
+        let tmp = TempDir::new().unwrap();
+        let inst = make_instance(&tmp);
+        fs::create_dir_all(inst.join("saves").join("original")).unwrap();
+        fs::write(
+            inst.join("saves").join("original").join("level.dat"),
+            b"original player world",
+        )
+        .unwrap();
+        let snap = create_snapshot_scoped(
+            &inst,
+            Some("before crash"),
+            &["saves", "mods", "config", "options.txt"],
+        )
+        .unwrap();
+
+        // Player played before attempting restore: different original world.
+        fs::write(
+            inst.join("saves").join("original").join("level.dat"),
+            b"newer original world",
+        )
+        .unwrap();
+
+        // Interrupt a restore right after `saves` is promoted (`fail_after_promotions` after
+        // `saves` is promoted — simulate manually by doing a restore that fails on the 2nd root,
+        // or by inspecting/simulating crash after promotion).
+        // Let's simulate the exact crash state that `restore_snapshot_impl` leaves after promoting
+        // `saves`: backup in `.agora_pre_restore`, `saves` promoted from snapshot, journal + marker.
+        let restore_id = "s1-crash-after-promote";
+        let pre = pre_restore_dir(&inst);
+        fs::create_dir_all(&pre).unwrap();
+        fs::write(pre.join(PRE_RESTORE_OWNER_FILE), restore_id.as_bytes()).unwrap();
+        fs::rename(inst.join("saves"), pre.join("saves")).unwrap();
+        fs::create_dir_all(inst.join("saves").join("original")).unwrap();
+        fs::write(
+            inst.join("saves").join("original").join("level.dat"),
+            b"original player world",
+        )
+        .unwrap();
+        fs::write(inst.join(RESTORE_MARKER), restore_id.as_bytes()).unwrap();
+        RestoreJournal {
+            schema_version: RESTORE_JOURNAL_SCHEMA_VERSION,
+            restore_id: restore_id.into(),
+            snapshot_id: snap.id,
+            original: vec![SnapshotRoot {
+                name: "saves".into(),
+                state: RootState::Directory,
+            }],
+            target: vec![SnapshotRoot {
+                name: "saves".into(),
+                state: RootState::Directory,
+            }],
+            committed: false,
+            promoted: vec![PromotedRoot {
+                name: "saves".into(),
+                identity: identity_of(&inst.join("saves")).unwrap().unwrap(),
+                files: vec![PromotedFile {
+                    relative_path: "saves/original/level.dat".into(),
+                    size: b"original player world".len() as u64,
+                    sha256: sha256_hex(b"original player world"),
+                }],
+            }],
+            backups: vec![BackupRoot {
+                name: "saves".into(),
+                identity: entry_identity(&pre.join("saves")).unwrap().unwrap(),
+            }],
+        }
+        .write(&inst)
+        .unwrap();
+
+        // After the crash, the player creates a new world inside the promoted `saves` folder.
+        fs::create_dir_all(inst.join("saves").join("player_new_world")).unwrap();
+        fs::write(
+            inst.join("saves")
+                .join("player_new_world")
+                .join("level.dat"),
+            b"player new world after crash",
+        )
+        .unwrap();
+
+        let recovery = recover_interrupted_restore(&inst).unwrap();
+
+        assert_eq!(
+            fs::read(inst.join("saves").join("original").join("level.dat")).unwrap(),
+            b"newer original world",
+            "the pre-restore backup was put back"
+        );
+        let kept = recovery
+            .kept
+            .expect("the promoted root with player additions must be preserved aside, not deleted");
+        assert!(
+            files_of(&kept)
+                .into_iter()
+                .any(|(name, bytes)| name.contains("player_new_world")
+                    && bytes == b"player new world after crash"),
+            "player's new world after crash must survive in kept: {}",
+            kept.display()
+        );
+    }
+
+    /// S1: a missing restore marker is needs-a-hand, not accepted, on both rollback and committed
+    /// cleanup.
+    #[test]
+    fn missing_restore_marker_needs_a_hand_and_moves_nothing() {
+        for committed in [false, true] {
+            let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
+            let mut journal = RestoreJournal::read(&inst).unwrap().unwrap();
+            journal.committed = committed;
+            journal.write(&inst).unwrap();
+            fs::remove_file(inst.join(RESTORE_MARKER)).unwrap();
+            let before = files_of(&inst);
+
+            let err = recover_interrupted_restore(&inst)
+                .expect_err("a missing restore marker must refuse recovery");
+            assert!(
+                err.contains("marker") || err.contains("restore"),
+                "committed={committed}: {err}"
+            );
+            assert_eq!(
+                files_of(&inst),
+                before,
+                "committed={committed}: nothing moved when marker is missing"
+            );
+            assert!(
+                restore_journal_path(&inst).exists(),
+                "committed={committed}: journal kept"
+            );
+        }
+    }
+
+    /// S1: rollback and committed cleanup require operation-bound proof for backup roots before
+    /// restoring or deleting them.
+    #[test]
+    fn backup_roots_require_operation_bound_proof() {
+        // Uncommitted rollback must refuse to restore a backup whose identity does not match or
+        // whose `.agora_pre_restore` lacks the restore owner marker.
+        {
+            let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
+            fs::remove_file(pre_restore_dir(&inst).join(PRE_RESTORE_OWNER_FILE)).unwrap();
+            let before = files_of(&inst);
+            let err = recover_interrupted_restore(&inst)
+                .expect_err("rollback must refuse backup dir without owner marker");
+            assert!(err.contains("owner marker"), "{err}");
+            assert_eq!(files_of(&inst), before, "nothing moved on refusal");
+        }
+        {
+            let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
+            fs::remove_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
+            fs::create_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
+            fs::write(
+                pre_restore_dir(&inst).join("mods").join("unproven.jar"),
+                b"unrelated folder",
+            )
+            .unwrap();
+            let before = files_of(&inst);
+            let err = recover_interrupted_restore(&inst)
+                .expect_err("rollback must refuse backup root without matching identity proof");
+            assert!(err.contains("operation-bound proof"), "{err}");
+            assert_eq!(files_of(&inst), before, "nothing moved on refusal");
+        }
+
+        // Committed cleanup must not delete an unproven backup folder at `.agora_pre_restore/mods`.
+        let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
+        let mut journal = RestoreJournal::read(&inst).unwrap().unwrap();
+        journal.committed = true;
+        journal.write(&inst).unwrap();
+        // Replace the backup `mods` with another folder of the same name.
+        fs::remove_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
+        fs::create_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
+        fs::write(
+            pre_restore_dir(&inst).join("mods").join("unproven.jar"),
+            b"unrelated folder",
+        )
+        .unwrap();
+
+        let recovery = recover_interrupted_restore(&inst);
+        // Either it refuses before deleting, or it keeps the unproven folder aside; it must NEVER
+        // delete `unproven.jar`.
+        match recovery {
+            Ok(done) => {
+                let kept = done
+                    .kept
+                    .expect("unproven backup folder must be kept aside, not deleted");
+                assert!(
+                    files_of(&kept)
+                        .into_iter()
+                        .any(|(name, bytes)| name.ends_with("unproven.jar")
+                            && bytes == b"unrelated folder"),
+                    "unproven backup was deleted instead of kept"
+                );
+            }
+            Err(_) => {
+                assert_eq!(
+                    fs::read(pre_restore_dir(&inst).join("mods").join("unproven.jar")).unwrap(),
+                    b"unrelated folder",
+                    "unproven backup stays intact on refusal"
+                );
+            }
+        }
+    }
+
+    /// S1: retiring the journal happens before removing the last ownership proof (`RESTORE_MARKER`).
+    #[test]
+    fn retires_restore_journal_before_removing_restore_marker() {
+        let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
+        let mut journal = RestoreJournal::read(&inst).unwrap().unwrap();
+        journal.committed = true;
+        journal.write(&inst).unwrap();
+        // Hold the marker open without FILE_SHARE_DELETE on Windows (or make inst read-only on Unix?
+        // Actually on Windows opening without share_delete fails remove_file on the marker).
+        #[cfg(windows)]
+        let _held_marker = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(inst.join(RESTORE_MARKER))
+                .unwrap()
+        };
+
+        #[cfg(windows)]
+        {
+            let err = finish_committed_restore(&inst, &journal)
+                .expect_err("marker cannot be removed while held");
+            assert!(err.contains("marker"), "{err}");
+            assert!(
+                !restore_journal_path(&inst).exists(),
+                "journal must be retired BEFORE removing the last ownership proof (marker)"
+            );
+            assert!(
+                inst.join(RESTORE_MARKER).exists(),
+                "marker stays until it can be removed"
+            );
+        }
+    }
+
+    /// S1: if a root was originally absent before the restore, and the player edits a file inside
+    /// the promoted directory after the crash (keeping the directory identity and even the file's
+    /// name), rollback leaves the edited directory untouched in place and reports it.
+    #[test]
+    fn rollback_leaves_edited_absent_promoted_root_in_place() {
+        let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
+        fs::create_dir_all(inst.join("saves").join("world")).unwrap();
+        fs::write(
+            inst.join("saves").join("world").join("level.dat"),
+            b"snapshot world",
+        )
+        .unwrap();
+        let mut journal = RestoreJournal::read(&inst).unwrap().unwrap();
+        journal.original.push(SnapshotRoot {
+            name: "saves".into(),
+            state: RootState::Absent,
+        });
+        journal.target.push(SnapshotRoot {
+            name: "saves".into(),
+            state: RootState::Directory,
+        });
+        journal.promoted.push(PromotedRoot {
+            name: "saves".into(),
+            identity: identity_of(&inst.join("saves")).unwrap().unwrap(),
+            files: vec![PromotedFile {
+                relative_path: "saves/world/level.dat".into(),
+                size: b"snapshot world".len() as u64,
+                sha256: sha256_hex(b"snapshot world"),
+            }],
+        });
+        journal.write(&inst).unwrap();
+
+        // Player edits the promoted file in place after the crash.
+        fs::write(
+            inst.join("saves").join("world").join("level.dat"),
+            b"player edited world",
+        )
+        .unwrap();
+
+        let recovery = recover_interrupted_restore(&inst).unwrap();
+
+        assert_eq!(
+            fs::read(inst.join("saves").join("world").join("level.dat")).unwrap(),
+            b"player edited world",
+            "edited promoted root that was absent before restore must stay untouched in place"
+        );
+        assert_eq!(recovery.left_in_place, vec!["saves".to_string()]);
+        rolled_back(&inst);
     }
 
     fn write_test_archive(path: &Path, entries: &[(&str, &[u8])]) {

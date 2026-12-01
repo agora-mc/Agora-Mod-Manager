@@ -847,3 +847,92 @@ fn a_journal_folder_that_cannot_be_removed_is_not_called_settled() {
         "the mod itself was put back"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review batch 6 (S4b): forward conversion stays inside the instance and
+// unlisted-file recovery stops on unreadable files.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn forward_conversion_refuses_linked_mods_folder_without_moving_external_files() {
+    let (tmp, ctx) = test_ctx();
+    let mod_bytes = b"external shared mod bytes".repeat(8);
+    let manifest = manifest_with(vec![entry("outside.jar", &sha256_hex(&mod_bytes), true)]);
+    let dir = setup_instance(&ctx, &manifest);
+
+    let outside_mods = tmp.path().join("outside-mods");
+    std::fs::create_dir_all(&outside_mods).unwrap();
+    std::fs::write(outside_mods.join("outside.jar"), &mod_bytes).unwrap();
+    std::fs::remove_dir_all(dir.join("mods")).unwrap();
+    assert!(
+        make_folder_link(&outside_mods, &dir.join("mods")),
+        "this process cannot create a folder link, so the check must not be skipped silently"
+    );
+
+    let refused = convert_instance(&ctx, "inst", PlacementMode::Link)
+        .expect_err("forward conversion must refuse a linked mods folder");
+
+    let message = refused.to_string().to_ascii_lowercase();
+    assert!(
+        message.contains("link") || message.contains("unlink") || message.contains("by hand"),
+        "expected a plain refusal naming the link: {refused}"
+    );
+    assert_eq!(
+        std::fs::read(outside_mods.join("outside.jar")).unwrap(),
+        mod_bytes,
+        "the external mod bytes must stay untouched"
+    );
+    assert!(
+        !same_file(
+            &outside_mods.join("outside.jar"),
+            &ctx.paths.content_object_path(&sha256_hex(&mod_bytes))
+        ),
+        "the external mod must not be replaced by a store link"
+    );
+    assert!(
+        !dir.join(".agora/content-convert").exists(),
+        "no conversion journal should be left behind"
+    );
+}
+
+#[test]
+fn recovery_stops_when_an_unlisted_target_cannot_be_read() {
+    let (_tmp, ctx) = test_ctx();
+    let (dir, kept_bytes) = interrupted_with_a_missing_mod(&ctx);
+    let stray_journal = b"unlisted journal copy".to_vec();
+    let stray_target = b"unlisted live target".to_vec();
+    std::fs::write(
+        dir.join(".agora/content-convert/mods/stray.jar"),
+        &stray_journal,
+    )
+    .unwrap();
+    let target = dir.join("mods/stray.jar");
+    std::fs::write(&target, &stray_target).unwrap();
+    let held = unreadable(&target);
+
+    let refused =
+        agora_core::instance_runtime::InstanceGuard::for_mutation(&ctx, "inst", "a change")
+            .unwrap_err();
+    drop(held);
+
+    assert_eq!(refused.code(), "ERR_INSTANCE_NEEDS_ATTENTION", "{refused}");
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        stray_target,
+        "unreadable target stays in place"
+    );
+    assert_eq!(
+        std::fs::read(dir.join(".agora/content-convert/mods/stray.jar")).unwrap(),
+        stray_journal,
+        "the unlisted journal copy stays when its target cannot be hashed"
+    );
+    assert_eq!(
+        std::fs::read(dir.join(".agora/content-convert/mods/kept.jar")).unwrap(),
+        kept_bytes,
+        "nothing else moves when planning fails"
+    );
+    assert!(
+        !dir.join(".agora/moved-aside").exists(),
+        "nothing should be moved aside on a read error"
+    );
+}
