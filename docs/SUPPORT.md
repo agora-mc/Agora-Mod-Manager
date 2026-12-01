@@ -108,3 +108,9 @@ Where Microsoft credentials live depends on the platform and the root:
 - **Portable copy (`portable.txt`):** both sign-ins stay in the copy's own folder, encrypted with a device key that travels with them.
 
 All signed-in Microsoft accounts are kept together in one encrypted record that is replaced in a single write. A killed process leaves either the previous complete record or the new one, and an unreadable record is reported as an error rather than shown as an empty account list.
+
+## Filesystems without atomic no-replace renames
+
+Recovery, snapshot restore, and content-store conversion refuse to move a file when the filesystem cannot perform an atomic no-replace rename (`RENAME_NOREPLACE` on Linux, for example on `ntfs-3g` FUSE mounts, NFS, or CIFS; `RENAME_EXCL` on macOS). Without atomic support, checking first and renaming afterward leaves a brief window in which a file another program creates at the destination could be replaced.
+
+If your data root or instances live on such a filesystem and you accept that window while no other program is writing there, set `AGORA_ALLOW_NON_ATOMIC_RENAME=1` and retry the command. Leave it unset otherwise, or move the data root onto a native filesystem that supports atomic no-replace renames.

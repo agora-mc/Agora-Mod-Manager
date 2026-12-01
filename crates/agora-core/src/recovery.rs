@@ -314,7 +314,7 @@ pub(crate) fn move_file_below(base: &Path, from: &Path, to: &Path) -> LauncherRe
     if walk_below(base, &to_relative, true)?.is_some() {
         return Err(refused(format!("{} is occupied", to.display())));
     }
-    durable_rename(from, to, false).map_err(|error| {
+    durable_rename_no_replace(from, to).map_err(|error| {
         journal_error(format!(
             "could not move {} to {}: {error}",
             from.display(),
@@ -394,10 +394,65 @@ fn walk_below(
     Ok(None)
 }
 
-/// `rename`, refused by the OS itself when `to` exists: a check beforehand alone leaves a moment in
-/// which a file another program creates there would be replaced.
 #[cfg(not(windows))]
-fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+fn allow_non_atomic_rename() -> bool {
+    std::env::var_os("AGORA_ALLOW_NON_ATOMIC_RENAME").is_some_and(|value| value == "1")
+}
+
+/// What a no-replace rename should do when the OS or filesystem lacks an atomic no-replace rename.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoReplaceFallback {
+    /// Recovery callers: refuse with an `Unsupported` error naming the filesystem limitation
+    /// unless `AGORA_ALLOW_NON_ATOMIC_RENAME=1` explicitly opts in.
+    Refuse,
+    /// Non-recovery callers that explicitly accept a check-then-rename fallback.
+    Allow,
+}
+
+#[cfg(any(not(windows), test))]
+fn finish_no_replace(
+    from: &Path,
+    to: &Path,
+    os_error: std::io::Error,
+    fallback: NoReplaceFallback,
+    allow_non_atomic_opt_in: bool,
+    check_dest: impl FnOnce(&Path) -> std::io::Result<std::fs::Metadata>,
+    plain_rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let effective = match fallback {
+        NoReplaceFallback::Refuse if allow_non_atomic_opt_in => NoReplaceFallback::Allow,
+        other => other,
+    };
+    match effective {
+        NoReplaceFallback::Refuse => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "this filesystem does not support atomic no-replace renames ({os_error}), so {} \
+                 could not be moved to {} without risking replacing an existing file; to accept \
+                 a brief window in which a file another program creates there could be replaced, \
+                 set AGORA_ALLOW_NON_ATOMIC_RENAME=1 and retry",
+                from.display(),
+                to.display()
+            ),
+        )),
+        NoReplaceFallback::Allow => match check_dest(to) {
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists", to.display()),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => plain_rename(from, to),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+/// `rename`, refused by the OS itself when `to` exists: a check beforehand alone leaves a moment in
+/// which a file another program creates there would be replaced. Recovery callers pass
+/// [`NoReplaceFallback::Refuse`] (which still honors `AGORA_ALLOW_NON_ATOMIC_RENAME=1`); only
+/// callers that explicitly accept the fallback pass [`NoReplaceFallback::Allow`].
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path, fallback: NoReplaceFallback) -> std::io::Result<()> {
     #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -425,30 +480,72 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
-        // A filesystem without the call (some network and FUSE ones) falls back to the check.
         if !matches!(
             error.raw_os_error(),
             Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
         ) {
             return Err(error);
         }
+        return finish_no_replace(
+            from,
+            to,
+            error,
+            fallback,
+            allow_non_atomic_rename(),
+            |path| std::fs::symlink_metadata(path),
+            std::fs::rename,
+        );
     }
-    match std::fs::symlink_metadata(to) {
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("{} exists", to.display()),
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::rename(from, to),
-        Err(error) => Err(error),
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    {
+        finish_no_replace(
+            from,
+            to,
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "atomic no-replace rename is unavailable on this platform",
+            ),
+            fallback,
+            allow_non_atomic_rename(),
+            |path| std::fs::symlink_metadata(path),
+            std::fs::rename,
+        )
     }
 }
 
-/// Move a directory and persist the changed entries before advancing a journal.
+/// Move a directory without replacing anything at `to`, and persist the changed entries before
+/// advancing a journal. Refuses on filesystems without atomic no-replace rename.
 pub(crate) fn rename_directory(from: &Path, to: &Path) -> std::io::Result<()> {
-    durable_rename(from, to, false)
+    durable_rename_no_replace(from, to)
 }
 
+/// Move `from` to `to` without replacing an existing destination, refusing when the filesystem
+/// cannot guarantee no-replace atomically. Recovery callers must use this (or [`rename_directory`] /
+/// [`move_file_below`]) rather than [`durable_rename`].
+pub(crate) fn durable_rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    durable_rename_inner(from, to, RenameKind::NoReplaceStrict)
+}
+
+/// Move `from` to `to` and persist parent directory entries. When `replace` is `false`, this
+/// variant accepts a check-then-rename fallback on Unix filesystems without `RENAME_NOREPLACE`;
+/// recovery callers must use [`durable_rename_no_replace`] instead.
 pub(crate) fn durable_rename(from: &Path, to: &Path, replace: bool) -> std::io::Result<()> {
+    let kind = if replace {
+        RenameKind::Replace
+    } else {
+        RenameKind::NoReplaceWithFallback
+    };
+    durable_rename_inner(from, to, kind)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameKind {
+    Replace,
+    NoReplaceStrict,
+    NoReplaceWithFallback,
+}
+
+fn durable_rename_inner(from: &Path, to: &Path, kind: RenameKind) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -468,10 +565,9 @@ pub(crate) fn durable_rename(from: &Path, to: &Path, replace: bool) -> std::io::
         let source = wide(from)?;
         let destination = wide(to)?;
         let flags = MOVEFILE_WRITE_THROUGH
-            | if replace {
-                MOVEFILE_REPLACE_EXISTING
-            } else {
-                0
+            | match kind {
+                RenameKind::Replace => MOVEFILE_REPLACE_EXISTING,
+                RenameKind::NoReplaceStrict | RenameKind::NoReplaceWithFallback => 0,
             };
         // Antivirus/indexer scans or just-closed metadata handles can hold a directory
         // transiently across a rename on Windows. Retry only those sharing/access errors.
@@ -495,10 +591,12 @@ pub(crate) fn durable_rename(from: &Path, to: &Path, replace: bool) -> std::io::
     }
     #[cfg(not(windows))]
     {
-        if replace {
-            std::fs::rename(from, to)?;
-        } else {
-            rename_no_replace(from, to)?;
+        match kind {
+            RenameKind::Replace => std::fs::rename(from, to)?,
+            RenameKind::NoReplaceStrict => rename_no_replace(from, to, NoReplaceFallback::Refuse)?,
+            RenameKind::NoReplaceWithFallback => {
+                rename_no_replace(from, to, NoReplaceFallback::Allow)?
+            }
         }
     }
     sync_parent(to)?;
@@ -724,16 +822,32 @@ pub enum PathIdentity {
 
 /// What is at `path`: `Ok(None)` when nothing is, so a path that has never existed is not an
 /// error; `Err` when the OS would not say, which is never read as "nothing is there".
-pub(crate) fn path_identity(path: &Path) -> std::io::Result<Option<PathIdentity>> {
+/// Refuses anything other than a plain directory.
+pub fn path_identity(path: &Path) -> std::io::Result<Option<PathIdentity>> {
+    query_entry_identity(path, true)
+}
+
+/// On-disk identity of whatever sits at `path` (plain directory, plain file, or link/reparse
+/// point) without following links. `Ok(None)` when absent.
+pub(crate) fn entry_identity(path: &Path) -> std::io::Result<Option<PathIdentity>> {
+    query_entry_identity(path, false)
+}
+
+fn query_entry_identity(
+    path: &Path,
+    require_plain_dir: bool,
+) -> std::io::Result<Option<PathIdentity>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let metadata = match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_dir() => metadata,
-            Ok(_) => return Err(std::io::Error::other("expected a plain directory")),
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        if require_plain_dir && !metadata.is_dir() {
+            return Err(std::io::Error::other("expected a plain directory"));
+        }
         Ok(Some(PathIdentity::File {
             volume: metadata.dev(),
             file: metadata.ino(),
@@ -765,8 +879,9 @@ pub(crate) fn path_identity(path: &Path) -> std::io::Result<Option<PathIdentity>
         if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        if require_plain_dir
+            && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
         {
             return Err(std::io::Error::other("expected a plain directory"));
         }
@@ -777,6 +892,7 @@ pub(crate) fn path_identity(path: &Path) -> std::io::Result<Option<PathIdentity>
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = (path, require_plain_dir);
         Err(std::io::Error::other(
             "this platform reports no file identity".to_string(),
         ))
@@ -2681,5 +2797,62 @@ mod tests {
             ),
             other => panic!("decide_holding accepted a guard for another resource: {other:?}"),
         }
+    }
+
+    #[test]
+    fn no_replace_refuses_fallback_for_recovery_when_filesystem_lacks_atomic_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::write(&from, b"moving").unwrap();
+
+        let err = finish_no_replace(
+            &from,
+            &to,
+            std::io::Error::new(std::io::ErrorKind::Unsupported, "ENOTSUP"),
+            NoReplaceFallback::Refuse,
+            false,
+            |_| panic!("strict no-replace must not fall back to metadata check"),
+            |_, _| panic!("strict no-replace must not fall back to plain rename"),
+        )
+        .expect_err("recovery must refuse when atomic no-replace is unsupported");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        let raw = err.to_string();
+        let msg = raw.to_ascii_lowercase();
+        assert!(
+            msg.contains("filesystem")
+                && msg.contains("atomic")
+                && raw.contains("AGORA_ALLOW_NON_ATOMIC_RENAME=1"),
+            "error must explain the filesystem limitation and the opt-in in plain words: {err}"
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), b"moving");
+        assert!(!to.exists());
+
+        // When the user explicitly opts in, recovery accepts the check-then-rename fallback.
+        finish_no_replace(
+            &from,
+            &to,
+            std::io::Error::new(std::io::ErrorKind::Unsupported, "ENOTSUP"),
+            NoReplaceFallback::Refuse,
+            true,
+            |path| std::fs::symlink_metadata(path),
+            |f, t| std::fs::rename(f, t),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"moving");
+
+        // Callers that explicitly accept the fallback still fall back without the env opt-in.
+        let (from2, to2) = (dir.path().join("from2"), dir.path().join("to2"));
+        std::fs::write(&from2, b"moving2").unwrap();
+        finish_no_replace(
+            &from2,
+            &to2,
+            std::io::Error::new(std::io::ErrorKind::Unsupported, "ENOTSUP"),
+            NoReplaceFallback::Allow,
+            false,
+            |path| std::fs::symlink_metadata(path),
+            |f, t| std::fs::rename(f, t),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&to2).unwrap(), b"moving2");
     }
 }
