@@ -3742,7 +3742,7 @@ fn verify_file_add(
     if accept_confirmations || add.hashes.confirmable.is_empty() {
         return Ok(());
     }
-    let actual = agora_core::download::sha256_hex(contents);
+    let actual = crate::hash::sha256_hex(contents);
     let unmet = all_unmet(&actual, &add.hashes.confirmable);
     match unmet.split_first() {
         None => Ok(()),
@@ -3783,7 +3783,7 @@ pub(crate) fn verify_bytes(contents: &[u8], hashes: &HashSpec) -> Result<(), Str
                 hasher.update(contents);
                 format!("{:x}", hasher.finalize())
             }
-            HashAlgorithm::Md5 => agora_core::download::md5_hex(contents),
+            HashAlgorithm::Md5 => crate::hash::md5_hex(contents),
         };
         if !actual.eq_ignore_ascii_case(expected.value.trim()) {
             return Err(format!("{:?} hash mismatch", expected.algorithm));
@@ -3873,7 +3873,7 @@ fn prepare_manifest(
         } else {
             agora_core::dependency_ops::JarDeps::default()
         };
-        let sha256 = agora_core::download::sha256_hex(&contents);
+        let sha256 = crate::hash::sha256_hex(&contents);
         // The entry keeps the plain name; a `.disabled` target means `enabled: false`.
         let installed_filename = add
             .target_filename
@@ -4518,9 +4518,9 @@ impl crate::install_pipeline::ProgressReporter for agora_core::event_sink::Progr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::sha256_hex;
     use agora_core::{
         db,
-        download::sha256_hex,
         models::{InstalledMod, InstanceManifest, CURRENT_MANIFEST_VERSION},
     };
 
@@ -4927,7 +4927,7 @@ mod tests {
                 artifact: test_artifact(
                     "fabric-api",
                     "fabric-api.jar",
-                    agora_core::download::sha256_hex(REINSTALL_BYTES),
+                    crate::hash::sha256_hex(REINSTALL_BYTES),
                     ArtifactSource::Download {
                         url: "https://cdn.modrinth.com/data/file.jar".into(),
                     },
@@ -5034,7 +5034,7 @@ mod tests {
             "filename": "fabric-api.jar",
             "registry_id": "fabric-api",
             "source": "curated",
-            "sha256": agora_core::download::sha256_hex(REINSTALL_BYTES),
+            "sha256": crate::hash::sha256_hex(REINSTALL_BYTES),
             "installed_at": "2026-01-01T00:00:00Z",
             "version": "1.0",
             "enabled": enabled,
@@ -5108,7 +5108,7 @@ mod tests {
                 artifact: test_artifact(
                     "sodium",
                     "sodium.jar",
-                    agora_core::download::sha256_hex(b"sodium bytes"),
+                    crate::hash::sha256_hex(b"sodium bytes"),
                     ArtifactSource::Download {
                         url: "https://cdn.modrinth.com/data/sodium.jar".into(),
                     },
@@ -5127,7 +5127,7 @@ mod tests {
                     artifact: Box::new(test_artifact(
                         "fabric-api",
                         "fabric-api.jar",
-                        agora_core::download::sha256_hex(REINSTALL_BYTES),
+                        crate::hash::sha256_hex(REINSTALL_BYTES),
                         ArtifactSource::Download {
                             url: "https://cdn.modrinth.com/data/file.jar".into(),
                         },
@@ -5683,7 +5683,7 @@ mod tests {
                         artifact: Box::new(test_artifact(
                             "required-dep",
                             "required.jar",
-                            agora_core::download::sha256_hex(b"required"),
+                            crate::hash::sha256_hex(b"required"),
                             ArtifactSource::LocalFile {
                                 path: required_path.to_string_lossy().into_owned(),
                             },
@@ -5703,7 +5703,7 @@ mod tests {
                         artifact: Box::new(test_artifact(
                             "optional-dep",
                             "optional.jar",
-                            agora_core::download::sha256_hex(b"optional"),
+                            crate::hash::sha256_hex(b"optional"),
                             ArtifactSource::LocalFile {
                                 path: optional_path.to_string_lossy().into_owned(),
                             },
@@ -5798,7 +5798,7 @@ mod tests {
             artifact: Box::new(test_artifact(
                 "fabric-api",
                 "fabric-api.jar",
-                agora_core::download::sha256_hex(b"fabric-api"),
+                crate::hash::sha256_hex(b"fabric-api"),
                 ArtifactSource::LocalFile {
                     path: path.to_string_lossy().into_owned(),
                 },
@@ -6022,7 +6022,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let good = agora_core::download::sha256_hex(b"jar bytes");
+        let good = crate::hash::sha256_hex(b"jar bytes");
         assert!(verify_bytes(b"jar bytes", &hashes(HashAlgorithm::Sha256, &good)).is_ok());
         assert!(verify_bytes(b"other bytes", &hashes(HashAlgorithm::Sha256, &good)).is_err());
         // Nothing to check against must not pass as "verified".
@@ -6905,7 +6905,7 @@ mod tests {
                     id,
                     file,
                     "2.0",
-                    agora_core::download::sha256_hex(bytes),
+                    crate::hash::sha256_hex(bytes),
                     ArtifactSource::LocalFile {
                         path: src.to_string_lossy().into_owned(),
                     },
@@ -7168,7 +7168,7 @@ mod tests {
                             "alpha",
                             "alpha-2.jar",
                             "2.0",
-                            agora_core::download::sha256_hex(b"alpha new"),
+                            crate::hash::sha256_hex(b"alpha new"),
                             ArtifactSource::LocalFile {
                                 path: alpha_source.to_string_lossy().into_owned(),
                             },
@@ -7181,7 +7181,7 @@ mod tests {
                             "beta",
                             "beta-2.jar",
                             "2.0",
-                            agora_core::download::sha256_hex(b"beta new"),
+                            crate::hash::sha256_hex(b"beta new"),
                             ArtifactSource::LocalFile {
                                 path: beta_source.to_string_lossy().into_owned(),
                             },
@@ -7583,7 +7583,7 @@ mod tests {
         let good = provider_artifact(
             vec![HashedValue {
                 algorithm: HashAlgorithm::Md5,
-                value: agora_core::download::md5_hex(bytes),
+                value: crate::hash::md5_hex(bytes),
             }],
             false,
         );

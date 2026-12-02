@@ -9,15 +9,14 @@
 //! Minecraft rewrites both files on exit and would silently undo the edit.
 
 use crate::instance_service::TrashFn;
-use agora_core as core_api;
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::instance_runtime::InstanceGuard;
+use agora_game_api::path::is_safe_file_name;
 use agora_game_api::{
     classify_entry_name, ArchiveError, ArchiveLimits, EntryName, NamePolicy, SafeArchive, Select,
 };
 use base64::Engine;
-use core_api::app_paths::is_safe_file_name;
 use fastnbt::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -155,8 +154,8 @@ impl WorldService {
     }
 
     fn instance_dir(&self, instance_id: &str) -> LauncherResult<(String, PathBuf)> {
-        let id = core_api::paths::sanitize_id(instance_id);
-        core_api::app_paths::validate_path_component(&id)?;
+        let id = agora_game_api::path::sanitize_id(instance_id);
+        agora_game_api::path::validate_path_component(&id)?;
         let dir = self.ctx.paths.instance_dir(&id)?;
         if !dir.is_dir() {
             return Err(error(

@@ -15,7 +15,7 @@ use agora_core::{
     instance_runtime::InstanceGuard,
     library::{self as core_library},
     models::{InstalledMod, ProviderOrigin},
-    paths, snapshot,
+    snapshot,
     staged_apply::{ApplyReport, Expect, Stage},
 };
 
@@ -629,7 +629,7 @@ pub fn add_item_to_instance(
     instance_id: &str,
     item_id: &str,
 ) -> LauncherResult<InstalledMod> {
-    let sanitized = paths::sanitize_id(instance_id);
+    let sanitized = agora_game_api::path::sanitize_id(instance_id);
     if guard.instance_id() != sanitized {
         return Err(LauncherError::Generic {
             code: "ERR_INSTANCE_GUARD".into(),

@@ -1309,7 +1309,7 @@ fn record_launch_started(ctx: &Ctx, instance_id: &str) {
 }
 
 fn validate_instance_id(instance_id: &str) -> LauncherResult<()> {
-    agora_core::app_paths::validate_path_component(instance_id)
+    agora_game_api::path::validate_path_component(instance_id).map_err(Into::into)
 }
 
 fn loader_info(manifest: &InstanceManifest) -> Option<LoaderInfo> {

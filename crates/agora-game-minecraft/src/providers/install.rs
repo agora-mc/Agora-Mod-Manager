@@ -455,7 +455,7 @@ impl CuratedProviderPack {
 /// though the version id stayed the same.
 pub fn plan_digest(plan: &InstallPlan) -> String {
     let bytes = serde_json::to_vec(plan).unwrap_or_default();
-    agora_core::download::sha256_hex(&bytes)
+    crate::hash::sha256_hex(&bytes)
 }
 
 /// Resolve a curated `provider_pack` entry and return its current plan digest,

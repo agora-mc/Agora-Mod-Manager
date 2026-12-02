@@ -159,7 +159,7 @@ fn plan(ctx: &Ctx) -> ResolvedLaunchPlan {
             downloads: Some(VersionDownloads {
                 client: Some(DownloadArtifact {
                     url: format!("https://{HOST}/client.jar"),
-                    sha1: Some(agora_core::download::sha1_hex(CLIENT)),
+                    sha1: Some(agora_game_minecraft::hash::sha1_hex(CLIENT)),
                     size: Some(CLIENT.len() as i64),
                 }),
                 ..VersionDownloads::default()
@@ -170,7 +170,7 @@ fn plan(ctx: &Ctx) -> ResolvedLaunchPlan {
                     artifact: Some(LibraryArtifact {
                         path: "test/fixture/library.jar".into(),
                         url: format!("https://{HOST}/library.jar"),
-                        sha1: Some(agora_core::download::sha1_hex(LIBRARY)),
+                        sha1: Some(agora_game_minecraft::hash::sha1_hex(LIBRARY)),
                         size: Some(LIBRARY.len() as i64),
                         ..LibraryArtifact::default()
                     }),

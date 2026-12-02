@@ -23,13 +23,13 @@
 //! - Health runs on staging before promotion.
 //! - A persistent import job is written before staging and cleaned up after commit.
 
+#[cfg(test)]
+use crate::hash::sha256_hex;
 use agora_core::ctx::Ctx;
 use agora_core::db::{
     self, find_instance_import_by_source, InstanceImportFileRecord, InstanceImportJob,
     InstanceImportRecord,
 };
-#[cfg(test)]
-use agora_core::download::sha256_hex;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink::{CancellationToken, ProgressEvent, ProgressPhase};
 
@@ -248,10 +248,10 @@ fn resolve_destination_id(
     taken: impl Fn(&str) -> bool,
 ) -> String {
     let base = custom_name.unwrap_or(&candidate.display_name).to_string();
-    let sanitized = agora_core::paths::sanitize_id(&base).to_ascii_lowercase();
+    let sanitized = agora_game_api::path::sanitize_id(&base).to_ascii_lowercase();
     if sanitized.is_empty() {
         // Fall back to source_key if the name sanitizes to empty.
-        return agora_core::paths::sanitize_id(&candidate.source_key);
+        return agora_game_api::path::sanitize_id(&candidate.source_key);
     }
     if !taken(&sanitized) {
         return sanitized;

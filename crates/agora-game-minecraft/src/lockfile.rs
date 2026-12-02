@@ -387,7 +387,7 @@ pub fn build_from_instance(instance_dir: &std::path::Path) -> Result<InstanceLoc
             };
             let data = fs::read(&actual_path)
                 .map_err(|e| format!("Cannot read {}: {e}", item.filename))?;
-            let sha256 = agora_core::download::sha256_hex(&data);
+            let sha256 = crate::hash::sha256_hex(&data);
 
             let content_type = match *dir_name {
                 "resourcepacks" => "resourcepack",
@@ -431,7 +431,7 @@ pub fn build_from_instance(instance_dir: &std::path::Path) -> Result<InstanceLoc
             source_url: loader_entry.map(|e| e.source_url.clone()),
             sha256: loader_entry.map(|e| e.sha256.clone()),
         },
-        agora_core::download::sha256_hex(&serde_json::to_vec(&manifest).unwrap_or_default()),
+        crate::hash::sha256_hex(&serde_json::to_vec(&manifest).unwrap_or_default()),
         None,
     )?;
     Ok(lockfile)

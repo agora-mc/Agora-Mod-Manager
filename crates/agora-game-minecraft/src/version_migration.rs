@@ -1187,8 +1187,8 @@ fn reject(code: &str, message: impl Into<String>, filename: Option<String>) -> M
 }
 
 fn sanitize_instance_id(instance_id: &str) -> LauncherResult<String> {
-    let sanitized = agora_core::paths::sanitize_id(instance_id);
-    agora_core::app_paths::validate_path_component(&sanitized)?;
+    let sanitized = agora_game_api::path::sanitize_id(instance_id);
+    agora_game_api::path::validate_path_component(&sanitized)?;
     Ok(sanitized)
 }
 
@@ -1466,7 +1466,7 @@ fn build_future_manifest(
             source: old.source.clone(),
             source_url: Some(swap.target.download_url.clone()),
             version: Some(swap.target.version_number.clone()),
-            sha256: agora_core::download::sha256_hex(&contents),
+            sha256: crate::hash::sha256_hex(&contents),
             hash_verified: true,
             installed_at: chrono::Utc::now().to_rfc3339(),
             java_packages: jar.java_packages,
@@ -2058,7 +2058,7 @@ mod tests {
                 source: "modrinth_raw".into(),
                 source_url: None,
                 version: Some("1.0".into()),
-                sha256: agora_core::download::sha256_hex(&seed.bytes),
+                sha256: crate::hash::sha256_hex(&seed.bytes),
                 hash_verified: true,
                 installed_at: chrono::Utc::now().to_rfc3339(),
                 java_packages: Vec::new(),

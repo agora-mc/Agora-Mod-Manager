@@ -29,7 +29,7 @@ impl ModCache {
     /// If already cached (same hash), returns existing path without re-copying.
     pub fn store_jar(&self, jar_path: &Path, expected_sha256: &str) -> Result<PathBuf, String> {
         let data = fs::read(jar_path).map_err(|e| format!("failed to read jar: {}", e))?;
-        let actual_sha256 = agora_core::download::sha256_hex(&data);
+        let actual_sha256 = crate::hash::sha256_hex(&data);
         if actual_sha256 != expected_sha256 {
             return Err(format!(
                 "SHA-256 mismatch: expected {} got {}",
@@ -165,7 +165,7 @@ impl ModCache {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-        let sha256 = agora_core::download::sha256_hex(bytes);
+        let sha256 = crate::hash::sha256_hex(bytes);
         // Already present and intact (another install stored it): leave it
         // alone rather than racing a reader with a replace.
         if self.read_verified(&sha256).is_ok() {
@@ -236,7 +236,7 @@ impl ModCache {
         }
         let bytes =
             fs::read(self.cache_path_for(sha256)).map_err(|e| format!("cache read failed: {e}"))?;
-        if agora_core::download::sha256_hex(&bytes) != sha256 {
+        if crate::hash::sha256_hex(&bytes) != sha256 {
             return Err("cache entry does not match its hash".into());
         }
         Ok(bytes)
@@ -564,7 +564,7 @@ mod tests {
         let jar_path = jar_dir.join("test.jar");
         fs::write(&jar_path, b"hello world").unwrap();
 
-        let expected = agora_core::download::sha256_hex(b"hello world");
+        let expected = crate::hash::sha256_hex(b"hello world");
         let stored = cache.store_jar(&jar_path, &expected).unwrap();
         assert!(stored.exists());
         assert!(cache.has_jar(&expected));
@@ -580,7 +580,7 @@ mod tests {
         let jar_path = jar_dir.join("test.jar");
         fs::write(&jar_path, b"same content").unwrap();
 
-        let expected = agora_core::download::sha256_hex(b"same content");
+        let expected = crate::hash::sha256_hex(b"same content");
         let first = cache.store_jar(&jar_path, &expected).unwrap();
         let second = cache.store_jar(&jar_path, &expected).unwrap();
         assert_eq!(first, second);
@@ -610,7 +610,7 @@ mod tests {
         let jar_path = jar_dir.join("test.jar");
         fs::write(&jar_path, b"mod data").unwrap();
 
-        let expected = agora_core::download::sha256_hex(b"mod data");
+        let expected = crate::hash::sha256_hex(b"mod data");
         cache.store_jar(&jar_path, &expected).unwrap();
 
         let target_dir = tmp.path().join("mods");
@@ -631,7 +631,7 @@ mod tests {
         let jar_path = jar_dir.join("test.jar");
         fs::write(&jar_path, b"list test").unwrap();
 
-        let expected = agora_core::download::sha256_hex(b"list test");
+        let expected = crate::hash::sha256_hex(b"list test");
         cache.store_jar(&jar_path, &expected).unwrap();
 
         let jars = cache.list_cached().unwrap();
@@ -649,7 +649,7 @@ mod tests {
         let jar_path = jar_dir.join("test.jar");
         fs::write(&jar_path, b"size check").unwrap();
 
-        let expected = agora_core::download::sha256_hex(b"size check");
+        let expected = crate::hash::sha256_hex(b"size check");
         cache.store_jar(&jar_path, &expected).unwrap();
 
         assert_eq!(cache.total_size().unwrap(), 10);

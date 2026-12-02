@@ -32,7 +32,6 @@ use crate::java::{self, JavaInstallation};
 use crate::launch::{self, LoaderInfo, VersionInfo};
 use crate::loader_manifests;
 use agora_core::{
-    download,
     error::{LauncherError, LauncherResult},
     network::{
         self, check_launch_request, check_launch_request_with, NetworkCategory, NetworkPolicy,
@@ -1497,7 +1496,7 @@ async fn materialize_adopted_profile(
                             lib_category,
                         )
                         .await?;
-                        let actual = download::sha256_hex(&bytes);
+                        let actual = crate::hash::sha256_hex(&bytes);
                         if actual != *pin {
                             return Err(LauncherError::HashMismatch);
                         }
@@ -4258,7 +4257,7 @@ async fn download_library_with_pin(
             return Ok(());
         }
         if let Ok(bytes) = std::fs::read(path) {
-            if download::sha256_hex(&bytes) == sha256.as_str()
+            if crate::hash::sha256_hex(&bytes) == sha256.as_str()
                 && artifact.size.is_none_or(|s| s as u64 == bytes.len() as u64)
             {
                 let _ = agora_core::artifact_receipt::record_verified(
@@ -4272,7 +4271,7 @@ async fn download_library_with_pin(
         }
         check_launch_request(policy, lib_category)?;
         let bytes = download_verified_inner(client, &artifact.url, lib_category).await?;
-        if download::sha256_hex(&bytes) != sha256.as_str() {
+        if crate::hash::sha256_hex(&bytes) != sha256.as_str() {
             return Err(LauncherError::HashMismatch);
         }
         atomic_write(path, &bytes)?;
@@ -4302,7 +4301,7 @@ async fn download_library_with_pin(
     }
     check_launch_request(policy, lib_category)?;
     let bytes = download_verified_inner(client, &artifact.url, lib_category).await?;
-    let observed = download::sha256_hex(&bytes);
+    let observed = crate::hash::sha256_hex(&bytes);
     atomic_write(path, &bytes)?;
     atomic_write(&observed_sha256_sidecar_path(path), observed.as_bytes())?;
     let _ = agora_core::artifact_receipt::record_verified(path, "sha256", &observed, artifact.size);
@@ -4339,7 +4338,7 @@ fn observed_cache_matches(path: &Path, expected_size: Option<i64>) -> bool {
     }) {
         return false;
     }
-    if download::sha256_hex(&cached) != observed {
+    if crate::hash::sha256_hex(&cached) != observed {
         return false;
     }
     let _ = agora_core::artifact_receipt::record_verified(path, "sha256", observed, expected_size);
@@ -5659,8 +5658,8 @@ mod tests {
     #[test]
     fn sha256_hex_is_deterministic() {
         let data = b"hello";
-        let h1 = download::sha256_hex(data);
-        let h2 = download::sha256_hex(data);
+        let h1 = crate::hash::sha256_hex(data);
+        let h2 = crate::hash::sha256_hex(data);
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
     }
@@ -5669,7 +5668,7 @@ mod tests {
     fn sha256_hex_known_value() {
         // SHA-256 of b"hello" is
         // 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
-        let h = download::sha256_hex(b"hello");
+        let h = crate::hash::sha256_hex(b"hello");
         assert_eq!(
             h,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
@@ -6563,7 +6562,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
         let content = b"hello loader artifact";
-        let hash = download::sha256_hex(content);
+        let hash = crate::hash::sha256_hex(content);
         std::fs::write(&path, content).unwrap();
 
         let sidecar = path.with_extension("jar.sha256");
@@ -6582,7 +6581,7 @@ mod tests {
         std::fs::write(&path, b"original content").unwrap();
         std::fs::write(
             &sidecar,
-            download::sha256_hex(b"different content").as_bytes(),
+            crate::hash::sha256_hex(b"different content").as_bytes(),
         )
         .unwrap();
 

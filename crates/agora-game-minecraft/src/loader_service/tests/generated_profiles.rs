@@ -1,5 +1,5 @@
 use super::*;
-use agora_core::download::sha512_hex;
+use crate::hash::sha512_hex;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};

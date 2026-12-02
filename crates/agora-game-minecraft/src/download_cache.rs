@@ -257,14 +257,11 @@ mod tests {
     }
 
     fn sha256_spec(bytes: &[u8]) -> HashSpec {
-        spec(
-            HashAlgorithm::Sha256,
-            agora_core::download::sha256_hex(bytes),
-        )
+        spec(HashAlgorithm::Sha256, crate::hash::sha256_hex(bytes))
     }
 
     fn sha1_spec(bytes: &[u8]) -> HashSpec {
-        spec(HashAlgorithm::Sha1, agora_core::download::sha1_hex(bytes))
+        spec(HashAlgorithm::Sha1, crate::hash::sha1_hex(bytes))
     }
 
     /// A fake source that counts how often it is fetched.
@@ -290,7 +287,7 @@ mod tests {
     }
 
     fn jar_path(cache: &DownloadCache, bytes: &[u8]) -> PathBuf {
-        let sha = agora_core::download::sha256_hex(bytes);
+        let sha = crate::hash::sha256_hex(bytes);
         cache
             .root()
             .join("blobs")
@@ -404,10 +401,10 @@ mod tests {
             .unwrap();
         // Point the sha1 of "wanted" at the other jar's blob.
         let hashes = sha1_spec(b"wanted");
-        let other_key = agora_core::download::sha256_hex(b"some other jar");
+        let other_key = crate::hash::sha256_hex(b"some other jar");
         cache.write_index(
             &HashAlgorithm::Sha1,
-            &agora_core::download::sha1_hex(b"wanted"),
+            &crate::hash::sha1_hex(b"wanted"),
             &other_key,
         );
 
@@ -656,7 +653,7 @@ mod tests {
         std::fs::create_dir_all(root.join("zz").join("not-a-hash")).unwrap();
         std::fs::write(root.join("zz").join("not-a-hash").join("file.jar"), b"x").unwrap();
         std::fs::write(root.join("stray.txt"), b"keep").unwrap();
-        let sha = agora_core::download::sha256_hex(b"other");
+        let sha = crate::hash::sha256_hex(b"other");
         std::fs::create_dir_all(root.join("00").join(&sha)).unwrap(); // wrong prefix
         std::fs::write(root.join("00").join(&sha).join("file.jar"), b"other").unwrap();
 
@@ -714,7 +711,7 @@ mod tests {
         let root = tmp.path().join("dc");
         let cache = DownloadCache::new(root.clone());
         let wanted = b"wanted jar";
-        let sha1 = agora_core::download::sha1_hex(wanted);
+        let sha1 = crate::hash::sha1_hex(wanted);
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join(&sha1), b"precious").unwrap();
@@ -740,7 +737,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("c");
         let cache = ModCache::new(root.clone());
-        let sha = agora_core::download::sha256_hex(b"ghost");
+        let sha = crate::hash::sha256_hex(b"ghost");
         let dir = root.join(&sha[..2]).join(&sha);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("file.jar.1.0.tmp"), b"half").unwrap();
@@ -784,7 +781,7 @@ mod tests {
             .into_iter()
             .map(|e| e.sha256)
             .collect();
-        assert_eq!(left, vec![agora_core::download::sha256_hex(b"new jar")]);
+        assert_eq!(left, vec![crate::hash::sha256_hex(b"new jar")]);
     }
 
     /// Directory link: a junction on Windows (needs no admin rights), a
@@ -811,7 +808,7 @@ mod tests {
         let root = tmp.path().join("c");
         let cache = ModCache::new(root.clone());
         let bytes = b"victim bytes";
-        let sha = agora_core::download::sha256_hex(bytes);
+        let sha = crate::hash::sha256_hex(bytes);
         // A folder outside the cache that looks exactly like an entry.
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(outside.join(&sha)).unwrap();
@@ -856,7 +853,7 @@ mod tests {
         let cache = DownloadCache::new(root.clone());
         // A genuine entry for some other jar, so the index has something real to point at.
         let other = b"some other jar";
-        let other_key = agora_core::download::sha256_hex(other);
+        let other_key = crate::hash::sha256_hex(other);
         let other_src = Source::new(other);
         cache
             .get_or_fetch(&sha256_spec(other), "o.jar", || other_src.fetch())
@@ -866,7 +863,7 @@ mod tests {
         // The index folder for sha1 is a junction to a folder outside the cache
         // that holds a file named like the wanted jar's sha1 index entry.
         let wanted = b"wanted jar";
-        let wanted_sha1 = agora_core::download::sha1_hex(wanted);
+        let wanted_sha1 = crate::hash::sha1_hex(wanted);
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join(&wanted_sha1), &other_key).unwrap();

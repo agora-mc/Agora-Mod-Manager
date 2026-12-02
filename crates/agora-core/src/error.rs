@@ -817,6 +817,15 @@ impl ProfileIssue {
     }
 }
 
+impl From<agora_game_api::path::PathComponentError> for LauncherError {
+    fn from(error: agora_game_api::path::PathComponentError) -> Self {
+        Self::Generic {
+            code: "ERR_INVALID_PATH_COMPONENT".into(),
+            message: error.0,
+        }
+    }
+}
+
 impl From<ProfileIssue> for LauncherError {
     fn from(issue: ProfileIssue) -> Self {
         match issue.kind {

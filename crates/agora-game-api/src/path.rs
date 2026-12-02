@@ -1193,9 +1193,268 @@ pub fn is_windows_device_name(stem: &str) -> bool {
     )
 }
 
+/// Normalize an instance id so it is safe to use as a directory name.
+///
+/// Allows alphanumerics, `-`, and `_`. Everything else is replaced with `-`.
+pub fn sanitize_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// A name broke the path component validation rules.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PathComponentError(pub String);
+
+/// Why a name cannot be used as a file or folder name on every OS, if it cannot.
+///
+/// Packs and manifests travel between operating systems, so the Windows rules
+/// apply everywhere: reserved device names (`CON`, `NUL`, `COM1`..., with any
+/// extension, any case) and names ending in a dot or space, which Windows
+/// strips so they land on a different file.
+pub fn non_portable_name_problem(name: &str) -> Option<&'static str> {
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("Name must not end with a dot or a space.");
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        return Some("Name is a reserved device name.");
+    }
+    None
+}
+
+/// A name that is safe to join onto a directory as a single file name, on any
+/// OS: non-empty, no separators, drive colons or NULs, no `..`, and portable
+/// (see [`non_portable_name_problem`]). The one check for every pack or
+/// manifest filename that becomes a path.
+pub fn is_safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains(['/', '\\', '\0', ':'])
+        && !name.contains("..")
+        && non_portable_name_problem(name).is_none()
+}
+
+/// Validate a user-supplied path component (instance ID, resource name,
+/// fingerprint, version ID).
+///
+/// Rules:
+/// - Must not be empty.
+/// - Must not contain path separators (`/`, `\`).
+/// - Must not be `.` or `..`.
+/// - Must not be absolute (Unix `/` prefix or Windows drive-letter prefix
+///   like `C:` or UNC prefix like `\\`).
+/// - Must not be longer than 256 bytes.
+///
+/// Spaces and Unicode are allowed — they are legitimate in version IDs
+/// (e.g. `"1.21 Release"`) and platform identifiers.
+pub fn validate_path_component(id: &str) -> Result<(), PathComponentError> {
+    if let Some(problem) = non_portable_name_problem(id) {
+        return Err(PathComponentError(problem.into()));
+    }
+    if id.is_empty() {
+        return Err(PathComponentError(
+            "Path component must not be empty.".into(),
+        ));
+    }
+    // A colon names an NTFS alternate data stream (`name:stream`) or a drive.
+    if id.contains(':') {
+        return Err(PathComponentError(
+            "Path component must not contain ':'.".into(),
+        ));
+    }
+    if id.len() > 256 {
+        return Err(PathComponentError(format!(
+            "Path component is too long ({} bytes, max 256)",
+            id.len()
+        )));
+    }
+    if id.contains('/') || id.contains('\\') {
+        return Err(PathComponentError(
+            "Path component must not contain path separators.".into(),
+        ));
+    }
+    // Reject `.` and `..` (also `..` variants like `...` that resolve to `..` on some FS).
+    let trimmed = id.trim_matches(|c: char| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        return Err(PathComponentError(
+            "Path component must not be composed only of dots or spaces.".into(),
+        ));
+    }
+    if id == "." || id == ".." {
+        return Err(PathComponentError(
+            "Path component must not be '.' or '..'.".into(),
+        ));
+    }
+    if id.starts_with("..") {
+        return Err(PathComponentError(
+            "Path component must not start with '..'.".into(),
+        ));
+    }
+
+    // Reject absolute paths.
+    if cfg!(windows) {
+        // Windows absolute: starts with drive letter + colon (e.g. "C:", "D:")
+        // or UNC path (starts with two backslashes, already caught by separator check)
+        if id.len() >= 2 && id.as_bytes()[0].is_ascii_alphabetic() && id.as_bytes()[1] == b':' {
+            return Err(PathComponentError(
+                "Path component must not start with a drive letter.".into(),
+            ));
+        }
+        // UNC paths like \\server\share — the `\\` should be caught by the
+        // `contains('\\')` check above, but also check for leading `\0` or
+        // device namespace prefixes.
+        if id.starts_with("\\") || id.starts_with("//") {
+            return Err(PathComponentError(
+                "Path component must not be a UNC path.".into(),
+            ));
+        }
+    } else {
+        // Unix absolute path (starts with `/`).
+        if id.starts_with('/') {
+            return Err(PathComponentError(
+                "Path component must not be an absolute path.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sanitize_id_preserves_alphanumeric() {
+        assert_eq!(sanitize_id("my-instance-1"), "my-instance-1");
+    }
+
+    #[test]
+    fn test_sanitize_id_removes_path_separators() {
+        let result = sanitize_id("foo/bar");
+        assert!(!result.contains('/'));
+        assert!(!result.contains('\\'));
+    }
+
+    #[test]
+    fn test_sanitize_id_removes_dot_dot() {
+        let result = sanitize_id("..");
+        assert!(!result.contains(".."));
+    }
+
+    #[test]
+    fn test_sanitize_id_removes_dot_dot_slash() {
+        let result = sanitize_id("../etc/passwd");
+        assert!(!result.contains(".."));
+        assert!(!result.contains('/'));
+    }
+
+    #[test]
+    fn test_sanitize_id_removes_special_chars() {
+        let result = sanitize_id("foo!@#bar");
+        assert!(!result.contains('!'));
+        assert!(!result.contains('@'));
+        assert!(!result.contains('#'));
+    }
+
+    #[test]
+    fn test_sanitize_id_empty() {
+        let result = sanitize_id("");
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn test_sanitize_id_unicode() {
+        let result = sanitize_id("café");
+        assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn test_sanitize_id_null_bytes() {
+        let result = sanitize_id("foo\0bar");
+        assert!(!result.contains('\0'));
+    }
+
+    #[test]
+    fn safe_file_name_preserves_legacy_name_rules() {
+        assert!(is_safe_file_name("café.jar"));
+        assert!(is_safe_file_name("COM0.jar"));
+        for name in [
+            "", ".", "a..jar", "a/b", "a\\b", "a:b", "a\0b", "a.", "a ", "NUL.txt",
+        ] {
+            assert!(!is_safe_file_name(name), "{name:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_empty() {
+        assert!(validate_path_component("").is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_dot_dot() {
+        assert!(validate_path_component("..").is_err());
+        assert!(validate_path_component("../evil").is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_dot_only() {
+        assert!(validate_path_component(".").is_err());
+        assert!(validate_path_component("...").is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_separators() {
+        assert!(validate_path_component("a/b").is_err());
+        assert!(validate_path_component("a\\b").is_err());
+    }
+
+    #[test]
+    fn review_validate_rejects_windows_device_names() {
+        // A pack's instance id reaches this check unchanged (sanitize_id keeps
+        // letters). On Windows "CON" names the console device: mkdir reports
+        // success and nothing persists.
+        for name in ["CON", "nul", "COM1", "lpt9.txt", "AUX.json", "prn"] {
+            assert!(
+                validate_path_component(name).is_err(),
+                "{name} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_too_long() {
+        assert!(validate_path_component(&"a".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn test_validate_accepts_spaces() {
+        assert!(validate_path_component("my instance 1").is_ok());
+        assert!(validate_path_component("1.21 Release").is_ok());
+    }
+
+    #[test]
+    fn test_validate_accepts_unicode() {
+        assert!(validate_path_component("café").is_ok());
+        assert!(validate_path_component("日本語").is_ok());
+    }
+
+    #[test]
+    fn test_validate_accepts_hyphens_and_underscores() {
+        assert!(validate_path_component("my-instance_42").is_ok());
+    }
 
     #[test]
     fn the_lenient_rule_rejects_only_what_escapes_the_root() {

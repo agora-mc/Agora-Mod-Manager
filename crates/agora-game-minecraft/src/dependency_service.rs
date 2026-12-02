@@ -169,8 +169,8 @@ impl DependencyService {
     /// Read the manifest and refresh its dependency fields from the JARs on
     /// disk. Returns the instance directory alongside, since every query needs it.
     fn load_refreshed(&self, instance_id: &str) -> LauncherResult<(InstanceManifest, PathBuf)> {
-        let sanitized = agora_core::paths::sanitize_id(instance_id);
-        agora_core::app_paths::validate_path_component(&sanitized)?;
+        let sanitized = agora_game_api::path::sanitize_id(instance_id);
+        agora_game_api::path::validate_path_component(&sanitized)?;
         let instance_dir = self.ctx.paths.instance_dir(&sanitized)?;
         let manifest_path = self.ctx.paths.instance_manifest(&sanitized)?;
         let mut manifest = agora_core::helpers::read_manifest(&manifest_path)?;

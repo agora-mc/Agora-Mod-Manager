@@ -1283,7 +1283,7 @@ fn update_source() -> serde_json::Value {
 }
 
 fn sha256_of(bytes: &[u8]) -> String {
-    agora_core::download::sha256_hex(bytes)
+    agora_game_minecraft::hash::sha256_hex(bytes)
 }
 
 /// Installing is the moment the publisher key is pinned, and the preview is

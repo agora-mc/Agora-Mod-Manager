@@ -1,7 +1,7 @@
 {
   "rule": 3,
   "validators": {
-    "crates/agora-core/src/app_paths.rs": 3,
+    "crates/agora-core/src/app_paths.rs": 2,
     "crates/agora-core/src/backup.rs": 3,
     "crates/agora-core/src/catalog_install.rs": 2,
     "crates/agora-core/src/content_store/convert.rs": 1,

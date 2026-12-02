@@ -128,7 +128,7 @@ pub fn materialize_version_json(
     version_id: &str,
     overwrite_existing: bool,
 ) -> LauncherResult<()> {
-    agora_core::app_paths::validate_path_component(version_id)?;
+    agora_game_api::path::validate_path_component(version_id)?;
 
     let source_path = source_root
         .join("versions")
