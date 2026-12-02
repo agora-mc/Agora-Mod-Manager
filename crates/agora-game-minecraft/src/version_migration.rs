@@ -702,10 +702,12 @@ pub async fn execute_migration(
         Ok(pair) => pair,
         Err(error) => return failed("precondition", error.to_string()),
     };
-    if manifest.is_locked || row.is_locked || row.is_modpack {
+    // The lock is the only consent gate, as in `plan_migration`: an unlocked pack instance was
+    // planned with a warning and migrates.
+    if manifest.is_locked || row.is_locked {
         return failed(
             "precondition",
-            "The instance became locked or pack-managed after planning.".into(),
+            "The instance became locked after planning.".into(),
         );
     }
     if let Some(reason) = plan_is_stale(plan, &manifest) {
@@ -2176,6 +2178,69 @@ mod tests {
         .expect("a contentless instance is migratable, not blocked");
         assert!(plan.swaps.is_empty());
         assert_eq!(plan.target_version, TARGET_MC);
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_modpack_instance_migrates_with_a_warning() {
+        // The plan allows an unlocked pack instance (the lock is the only consent gate) and
+        // warns. Apply used to refuse `row.is_modpack` as "became pack-managed after planning",
+        // so every such migration failed at its last step (MASTER_SPEC 34.2).
+        let (ctx, _root) = context();
+        seed_instance(&ctx, "packed", &[], |row, _| row.is_modpack = true);
+        let checker = MockChecker::new();
+        let plan = plan_migration(&ctx, "packed", TARGET_MC, &checker, &NoopSuccessorLookup)
+            .await
+            .expect("an unlocked pack instance is migratable");
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("modpack")),
+            "the plan warns: {:?}",
+            plan.warnings
+        );
+        let provisioner = MockProvisioner::ok();
+        let fetcher = MockFetcher::new();
+        let outcome = migrate_instance(
+            &ctx,
+            "packed",
+            TARGET_MC,
+            &services(&checker, &provisioner, &fetcher),
+            false,
+        )
+        .await;
+        assert!(
+            matches!(outcome, MigrationOutcome::Migrated { .. }),
+            "got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pack_instance_locked_after_planning_is_refused() {
+        // The lock stays the gate: locking between plan and apply still stops the migration.
+        let (ctx, _root) = context();
+        seed_instance(&ctx, "relocked", &[], |row, _| row.is_modpack = true);
+        let checker = MockChecker::new();
+        plan_migration(&ctx, "relocked", TARGET_MC, &checker, &NoopSuccessorLookup)
+            .await
+            .expect("plannable while unlocked");
+        let conn = ctx.db().unwrap();
+        conn.execute(
+            "UPDATE minecraft_instances SET is_locked = 1 WHERE instance_id = ?1",
+            ["relocked"],
+        )
+        .unwrap();
+        let provisioner = MockProvisioner::ok();
+        let fetcher = MockFetcher::new();
+        let outcome = migrate_instance(
+            &ctx,
+            "relocked",
+            TARGET_MC,
+            &services(&checker, &provisioner, &fetcher),
+            false,
+        )
+        .await;
+        assert!(
+            !matches!(outcome, MigrationOutcome::Migrated { .. }),
+            "a lock taken after planning must stop it: {outcome:?}"
+        );
     }
 
     #[tokio::test]

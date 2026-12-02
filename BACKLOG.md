@@ -346,6 +346,8 @@
 ---
 
 ## Deferred 
+- [ ] **Mod incompatibility database:** a curated list of mod pairs that break together, beyond the incompatibilities sources declare (Modrinth `incompatible` dependencies). The pack-merge planner (MASTER_SPEC §34.3) would read it as one more input. Owner, 2026-12-02: a good long-term idea, not now.
+
 - [ ] **Catalog `provides` field:** let a game catalog entry say which framework it provides, so the link from an unmet framework stops relying on the narrow id and name match in `framework_catalog_entry` (`crates/agora-core/src/catalog_install.rs`).
 
 - [x] **Cross-cutting Pack Overrides: mrpack `overrides/` extraction + non-mod file round-trip**
