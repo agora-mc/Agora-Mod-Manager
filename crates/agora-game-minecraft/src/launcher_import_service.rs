@@ -5875,8 +5875,9 @@ name=Dup Instance
         .unwrap()
         .unwrap();
 
-        // Replace `staging` with a new directory carrying the same marker.
-        std::fs::remove_dir_all(&staging).unwrap();
+        // Replace `staging` with a new directory carrying the same marker. The original is moved
+        // aside, not deleted: recreating a just-deleted name can reuse its inode on Linux.
+        std::fs::rename(&staging, staging.with_extension("original")).unwrap();
         std::fs::create_dir_all(&staging).unwrap();
         mark_owner(&staging, "swap-job");
         std::fs::write(staging.join("keep.txt"), b"replacement folder").unwrap();
