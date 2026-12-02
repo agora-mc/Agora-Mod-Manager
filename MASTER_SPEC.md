@@ -5987,3 +5987,127 @@ trusted, because the rebuilt bundle is checked against the signature like any ot
   in a few KB.
 - **zstd** (the `zstd` crate in core, `zstandard` in the compiler requirements) is the one new
   dependency; `flate2` cannot do this (its dictionary window is 32 KB).
+
+---
+
+## 34. PACKS IN AN EXISTING INSTANCE (PACK MERGING AND KITS)
+
+Status: designed 2026-12-02, after two external reviews; built at the end of Wave 2 (§32). Owner
+request: rebuild "install a pack into an existing instance" on the modern pipeline so players can merge
+two packs or add small modular packs (**Kits**: "Create essentials", "optimization + graphics").
+
+### 34.1 Owner decisions
+1. A mod in the pack that is already installed at another version: the player approves each one;
+   the default keeps the installed version.
+2. A pack file that collides with an existing file: the player approves each one; the default keeps
+   the player's file.
+3. A pack pinned to a different Minecraft or loader version stops and offers (a) migrating the
+   instance to the pack's pins or (b) adapting the pack's mods to the instance (§34.6).
+4. Removing a merged pack and updating it both work fully.
+5. Add-on packs are called **Kits**. Catalog pack manifests can mark one; Browse filters them, for
+   Agora catalog packs only (Modrinth packs have no such marker, and we do not guess).
+6. Two mods that look alike but share no project id or file hash (the same mod from GitHub and
+   Modrinth, say) are never merged silently: the review asks the player whether they are the same mod.
+7. A curated mod-incompatibility database is a long-term idea (BACKLOG.md), not part of this work.
+
+### 34.2 What exists, and two bugs it fixes
+- Pack update is a three-way **file** merge (mod jars are files too) against one baseline per
+  instance, and its commit replaces every baseline row of the instance (`replace_instance_pack_files`).
+  A second pack's baseline would be wiped by any base-pack update, so per-member baselines come first.
+- A pack mod the player deleted by hand stays deleted on update ("ours deleted, theirs unchanged");
+  per-member baselines keep that for free.
+- **Bug:** snapshot restore re-syncs the instance row from the manifest but not
+  `instance_pack_files`, so restoring a pre-update snapshot makes the next update read untouched files
+  as edits. §34.3 removes the cause.
+- **Bug:** migration planning allows an unlocked modpack instance with a warning, but apply rejects
+  `row.is_modpack`, so every such migration fails at its last step.
+
+### 34.3 Where pack state lives
+One file, `agora-packs.json`, beside `instance_manifest.json`, written through staged apply (§32.4) in
+the same commit as the files and the manifest. Snapshots, restore, clone, export and backup already
+copy the instance folder, so they carry pack state with the files it describes. `instance_pack_files`
+becomes a migration source only: schema 35 moves each instance's base baseline into the file.
+- **Members:** `member_id` (permanent uuid), role `base | merged`, `kit`, source `{ provider,
+  project, display_name }` (provider is a string a content-provider plugin can supply; nothing switches
+  on it), revision `{ version_id, version_number, archive_sha256 }`, pins `{ minecraft, loader,
+  loader_version }`, `adapted_to`, `installed_at`. The manifest's `pack_origin` mirrors the base member
+  for old readers.
+- **Baseline per member:** `(path, sha256, size, project?, version_id?)` for every file it ships. This
+  is what the member wants; a mod's requested version is its jar row plus project.
+- **Player records:** `overrides` (project -> chosen version, and whose version was declined),
+  `user_wanted` projects, and `same_mod` answers (§34.1 item 6). Disabled state stays in the manifest.
+- **Layers** for each path more than one source has written: an ordered stack of `{ source: member |
+  player, sha256 }`, top deployed. Displaced bytes are kept content-addressed in `.agora-displaced/` in
+  the instance folder (only contested files), so removing a pack can put the previous file back, with
+  no snapshot and no network. Export leaves that folder out unless asked.
+- `pack_managed` on a manifest entry is derived from the members' baselines by one function when the
+  manifest is written; nothing sets it by hand.
+
+### 34.4 One planner for every operation
+Desired state, per content identity (project id when known, else exact file hash):
+1. the player deleted it (three-way "ours deleted") -> absent;
+2. a player override -> that version;
+3. else the members that want it: one version -> that one; several -> the recorded choice, or a review
+   conflict defaulting to what is installed;
+4. `user_wanted` with no member -> stays.
+
+Look-alikes without a shared identity are a review question (§34.1 item 6). Files: each path's top
+layer, or the review's choice (default: the player's file). The planner then resolves dependencies for
+the whole desired instance and classifies each item: fine, version difference, pack pin not met,
+required dependency missing or wrong, declared incompatibility, or can't verify. A choice that breaks a
+required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`). The
+plan carries a fingerprint (manifest hash and the contested files' hashes); apply re-checks it under the
+instance lock and re-plans if anything changed.
+
+Operations differ only in the change they feed the planner:
+- **Add:** a new member. A source identity the instance already has is an update of that member, or
+  "already installed" for the same revision.
+- **Update** (one member, or all): replace its baseline and run the three-way merge for it. Player
+  overrides come back as choices with the same default. An adapted member re-resolves for
+  `adapted_to`, never back to its original pins.
+- **Update from file:** for archives with no provider, the player picks which member it updates.
+- **Remove:** drop the member. Mods no one wants go, unless a remaining mod requires them. Contested
+  paths pop its layer: untouched bytes give way to the next layer; a file the player edited is kept
+  and the restore offered.
+- **Detach:** drop the member, keep what it installed as the player's (`user_wanted`).
+
+Removing the base pack is not offered; detach covers it.
+
+### 34.5 Transactions
+Each operation is one journaled operation (§32.11) on staged apply with receipts: files, manifest,
+`agora-packs.json` and displaced bytes commit together, and recovery needs no snapshot. A snapshot is
+also taken by default as the player's undo point, with a setting to skip it. Migration plus merge
+(§34.6) is one parent operation: the snapshot is mandatory there, and a failed merge returns the
+instance to it.
+
+### 34.6 Version and loader mismatch (built last)
+(a) Migrate to the pack's exact pins: an exact-target migration mode (today's picks its own loader build
+and refuses a same-version target; a loader-only mismatch goes through the loader change path), planned
+against every member so breaking the other packs is visible. (b) Adapt: re-resolve each of the pack's
+mods by project id for the instance's version and loader; configs, scripts and datapacks can't be
+checked and the review counts them as unknown. The member records `adapted_to`.
+
+### 34.7 Adapters
+CLI: `agora pack add|update|remove|detach|list <instance> [pack]`, each with `--dry-run` and `--json`;
+conflict defaults `--keep-installed`/`--take-pack` and `--keep-mine`/`--take-pack-files`, which never
+imply `--allow-broken`. The legacy `agora pack install` becomes a wrapper over `pack add`. Desktop: a
+Packs section on the instance page (members, versions, update badges; update / remove / detach / view),
+a pack filter and ownership badge on the mod list, and a review grouped by kind with counts, bulk choices
+per group and expandable rows. A Kit's Browse card offers "Add to an instance"; other packs offer both.
+
+### 34.8 Order and acceptance
+M0 the migration apply bug; M1 `agora-packs.json` and schema 35, snapshot/clone/export carry it, base
+update writes only its member, derived `pack_managed`; M2 the planner (no writes); M3 add / update /
+remove / detach / update-from-file with layers, journal and CLI; M4 desktop; M5 version mismatch; M6
+Kits in the catalog and Browse, and the legacy wrapper.
+
+Acceptance tests are written before M1-M3: shared and differing mods removed in either order; a
+player's mod claimed then released; player deletions and disables survive updates; identical and
+differing files from two packs removed in either order; a player config overwritten then restored;
+edits kept on update and remove; dependencies kept for player mods; a legacy single-pack instance
+behaves exactly as today; a base update keeps a merged member's baseline; remove, restore, preview
+again gives the same preview; clone and export keep members; a change between review and apply
+re-plans; a crash at each persistence boundary; a merge failing after migration; a local archive
+re-added as an update. End to end first: a personal mod and an edited config, add a pack that claims
+the mod and replaces the config, restart, remove the pack, and the instance equals the start; again
+with an edit after the merge.
