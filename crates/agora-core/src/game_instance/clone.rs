@@ -161,8 +161,7 @@ pub fn clone_instance(
     let store = store_of(ctx, source_id)?;
 
     // The id is settled before any file is copied, so a taken name costs nothing.
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let mut candidate = generate_instance_id_from_name(new_name);
     for _ in 0..100 {
         if !check_id_exists(&ctx.paths, &conn, &candidate)? {

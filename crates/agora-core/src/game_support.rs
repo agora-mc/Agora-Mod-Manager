@@ -186,7 +186,7 @@ fn stored_disabled(ctx: &CoreContext) -> Result<Vec<String>, GameSupportError> {
 }
 
 fn open_state(ctx: &CoreContext) -> Result<rusqlite::Connection, GameSupportError> {
-    db::local_state_connection(&ctx.paths.local_state_db()).map_err(storage)
+    ctx.db().map_err(storage)
 }
 
 fn storage(error: impl std::fmt::Display) -> GameSupportError {

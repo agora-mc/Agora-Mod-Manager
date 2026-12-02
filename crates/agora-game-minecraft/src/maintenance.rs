@@ -55,7 +55,8 @@ pub async fn cleanup_recently_deleted(
 }
 
 fn prewarm_blocking(ctx: &Ctx) -> Result<WarmupSummary, String> {
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| format!("could not open local state for startup maintenance: {error}"))?;
     let instances = agora_core::db::list_instances(&conn)
         .map_err(|error| format!("could not list instances for startup maintenance: {error}"))?;

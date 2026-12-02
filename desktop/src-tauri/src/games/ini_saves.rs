@@ -568,8 +568,7 @@ pub async fn games_saves_backup(
     run_blocking(app, "Backing up the saves", move |ctx| {
         game_definition!(&ctx, &instance_id, definition);
         let backup = save_backup::backup(&ctx, &instance_id, definition).map_err(core_failed)?;
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-            .map_err(core_failed)?;
+        let conn = ctx.db().map_err(core_failed)?;
         save_backup::set_session_backup(&conn, &instance_id, &session_id, &backup.id)
             .map_err(core_failed)?;
         Ok(save_backup_row(&backup))
@@ -585,8 +584,7 @@ pub async fn games_saves_backup_for_session(
     session_id: String,
 ) -> Result<Option<String>, GamesError> {
     run_blocking(app, "Reading the save backup", move |ctx| {
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-            .map_err(core_failed)?;
+        let conn = ctx.db().map_err(core_failed)?;
         save_backup::session_backup(&conn, &instance_id, &session_id).map_err(core_failed)
     })
     .await

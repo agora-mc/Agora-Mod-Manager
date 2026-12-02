@@ -90,7 +90,7 @@ pub fn run_crash(
     let json = output_fmt.is_json_output();
     match action {
         CrashParityCmd::Fixed { bucket, owner_key } => {
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+            let conn = ctx.db()?;
             agora_core::db::increment_confirmation(&conn, &bucket, &owner_key)?;
             if json {
                 print_json(&serde_json::json!({
@@ -787,7 +787,7 @@ pub async fn run_instance(
         } => migrate(ctx, &instance, &mc_version, dry_run, accept_blockers, json).await?,
         InstanceParityCmd::History { instance } => {
             require_instance(ctx, &instance)?;
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+            let conn = ctx.db()?;
             let records = agora_core::launch_history::list_history(
                 &conn,
                 &agora_core::paths::sanitize_id(&instance),

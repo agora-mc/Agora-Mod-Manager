@@ -75,11 +75,9 @@ pub fn load_cached_project_metadata(
     ctx: &Ctx,
     cache_keys: &[String],
 ) -> LauncherResult<HashMap<String, CachedModrinthProjectMetadata>> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     let mut cached = HashMap::new();
     for chunk in cache_keys.chunks(500) {
@@ -131,11 +129,9 @@ pub fn store_cached_project_metadata(
     if entries.is_empty() {
         return Ok(());
     }
-    let mut conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let mut conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     let transaction = conn.transaction().map_err(|error| LauncherError::Generic {
         code: "ERR_LOCAL_STATE_FAILED".into(),
@@ -1132,11 +1128,9 @@ impl ModrinthService {
     }
 
     fn connection(&self) -> LauncherResult<rusqlite::Connection> {
-        agora_core::db::local_state_connection(&self.ctx.paths.local_state_db()).map_err(|e| {
-            LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: e.to_string(),
-            }
+        self.ctx.db().map_err(|e| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: e.to_string(),
         })
     }
 

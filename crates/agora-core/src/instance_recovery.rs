@@ -126,7 +126,7 @@ pub fn resolve(ctx: &Ctx, folder: &str, keep_aside: bool) -> LauncherResult<Reso
     let mut done = Resolution::default();
     // Without the database an apply with a receipt cannot be judged; recovery then says so, and
     // keeping aside does not need it.
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok();
+    let conn = ctx.db().ok();
 
     if new_instance::has_journal(&root) {
         match new_instance::settle(&ctx.lock_manager, &root, conn.as_ref()) {

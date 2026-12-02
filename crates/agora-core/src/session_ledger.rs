@@ -1622,7 +1622,7 @@ pub fn record_launch(
     process: Option<&crate::process_identity::ProcessIdentity>,
 ) -> Option<String> {
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+        let conn = ctx.db().ok()?;
         let now = chrono::DateTime::<chrono::Utc>::from(ctx.clock.now()).to_rfc3339();
         let _ = close_orphans(&conn, &now, &Owner::is_alive, &|instance_id| {
             user_files_session_running(ctx, instance_id)
@@ -1650,7 +1650,7 @@ pub fn record_end(
     duration_ms: i64,
 ) -> Option<SessionVerdict> {
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+        let conn = ctx.db().ok()?;
         let done = SessionFinish {
             ended_at: chrono::DateTime::<chrono::Utc>::from(ctx.clock.now()).to_rfc3339(),
             duration_ms,
@@ -1668,7 +1668,7 @@ pub fn record_end(
 /// Flag the player's Stop on the instance's open sessions. Best effort.
 pub fn record_stop(ctx: &Ctx, instance_id: &str) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Ok(conn) = crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+        if let Ok(conn) = ctx.db() {
             let _ = mark_stop_requested(&conn, instance_id);
         }
     }));
@@ -1688,7 +1688,7 @@ pub struct MinecraftSession {
 /// are attached to it. Best effort: a launch is never blocked by its bookkeeping.
 pub fn open_minecraft(ctx: &Ctx, instance_id: &str) -> Option<MinecraftSession> {
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+        let conn = ctx.db().ok()?;
         let now = chrono::DateTime::<chrono::Utc>::from(ctx.clock.now()).to_rfc3339();
         let _ = close_orphans(&conn, &now, &Owner::is_alive, &|instance_id| {
             // A delegated launch keeps no process identity, so no runtime record is not proof
@@ -1748,7 +1748,7 @@ pub fn finish_minecraft(
     use crate::lkg::LaunchOutcome;
 
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+        let conn = ctx.db().ok()?;
         let instance_id: Option<String> = conn
             .query_row(
                 "SELECT instance_id FROM launch_history WHERE session_id = ?1",

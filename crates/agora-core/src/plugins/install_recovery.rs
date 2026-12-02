@@ -551,7 +551,7 @@ pub fn resolve_installs(
     id: Option<&PluginId>,
     resolution: InstallResolution,
 ) -> LauncherResult<Vec<(PluginId, InstallRecovery)>> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).map_err(sql_error)?;
+    let conn = ctx.db().map_err(sql_error)?;
     resolve_in(
         &conn,
         &ctx.paths,

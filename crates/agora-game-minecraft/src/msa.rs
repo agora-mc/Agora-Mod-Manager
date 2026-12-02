@@ -25,30 +25,22 @@
 //! renewal.
 
 use agora_core::auth;
+use agora_core::ctx::Ctx;
 use agora_core::db;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::http_client::{self, ClientCategory, HttpClients};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 /// Check a network enable setting from the local state DB.
-///
-/// `db_path` is the path to `local_state.db`. The caller is responsible for
-/// providing the correct path (e.g. resolved from a Tauri `AppHandle` in the
-/// desktop app, or from `dirs::data_local_dir()` in the CLI).
-fn check_network_enabled(
-    db_path: &Path,
-    setting_key: &str,
-    disabled_msg: &str,
-) -> LauncherResult<()> {
-    if !db_path.exists() {
+fn check_network_enabled(ctx: &Ctx, setting_key: &str, disabled_msg: &str) -> LauncherResult<()> {
+    if !ctx.paths.local_state_db().exists() {
         // DB hasn't been initialised yet — feature is enabled by default.
         return Ok(());
     }
-    let conn = db::local_state_connection(db_path).map_err(|e| LauncherError::Generic {
+    let conn = ctx.db().map_err(|e| LauncherError::Generic {
         code: "ERR_DB".into(),
         message: e.to_string(),
     })?;
@@ -61,9 +53,9 @@ fn check_network_enabled(
     Ok(())
 }
 
-fn check_msa_network_enabled(db_path: &Path) -> LauncherResult<()> {
+fn check_msa_network_enabled(ctx: &Ctx) -> LauncherResult<()> {
     check_network_enabled(
-        db_path,
+        ctx,
         "network_msa_enabled",
         "Microsoft account login is disabled in Privacy settings.",
     )
@@ -316,17 +308,11 @@ fn clamp_interval(interval: u64) -> u64 {
 
 /// Begin the device-code login. Returns the user code and verification URI to
 /// display; nothing secret is included in the public fields.
-///
-/// `db_path` is the path to `local_state.db` — the caller must provide the
-/// correct path for the running binary (desktop app vs CLI).
-pub async fn begin_login(
-    clients: &HttpClients,
-    db_path: &Path,
-) -> LauncherResult<MsaDeviceCodeFlow> {
-    check_msa_network_enabled(db_path)?;
+pub async fn begin_login(ctx: &Ctx) -> LauncherResult<MsaDeviceCodeFlow> {
+    check_msa_network_enabled(ctx)?;
 
     let response = http_client::checked_post_form(
-        clients,
+        &ctx.http_clients,
         ClientCategory::Microsoft,
         DEVICE_CODE_URL,
         &[("client_id", AGORA_MSA_CLIENT_ID), ("scope", MSA_SCOPE)],
@@ -528,17 +514,16 @@ pub(crate) async fn run_device_poll(
 /// Microsoft-authentication preference every time so switching it off mid-flow
 /// stops the polling.
 struct LiveDeviceTokenPoller<'a> {
-    clients: &'a HttpClients,
-    db_path: &'a Path,
+    ctx: &'a Ctx,
     device_code: &'a str,
 }
 
 #[async_trait::async_trait]
 impl DeviceTokenPoller for LiveDeviceTokenPoller<'_> {
     async fn poll_once(&self) -> LauncherResult<DevicePoll> {
-        check_msa_network_enabled(self.db_path)?;
+        check_msa_network_enabled(self.ctx)?;
         let response = http_client::checked_post_form(
-            self.clients,
+            &self.ctx.http_clients,
             ClientCategory::Microsoft,
             TOKEN_URL,
             &[
@@ -572,21 +557,19 @@ impl DeviceTokenPoller for LiveDeviceTokenPoller<'_> {
 /// Blocks for as long as the device code is valid; callers run it on a
 /// background task and use `cancel` to stop it.
 pub async fn poll_login(
-    clients: &HttpClients,
+    ctx: &Ctx,
     flow: &MsaDeviceCodeFlow,
-    db_path: &Path,
     cancel: &MsaLoginCancel,
 ) -> LauncherResult<MsaCredentials> {
-    check_msa_network_enabled(db_path)?;
+    check_msa_network_enabled(ctx)?;
 
     let poller = LiveDeviceTokenPoller {
-        clients,
-        db_path,
+        ctx,
         device_code: &flow.device_code,
     };
     let oauth = run_device_poll(&poller, flow.interval_secs, flow.expires_at, cancel).await?;
 
-    let credentials = run_minecraft_chain(clients, &oauth, true).await?;
+    let credentials = run_minecraft_chain(&ctx.http_clients, &oauth, true).await?;
     store_signed_in_account(&credentials)?;
     Ok(credentials)
 }
@@ -1102,11 +1085,10 @@ async fn run_minecraft_chain(
 /// the new application, whose refresh endpoint could only answer with an opaque
 /// `invalid_grant`.
 pub async fn refresh_credentials(
-    clients: &HttpClients,
+    ctx: &Ctx,
     creds: &MsaCredentials,
-    db_path: &Path,
 ) -> LauncherResult<MsaCredentials> {
-    check_msa_network_enabled(db_path)?;
+    check_msa_network_enabled(ctx)?;
     if creds.needs_reauth() {
         return Err(err(
             "ERR_MSA_LEGACY_CREDENTIALS",
@@ -1114,8 +1096,8 @@ pub async fn refresh_credentials(
         ));
     }
 
-    let oauth = refresh_oauth_token(clients, &creds.refresh_token).await?;
-    let refreshed = run_minecraft_chain(clients, &oauth, false).await?;
+    let oauth = refresh_oauth_token(&ctx.http_clients, &creds.refresh_token).await?;
+    let refreshed = run_minecraft_chain(&ctx.http_clients, &oauth, false).await?;
     commit_refreshed(&refreshed)?;
     Ok(refreshed)
 }
@@ -3630,21 +3612,21 @@ mod tests {
         assert!(disabled.contains("Settings"));
     }
 
-    /// Build a local state DB with one network setting written.
-    fn state_db_with(dir: &std::path::Path, key: &str, enabled: bool) -> std::path::PathBuf {
-        let db_path = dir.join("local_state.db");
-        db::init_local_state_db(&db_path).expect("init local state db");
-        let conn = db::local_state_connection(&db_path).expect("open local state db");
+    /// Build a test context with one network setting written to its local state DB.
+    fn state_ctx_with(dir: &std::path::Path, key: &str, enabled: bool) -> Ctx {
+        let ctx = Ctx::for_testing(dir.to_path_buf());
+        db::init_local_state_db(&ctx.paths.local_state_db()).expect("init local state db");
+        let conn = ctx.db().expect("open local state db");
         db::set_setting(&conn, key, &serde_json::json!(enabled)).expect("write setting");
-        db_path
+        ctx
     }
 
     #[tokio::test]
     async fn login_and_refresh_stop_when_msa_networking_is_disabled() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = state_db_with(dir.path(), "network_msa_enabled", false);
+        let ctx = state_ctx_with(dir.path(), "network_msa_enabled", false);
 
-        let error = begin_login(&test_clients(), &db_path)
+        let error = begin_login(&ctx)
             .await
             .expect_err("sign-in must be refused when the MSA preference is off");
         assert!(format!("{error:?}").contains("ERR_NETWORK_DISABLED"));
@@ -3656,12 +3638,12 @@ mod tests {
             expires_at: far_future(),
             interval_secs: 5,
         };
-        let error = poll_login(&test_clients(), &flow, &db_path, &MsaLoginCancel::new())
+        let error = poll_login(&ctx, &flow, &MsaLoginCancel::new())
             .await
             .expect_err("polling must be refused when the MSA preference is off");
         assert!(format!("{error:?}").contains("ERR_NETWORK_DISABLED"));
 
-        let error = refresh_credentials(&test_clients(), &current_creds(), &db_path)
+        let error = refresh_credentials(&ctx, &current_creds())
             .await
             .expect_err("refresh must be refused when the MSA preference is off");
         assert!(format!("{error:?}").contains("ERR_NETWORK_DISABLED"));
@@ -3670,14 +3652,14 @@ mod tests {
     #[tokio::test]
     async fn lockdown_mode_blocks_login_and_refresh() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = state_db_with(dir.path(), "network_lockdown_enabled", true);
+        let ctx = state_ctx_with(dir.path(), "network_lockdown_enabled", true);
 
-        let error = begin_login(&test_clients(), &db_path)
+        let error = begin_login(&ctx)
             .await
             .expect_err("Lockdown Mode must refuse sign-in");
         assert!(format!("{error:?}").contains("ERR_NETWORK_DISABLED"));
 
-        let error = refresh_credentials(&test_clients(), &current_creds(), &db_path)
+        let error = refresh_credentials(&ctx, &current_creds())
             .await
             .expect_err("Lockdown Mode must refuse refresh");
         assert!(format!("{error:?}").contains("ERR_NETWORK_DISABLED"));
@@ -3686,12 +3668,12 @@ mod tests {
     #[tokio::test]
     async fn test_refresh_credentials_refuses_legacy_without_network() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("local_state.db");
+        let ctx = Ctx::for_testing(dir.path().to_path_buf());
         let mut legacy = current_creds();
         legacy.auth_version = 0;
         legacy.client_id = String::new();
 
-        let error = refresh_credentials(&test_clients(), &legacy, &db_path)
+        let error = refresh_credentials(&ctx, &legacy)
             .await
             .expect_err("legacy credentials must not be refreshed");
         assert!(format!("{error:?}").contains("ERR_MSA_LEGACY_CREDENTIALS"));

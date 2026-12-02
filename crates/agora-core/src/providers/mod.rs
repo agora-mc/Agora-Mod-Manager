@@ -575,7 +575,7 @@ pub fn verify_planned(
 
 /// Lockdown and plugin-network state, as a reason a provider cannot be used.
 pub fn network_unavailable_reason(ctx: &Ctx, setting: Option<&str>) -> Option<String> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+    let conn = ctx.db().ok()?;
     if crate::db::is_lockdown_enabled(&conn) {
         return Some("Privacy Lockdown Mode is on.".into());
     }

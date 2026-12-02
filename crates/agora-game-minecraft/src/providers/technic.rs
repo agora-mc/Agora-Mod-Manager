@@ -60,11 +60,10 @@ impl TechnicProvider {
     }
 
     fn require_usable(&self) -> LauncherResult<()> {
-        let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
-            .map_err(|error| LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            })?;
+        let conn = self.ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
+        })?;
         crate::technic::consent_for_tier(&conn, TechnicTier::Solder)
     }
 }

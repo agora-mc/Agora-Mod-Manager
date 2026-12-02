@@ -715,7 +715,8 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
 pub fn set_default_instance(ctx: &Ctx, instance_id: &str) -> Result<(), WrapError> {
     let record = game_instance::get(ctx, instance_id)?
         .ok_or_else(|| game_instance::InstanceError::NotFound(instance_id.to_string()))?;
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| WrapError::Settings(error.to_string()))?;
     crate::db::set_setting(
         &conn,
@@ -728,7 +729,7 @@ pub fn set_default_instance(ctx: &Ctx, instance_id: &str) -> Result<(), WrapErro
 
 /// The instance the wrapper plays for a game when Steam starts it directly.
 pub fn default_instance(ctx: &Ctx, game: &GameId) -> Option<String> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+    let conn = ctx.db().ok()?;
     let value = crate::db::get_setting(&conn, &default_key(game))
         .ok()
         .flatten()?;

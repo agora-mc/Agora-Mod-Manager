@@ -991,16 +991,16 @@ pub struct LauncherImportService {
 
 struct ImportJobGuard {
     staging: PathBuf,
-    db_path: PathBuf,
+    ctx: Ctx,
     job_id: String,
     armed: bool,
 }
 
 impl ImportJobGuard {
-    fn new(staging: PathBuf, db_path: PathBuf, job_id: String) -> Self {
+    fn new(staging: PathBuf, ctx: Ctx, job_id: String) -> Self {
         Self {
             staging,
-            db_path,
+            ctx,
             job_id,
             armed: true,
         }
@@ -1017,7 +1017,7 @@ impl Drop for ImportJobGuard {
             return;
         }
         let _ = std::fs::remove_dir_all(&self.staging);
-        if let Ok(connection) = agora_core::db::local_state_connection(&self.db_path) {
+        if let Ok(connection) = self.ctx.db() {
             let _ = db::delete_instance_import_job(&connection, &self.job_id);
         }
     }
@@ -1070,7 +1070,7 @@ impl LauncherImportService {
         let mut total_files: u64 = 0;
 
         // Open a single DB connection for provenance checks.
-        let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db()).ok();
+        let conn = self.ctx.db().ok();
 
         for sel in &selections {
             let rediscovered_custom = rediscover_selection(sel);
@@ -1489,10 +1489,7 @@ impl LauncherImportService {
         let dest_id = &item.destination_id;
         let dest_name = &item.destination_name;
         let previous_row = if matches!(item.action, ItemAction::Update) {
-            let connection = agora_core::db::local_state_connection(
-                &self.ctx.paths.local_state_db(),
-            )
-            .map_err(|error| LauncherError::Generic {
+            let connection = self.ctx.db().map_err(|error| LauncherError::Generic {
                 code: "ERR_LOCAL_STATE_FAILED".into(),
                 message: error.to_string(),
             })?;
@@ -1568,13 +1565,10 @@ impl LauncherImportService {
 
         // The journal is required: without it a crash between rename and DB
         // registration can leave an unowned live directory.
-        let db_path = self.ctx.paths.local_state_db();
         {
-            let connection = agora_core::db::local_state_connection(&db_path).map_err(|error| {
-                LauncherError::Generic {
-                    code: "ERR_LOCAL_STATE_FAILED".into(),
-                    message: format!("Cannot open import journal: {error}"),
-                }
+            let connection = self.ctx.db().map_err(|error| LauncherError::Generic {
+                code: "ERR_LOCAL_STATE_FAILED".into(),
+                message: format!("Cannot open import journal: {error}"),
             })?;
             agora_core::db::upsert_instance_import_job(&connection, &job).map_err(|error| {
                 LauncherError::Generic {
@@ -1583,7 +1577,7 @@ impl LauncherImportService {
                 }
             })?;
         }
-        let mut job_guard = ImportJobGuard::new(staging.clone(), db_path.clone(), job_id.clone());
+        let mut job_guard = ImportJobGuard::new(staging.clone(), self.ctx.clone(), job_id.clone());
 
         // ── Create staging directory ─────────────────────────────────────
         std::fs::create_dir_all(&staging).map_err(|e| LauncherError::Generic {
@@ -1593,7 +1587,7 @@ impl LauncherImportService {
 
         let rollback_staging = || -> LauncherResult<()> {
             let _ = std::fs::remove_dir_all(&staging);
-            if let Ok(connection) = agora_core::db::local_state_connection(&db_path) {
+            if let Ok(connection) = self.ctx.db() {
                 let _ = db::delete_instance_import_job(&connection, &job_id);
             }
             Ok(())
@@ -1781,7 +1775,7 @@ impl LauncherImportService {
 
         // Update job state.
         {
-            let connection = agora_core::db::local_state_connection(&db_path).map_err(|error| {
+            let connection = self.ctx.db().map_err(|error| {
                 let _ = rollback_staging();
                 LauncherError::Generic {
                     code: "ERR_IMPORT_JOURNAL".into(),
@@ -1859,7 +1853,7 @@ impl LauncherImportService {
                 }
 
                 // ── Atomic rename ────────────────────────────────────────
-                if let Err(error) = persist_import_job_state(&db_path, &job, "promoting_new") {
+                if let Err(error) = persist_import_job_state(&self.ctx, &job, "promoting_new") {
                     let _ = rollback_staging();
                     return Err(error);
                 }
@@ -1875,7 +1869,7 @@ impl LauncherImportService {
                     code: "ERR_IMPORT_FINALIZE".into(),
                     message: format!("Cannot finalize import: {e}"),
                 })?;
-                if let Err(error) = persist_import_job_state(&db_path, &job, "promoted_new") {
+                if let Err(error) = persist_import_job_state(&self.ctx, &job, "promoted_new") {
                     let _ = std::fs::rename(&final_dir, &staging);
                     let _ = rollback_staging();
                     return Err(error);
@@ -1918,9 +1912,7 @@ impl LauncherImportService {
                     total_play_ms: 0,
                 };
 
-                let conn = match agora_core::db::local_state_connection(
-                    &self.ctx.paths.local_state_db(),
-                ) {
+                let conn = match self.ctx.db() {
                     Ok(c) => c,
                     Err(e) => {
                         // Rollback: move final dir back to staging for cleanup.
@@ -2111,7 +2103,7 @@ impl LauncherImportService {
                             message: "Update quarantine path was not journaled.".into(),
                         })?;
 
-                if let Err(error) = persist_import_job_state(&db_path, &job, "swapping_update") {
+                if let Err(error) = persist_import_job_state(&self.ctx, &job, "swapping_update") {
                     let _ = rollback_staging();
                     return Err(error);
                 }
@@ -2165,7 +2157,7 @@ impl LauncherImportService {
                         message: format!("Cannot finalize update: {e}"),
                     });
                 }
-                if let Err(error) = persist_import_job_state(&db_path, &job, "promoted_update") {
+                if let Err(error) = persist_import_job_state(&self.ctx, &job, "promoted_update") {
                     let _ = std::fs::rename(&final_dir, &staging);
                     if quarantine.exists() {
                         let _ = std::fs::rename(quarantine, &final_dir);
@@ -2176,9 +2168,7 @@ impl LauncherImportService {
                 }
 
                 // ── Update DB ────────────────────────────────────────────
-                let conn = match agora_core::db::local_state_connection(
-                    &self.ctx.paths.local_state_db(),
-                ) {
+                let conn = match self.ctx.db() {
                     Ok(c) => c,
                     Err(e) => {
                         // Restore from quarantine.
@@ -2417,16 +2407,10 @@ fn check_cancelled(cancellation: &CancellationToken) -> LauncherResult<()> {
     }
 }
 
-fn persist_import_job_state(
-    db_path: &Path,
-    job: &InstanceImportJob,
-    state: &str,
-) -> LauncherResult<()> {
-    let connection = agora_core::db::local_state_connection(db_path).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_IMPORT_JOURNAL".into(),
-            message: format!("Cannot open import journal: {error}"),
-        }
+fn persist_import_job_state(ctx: &Ctx, job: &InstanceImportJob, state: &str) -> LauncherResult<()> {
+    let connection = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_IMPORT_JOURNAL".into(),
+        message: format!("Cannot open import journal: {error}"),
     })?;
     let mut updated = job.clone();
     updated.state = state.to_string();
@@ -2689,8 +2673,7 @@ fn remove_owned_dir(base: &Path, owned: &OwnedDir, job_id: &str) -> Result<(), S
 /// marker names the job; anything else is kept and reported.
 pub fn recover_interrupted_jobs(ctx: &Ctx) -> Vec<String> {
     let mut warnings = Vec::new();
-    let paths = &ctx.paths;
-    let Ok(connection) = db::local_state_connection(&paths.local_state_db()) else {
+    let Ok(connection) = ctx.db() else {
         return warnings;
     };
     let Ok(jobs) = db::list_instance_import_jobs(&connection) else {

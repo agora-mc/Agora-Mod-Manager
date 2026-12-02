@@ -714,11 +714,10 @@ impl ModrinthChecker for LiveModrinthChecker {
         // Gate — mirrors ModrinthService::check_enabled via agora_core::db directly
         // to avoid holding a Connection across an await point longer than needed.
         {
-            let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
-                .map_err(|e| LauncherError::Generic {
-                    code: "ERR_LOCAL_STATE_FAILED".into(),
-                    message: e.to_string(),
-                })?;
+            let conn = self.ctx.db().map_err(|e| LauncherError::Generic {
+                code: "ERR_LOCAL_STATE_FAILED".into(),
+                message: e.to_string(),
+            })?;
             if !agora_core::db::is_network_enabled(&conn, "network_modrinth_enabled") {
                 return Err(LauncherError::Generic {
                     code: "ERR_NETWORK_DISABLED".into(),

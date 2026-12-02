@@ -276,7 +276,7 @@ async fn export_ready_server_impl(
     let (heap_mb, gc_profile, loader_version) = instance_launch_settings(ctx, &id, &manifest);
 
     let mut policy = NetworkPolicy::all_disabled();
-    if let Ok(conn) = core_api::db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         policy = NetworkPolicy::from_db(&conn);
     }
     preflight_loader(
@@ -382,7 +382,7 @@ fn instance_launch_settings(
     let mut heap_mb = 4096;
     let mut gc_profile = GcProfile::HighEfficiency;
     let mut loader_version = manifest.loader_version.clone();
-    if let Ok(conn) = core_api::db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         if let Ok(Some(row)) = core_api::db::get_instance(&conn, instance_id) {
             heap_mb = row.jvm_memory_mb;
             gc_profile = crate::gc::GcSelection::from_persisted(&row.jvm_gc)

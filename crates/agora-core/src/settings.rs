@@ -332,11 +332,9 @@ impl SettingsService {
     }
 
     fn connection(&self) -> LauncherResult<rusqlite::Connection> {
-        crate::db::local_state_connection(&self.ctx.paths.local_state_db()).map_err(|error| {
-            LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            }
+        self.ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
         })
     }
 
@@ -709,6 +707,25 @@ mod tests {
         conn.close().unwrap();
         let svc = SettingsService::new(ctx);
         assert!(svc.get_bool("number_one").unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn service_get_uses_ctx_db_hook_when_installed() {
+        let (ctx, root) = seeded_ctx();
+        ctx.test_seams
+            .set_db_open_hook(Some(std::sync::Arc::new(|_| {
+                anyhow::bail!("injected settings db hook error")
+            })));
+        let svc = SettingsService::new(ctx.clone());
+        let err = svc
+            .get("service_str_key")
+            .expect_err("SettingsService::get should fail via db_open hook");
+        assert!(
+            err.to_string().contains("injected settings db hook error"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(ctx.test_seams.db_open_hits(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -833,7 +833,7 @@ pub async fn execute_migration(
     //    are staged and moved, then the row's compare-and-set and this apply's receipt commit in one
     //    transaction, which is the commit point. A crash before it leaves the old files and the old
     //    row; a crash after it is finished by the startup pass. Never old files with a new row.
-    let mut conn = match agora_core::db::local_state_connection(&ctx.paths.local_state_db()) {
+    let mut conn = match ctx.db() {
         Ok(conn) => conn,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&staging_dir);
@@ -1200,8 +1200,7 @@ fn load_instance(
 ) -> LauncherResult<(InstanceManifest, agora_core::models::InstanceRow)> {
     let manifest_path = ctx.paths.instance_manifest(instance_id)?;
     let manifest = agora_core::helpers::read_manifest(&manifest_path)?;
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+    let conn = ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
     let row = agora_core::db::get_instance(&conn, instance_id)
         .map_err(|_| LauncherError::LocalStateFailed)?
         .ok_or_else(|| LauncherError::Generic {
@@ -1648,8 +1647,7 @@ fn commit_migration_db(
     new_mc: &str,
     new_loader_version: &str,
 ) -> Result<u64, String> {
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-        .map_err(|e| format!("local state failed: {e}"))?;
+    let conn = ctx.db().map_err(|e| format!("local state failed: {e}"))?;
     update_migration_row(
         &conn,
         instance_id,

@@ -115,7 +115,7 @@ fn finish_session_playtime(
 ) -> Result<i64, InstanceError> {
     let now = chrono::DateTime::<chrono::Utc>::from(ctx.clock.now());
     let duration_ms = (now - started_at).num_milliseconds().max(0);
-    if let Ok(conn) = crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         if let Ok(open) = crate::session_ledger::open_sessions_for_instance(&conn, instance_id) {
             if let Some(session) = open.into_iter().next() {
                 drop(conn);
@@ -165,7 +165,8 @@ pub fn stop(
     instance_id: &str,
     definition: &GameDefinition,
 ) -> Result<StopOutcome, InstanceError> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| InstanceError::Other(error.to_string()))?;
     let open = crate::session_ledger::open_sessions_for_instance(&conn, instance_id)
         .map_err(|error| InstanceError::Other(error.to_string()))?;

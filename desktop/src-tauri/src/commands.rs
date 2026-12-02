@@ -1164,7 +1164,7 @@ impl agora_game_minecraft::launch_service::LaunchProgress for TauriLaunchProgres
             (opened, crate::core_context(&self.app))
         {
             let duration_ms = i64::try_from(since.elapsed().as_millis()).unwrap_or(i64::MAX);
-            if let Ok(conn) = agora_core::db::local_state_connection(&ctx.paths.local_state_db()) {
+            if let Ok(conn) = ctx.db() {
                 use agora_core::lkg::LaunchOutcome;
                 let outcome = match result.outcome {
                     // Abandoned is a clean exit that happened to be brief, so
@@ -1761,13 +1761,10 @@ pub struct ProxyView {
 pub async fn get_proxy_setting(app: tauri::AppHandle) -> LauncherResult<ProxyView> {
     let ctx = crate::core_context(&app)?;
     tokio::task::spawn_blocking(move || {
-        let conn =
-            agora_core::db::local_state_connection(&ctx.paths.local_state_db()).map_err(|e| {
-                LauncherError::Generic {
-                    code: "ERR_LOCAL_STATE_FAILED".into(),
-                    message: e.to_string(),
-                }
-            })?;
+        let conn = ctx.db().map_err(|e| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: e.to_string(),
+        })?;
         Ok(ProxyView {
             setting: agora_core::http_client::saved_proxy(&conn),
             password_stored: agora_core::http_client::proxy_password_stored(),
@@ -1786,13 +1783,10 @@ pub async fn set_proxy_setting(
 ) -> LauncherResult<()> {
     let ctx = crate::core_context(&app)?;
     tokio::task::spawn_blocking(move || {
-        let conn =
-            agora_core::db::local_state_connection(&ctx.paths.local_state_db()).map_err(|e| {
-                LauncherError::Generic {
-                    code: "ERR_LOCAL_STATE_FAILED".into(),
-                    message: e.to_string(),
-                }
-            })?;
+        let conn = ctx.db().map_err(|e| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: e.to_string(),
+        })?;
         agora_core::http_client::save_proxy(&conn, &setting, password.as_deref())
     })
     .await
@@ -2145,7 +2139,7 @@ static WINDOW_STASHED_FOR_GAME: std::sync::atomic::AtomicBool =
 fn apply_window_on_game_start(app: &tauri::AppHandle, delegated: bool) {
     let mode = crate::core_context(app)
         .ok()
-        .and_then(|ctx| agora_core::db::local_state_connection(&ctx.paths.local_state_db()).ok())
+        .and_then(|ctx| ctx.db().ok())
         .and_then(|conn| {
             agora_core::db::get_setting(&conn, "launcher_on_game_start")
                 .ok()
@@ -2275,12 +2269,10 @@ pub async fn investigate_instance_evidence(
         })?;
         let evidence = found.collected();
         let answer = latest_analyzed_answer(&ctx, &instance_id)?;
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db()).map_err(
-            |error| LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            },
-        )?;
+        let conn = ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
+        })?;
         let session_verdict = agora_core::session_ledger::list(&conn, &instance_id, 1)
             .map_err(|error| LauncherError::Generic {
                 code: "ERR_SESSION_LEDGER".into(),
@@ -3443,12 +3435,10 @@ pub async fn confirm_crash_fix(
 ) -> LauncherResult<()> {
     tokio::task::spawn_blocking(move || {
         let ctx = crate::core_context(&app)?;
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db()).map_err(
-            |error| LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            },
-        )?;
+        let conn = ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
+        })?;
         agora_core::db::increment_confirmation(&conn, &bucket, &owner_key).map_err(|error| {
             LauncherError::Generic {
                 code: "ERR_LOCAL_STATE_FAILED".into(),
@@ -3894,12 +3884,8 @@ pub async fn msa_begin_login(
     app: tauri::AppHandle,
     state: tauri::State<'_, LauncherState>,
 ) -> LauncherResult<MsaLoginPrompt> {
-    let db_path = crate::paths::local_state_db_path(&app).map_err(|e| LauncherError::Generic {
-        code: "ERR_DB".into(),
-        message: e.to_string(),
-    })?;
     let ctx = crate::core_context(&app)?;
-    let flow = agora_game_minecraft::msa::begin_login(&ctx.http_clients, &db_path).await?;
+    let flow = agora_game_minecraft::msa::begin_login(&ctx).await?;
 
     let prompt = MsaLoginPrompt {
         user_code: flow.user_code.clone(),
@@ -3964,10 +3950,6 @@ pub async fn msa_complete_login(
     app: tauri::AppHandle,
     state: tauri::State<'_, LauncherState>,
 ) -> LauncherResult<MsaAccountStatus> {
-    let db_path = crate::paths::local_state_db_path(&app).map_err(|e| LauncherError::Generic {
-        code: "ERR_DB".into(),
-        message: e.to_string(),
-    })?;
     let ctx = crate::core_context(&app)?;
 
     // Clone the flow out rather than polling under the state lock, which would
@@ -3986,8 +3968,7 @@ pub async fn msa_complete_login(
         }
     };
 
-    let result =
-        agora_game_minecraft::msa::poll_login(&ctx.http_clients, &flow, &db_path, &cancel).await;
+    let result = agora_game_minecraft::msa::poll_login(&ctx, &flow, &cancel).await;
 
     {
         // Only clear the slot if it still holds *this* attempt: a second
@@ -4066,21 +4047,13 @@ pub async fn msa_refresh(
     app: tauri::AppHandle,
     _state: tauri::State<'_, LauncherState>,
 ) -> LauncherResult<MsaAccountStatus> {
-    let db_path = crate::paths::local_state_db_path(&app).map_err(|e| LauncherError::Generic {
-        code: "ERR_DB".into(),
-        message: e.to_string(),
-    })?;
     let creds =
         agora_game_minecraft::msa::load_credentials()?.ok_or_else(|| LauncherError::Generic {
             code: "ERR_MSA_NOT_AUTHENTICATED".into(),
             message: "Not signed in. Sign in with your Microsoft account first.".into(),
         })?;
-    let refreshed = agora_game_minecraft::msa::refresh_credentials(
-        &crate::core_context(&app)?.http_clients,
-        &creds,
-        &db_path,
-    )
-    .await?;
+    let ctx = crate::core_context(&app)?;
+    let refreshed = agora_game_minecraft::msa::refresh_credentials(&ctx, &creds).await?;
     Ok(MsaAccountStatus::from(&refreshed))
 }
 
@@ -4691,13 +4664,10 @@ pub async fn get_launch_history(
     let sanitized = paths::sanitize_id(&instance_id);
     let ctx = crate::core_context(&app)?;
     tokio::task::spawn_blocking(move || {
-        let conn =
-            agora_core::db::local_state_connection(&ctx.paths.local_state_db()).map_err(|e| {
-                LauncherError::Generic {
-                    code: "ERR_LOCAL_STATE_FAILED".into(),
-                    message: e.to_string(),
-                }
-            })?;
+        let conn = ctx.db().map_err(|e| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: e.to_string(),
+        })?;
         let records = agora_core::launch_history::list_history(
             &conn,
             &sanitized,
@@ -4743,12 +4713,12 @@ pub async fn preview_pack_update(
             message: e.to_string(),
         })?;
     let ctx = crate::core_context(&app)?;
+    let task_ctx = ctx.clone();
     ctx.task_scheduler
         .run_blocking(
             agora_core::task_scheduler::BlockingPriority::UserInitiated,
             move || {
-                let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-                    .map_err(|e| e.to_string())?;
+                let conn = task_ctx.db().map_err(|e| e.to_string())?;
                 agora_game_minecraft::pack_update::preview_pack_update(
                     &conn,
                     &sanitized,
@@ -7450,8 +7420,7 @@ pub async fn get_cached_instance_updates(
     let ctx = crate::core_context(&app)?;
     let sanitized = crate::paths::sanitize_id(&instance_id);
     tokio::task::spawn_blocking(move || {
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let cached =
             agora_game_minecraft::update_cache::get_cached_instance_updates(&conn, &sanitized)
                 .map_err(|_| LauncherError::LocalStateFailed)?;
@@ -7480,8 +7449,7 @@ pub async fn get_cached_all_updates(
 ) -> LauncherResult<Vec<CachedInstanceUpdates>> {
     let ctx = crate::core_context(&app)?;
     tokio::task::spawn_blocking(move || {
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let rows = agora_game_minecraft::update_cache::get_all_cached_instance_updates(&conn)
             .map_err(|_| LauncherError::LocalStateFailed)?;
         Ok(rows
@@ -7556,8 +7524,7 @@ pub async fn clear_cached_instance_updates(
     let ctx = crate::core_context(&app)?;
     let sanitized = crate::paths::sanitize_id(&instance_id);
     tokio::task::spawn_blocking(move || {
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         agora_game_minecraft::update_cache::delete_cached_instance_updates(&conn, &sanitized)
             .map_err(|_| LauncherError::LocalStateFailed)
     })

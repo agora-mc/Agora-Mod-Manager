@@ -485,11 +485,9 @@ impl Inner {
     }
 
     pub(super) fn conn(&self) -> LauncherResult<rusqlite::Connection> {
-        crate::db::local_state_connection(&self.ctx.paths.local_state_db()).map_err(|e| {
-            LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: e.to_string(),
-            }
+        self.ctx.db().map_err(|e| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: e.to_string(),
         })
     }
 }

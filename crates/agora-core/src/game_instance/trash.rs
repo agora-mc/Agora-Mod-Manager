@@ -787,7 +787,7 @@ pub fn recover_interrupted_reporting(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
     let Ok(read) = std::fs::read_dir(&root) else {
         return (actions, warnings);
     };
-    let Ok(conn) = crate::db::local_state_connection(&ctx.paths.local_state_db()) else {
+    let Ok(conn) = ctx.db() else {
         return (actions, warnings);
     };
     for id in read
@@ -861,8 +861,7 @@ pub fn restore(
         )
         .map_err(|error| err("ERR_INSTANCE_RESTORE", error.to_string()))?;
 
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let instances_root = ctx.paths.instances_root();
 
     // A cut-off delete left a row behind with no folder; it is not a real holder of the id.

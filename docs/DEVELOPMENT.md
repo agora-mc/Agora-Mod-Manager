@@ -254,6 +254,14 @@ A new or renamed Tauri command also needs `python scripts/check_tauri_bindings.p
   numbers are also compared with the committed copy (`git show HEAD:`), so a commit that raises the
   code and the budget together fails; the only exception is a change to the counting rule itself,
   which bumps `"rule"` and so re-takes every number with the rule diff beside it.
+- `scripts/db_open_budget.json` counts direct database opens (`local_state_connection(`,
+  `local_state_connection_read_only(`, `Connection::open`, `Connection::open_with_flags`,
+  `Connection::open_in_memory`) in production code outside `crates/agora-core/src/db.rs` and
+  `ctx.rs` (MASTER_SPEC §32.9). Callers holding a `Ctx` use `ctx.db()` (or `ctx.db_read_only()`),
+  which consults `TestSeams` and sets the required pragmas. The scanner skips comments, string
+  literals, `#[cfg(test)]` items and test-only files using the same rules as
+  `fail_closed_read_budget.json`. A count that rises fails `check_architecture.py` (including
+  against the branch point), and one that falls fails until the lower number is written back.
 - A static export of `web/` built on Windows writes its segment-prefetch files into nested
   folders (`docs/__next.docs/__PAGE__.txt` instead of `docs/__next.docs.__PAGE__.txt`), so a
   local preview logs RSC prefetch 404s even though navigation still works. This is upstream

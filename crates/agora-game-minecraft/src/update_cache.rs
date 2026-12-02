@@ -240,7 +240,7 @@ pub fn get_cached_instance_updates_ctx(
     ctx: &Ctx,
     instance_id: &str,
 ) -> anyhow::Result<Option<(Vec<UpdateInfo>, String)>> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db())?;
+    let conn = ctx.db()?;
     get_cached_instance_updates(&conn, instance_id)
 }
 
@@ -249,19 +249,19 @@ pub fn set_cached_instance_updates_ctx(
     instance_id: &str,
     updates: &[UpdateInfo],
 ) -> anyhow::Result<()> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db())?;
+    let conn = ctx.db()?;
     set_cached_instance_updates(&conn, instance_id, updates)
 }
 
 pub fn get_all_cached_instance_updates_ctx(
     ctx: &Ctx,
 ) -> anyhow::Result<Vec<(String, Vec<UpdateInfo>, String)>> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db())?;
+    let conn = ctx.db()?;
     get_all_cached_instance_updates(&conn)
 }
 
 pub fn delete_cached_instance_updates_ctx(ctx: &Ctx, instance_id: &str) -> anyhow::Result<()> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db())?;
+    let conn = ctx.db()?;
     delete_cached_instance_updates(&conn, instance_id)
 }
 
@@ -410,7 +410,8 @@ pub async fn sweep_all_updates(ctx: Ctx) -> Result<SweepSummary, String> {
     let ctx_for_list = ctx.clone();
     let instances = scheduler
         .run_blocking(BlockingPriority::Background, move || {
-            let conn = db::local_state_connection(&ctx_for_list.paths.local_state_db())
+            let conn = ctx_for_list
+                .db()
                 .map_err(|e| format!("could not open local state for update sweep: {e}"))?;
             // Check network availability before doing any network work.
             if !is_network_available_for_updates(&conn) {
@@ -431,7 +432,8 @@ pub async fn sweep_all_updates(ctx: Ctx) -> Result<SweepSummary, String> {
     };
 
     // Respect the user-configured sweep interval. 0 means manual only.
-    let interval_hours = db::local_state_connection(&ctx.paths.local_state_db())
+    let interval_hours = ctx
+        .db()
         .ok()
         .map(|c| get_sweep_interval_hours(&c))
         .unwrap_or(DEFAULT_SWEEP_INTERVAL_HOURS);
@@ -454,7 +456,7 @@ pub async fn sweep_all_updates(ctx: Ctx) -> Result<SweepSummary, String> {
         // Staleness check: only refresh if checked_at is older than the interval.
         // No row (never checked) is considered stale.
         let should_refresh = {
-            let conn = match db::local_state_connection(&ctx.paths.local_state_db()) {
+            let conn = match ctx.db() {
                 Ok(c) => c,
                 Err(_) => {
                     summary.failed += 1;
@@ -527,7 +529,7 @@ pub async fn sweep_all_updates(ctx: Ctx) -> Result<SweepSummary, String> {
                     continue;
                 }
                 // Persist regardless of empty (empty means no updates, still valid).
-                if let Ok(conn) = db::local_state_connection(&ctx.paths.local_state_db()) {
+                if let Ok(conn) = ctx.db() {
                     let _ = set_cached_instance_updates(&conn, &row.instance_id, &updates);
                 }
                 summary.updated += 1;
@@ -1009,7 +1011,7 @@ async fn curated_candidates_cached(
     }
 
     // 2) Persistent read-through, so a restart does not force network.
-    if let Ok(conn) = db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         if let Ok(Some(candidates)) = get_cached_candidates(&conn, &cache_key) {
             if let Some(state) = memory_cache {
                 store_candidates_in_memory(state, &cache_key, &candidates).await;
@@ -1026,7 +1028,7 @@ async fn curated_candidates_cached(
     if let Some(state) = memory_cache {
         store_candidates_in_memory(state, &cache_key, &candidates).await;
     }
-    if let Ok(conn) = db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         let _ = set_cached_candidates(&conn, &cache_key, &candidates);
     }
     Ok(candidates)
@@ -1046,7 +1048,7 @@ pub async fn check_and_cache_instance_updates(
     let updates = check_single_instance_updates_with(ctx, &sanitized, opts).await?;
 
     // Persist so the result survives restart and can be read back without network.
-    if let Ok(conn) = db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         let _ = set_cached_instance_updates(&conn, &sanitized, &updates);
     }
     Ok(updates)

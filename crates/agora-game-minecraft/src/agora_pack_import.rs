@@ -18,7 +18,9 @@
 //! logic can be tested without a network; [`CoreBackend`] is the real one.
 
 use agora_core::artifact_hash::{blank_asserted_hash, HashOrigin};
-use agora_core::db::{local_state_connection, InstancePackGap};
+#[cfg(test)]
+use agora_core::db::local_state_connection;
+use agora_core::db::InstancePackGap;
 use agora_core::error::{HashConfirmation, LauncherError, LauncherResult};
 use agora_core::models::{
     InstalledMod, InstanceManifest, ModVersionCandidate, PackOrigin, PackPlatform,
@@ -1431,8 +1433,7 @@ pub fn finalize_pack_files(
         (None, None) => {}
     }
     manifest.manifest_version = agora_core::models::CURRENT_MANIFEST_VERSION;
-    let mut conn =
-        local_state_connection(&ctx.paths.local_state_db()).map_err(|e| e.to_string())?;
+    let mut conn = ctx.db().map_err(|e| e.to_string())?;
     let mut stage =
         Stage::begin_with_receipts(&guard, &instance_dir, &conn).map_err(|e| e.to_string())?;
     stage.write_manifest(&manifest).map_err(|e| e.to_string())?;
@@ -1527,7 +1528,7 @@ fn gap_for(outcome: &PackEntryOutcome) -> Option<InstancePackGap> {
 }
 
 fn record_pack_gaps(ctx: &Ctx, instance_id: &str, gaps: &[InstancePackGap]) -> Result<(), String> {
-    let conn = local_state_connection(&ctx.paths.local_state_db()).map_err(|e| e.to_string())?;
+    let conn = ctx.db().map_err(|e| e.to_string())?;
     agora_core::db::replace_instance_pack_gaps(&conn, instance_id, gaps).map_err(|e| e.to_string())
 }
 
@@ -1739,7 +1740,8 @@ pub async fn retry_agora_pack_entries_with(
         .iter()
         .map(|o| (o.entry.filename.clone(), o.name.clone()))
         .collect();
-    let merged = local_state_connection(&ctx.paths.local_state_db())
+    let merged = ctx
+        .db()
         .and_then(|conn| agora_core::db::list_instance_pack_gaps(&conn, instance_id))
         .map_err(|e| e.to_string())
         .map(|current| {

@@ -897,7 +897,8 @@ pub fn load_after_rules(
     instance_id: &str,
     list_id: &str,
 ) -> Result<Vec<LoadAfterRule>, LoadOrderError> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| LoadOrderError::RulesStore(error.to_string()))?;
     let mut stmt = conn
         .prepare(
@@ -1099,7 +1100,8 @@ pub fn add_load_after_rule(
     crate::game_snapshot::snapshot_before_change_locked(ctx, instance_id, "before-load-rule")
         .map_err(LoadOrderError::RulesStore)?;
 
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| LoadOrderError::RulesStore(error.to_string()))?;
     let changed = conn
         .execute(
@@ -1124,7 +1126,8 @@ pub fn remove_load_after_rule(
     let rule = rule_of(definition, list_id)?;
     crate::game_snapshot::snapshot_before_change_locked(ctx, instance_id, "before-load-rule")
         .map_err(LoadOrderError::RulesStore)?;
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| LoadOrderError::RulesStore(error.to_string()))?;
     let changed = conn
         .execute(
@@ -1198,7 +1201,8 @@ pub fn replace_load_after_rules(
         .filter(|rule| check_load_after_rule(&entries, &next, &rule.item, &rule.after).is_ok())
         .collect();
 
-    let mut conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let mut conn = ctx
+        .db()
         .map_err(|error| LoadOrderError::RulesStore(error.to_string()))?;
     let tx = conn
         .transaction()
@@ -1231,7 +1235,8 @@ pub fn replace_all_load_after_rules(
     instance_id: &str,
     rules_by_list: &[(String, Vec<LoadAfterRule>)],
 ) -> Result<(), LoadOrderError> {
-    let mut conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let mut conn = ctx
+        .db()
         .map_err(|error| LoadOrderError::RulesStore(error.to_string()))?;
     let tx = conn
         .transaction()
@@ -1724,22 +1729,22 @@ fn mark_new_pairs(
     report: &mut OverlapReport,
     current: &[LoadOrderEntry],
 ) {
-    let previous: Vec<crate::session_ledger::LoadOrderEntry> =
-        crate::db::local_state_connection(&ctx.paths.local_state_db())
-            .ok()
-            .and_then(|conn| {
-                crate::session_ledger::latest_manifest(&conn, instance_id)
-                    .ok()
-                    .flatten()
-            })
-            .map(|manifest| {
-                manifest
-                    .load_order
-                    .into_iter()
-                    .filter(|entry| entry.list == list_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+    let previous: Vec<crate::session_ledger::LoadOrderEntry> = ctx
+        .db()
+        .ok()
+        .and_then(|conn| {
+            crate::session_ledger::latest_manifest(&conn, instance_id)
+                .ok()
+                .flatten()
+        })
+        .map(|manifest| {
+            manifest
+                .load_order
+                .into_iter()
+                .filter(|entry| entry.list == list_id)
+                .collect()
+        })
+        .unwrap_or_default();
     for pair in &mut report.pairs {
         let is_new = pair_is_new_since(pair, current, &previous);
         pair.new_since_last_launch = is_new;
@@ -1797,13 +1802,11 @@ pub fn overlap_findings(
     definition: &GameDefinition,
     orders: &[LoadOrder],
 ) -> Vec<Finding> {
-    let previous = crate::db::local_state_connection(&ctx.paths.local_state_db())
-        .ok()
-        .and_then(|conn| {
-            crate::session_ledger::latest_manifest(&conn, instance_id)
-                .ok()
-                .flatten()
-        });
+    let previous = ctx.db().ok().and_then(|conn| {
+        crate::session_ledger::latest_manifest(&conn, instance_id)
+            .ok()
+            .flatten()
+    });
     let mut out = Vec::new();
     for rule in &definition.load_orders {
         if rule.rules.overlaps.is_none() {
@@ -2043,7 +2046,7 @@ fn no_masterlist_finding(ctx: &Ctx, instance_id: &str) -> Finding {
 /// Whether plugin JavaScript may reach the network. `None` when the settings store cannot be read,
 /// so the caller does not claim a setting is off without evidence.
 fn plugin_network_enabled(ctx: &Ctx) -> Option<bool> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+    let conn = ctx.db().ok()?;
     Some(crate::db::is_network_enabled(
         &conn,
         "network_plugins_enabled",

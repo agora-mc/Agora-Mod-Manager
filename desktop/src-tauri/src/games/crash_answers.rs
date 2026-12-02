@@ -170,8 +170,7 @@ pub async fn get_crash_answer(
 ) -> Result<CrashAnswerDetail, GamesError> {
     let ctx = crate::core_context(&app)?;
     blocking(move || {
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-            .map_err(core_failed)?;
+        let conn = ctx.db().map_err(core_failed)?;
         let record = session_ledger::get(&conn, &session_id).map_err(core_failed)?;
         if let Some(record) = &record {
             catch_up(&ctx, &record.instance_id);
@@ -198,8 +197,7 @@ pub async fn list_crash_answers(
     let ctx = crate::core_context(&app)?;
     blocking(move || {
         catch_up(&ctx, &instance_id);
-        let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-            .map_err(core_failed)?;
+        let conn = ctx.db().map_err(core_failed)?;
         let answers = answers_for_instance(&conn, &instance_id)
             .map_err(core_failed)?
             .into_iter()

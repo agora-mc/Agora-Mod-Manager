@@ -320,11 +320,9 @@ pub async fn search_technic(
     query: &str,
     limit: u32,
 ) -> LauncherResult<Vec<TechnicSearchResult>> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     consent_for_tier(&conn, TechnicTier::Solder)?;
     drop(conn);
@@ -457,11 +455,9 @@ fn derive_slug_from_url(url: &Option<String>) -> Option<String> {
 
 /// Fetch full detail for a Technic pack, classifying its tier.
 pub async fn pack_detail(ctx: &Ctx, slug: &str) -> LauncherResult<TechnicPackDetail> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     consent_for_tier(&conn, TechnicTier::Solder)?;
     let mut detail = pack_detail_http(&ctx.http_clients, slug).await?;
@@ -594,11 +590,9 @@ pub async fn resolve_solder_build(
     slug: &str,
     build: &str,
 ) -> LauncherResult<crate::import::TechnicSolderPack> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     consent_for_tier(&conn, TechnicTier::Solder)?;
     drop(conn);
@@ -683,11 +677,9 @@ pub async fn install_solder_pack(
     pack: crate::import::TechnicSolderPack,
     name_override: Option<String>,
 ) -> LauncherResult<crate::import::ImportResult> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     consent_for_tier(&conn, TechnicTier::Solder)?;
     drop(conn);
@@ -714,11 +706,9 @@ pub async fn install_zip_pack(
     name_override: Option<String>,
     allow_unverified: bool,
 ) -> LauncherResult<crate::import::ImportResult> {
-    let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     // The Solder tier's consent is the network and Technic switches; a zip
     // additionally needs the user's word on files Agora cannot check.
