@@ -6371,7 +6371,13 @@ mod tests {
         }
         {
             let (_tmp, _ctx, inst) = interrupted_restore_in_ctx();
-            fs::remove_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
+            // Move the original aside first so it keeps its inode: deleting it and recreating
+            // the name at once can reuse the inode on Linux, which no identity check can see.
+            fs::rename(
+                pre_restore_dir(&inst).join("mods"),
+                _tmp.path().join("mods-original"),
+            )
+            .unwrap();
             fs::create_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
             fs::write(
                 pre_restore_dir(&inst).join("mods").join("unproven.jar"),
@@ -6391,7 +6397,12 @@ mod tests {
         journal.committed = true;
         journal.write(&inst).unwrap();
         // Replace the backup `mods` with another folder of the same name.
-        fs::remove_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
+        // Moved aside, not deleted, so the impostor cannot reuse its inode (see above).
+        fs::rename(
+            pre_restore_dir(&inst).join("mods"),
+            _tmp.path().join("mods-original"),
+        )
+        .unwrap();
         fs::create_dir_all(pre_restore_dir(&inst).join("mods")).unwrap();
         fs::write(
             pre_restore_dir(&inst).join("mods").join("unproven.jar"),
