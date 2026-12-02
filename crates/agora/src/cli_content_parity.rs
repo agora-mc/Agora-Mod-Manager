@@ -37,7 +37,7 @@ fn instance_version_and_loader(ctx: &Ctx, instance: &str) -> anyhow::Result<(Str
 
 /// The content providers the desktop uses: Agora's own and any enabled plugin's.
 fn provider_registry(ctx: &Ctx) -> anyhow::Result<ProviderRegistry> {
-    let service = crate::plugin_service(ctx);
+    let service = crate::cli_plugins::plugin_service(ctx);
     service.reload()?;
     let plugins = service.plugin_code_allowed().then_some(&service);
     Ok(ProviderRegistry::new(ctx, plugins))

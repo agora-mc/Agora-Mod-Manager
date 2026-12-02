@@ -22,11 +22,13 @@ use agora_core::save_backup::{self, SaveBackup};
 use agora_game_api::{GameDefinition, GameId, ToolId};
 use clap::Subcommand;
 
-use crate::{
-    ask_yes_no, format_size, ini_fail, merge_offers, print_table, print_tool_run, swap_cost_lines,
-    switch_to_links_lines, tool_tier_name, vfs_fallback_step, vfs_next_tier, vfs_refusal_offers,
-    vfs_refusal_reason, vfs_tool_envelope, VfsFallbackStep,
+use crate::cli_game_tools::{
+    ask_yes_no, ini_fail, merge_offers, print_tool_run, swap_cost_lines, switch_to_links_lines,
+    tool_tier_name, vfs_fallback_step, vfs_next_tier, vfs_refusal_offers, vfs_refusal_reason,
+    vfs_tool_envelope, VfsFallbackStep,
 };
+use crate::cli_instances::format_size;
+use crate::print_table;
 
 // ---------------------------------------------------------------------------
 // Subcommands

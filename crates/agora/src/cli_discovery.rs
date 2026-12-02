@@ -71,3 +71,201 @@ pub fn run_games_folder(action: FolderCmd, ctx: &Ctx, json: bool) -> anyhow::Res
     }
     Ok(())
 }
+
+pub(crate) fn run_discover(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    let report = agora_core::game_discovery::discover_with_folders(&ctx.paths);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_discovery_report(&report);
+    }
+    Ok(())
+}
+
+pub(crate) fn run_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    let inventory = agora_core::game_registry::installed_games(ctx);
+    if json {
+        let out = serde_json::json!({
+            "games": ctx.games.games().collect::<Vec<_>>(),
+            "inventory": inventory,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        print_games_list(&ctx.games, &inventory);
+    }
+    Ok(())
+}
+
+fn print_discovery_report(report: &agora_core::game_discovery::DiscoveryReport) {
+    use agora_core::game_discovery::InstallKind;
+
+    let mut store_ids: Vec<_> = report.installs.iter().map(|i| i.store.clone()).collect();
+    store_ids.sort();
+    store_ids.dedup();
+
+    let mut found_any = false;
+
+    for store in &store_ids {
+        let base_games: Vec<_> = report
+            .installs
+            .iter()
+            .filter(|i| &i.store == store && i.kind == InstallKind::BaseGame)
+            .collect();
+
+        if base_games.is_empty() {
+            continue;
+        }
+
+        found_any = true;
+        let count_str = if base_games.len() == 1 {
+            "1 game".to_string()
+        } else {
+            format!("{} games", base_games.len())
+        };
+        println!("{} ({}):", store, count_str);
+
+        for bg in base_games {
+            let add_on_count = report
+                .installs
+                .iter()
+                .filter(|i| {
+                    &i.store == store
+                        && i.kind == InstallKind::AddOn
+                        && i.parent_product.as_deref() == Some(&bg.product)
+                })
+                .count();
+
+            if add_on_count == 0 {
+                println!("  - {}", bg.name);
+            } else if add_on_count == 1 {
+                println!("  - {} (1 add-on)", bg.name);
+            } else {
+                println!("  - {} ({} add-ons)", bg.name, add_on_count);
+            }
+        }
+    }
+
+    let tools: Vec<_> = report
+        .installs
+        .iter()
+        .filter(|i| i.kind == InstallKind::Tool)
+        .collect();
+
+    if !tools.is_empty() {
+        found_any = true;
+        println!("Tools ({}):", tools.len());
+        for tool in tools {
+            println!("  - {} ({})", tool.name, tool.store);
+        }
+    }
+
+    if !found_any {
+        println!("No game installs discovered.");
+    }
+
+    if !report.warnings.is_empty() {
+        println!("Warnings:");
+        for w in &report.warnings {
+            println!("  - [{}]: {}", w.store, w.message);
+        }
+    }
+}
+
+fn print_games_list(
+    registry: &agora_core::game_registry::GameRegistry,
+    inventory: &agora_core::game_registry::GameInventory,
+) {
+    for game in registry.games() {
+        let source_str = match registry.source_for(&game.id) {
+            Some(agora_core::game_registry::PackageSource::Compiled { crate_name }) => {
+                format!(" (compiled: {crate_name})")
+            }
+            Some(agora_core::game_registry::PackageSource::Plugin { plugin_id }) => {
+                format!(" (plugin: {plugin_id})")
+            }
+            None => String::new(),
+        };
+        println!("{} ({}){}", game.name, game.id, source_str);
+        if game.stores.is_empty() {
+            println!("  Agora manages its installs itself");
+            continue;
+        }
+
+        let matching_installs: Vec<_> = inventory
+            .installs
+            .iter()
+            .filter(|i| i.game == game.id)
+            .collect();
+
+        if matching_installs.is_empty() {
+            println!("  No installs found.");
+            continue;
+        }
+
+        for inst in matching_installs {
+            let (version_str, build_str) = match &inst.runtime {
+                agora_core::game_registry::RuntimeResolution::Identified { runtime, .. } => {
+                    let v = runtime.version.clone();
+                    let b = runtime
+                        .build
+                        .as_deref()
+                        .map(|b| format!("build {b}"))
+                        .unwrap_or_else(|| "no build".to_string());
+                    (v, b)
+                }
+                agora_core::game_registry::RuntimeResolution::Unidentified { reasons } => {
+                    let v = if reasons.is_empty() {
+                        "version unknown".to_string()
+                    } else {
+                        format!("version unknown ({})", reasons.join(", "))
+                    };
+                    let b = inst
+                        .discovered
+                        .store_build
+                        .as_deref()
+                        .map(|b| format!("build {b}"))
+                        .unwrap_or_else(|| "no build".to_string());
+                    (v, b)
+                }
+            };
+
+            let vol_str = match &inst.discovered.volume {
+                Some(v) => format!(
+                    "{} ({})",
+                    v.filesystem,
+                    if v.supports_hardlinks {
+                        "hardlinks supported"
+                    } else {
+                        "hardlinks unsupported"
+                    }
+                ),
+                None => "unknown volume".to_string(),
+            };
+
+            let add_ons_str = match inst.add_ons.len() {
+                0 => "0 add-ons".to_string(),
+                1 => "1 add-on".to_string(),
+                n => format!("{n} add-ons"),
+            };
+
+            println!(
+                "  - {} [{}]: {}, {}, {}, {}, {}",
+                inst.discovered.store,
+                inst.install_id,
+                version_str,
+                build_str,
+                inst.discovered.location.display(),
+                vol_str,
+                add_ons_str,
+            );
+        }
+    }
+
+    println!(
+        "Other games found (not supported yet): {}",
+        inventory.unsupported.len()
+    );
+    for u in &inventory.unsupported {
+        println!("  - {}", u.name);
+    }
+}

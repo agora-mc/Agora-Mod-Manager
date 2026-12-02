@@ -26,6 +26,8 @@ Checks:
 19. Direct database opens (`local_state_connection(`, `local_state_connection_read_only(`,
     `Connection::open`/`open_with_flags`/`open_in_memory`) outside `crates/agora-core/src/db.rs`
     and `ctx.rs` stay within a budget that only shrinks (MASTER_SPEC §32.9)
+20. CLI and desktop Rust adapter files stay within 2,000 lines or a budget that only shrinks
+    (MASTER_SPEC §32.6)
 """
 
 import json
@@ -1875,6 +1877,84 @@ def check_db_opens() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 20. Adapter file sizes (MASTER_SPEC §32.6)
+# ---------------------------------------------------------------------------
+ADAPTER_SIZE_BUDGET = REPO_ROOT / "scripts" / "adapter_size_budget.json"
+ADAPTER_LINE_LIMIT = 2000
+
+
+def committed_adapter_size_budget() -> dict[str, int] | None:
+    """Read the branch-point budget, or the seed at HEAD if it is new on this branch."""
+    budget_path = ADAPTER_SIZE_BUDGET.relative_to(REPO_ROOT).as_posix()
+    for reference in (budget_baseline_ref(), "HEAD"):
+        if reference is None:
+            continue
+        try:
+            result = subprocess.run(
+                ["git", "show", f"{reference}:{budget_path}"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if result.returncode == 0:
+                return json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    return None
+
+
+def check_adapter_sizes() -> None:
+    try:
+        budget = json.loads(ADAPTER_SIZE_BUDGET.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        err(f"Cannot read {ADAPTER_SIZE_BUDGET.name}: {exc}")
+        return
+    if not isinstance(budget, dict) or any(
+        type(limit) is not int or limit < 0 for limit in budget.values()
+    ):
+        err(f"{ADAPTER_SIZE_BUDGET.name} must map file paths to non-negative whole line counts")
+        return
+
+    found: dict[str, int] = {}
+    for root in (CLI_SRC, DESKTOP_SRC):
+        for path in sorted(root.rglob("*.rs")):
+            relative = path.relative_to(REPO_ROOT).as_posix()
+            with path.open(encoding="utf-8") as source:
+                found[relative] = sum(1 for _ in source)
+
+    problems: list[str] = []
+    for name in sorted(budget.keys() - found.keys()):
+        problems.append(f"  {name}: budgeted adapter file no longer exists; remove its entry")
+    for name, count in sorted(found.items()):
+        limit = budget.get(name, ADAPTER_LINE_LIMIT)
+        if count > limit:
+            problems.append(f"  {name}: {count} lines, limit {limit}; adapter size budgets only shrink")
+        elif name in budget and count < limit:
+            problems.append(
+                f"  {name}: {count} lines, below the budget of {limit}; "
+                f"lower the budget to {count} in {ADAPTER_SIZE_BUDGET.name}"
+            )
+
+    committed = committed_adapter_size_budget()
+    if committed is not None:
+        for name, limit in sorted(budget.items()):
+            previous = committed.get(name, ADAPTER_LINE_LIMIT)
+            if limit > previous:
+                problems.append(
+                    f"  {name}: line budget raised from {previous} to {limit}; "
+                    "adapter size budgets only shrink"
+                )
+
+    if problems:
+        err("CLI and desktop adapter file size (MASTER_SPEC §32.6)")
+        for problem in problems:
+            print(problem, file=sys.stderr)
+    else:
+        print(f"OK: {len(found)} adapter files within the line limit or their budget")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main() -> int:
@@ -1952,6 +2032,10 @@ def main() -> int:
 
     print("--- 19. Direct database opens outside db.rs and ctx.rs ---")
     check_db_opens()
+    print()
+
+    print("--- 20. CLI and desktop adapter file sizes ---")
+    check_adapter_sizes()
     print()
 
     if EXIT_CODE == 0:
