@@ -5,11 +5,12 @@ use crate::pack_install::PackInstallResult;
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink::{
-    self, CancellationToken, CoreEvent, OperationId, ProgressEvent, ProgressPhase, ProgressSink,
+    self, CancellationToken, OperationId, ProgressEvent, ProgressPhase, ProgressSink,
 };
 use agora_core::network::NetworkPolicy;
 use agora_core::operation_manager::OpHandle;
 use agora_core::{models::InstanceRow, staged_apply::new_instance};
+use agora_game_api::{GameHost, HostEvent, HostLock};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -668,15 +669,15 @@ impl ImportService {
         // ── Phase 5: DB registration (atomic — no cancellation check) ──
         let _lock = match self
             .ctx
-            .lock_manager
-            .acquire_async(
-                agora_core::lock_manager::LockResource::Instance(result.instance_id.clone()),
+            .lock_async(
+                HostLock::Instance(result.instance_id.clone()),
                 "import-register",
             )
             .await
         {
             Ok(l) => l,
             Err(e) => {
+                let e = LauncherError::from(e);
                 let _ = rollback();
                 op.fail(e.to_string());
                 return Err(e);
@@ -855,7 +856,7 @@ impl ImportService {
                                 .map(|blocker| blocker.message.as_str())
                                 .collect::<Vec<_>>()
                                 .join("; ");
-                            self.ctx.event_sink.emit(CoreEvent::Warning {
+                            self.ctx.emit_event(HostEvent::Warning {
                                 message: format!(
                                     "Imported '{}' with health blockers; review before launch.",
                                     result.instance_id
@@ -886,7 +887,7 @@ impl ImportService {
                 // Past the commit point the instance stands, whatever happens here: a recovery
                 // point that cannot be started is reported, and the first launch takes one.
                 if let Err(error) = agora_core::snapshot::mark_snapshot_pending(&instance_dir) {
-                    self.ctx.event_sink.emit(CoreEvent::Warning {
+                    self.ctx.emit_event(HostEvent::Warning {
                         message: format!(
                             "Imported '{}', but its first recovery snapshot could not be started.",
                             result.instance_id
@@ -1091,8 +1092,8 @@ fn remove_promoted(
 mod tests {
     use super::*;
     use agora_core::{
-        db, event_sink::CollectingProgressSink, instance_runtime, operation_manager::OpStatus,
-        startup_recovery,
+        db, event_sink::CollectingProgressSink, instance_runtime::InstanceGuard,
+        operation_manager::OpStatus, startup_recovery,
     };
     use std::io::Write;
 
@@ -1320,7 +1321,7 @@ mod tests {
             dir.join(".agora").join("instance-icon.png").is_file(),
             "an .agora file that is not a record still comes"
         );
-        let guard = instance_runtime::InstanceGuard::for_mutation(ctx, instance_id, "a change")
+        let guard = InstanceGuard::for_mutation(ctx, instance_id, "a change")
             .expect("nothing needs a hand");
         assert!(guard.settled_conversion().is_empty());
         drop(guard);

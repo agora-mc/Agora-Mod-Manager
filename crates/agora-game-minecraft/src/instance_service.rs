@@ -4,14 +4,15 @@ use crate::clone::ClonePrefs;
 use crate::loader_service::LoaderService;
 use agora_core::db::{self, instance_id_exists};
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::event_sink::{CoreEvent, EventStatus, ProgressEvent, ProgressPhase};
 use agora_core::models::{InstanceManifest, InstanceRow};
 use agora_core::{
     ctx::Ctx,
     helpers::hash_file_sha256,
     instance_runtime::InstanceGuard,
-    lock_manager::LockResource,
     staged_apply::{new_instance, Expect, Stage},
+};
+use agora_game_api::{
+    EventStatus, GameHost, HostEvent, HostLock, ProgressEvent, ProgressPhase, SharedSettings,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -241,10 +242,9 @@ impl InstanceService {
     pub fn lock(&self, instance_id: &str) -> LauncherResult<()> {
         let instance_id = self.validate_id(instance_id)?;
         let instance_dir = self.ctx.paths.instance_dir(&instance_id)?;
-        let _guard = self.ctx.lock_manager.acquire(
-            agora_core::lock_manager::LockResource::Instance(instance_id.clone()),
-            "lock_instance",
-        )?;
+        let _guard = self
+            .ctx
+            .lock(HostLock::Instance(instance_id.clone()), "lock_instance")?;
         let label = format!("Locked {}", chrono::Local::now().format("%Y-%m-%d %H:%M"));
         let snapshot = agora_core::snapshot::create_snapshot_scoped_with_origin(
             &instance_dir,
@@ -335,7 +335,7 @@ impl InstanceService {
         if jvm.is_empty() {
             return Ok(None);
         }
-        agora_core::settings::admit_major_action(&self.ctx)?;
+        self.ctx.admit_major_action()?;
         let conn = self.connection()?;
         let row = db::get_instance(&conn, instance_id)
             .map_err(|error| LauncherError::Generic {
@@ -548,7 +548,7 @@ impl InstanceService {
         custom_args: &str,
         memory_mode: &str,
     ) -> LauncherResult<()> {
-        agora_core::settings::admit_major_action(&self.ctx)?;
+        self.ctx.admit_major_action()?;
         let instance_id = self.validate_id(instance_id)?;
         let gc = checked_jvm(memory_mb, gc)?;
         let conn = self.connection()?;
@@ -688,17 +688,20 @@ impl InstanceService {
         options: bool,
         servers: bool,
     ) -> LauncherResult<()> {
-        use agora_core::shared_settings::{SHARE_OPTIONS_KEY, SHARE_SERVERS_KEY};
+        use agora_game_api::{SHARE_OPTIONS_KEY, SHARE_SERVERS_KEY};
         let value = |on: bool| on.then_some(serde_json::Value::Bool(true));
         self.set_user_preference(instance_id, SHARE_OPTIONS_KEY, value(options), "sharing")?;
         self.set_user_preference(instance_id, SHARE_SERVERS_KEY, value(servers), "sharing")?;
-        let (has_options, has_servers) = agora_core::shared_settings::shared_copy_exists(&self.ctx);
+        let (has_options, has_servers) = self.ctx.shared_copy_exists();
         if (options && !has_options) || (servers && !has_servers) {
             let instance_id = self.validate_id(instance_id)?;
             let manifest_path = self.ctx.paths.instance_manifest(&instance_id)?;
             let manifest = agora_core::helpers::read_manifest(&manifest_path)?;
             let dir = self.ctx.paths.instance_dir(&instance_id)?;
-            let _ = agora_core::shared_settings::capture(&self.ctx, &dir, &manifest);
+            let _ = self.ctx.capture_shared_settings(
+                &dir,
+                SharedSettings::from_preferences(&manifest.user_preferences),
+            );
         }
         Ok(())
     }
@@ -783,10 +786,9 @@ impl InstanceService {
     ) -> LauncherResult<()> {
         let instance_id = self.validate_id(instance_id)?;
         let manifest_path = self.ctx.paths.instance_manifest(&instance_id)?;
-        let _lock = self.ctx.lock_manager.acquire(
-            agora_core::lock_manager::LockResource::Instance(instance_id.clone()),
-            operation,
-        )?;
+        let _lock = self
+            .ctx
+            .lock(HostLock::Instance(instance_id.clone()), operation)?;
         let mut manifest = agora_core::helpers::read_manifest(&manifest_path)?;
         if !manifest.user_preferences.is_object() {
             manifest.user_preferences = serde_json::json!({});
@@ -936,7 +938,7 @@ impl InstanceService {
     }
 
     pub fn rename(&self, instance_id: &str, name: &str) -> LauncherResult<()> {
-        agora_core::settings::admit_major_action(&self.ctx)?;
+        self.ctx.admit_major_action()?;
         let instance_id = self.validate_id(instance_id)?;
         if name.trim().is_empty() {
             return Err(LauncherError::Generic {
@@ -1176,11 +1178,11 @@ impl InstanceService {
             .register_for_instance("Delete instance", &instance_id);
         let _lock = match self
             .ctx
-            .lock_manager
-            .acquire(LockResource::Instance(instance_id.clone()), "delete")
+            .lock(HostLock::Instance(instance_id.clone()), "delete")
         {
             Ok(l) => l,
             Err(e) => {
+                let e = LauncherError::from(e);
                 op.fail(e.to_string());
                 return Err(e);
             }
@@ -1308,11 +1310,11 @@ impl InstanceService {
             .register_for_instance("Restore instance", &original);
         let _lock = match self
             .ctx
-            .lock_manager
-            .acquire(LockResource::Instance(original.clone()), "restore")
+            .lock(HostLock::Instance(original.clone()), "restore")
         {
             Ok(l) => l,
             Err(e) => {
+                let e = LauncherError::from(e);
                 op.fail(e.to_string());
                 return Err(e);
             }
@@ -1478,30 +1480,24 @@ impl InstanceService {
         };
         let _first_lock = match self
             .ctx
-            .lock_manager
-            .acquire_async(
-                agora_core::lock_manager::LockResource::Instance(first_id.to_owned()),
-                "clone",
-            )
+            .lock_async(HostLock::Instance(first_id.to_owned()), "clone")
             .await
         {
             Ok(l) => l,
             Err(e) => {
+                let e = LauncherError::from(e);
                 op.fail(e.to_string());
                 return Err(e);
             }
         };
         let _second_lock = match self
             .ctx
-            .lock_manager
-            .acquire_async(
-                agora_core::lock_manager::LockResource::Instance(second_id.to_owned()),
-                "clone",
-            )
+            .lock_async(HostLock::Instance(second_id.to_owned()), "clone")
             .await
         {
             Ok(l) => l,
             Err(e) => {
+                let e = LauncherError::from(e);
                 op.fail(e.to_string());
                 return Err(e);
             }
@@ -1605,7 +1601,7 @@ impl InstanceService {
         }
 
         let operation_id = op.id().clone();
-        self.ctx.progress_sink.report(ProgressEvent::new(
+        self.ctx.report_progress(ProgressEvent::new(
             operation_id.clone(),
             ProgressPhase::Staging,
             "Cloning instance files",
@@ -1763,7 +1759,7 @@ impl InstanceService {
         }
 
         op.complete();
-        self.ctx.event_sink.emit(CoreEvent::Instance {
+        self.ctx.emit_event(HostEvent::Instance {
             operation_id,
             instance_id: new_id,
             status: EventStatus::Completed,
@@ -1835,11 +1831,7 @@ impl InstanceService {
             .register_for_instance("Create instance", &instance_id);
         let _lock = self
             .ctx
-            .lock_manager
-            .acquire_async(
-                agora_core::lock_manager::LockResource::Instance(instance_id.clone()),
-                "create",
-            )
+            .lock_async(HostLock::Instance(instance_id.clone()), "create")
             .await?;
         let dir = self.ctx.paths.instance_dir(&instance_id)?;
         if dir.exists() {
@@ -1876,7 +1868,7 @@ impl InstanceService {
         }
         let staging_dir = begin_new_instance(&instance_id, &dir)?;
         let operation_id = op.id().clone();
-        self.ctx.progress_sink.report(ProgressEvent::new(
+        self.ctx.report_progress(ProgressEvent::new(
             operation_id.clone(),
             ProgressPhase::Staging,
             "Preparing instance directory",
@@ -1941,7 +1933,7 @@ impl InstanceService {
         };
         let policy = agora_core::network::NetworkPolicy::from_db(&conn);
         drop(conn);
-        self.ctx.progress_sink.report(ProgressEvent::new(
+        self.ctx.report_progress(ProgressEvent::new(
             operation_id.clone(),
             ProgressPhase::Downloading,
             format!(
@@ -2041,14 +2033,12 @@ impl InstanceService {
             }
         }
         op.complete();
-        self.ctx
-            .event_sink
-            .emit(agora_core::event_sink::CoreEvent::Instance {
-                operation_id,
-                instance_id,
-                status: EventStatus::Completed,
-                message: "Instance created".into(),
-            });
+        self.ctx.emit_event(HostEvent::Instance {
+            operation_id,
+            instance_id,
+            status: EventStatus::Completed,
+            message: "Instance created".into(),
+        });
         Ok(row)
     }
 
@@ -2096,9 +2086,7 @@ impl InstanceService {
 
     /// For edits that take no instance lock, which records changes itself.
     fn record_change(&self, instance_id: &str, operation: &str) {
-        self.ctx
-            .lock_manager
-            .record_instance_change(instance_id, operation);
+        self.ctx.record_instance_change(instance_id, operation);
     }
 
     fn prepare_files(&self, dir: &Path, manifest: &InstanceManifest) -> LauncherResult<()> {
@@ -3763,10 +3751,7 @@ $#
             agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
             seed(&ctx, "pack");
             let service = InstanceService::new(ctx.clone());
-            let _held = ctx
-                .lock_manager
-                .acquire(LockResource::InstanceLocations, "scan")
-                .unwrap();
+            let _held = ctx.lock(HostLock::InstanceLocations, "scan").unwrap();
 
             let dir = ctx.paths.instance_dir("pack").unwrap();
             let before = files_of(&dir);
@@ -3796,10 +3781,7 @@ $#
             let service = InstanceService::new(ctx.clone());
             let dir = ctx.paths.recently_deleted_root().join(&entry);
             let before = files_of(&dir);
-            let _held = ctx
-                .lock_manager
-                .acquire(LockResource::InstanceLocations, "scan")
-                .unwrap();
+            let _held = ctx.lock(HostLock::InstanceLocations, "scan").unwrap();
 
             let restore = service.restore_deleted(&entry);
             assert!(dir.is_dir(), "the contended restore moved the instance");
@@ -3817,10 +3799,7 @@ $#
             let dir = ctx.paths.recently_deleted_root().join(&entry);
             let (trash, seen) = fake_trash(tmp.path().join("bin"));
             let before = files_of(&dir);
-            let _held = ctx
-                .lock_manager
-                .acquire(LockResource::InstanceLocations, "scan")
-                .unwrap();
+            let _held = ctx.lock(HostLock::InstanceLocations, "scan").unwrap();
 
             let purge = service.purge_deleted(&entry, &trash);
             assert!(
@@ -4113,13 +4092,10 @@ $#
             // Hold it on another thread: a thread may re-enter its own lock.
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let manager = ctx.lock_manager.clone();
+            let host = ctx.clone();
             let holder = std::thread::spawn(move || {
-                let _held = manager
-                    .acquire(
-                        agora_core::lock_manager::LockResource::Instance("pack".into()),
-                        "launch",
-                    )
+                let _held = host
+                    .lock(HostLock::Instance("pack".into()), "launch")
                     .unwrap();
                 ready_tx.send(()).unwrap();
                 let _ = release_rx.recv();

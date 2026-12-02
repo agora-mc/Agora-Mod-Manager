@@ -27,6 +27,7 @@ use agora_core::github_release::{self, GitHubAuth, GitHubRelease};
 use agora_core::http_client::{self, ClientCategory, HttpClients};
 use agora_core::models::{InstalledMod, InstanceManifest, ModVersionCandidate};
 use agora_core::registry::{self, ManifestDeps};
+use agora_game_api::GameHost;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -1169,12 +1170,11 @@ impl Resolver {
         &self,
         item: &agora_core::registry::RegistryItem,
     ) -> Vec<agora_core::registry::DownloadSource> {
-        let settings = agora_core::settings::SettingsService::new(self.ctx.clone());
         item.download_sources()
             .into_iter()
             .filter(|source| {
-                settings
-                    .get_bool_or(&format!("curated_source_{}_enabled", source.strategy), true)
+                self.ctx
+                    .get_bool_setting(&format!("curated_source_{}_enabled", source.strategy), true)
                     .unwrap_or(true)
             })
             .collect()
@@ -2737,8 +2737,7 @@ fn project_search_identity_matches(base: &str, title: &str, slug: &str) -> bool 
 /// Whether version lists should be sorted purely by date (ignoring stable vs prerelease).
 /// Reads `version_sort_by_date` setting, defaulting to false (stable-first).
 fn version_sort_by_date(ctx: &Ctx) -> bool {
-    agora_core::settings::SettingsService::new(ctx.clone())
-        .get_bool("version_sort_by_date")
+    ctx.get_bool_setting("version_sort_by_date", false)
         .unwrap_or(false)
 }
 

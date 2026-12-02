@@ -171,6 +171,13 @@ a second `static` beside an allowed one is a new item, not the same entry. A tes
 `Ctx` (MASTER_SPEC §32.9), so a hook reaches exactly the operations run with that context, on any
 thread; every test that installs a seam asserts the seam counted a hit.
 
+The [game package core budget](../scripts/game_package_core_budget.json) counts remaining
+`agora_core` references. The same check rejects direct paths from packages to `settings`,
+`shared_settings`, `instance_runtime`, and `lock_manager` in favor of `GameHost`. The exact exceptions
+are `instance_runtime::InstanceGuard` and the lease-read and failed-spawn lock items named for
+`agora-game-minecraft/src/launch_service.rs` in
+[`check_architecture.py`](../scripts/check_architecture.py). Grouped imports and tests are checked too.
+
 Rust:
 
 ```bash

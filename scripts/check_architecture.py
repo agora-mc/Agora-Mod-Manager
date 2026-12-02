@@ -18,7 +18,8 @@ Checks:
 10. Live instance reads use the canonical manifest loader
 11. Game API depends only on serde, serde_json, semver, thiserror and regex (all dependency sections)
 12. Core must not reference the future Minecraft package's modules or crate
-13. Game packages' remaining agora-core references stay within a budget that only shrinks
+13. Game packages cannot name core modules that moved behind GameHost, and their remaining
+    agora-core references stay within a budget that only shrinks
 14. Process-wide state (`static`, `thread_local!`, `OnceLock`, `LazyLock`, `task_local!`) in
     non-test code of core and the Minecraft package is on a checked-in allowlist
 15. Fail-closed reads (error-read-as-absent sites) in recovery, trust, lease, GC and staging
@@ -36,6 +37,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -612,23 +614,107 @@ check_core_no_minecraft_package = check_core_no_game_packages
 # into the budget file, so a gain cannot be quietly given back.
 GAME_PACKAGE_CORE_BUDGET = REPO_ROOT / "scripts" / "game_package_core_budget.json"
 CRATES_DIR = REPO_ROOT / "crates"
+GAME_HOST_ONLY_MODULES = {"settings", "shared_settings", "instance_runtime", "lock_manager"}
+GAME_HOST_CORE_EXCEPTIONS = {
+    # Launch still reads lease state and passes a concrete LockGuard to failed-spawn
+    # cleanup. The instance lock that supplies that guard must stay concrete too.
+    ("agora-game-minecraft", "src/launch_service.rs"): {
+        ("instance_runtime", "read"),
+        ("instance_runtime", "RuntimeState"),
+        ("instance_runtime", "clear_failed_start"),
+        ("lock_manager", "LockGuard"),
+        ("lock_manager", "LockResource"),
+    },
+}
+
+
+def game_package_rust_files(package_dir: Path) -> Iterator[Path]:
+    for sub in ("src", "tests", "benches", "examples"):
+        yield from sorted((package_dir / sub).rglob("*.rs"))
+    build = package_dir / "build.rs"
+    if build.exists():
+        yield build
+
+
+def rust_path_heads(tokens: list[str], start: int) -> Iterator[int]:
+    """Indices of names after `::`, including each branch of a grouped Rust import."""
+    if start >= len(tokens):
+        return
+    if tokens[start] != "{":
+        yield start
+        return
+    start += 1
+    while start < len(tokens) and tokens[start] != "}":
+        yield from rust_path_heads(tokens, start)
+        depth = 0
+        while start < len(tokens):
+            token = tokens[start]
+            if depth == 0 and token in {",", "}"}:
+                break
+            if token == "{":
+                depth += 1
+            elif token == "}":
+                depth -= 1
+            start += 1
+        if start < len(tokens) and tokens[start] == ",":
+            start += 1
+
+
+def game_host_core_violations(
+    source: str, package: str, relative: str,
+) -> Iterator[tuple[int, str]]:
+    if "agora_core" not in source:
+        return
+    cleaned = blank_rust_noise(source)
+    matches = list(re.finditer(r"r#\w+|\w+|::|[^\s]", cleaned))
+    tokens = [match.group().removeprefix("r#") for match in matches]
+    crate_names = {"agora_core"}
+    for index, token in enumerate(tokens[:-2]):
+        if token == "agora_core" and tokens[index + 1] == "as":
+            crate_names.add(tokens[index + 2])
+        if token == "agora_core" and tokens[index + 1 : index + 3] == ["::", "{"]:
+            for head in rust_path_heads(tokens, index + 2):
+                if tokens[head : head + 2] == ["self", "as"] and head + 2 < len(tokens):
+                    crate_names.add(tokens[head + 2])
+
+    allowed = GAME_HOST_CORE_EXCEPTIONS.get((package, relative), set())
+    for index, token in enumerate(tokens[:-2]):
+        if token not in crate_names or tokens[index + 1] != "::":
+            continue
+        for head in rust_path_heads(tokens, index + 2):
+            module = tokens[head]
+            if module == "*":
+                yield cleaned.count("\n", 0, matches[head].start()) + 1, "agora_core::*"
+            if module not in GAME_HOST_ONLY_MODULES:
+                continue
+            items = (
+                list(rust_path_heads(tokens, head + 2))
+                if tokens[head + 1 : head + 2] == ["::"]
+                else []
+            )
+            if not items:
+                yield cleaned.count("\n", 0, matches[head].start()) + 1, f"agora_core::{module}"
+            for item_index in items:
+                item = tokens[item_index]
+                if (module, item) == ("instance_runtime", "InstanceGuard") or (module, item) in allowed:
+                    continue
+                yield (
+                    cleaned.count("\n", 0, matches[item_index].start()) + 1,
+                    f"agora_core::{module}::{item}",
+                )
 
 
 def count_core_references(package_dir: Path) -> int:
     """`agora_core` identifiers in a package's Rust code, comments excluded."""
     total = 0
-    for sub in ("src", "tests", "benches", "examples"):
-        root = package_dir / sub
-        if not root.exists():
+    for path in game_package_rust_files(package_dir):
+        source = path.read_text(encoding="utf-8", errors="replace")
+        if path.name == "build.rs" and path.parent == package_dir:
+            total += len(re.findall(r"\bagora_core\b", source))
             continue
-        for path in sorted(root.rglob("*.rs")):
-            source = path.read_text(encoding="utf-8", errors="replace")
-            source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
-            for line in source.splitlines():
-                total += len(re.findall(r"\bagora_core\b", line.split("//", 1)[0]))
-    build = package_dir / "build.rs"
-    if build.exists():
-        total += len(re.findall(r"\bagora_core\b", build.read_text(encoding="utf-8")))
+        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        for line in source.splitlines():
+            total += len(re.findall(r"\bagora_core\b", line.split("//", 1)[0]))
     return total
 
 
@@ -661,6 +747,11 @@ def check_game_package_core_budget() -> None:
     )
     for package in packages:
         name = package.name
+        for path in game_package_rust_files(package):
+            relative = path.relative_to(package).as_posix()
+            source = path.read_text(encoding="utf-8", errors="replace")
+            for line, item in game_host_core_violations(source, name, relative):
+                problems.append(f"  {name}/{relative}:{line}: use GameHost instead of {item}")
         count = count_core_references(package)
         allowed = budget.get(name)
         if allowed is None:

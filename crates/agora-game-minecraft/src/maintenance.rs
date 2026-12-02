@@ -7,8 +7,8 @@
 //! validates its inputs and health state synchronously from its own worker.
 
 use agora_core::ctx::Ctx;
-use agora_core::lock_manager::LockResource;
 use agora_core::task_scheduler::BlockingPriority;
+use agora_game_api::{GameHost, HostLock};
 use std::time::Duration;
 
 /// Keep startup disk work bounded. The database already orders instances by
@@ -84,11 +84,10 @@ fn prewarm_blocking(ctx: &Ctx) -> Result<WarmupSummary, String> {
         // Do not wait behind a launch/install long enough to turn maintenance
         // into a hidden startup stall.  The interactive operation will warm
         // its own cache as part of the normal path.
-        let lock = match ctx.lock_manager.acquire_with_timeout(
-            LockResource::Instance(row.instance_id.clone()),
+        let lock = match ctx.lock_with_timeout(
+            HostLock::Instance(row.instance_id.clone()),
             "startup-maintenance",
             Duration::from_millis(25),
-            None,
         ) {
             Ok(lock) => lock,
             Err(_) => {

@@ -880,7 +880,7 @@ fn refusal(answer: Liveness) -> Option<MayMutate> {
 /// The one liveness decision, answered by the records that exist. It only reads: a question about
 /// who is using an instance must not change the answer, so a stale lease is cleared later, by the
 /// holder of the lock ([`clear_stale_lease`]).
-fn liveness_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
+pub(crate) fn liveness_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
     match lease_answer(ctx, instance_id) {
         Liveness::Free => activity_answer(ctx, instance_id),
         refusal => refusal,

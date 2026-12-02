@@ -13,6 +13,7 @@ use agora_core::providers::{
     network_unavailable_reason, ContentProvider, NativeHit, ProviderDescriptor, ProviderHit,
     ProviderOrigin, ProviderPage,
 };
+use agora_game_api::GameHost;
 use agora_plugin_api::provider::{
     DependencyKind, FileHashes, FilePlan, InstallPlan, PlannedDownload, ProjectDetail, ProjectLink,
     ProjectSummary, ProjectVersion, ProviderDependency, ProviderSort, ReleaseChannel,
@@ -35,8 +36,8 @@ impl ModrinthProvider {
     }
 
     fn enabled(&self) -> bool {
-        agora_core::settings::SettingsService::new(self.ctx.clone())
-            .get_bool("modrinth_enabled")
+        self.ctx
+            .get_bool_setting("modrinth_enabled", false)
             .unwrap_or(false)
     }
 

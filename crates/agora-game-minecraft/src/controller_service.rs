@@ -10,13 +10,13 @@
 //!
 //! This module owns the *decision*; detection is a platform mechanism and lives
 //! in the adapter. Everything here is pure apart from the two functions that
-//! read and write the decline list through [`SettingsService`].
+//! read and write the decline list through [`GameHost`].
 
 use std::collections::BTreeSet;
 
 use agora_core::error::LauncherResult;
 use agora_core::models::InstanceManifest;
-use agora_core::settings::SettingsService;
+use agora_game_api::GameHost;
 
 /// Controlify's loader mod id, as it appears in `fabric.mod.json` /
 /// `mods.toml`. Used to detect an existing install.
@@ -175,9 +175,9 @@ fn has_controlify(manifest: &InstanceManifest) -> bool {
 /// whole. A malformed or missing value reads as "nobody declined", which
 /// re-asks rather than silently suppressing the offer — the failure the user
 /// can act on is the better one.
-pub fn controlify_declined_instances(settings: &SettingsService) -> BTreeSet<String> {
+pub fn controlify_declined_instances(settings: &dyn GameHost) -> BTreeSet<String> {
     settings
-        .get(CONTROLIFY_DECLINED_KEY)
+        .get_setting(CONTROLIFY_DECLINED_KEY)
         .ok()
         .flatten()
         .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
@@ -188,27 +188,28 @@ pub fn controlify_declined_instances(settings: &SettingsService) -> BTreeSet<Str
 /// Record that the user declined the offer for `instance_id`.
 ///
 /// Idempotent, and preserves any other instance already in the list.
-pub fn decline_controlify_for(settings: &SettingsService, instance_id: &str) -> LauncherResult<()> {
+pub fn decline_controlify_for(settings: &dyn GameHost, instance_id: &str) -> LauncherResult<()> {
     let mut declined = controlify_declined_instances(settings);
     declined.insert(instance_id.to_string());
     let ids: Vec<String> = declined.into_iter().collect();
-    settings.set(CONTROLIFY_DECLINED_KEY, &serde_json::json!(ids))
+    settings
+        .set_setting(CONTROLIFY_DECLINED_KEY, &serde_json::json!(ids))
+        .map_err(Into::into)
 }
 
 /// Forget a previous decline, so the offer can be made again.
 ///
 /// The user needs a way back: declining once should not permanently hide a
 /// feature, and there is no other route to un-decline from the UI.
-pub fn reset_controlify_decline(
-    settings: &SettingsService,
-    instance_id: &str,
-) -> LauncherResult<()> {
+pub fn reset_controlify_decline(settings: &dyn GameHost, instance_id: &str) -> LauncherResult<()> {
     let mut declined = controlify_declined_instances(settings);
     if !declined.remove(instance_id) {
         return Ok(());
     }
     let ids: Vec<String> = declined.into_iter().collect();
-    settings.set(CONTROLIFY_DECLINED_KEY, &serde_json::json!(ids))
+    settings
+        .set_setting(CONTROLIFY_DECLINED_KEY, &serde_json::json!(ids))
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

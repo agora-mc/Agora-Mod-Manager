@@ -27,9 +27,9 @@ use crate::instance_service::TrashFn;
 use agora_core::{
     ctx::Ctx,
     error::{LauncherError, LauncherResult},
-    lock_manager::LockResource,
 };
 use agora_game_api::path::validate_path_component;
+use agora_game_api::{GameHost, HostLock};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -867,7 +867,11 @@ pub(crate) fn stash_instance(
     let abandon = |dir: &Path| {
         let _ = std::fs::remove_dir_all(dir);
     };
-    let locations = ctx.lock_manager.try_instance_locations("delete")?;
+    let locations = ctx.lock_with_timeout(
+        HostLock::InstanceLocations,
+        "delete",
+        std::time::Duration::ZERO,
+    )?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| io_err("ERR_INSTANCE_DELETE", "Cannot create Recently deleted", e))?;
     let tmp = dir.join("entry.json.tmp");
@@ -891,10 +895,7 @@ pub(crate) fn stash_instance(
         ));
     }
     if let Err(e) = delete_instance_rows(conn, &row.instance_id) {
-        match ctx
-            .lock_manager
-            .acquire(LockResource::InstanceLocations, "delete rollback")
-        {
+        match ctx.lock(HostLock::InstanceLocations, "delete rollback") {
             Ok(_locations) => {
                 if std::fs::rename(&target, instance_dir).is_ok() {
                     abandon(&dir);
@@ -902,7 +903,10 @@ pub(crate) fn stash_instance(
             }
             // Keep the entry if the files could not go back.
             Err(rollback) => {
-                eprintln!("could not lock instance locations to roll back: {rollback}")
+                eprintln!(
+                    "could not lock instance locations to roll back: {}",
+                    rollback.message
+                )
             }
         }
         return Err(e);
@@ -976,7 +980,11 @@ pub(crate) fn restore_entry(
             "A folder already exists where this instance would be restored.",
         ));
     }
-    let locations = ctx.lock_manager.try_instance_locations("restore")?;
+    let locations = ctx.lock_with_timeout(
+        HostLock::InstanceLocations,
+        "restore",
+        std::time::Duration::ZERO,
+    )?;
     std::fs::create_dir_all(instances_root)
         .map_err(|e| io_err("ERR_INSTANCE_RESTORE", "Cannot prepare instances folder", e))?;
 
@@ -1021,17 +1029,17 @@ pub(crate) fn restore_entry(
         ));
     }
     if let Err(e) = replay_db_state(conn, &stored.db, &original, &new_id, new_name.as_deref()) {
-        match ctx
-            .lock_manager
-            .acquire(LockResource::InstanceLocations, "restore rollback")
-        {
+        match ctx.lock(HostLock::InstanceLocations, "restore rollback") {
             Ok(_locations) => {
                 if std::fs::rename(&dest, &source).is_ok() {
                     undo_manifest(&original_manifest);
                 }
             }
             Err(rollback) => {
-                eprintln!("could not lock instance locations to roll back: {rollback}")
+                eprintln!(
+                    "could not lock instance locations to roll back: {}",
+                    rollback.message
+                )
             }
         }
         return Err(e);
@@ -1061,15 +1069,18 @@ pub fn purge_entry(ctx: &Ctx, entry_id: &str, trash: &TrashFn) -> LauncherResult
         ));
     }
     let stored = read_entry_file(&root, entry_id)?;
-    let _instance = ctx.lock_manager.acquire_with_timeout(
-        LockResource::Instance(stored.info.instance_id),
+    let _instance = ctx.lock_with_timeout(
+        HostLock::Instance(stored.info.instance_id),
         "purge",
         std::time::Duration::ZERO,
-        None,
     )?;
     // Re-check after taking the instance lock, since a restore might have removed the entry.
     read_entry(&root, entry_id)?;
-    let _locations = ctx.lock_manager.try_instance_locations("purge")?;
+    let _locations = ctx.lock_with_timeout(
+        HostLock::InstanceLocations,
+        "purge",
+        std::time::Duration::ZERO,
+    )?;
     let links = detach_links(&dir).map_err(|e| {
         io_err(
             "ERR_INSTANCE_DELETE",

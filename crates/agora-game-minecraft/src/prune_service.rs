@@ -21,7 +21,7 @@ use crate::launch::{Library, VersionInfo};
 use agora_core::app_paths::AppPaths;
 use agora_core::ctx::Ctx;
 use agora_core::error::LauncherResult;
-use agora_core::lock_manager::LockResource;
+use agora_game_api::{GameHost, HostLock};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -134,9 +134,7 @@ pub fn scan(paths: &AppPaths) -> PruneReport {
 /// files a running launch is about to need. Taking the same lock the launch
 /// path takes is what makes the answer mean something.
 pub fn scan_locked(ctx: &Ctx) -> LauncherResult<PruneReport> {
-    let _guard = ctx
-        .lock_manager
-        .acquire(LockResource::Materialization, "prune-scan")?;
+    let _guard = ctx.lock(HostLock::Materialization, "prune-scan")?;
     Ok(scan_inner(&ctx.paths))
 }
 
@@ -145,9 +143,7 @@ pub fn scan_locked(ctx: &Ctx) -> LauncherResult<PruneReport> {
 /// The deletion needs the lock more than the scan does: without it a launch
 /// could be writing the very files this is removing.
 pub fn prune_locked(ctx: &Ctx, selected: &[PruneCategory]) -> LauncherResult<PruneResult> {
-    let _guard = ctx
-        .lock_manager
-        .acquire(LockResource::Materialization, "prune-delete")?;
+    let _guard = ctx.lock(HostLock::Materialization, "prune-delete")?;
     Ok(prune(&ctx.paths, selected))
 }
 

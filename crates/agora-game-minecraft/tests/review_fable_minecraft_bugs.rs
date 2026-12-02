@@ -4,6 +4,7 @@
 use std::io::Write;
 
 use agora_core::ctx::Ctx;
+use agora_game_api::{GameHost, Liveness};
 
 fn zip_with(path: &std::path::Path, entries: &[(&str, &[u8])]) {
     let file = std::fs::File::create(path).unwrap();
@@ -48,9 +49,12 @@ fn removing_a_mod_is_refused_while_a_launch_is_in_progress() {
     .unwrap();
 
     // What LaunchService publishes immediately before it spawns Java.
-    agora_core::instance_runtime::publish_starting(&ctx.paths, "inst").unwrap();
-    // Sanity: the shared gate does consider this instance busy.
-    assert!(agora_core::instance_runtime::check_idle(&ctx.paths, "inst").is_err());
+    ctx.publish_starting("inst").unwrap();
+    // Sanity: the shared gate considers an unfinished launch indeterminate.
+    assert!(matches!(
+        ctx.instance_liveness("inst"),
+        Liveness::CantTell(_)
+    ));
 
     let result = agora_game_minecraft::install_service::InstallService::new(ctx.clone())
         .remove_artifact("inst", "sodium.jar");

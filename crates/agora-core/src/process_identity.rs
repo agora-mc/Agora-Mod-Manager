@@ -564,26 +564,7 @@ fn has_exited(pid: u32) -> bool {
 // Identity type
 // ---------------------------------------------------------------------------
 
-/// Identity of a spawned OS process, captured from the OS immediately after
-/// the child is created.
-///
-/// This is stored internally in the adapters' `AppState` and is
-/// **not** serialised to the frontend.  The public
-/// `RunningProcess` (in the Minecraft package's `state`) carries only the fields
-/// the UI needs (instance_id, pid, session_id).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ProcessIdentity {
-    pub pid: u32,
-    /// The process start time reported by the OS (seconds since epoch).
-    pub start_time: u64,
-    /// Resolved path of the executable, when the OS provides it.
-    pub expected_exe: Option<String>,
-    /// The name of the job object the launch put this process in (Windows), when it made one.
-    /// Everything the process starts belongs to the same job, so a later Stop can end the whole
-    /// group even after this process has exited. See [`crate::process_job`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job: Option<String>,
-}
+pub use agora_game_api::ProcessIdentity;
 
 // ---------------------------------------------------------------------------
 // Shared run-liveness verdict (tool swaps, user-files sessions, doctor)

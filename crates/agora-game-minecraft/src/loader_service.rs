@@ -11,10 +11,12 @@ use crate::loader_manifests::{self, LoaderEntry};
 use agora_core::{
     ctx::Ctx,
     error::{LauncherError, LauncherResult},
-    event_sink::{CoreEvent, EventStatus, ProgressEvent, ProgressPhase},
     models::{InstanceManifest, InstanceRow},
     network::{check_launch_request_with, NetworkCategory, NetworkPolicy},
     operation_manager::OpHandle,
+};
+use agora_game_api::{
+    EventStatus, GameHost, HostEvent, HostLock, ModAction, ProgressEvent, ProgressPhase,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -89,8 +91,8 @@ impl LoaderService {
     /// [`Self::change_loader_version`] call.
     pub fn plan_loader_change(&self, instance_id: &str) -> LauncherResult<LoaderChangePlan> {
         let instance_id = self.sanitize_instance_id(instance_id)?;
-        let _lock = self.ctx.lock_manager.acquire(
-            agora_core::lock_manager::LockResource::Instance(instance_id.clone()),
+        let _lock = self.ctx.lock(
+            HostLock::Instance(instance_id.clone()),
             "plan-loader-change",
         )?;
         self.reject_active_process(&instance_id)?;
@@ -130,11 +132,7 @@ impl LoaderService {
         let instance_id = self.sanitize_instance_id(instance_id)?;
         let _lock = self
             .ctx
-            .lock_manager
-            .acquire_async(
-                agora_core::lock_manager::LockResource::Instance(instance_id.clone()),
-                "change-loader",
-            )
+            .lock_async(HostLock::Instance(instance_id.clone()), "change-loader")
             .await?;
         self.change_loader_version_locked(&instance_id, target_version, false)
             .await
@@ -152,11 +150,7 @@ impl LoaderService {
         let instance_id = self.sanitize_instance_id(instance_id)?;
         let _lock = self
             .ctx
-            .lock_manager
-            .acquire_async(
-                agora_core::lock_manager::LockResource::Instance(instance_id.clone()),
-                "change-loader",
-            )
+            .lock_async(HostLock::Instance(instance_id.clone()), "change-loader")
             .await?;
         self.change_loader_version_locked(&instance_id, target_version, allow_indeterminate)
             .await
@@ -442,18 +436,14 @@ impl LoaderService {
             op.fail(e.to_string());
             return Err(LauncherError::InstanceCreateFailed);
         }
-        self.ctx.progress_sink.report(ProgressEvent::new(
+        self.ctx.report_progress(ProgressEvent::new(
             operation_id.clone(),
             ProgressPhase::Installing,
             format!("Ensuring {} {}", tuple.loader, tuple.loader_version),
         ));
         let _lock = self
             .ctx
-            .lock_manager
-            .acquire_async(
-                agora_core::lock_manager::LockResource::LoaderInstall,
-                "loader-install",
-            )
+            .lock_async(HostLock::LoaderInstall, "loader-install")
             .await?;
 
         let conn = match self.ctx.db() {
@@ -553,7 +543,7 @@ impl LoaderService {
             return Err(e);
         }
         let result = async {
-            self.ctx.progress_sink.report(ProgressEvent::new(
+            self.ctx.report_progress(ProgressEvent::new(
                 operation_id.clone(),
                 ProgressPhase::Downloading,
                 format!("Preparing {}", entry.file_name),
@@ -598,10 +588,10 @@ impl LoaderService {
         match result {
             Ok(summary) => {
                 op.complete();
-                self.ctx.event_sink.emit(CoreEvent::ModOperation {
+                self.ctx.emit_event(HostEvent::ModOperation {
                     operation_id,
                     instance_id: tuple.minecraft_version.clone(),
-                    action: agora_core::event_sink::ModAction::Install,
+                    action: ModAction::Install,
                     status: EventStatus::Completed,
                     message: format!("Installed {} {}", tuple.loader, tuple.loader_version),
                 });
@@ -619,7 +609,7 @@ impl LoaderService {
     /// progress event, following the warn_unverified_library pattern.
     fn warn_loader(&self, op: &OpHandle, message: String) {
         eprintln!("{message}");
-        self.ctx.progress_sink.report(ProgressEvent::new(
+        self.ctx.report_progress(ProgressEvent::new(
             op.id().clone(),
             ProgressPhase::Verifying,
             message,
@@ -630,7 +620,7 @@ impl LoaderService {
         let message =
             format!("Warning: {path} has no published hash. Using it with explicit approval.");
         eprintln!("{message}");
-        self.ctx.progress_sink.report(ProgressEvent::new(
+        self.ctx.report_progress(ProgressEvent::new(
             op.id().clone(),
             ProgressPhase::Verifying,
             message,
@@ -823,7 +813,7 @@ impl LoaderService {
         let runtime_root = self.ctx.paths.java_runtimes_root();
         let catalog = crate::context::runtime_catalog(&self.ctx).snapshot();
         let policy = policy.clone();
-        let lock_manager = self.ctx.lock_manager().clone();
+        let host = self.ctx.clone();
         tokio::task::spawn_blocking(move || {
             crate::runtime_manager::ensure_runtime(
                 &runtime_root,
@@ -831,7 +821,7 @@ impl LoaderService {
                 &catalog,
                 &policy,
                 None,
-                Some(&lock_manager),
+                Some(&host),
             )
         })
         .await

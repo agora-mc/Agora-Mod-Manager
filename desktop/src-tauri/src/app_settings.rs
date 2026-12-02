@@ -251,9 +251,8 @@ pub async fn evaluate_controlify_offer(
     tokio::task::spawn_blocking(move || {
         let manifest = manifest_for_instance(&app, &instance_id)?;
         let ctx = crate::core_context(&app)?;
-        let settings = agora_core::settings::SettingsService::new(ctx);
         let declined =
-            agora_game_minecraft::controller_service::controlify_declined_instances(&settings)
+            agora_game_minecraft::controller_service::controlify_declined_instances(&ctx)
                 .contains(&manifest.instance_id);
         Ok(
             agora_game_minecraft::controller_service::evaluate_controlify_offer(
@@ -275,9 +274,8 @@ pub async fn decline_controlify_offer(
     tokio::task::spawn_blocking(move || {
         let manifest = manifest_for_instance(&app, &instance_id)?;
         let ctx = crate::core_context(&app)?;
-        let settings = agora_core::settings::SettingsService::new(ctx);
         agora_game_minecraft::controller_service::decline_controlify_for(
-            &settings,
+            &ctx,
             &manifest.instance_id,
         )
     })
@@ -295,9 +293,8 @@ pub async fn reset_controlify_offer(
     tokio::task::spawn_blocking(move || {
         let manifest = manifest_for_instance(&app, &instance_id)?;
         let ctx = crate::core_context(&app)?;
-        let settings = agora_core::settings::SettingsService::new(ctx);
         agora_game_minecraft::controller_service::reset_controlify_decline(
-            &settings,
+            &ctx,
             &manifest.instance_id,
         )
     })

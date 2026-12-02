@@ -10,7 +10,7 @@ use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::instance_runtime::InstanceGuard;
 use agora_core::loadout::{self, LoadoutApplyError, LoadoutUpdate, UnlistedMods};
-use agora_core::lock_manager::LockResource;
+use agora_game_api::{GameHost, HostLock};
 
 pub struct LoadoutService {
     ctx: Ctx,
@@ -77,8 +77,8 @@ impl LoadoutService {
         profile_name: &str,
     ) -> LauncherResult<Vec<String>> {
         let instance_dir = self.ctx.paths.instance_dir(instance_id)?;
-        let _guard = self.ctx.lock_manager.acquire(
-            LockResource::Instance(instance_id.to_string()),
+        let _guard = self.ctx.lock(
+            HostLock::Instance(instance_id.to_string()),
             "list_loadout_unlisted_mods",
         )?;
         loadout::unlisted_enabled_mods(&instance_dir, profile_name).map_err(|message| {
@@ -99,8 +99,8 @@ impl LoadoutService {
         profile_name: &str,
     ) -> LauncherResult<LoadoutUpdate> {
         let instance_dir = self.ctx.paths.instance_dir(instance_id)?;
-        let _guard = self.ctx.lock_manager.acquire(
-            LockResource::Instance(instance_id.to_string()),
+        let _guard = self.ctx.lock(
+            HostLock::Instance(instance_id.to_string()),
             "preview_loadout_update",
         )?;
         loadout::plan_profile_update(&instance_dir, profile_name).map_err(loadout_error)
@@ -114,8 +114,8 @@ impl LoadoutService {
     /// game does not block it.
     pub fn update(&self, instance_id: &str, profile_name: &str) -> LauncherResult<LoadoutUpdate> {
         let instance_dir = self.ctx.paths.instance_dir(instance_id)?;
-        let _guard = self.ctx.lock_manager.acquire(
-            LockResource::Instance(instance_id.to_string()),
+        let _guard = self.ctx.lock(
+            HostLock::Instance(instance_id.to_string()),
             "update_loadout",
         )?;
         loadout::update_profile(&instance_dir, profile_name).map_err(loadout_error)
@@ -242,7 +242,7 @@ mod tests {
         let (ctx, dir) = setup(&tmp, &[("sodium.jar", true), ("lithium.jar", true)], false);
         loadout::create_profile(&dir, "both").unwrap();
         disable_lithium(&dir, false);
-        agora_core::instance_runtime::publish_starting(&ctx.paths, "demo").unwrap();
+        ctx.publish_starting("demo").unwrap();
 
         let err = LoadoutService::new(ctx)
             .apply("demo", "both", UnlistedMods::Off)

@@ -740,6 +740,15 @@ impl std::error::Error for LauncherError {}
 
 pub type LauncherResult<T> = Result<T, LauncherError>;
 
+impl From<agora_game_api::GameError> for LauncherError {
+    fn from(error: agora_game_api::GameError) -> Self {
+        Self::Generic {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
 /// Suggested action strings returned in serialized profile errors.
 const SUGGEST_REINSTALL: &str = "reinstall_loader";
 const SUGGEST_DELEGATED: &str = "use_delegated_launch";
