@@ -36,33 +36,7 @@ pub fn md5_hex(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Produce a stable serialization of a JSON value for hashing.
-///
-/// Sorts object keys recursively, drops `time` and `releaseTime` fields (which
-/// Mojang changes when re-releasing the same version), and uses a deterministic
-/// serializer with no extra whitespace. This is the same algorithm the compiler
-/// generator uses when computing `version_json_sha256`.
-pub fn stable_version_json(value: &serde_json::Value) -> String {
-    fn strip_and_sort(val: &serde_json::Value) -> serde_json::Value {
-        match val {
-            serde_json::Value::Object(map) => {
-                let mut entries: Vec<_> = map
-                    .iter()
-                    .filter(|(key, _)| key.as_str() != "time" && key.as_str() != "releaseTime")
-                    .map(|(key, value)| (key.clone(), strip_and_sort(value)))
-                    .collect();
-                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-                serde_json::Value::Object(entries.into_iter().collect())
-            }
-            serde_json::Value::Array(arr) => {
-                serde_json::Value::Array(arr.iter().map(strip_and_sort).collect())
-            }
-            other => other.clone(),
-        }
-    }
-    let cleaned = strip_and_sort(value);
-    serde_json::to_string(&cleaned).expect("stable_version_json serialization must not fail")
-}
+pub use agora_game_api::stable_version_json;
 
 /// Download a mod artifact using the dedicated GitHub/Modrinth allowlist.
 /// Both the initial URL and every redirect must remain HTTPS on port 443.

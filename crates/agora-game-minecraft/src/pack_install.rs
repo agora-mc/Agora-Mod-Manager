@@ -86,7 +86,7 @@ fn validate_override_source(source: &OverrideSource) -> Result<&str, String> {
 }
 
 async fn modrinth_version_download_url(
-    clients: &agora_core::http_client::HttpClients,
+    clients: &dyn agora_game_api::GameHttp,
     project_id: &str,
     version: Option<&str>,
 ) -> Result<(String, String, String), String> {
@@ -95,9 +95,9 @@ async fn modrinth_version_download_url(
         urlencoding::encode(project_id)
     );
 
-    let versions: Vec<serde_json::Value> = agora_core::http_client::checked_get_json(
+    let versions: Vec<serde_json::Value> = crate::host_http::checked_get_json(
         clients,
-        agora_core::http_client::ClientCategory::Modrinth,
+        crate::host_http::ClientCategory::Modrinth,
         &url,
     )
     .await
@@ -191,11 +191,11 @@ async fn download_and_extract_overrides(
     // Override archives go through the checked API with the GitHub category.
     // The checked helper handles initial URL validation, per-hop redirect
     // re-validation against the category allowlist, and response size limits.
-    let clients = agora_core::http_client::HttpClients::new()
-        .map_err(|e| format!("Failed to create download client: {e}"))?;
-    let data = agora_core::http_client::checked_get_bytes(
+    let clients = agora_core::game_host::standalone_http()
+        .map_err(|e| format!("Failed to create download client: {}", e.message))?;
+    let data = crate::host_http::checked_get_bytes(
         &clients,
-        agora_core::http_client::ClientCategory::GitHub,
+        crate::host_http::ClientCategory::GitHub,
         &url,
     )
     .await
@@ -283,8 +283,8 @@ pub async fn install_simple_pack(
         .map_err(|e| format!("Failed to create mods directory: {}", e))?;
 
     let mut mods_installed = 0;
-    let clients = agora_core::http_client::HttpClients::new()
-        .map_err(|e| format!("Failed to initialize HTTP clients: {e}"))?;
+    let clients = agora_core::game_host::standalone_http()
+        .map_err(|e| format!("Failed to initialize HTTP clients: {}", e.message))?;
 
     for entry in &manifest.mods {
         if entry.status == "optional" {
@@ -297,9 +297,9 @@ pub async fn install_simple_pack(
                     modrinth_version_download_url(&clients, &entry.id, entry.version.as_deref())
                         .await?;
 
-                let data = agora_core::http_client::checked_get_bytes(
+                let data = crate::host_http::checked_get_bytes(
                     &clients,
-                    agora_core::http_client::ClientCategory::Modrinth,
+                    crate::host_http::ClientCategory::Modrinth,
                     &download_url,
                 )
                 .await

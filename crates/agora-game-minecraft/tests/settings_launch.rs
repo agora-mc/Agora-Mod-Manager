@@ -2,8 +2,8 @@
 
 use agora_core::ctx::Ctx;
 use agora_core::db;
-use agora_core::network::NetworkPolicy;
-use agora_core::network_gate::{self, SettingsGate};
+use agora_core::game_host::launch_network_policy_from_db;
+use agora_core::network_gate::{install_for_test, SettingsGate, TestGate};
 use agora_game_minecraft::launch::{
     DownloadArtifact, Library, LibraryArtifact, LibraryDownloads, VersionDownloads, VersionInfo,
 };
@@ -133,10 +133,10 @@ fn proxy_worker(
 }
 
 /// A context whose settings the process-wide gate reads, held for the test's whole run.
-fn context(root: &Path) -> (Ctx, network_gate::TestGate) {
+fn context(root: &Path) -> (Ctx, TestGate) {
     let ctx = Ctx::for_testing(root.to_owned());
     db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
-    let gate = network_gate::install_for_test(Arc::new(SettingsGate::for_context(&ctx)));
+    let gate = install_for_test(Arc::new(SettingsGate::for_context(&ctx)));
     (ctx, gate)
 }
 
@@ -183,7 +183,7 @@ fn plan(ctx: &Ctx) -> ResolvedLaunchPlan {
         game_dir: root.join("game"),
         assets_dir: root.join("assets"),
         cache_dir: root.join("cache"),
-        network_policy: NetworkPolicy::from_db(&conn),
+        network_policy: launch_network_policy_from_db(&conn),
         adopted_profile: None,
     }
 }

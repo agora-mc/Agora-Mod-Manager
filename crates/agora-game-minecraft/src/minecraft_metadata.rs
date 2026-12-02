@@ -7,11 +7,8 @@
 use crate::launch::{MojangVersionManifest, MojangVersionRef, VersionInfo};
 use crate::launch_planner;
 use crate::launch_planner::LaunchHttpClients;
-use agora_core::{
-    error::{LauncherError, LauncherResult},
-    network::{check_launch_request_with, NetworkCategory, NetworkPolicy},
-    network_gate::NetworkGate,
-};
+use agora_core::error::{LauncherError, LauncherResult};
+use agora_game_api::{HostNetworkGate, LaunchNetworkPolicy as NetworkPolicy, NetworkCategory};
 use std::path::Path;
 
 const VERSION_MANIFEST_URL: &str =
@@ -32,7 +29,7 @@ pub async fn ensure_base_version_metadata(
     minecraft_root: &Path,
     version_id: &str,
     policy: &NetworkPolicy,
-    gate: &dyn NetworkGate,
+    gate: &dyn HostNetworkGate,
 ) -> LauncherResult<VersionInfo> {
     if version_id.is_empty()
         || version_id.contains('/')
@@ -59,7 +56,11 @@ pub async fn ensure_base_version_metadata(
     }
 
     // 2. Check network policy before any outward request.
-    check_launch_request_with(gate, policy, NetworkCategory::MojangMetadata)?;
+    gate.authorize_launch_request(
+        policy,
+        NetworkCategory::MojangMetadata,
+        VERSION_MANIFEST_URL,
+    )?;
 
     // 3. Build redirect-safe HTTP clients (reuses planner's policy).
     let clients = LaunchHttpClients::new()?;
@@ -116,9 +117,13 @@ pub async fn ensure_base_version_metadata(
 pub async fn list_snapshot_versions(
     minecraft_root: &Path,
     policy: &NetworkPolicy,
-    gate: &dyn NetworkGate,
+    gate: &dyn HostNetworkGate,
 ) -> LauncherResult<Vec<String>> {
-    check_launch_request_with(gate, policy, NetworkCategory::MojangMetadata)?;
+    gate.authorize_launch_request(
+        policy,
+        NetworkCategory::MojangMetadata,
+        VERSION_MANIFEST_URL,
+    )?;
     let clients = LaunchHttpClients::new()?;
     let manifest: MojangVersionManifest = launch_planner::load_json_cache_first(
         clients.for_category(NetworkCategory::MojangMetadata),

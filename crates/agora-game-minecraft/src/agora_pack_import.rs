@@ -3794,6 +3794,33 @@ mod tests {
     }
 
     #[test]
+    fn host_error_round_trip_preserves_pack_cleanup_and_hash_failure() {
+        let PackEntryParse::Entry(artifact) = entry("mod.jar", "1", None) else {
+            panic!("test fixture must be a valid pack entry");
+        };
+        let cleanup = |error| {
+            let outcome = from_backend_error(&artifact, install_error(error));
+            let report = PackImportReport::from_outcomes("inst", "Pack", vec![outcome], Vec::new());
+            nothing_installed_for_lack_of_connection(&report)
+        };
+        for before in [
+            network_error("ERR_NETWORK"),
+            network_error("ERR_NETWORK_DISABLED"),
+            network_error("ERR_NETWORK_LOCKDOWN"),
+            LauncherError::NetworkOffline,
+            LauncherError::UntrustedSource,
+            LauncherError::HashMismatch,
+        ] {
+            let after = LauncherError::from(agora_game_api::GameError {
+                code: before.code(),
+                message: before.to_string(),
+            });
+            assert_eq!(install_error(after.clone()), install_error(before.clone()));
+            assert_eq!(cleanup(after), cleanup(before));
+        }
+    }
+
+    #[test]
     fn only_a_send_failure_counts_as_unreachable() {
         assert_eq!(
             install_error(network_error("ERR_NETWORK")),

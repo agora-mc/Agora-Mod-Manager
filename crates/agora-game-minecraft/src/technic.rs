@@ -15,17 +15,17 @@
 //! destinations, per-category size caps, path-traversal rejection, and
 //! per-hop redirect re-validation. Every request here goes through
 //! [`ClientCategory::ConsentedContent`] with
-//! [`HostPolicy::UserConsented`](agora_core::http_client::HostPolicy::UserConsented),
+//! [`HostPolicy::UserConsented`](agora_game_api::HostRequestPolicy::UserConsented),
 //! and the consent gate lives in core: `technic_enabled` for both tiers and
 //! additionally `allow_unverified_packs` for Tier Z. The category's empty
 //! allowlist keeps the generic Allowlist path failed-closed.
 
+use crate::host_http::{self as http_client, ClientCategory};
 use agora_core::ctx::Ctx;
 use agora_core::db;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink;
-use agora_core::http_client::{self, ClientCategory, HostPolicy, HttpClients};
-use agora_core::network;
+use agora_game_api::{sanitized_url_for_log, GameHost, GameHttp, HostRequestPolicy as HostPolicy};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -157,11 +157,8 @@ const TECHNIC_API_HOST: &str = "api.technicpack.net";
 /// could 302 to any host on any port and the per-hop re-validation would accept
 /// it. The wide-open policy is reserved for pack/mod URLs, which genuinely can
 /// live anywhere.
-async fn technic_api_get_bytes(clients: &HttpClients, url: &str) -> LauncherResult<Vec<u8>> {
-    eprintln!(
-        "[technic] api fetch url={}",
-        network::sanitized_url_for_log(url)
-    );
+async fn technic_api_get_bytes(clients: &dyn GameHttp, url: &str) -> LauncherResult<Vec<u8>> {
+    eprintln!("[technic] api fetch url={}", sanitized_url_for_log(url));
     http_client::checked_get_bytes_with_policy(
         clients,
         ClientCategory::ConsentedContent,
@@ -173,7 +170,7 @@ async fn technic_api_get_bytes(clients: &HttpClients, url: &str) -> LauncherResu
 
 /// Fetch arbitrary user-consented third-party content (Solder endpoints, mod
 /// and pack archives), which may live on any host.
-async fn technic_get_bytes(clients: &HttpClients, url: &str) -> LauncherResult<Vec<u8>> {
+async fn technic_get_bytes(clients: &dyn GameHttp, url: &str) -> LauncherResult<Vec<u8>> {
     // The request itself is user-consented third-party content, so it is
     // logged here like any other consented-content fetch. The consent gate is
     // enforced at the API boundary (search/detail) and in the install path.
@@ -183,7 +180,7 @@ async fn technic_get_bytes(clients: &HttpClients, url: &str) -> LauncherResult<V
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
             .unwrap_or_default(),
-        network::sanitized_url_for_log(url)
+        sanitized_url_for_log(url)
     );
     http_client::checked_get_bytes_with_policy(
         clients,
@@ -195,7 +192,7 @@ async fn technic_get_bytes(clients: &HttpClients, url: &str) -> LauncherResult<V
 }
 
 async fn technic_api_get_json<T: serde::de::DeserializeOwned>(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     url: &str,
 ) -> LauncherResult<T> {
     let bytes = technic_api_get_bytes(clients, url).await?;
@@ -206,7 +203,7 @@ async fn technic_api_get_json<T: serde::de::DeserializeOwned>(
 }
 
 async fn technic_get_json<T: serde::de::DeserializeOwned>(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     url: &str,
 ) -> LauncherResult<T> {
     let bytes = technic_get_bytes(clients, url).await?;
@@ -326,7 +323,7 @@ pub async fn search_technic(
     })?;
     consent_for_tier(&conn, TechnicTier::Solder)?;
     drop(conn);
-    search_technic_http(&ctx.http_clients, query, limit).await
+    search_technic_http(ctx.http(), query, limit).await
 }
 
 /// Maximum Technic detail fetches in flight at once during a search.
@@ -334,7 +331,7 @@ const TECHNIC_DETAIL_CONCURRENCY: usize = 8;
 
 /// HTTP-only search; callers must have already validated consent.
 pub async fn search_technic_http(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     query: &str,
     limit: u32,
 ) -> LauncherResult<Vec<TechnicSearchResult>> {
@@ -379,9 +376,9 @@ pub async fn search_technic_http(
     let mut queue = ordered.iter().map(|(slug, _)| slug.clone());
     let mut spawn_next = |set: &mut tokio::task::JoinSet<_>| {
         if let Some(slug) = queue.next() {
-            let clients = clients.clone();
+            let clients = clients.shared();
             set.spawn(async move {
-                let detail = pack_detail_http(&clients, &slug).await.ok();
+                let detail = pack_detail_http(clients.as_ref(), &slug).await.ok();
                 (slug, detail)
             });
         }
@@ -460,12 +457,12 @@ pub async fn pack_detail(ctx: &Ctx, slug: &str) -> LauncherResult<TechnicPackDet
         message: error.to_string(),
     })?;
     consent_for_tier(&conn, TechnicTier::Solder)?;
-    let mut detail = pack_detail_http(&ctx.http_clients, slug).await?;
+    let mut detail = pack_detail_http(ctx.http(), slug).await?;
     detail.permitted = tier_permitted(&conn, detail.tier);
     Ok(detail)
 }
 
-async fn pack_detail_http(clients: &HttpClients, slug: &str) -> LauncherResult<TechnicPackDetail> {
+async fn pack_detail_http(clients: &dyn GameHttp, slug: &str) -> LauncherResult<TechnicPackDetail> {
     let slug = slug.trim();
     if !valid_slug(slug) {
         return Err(LauncherError::Generic {
@@ -596,11 +593,11 @@ pub async fn resolve_solder_build(
     })?;
     consent_for_tier(&conn, TechnicTier::Solder)?;
     drop(conn);
-    resolve_solder_build_http(&ctx.http_clients, solder, slug, build).await
+    resolve_solder_build_http(ctx.http(), solder, slug, build).await
 }
 
 async fn resolve_solder_build_http(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     solder: &str,
     slug: &str,
     build: &str,

@@ -4434,7 +4434,7 @@ plugin's definition file.
 **Dependency direction.** Contracts at the bottom, no cycles, no side door:
 
 ```
-agora-plugin-api    agora-game-api                 (contracts: serde, semver, thiserror; game-api adds serde_json and regex, §30.11)
+agora-plugin-api    agora-game-api                 (contracts: serde, semver, thiserror; game-api adds serde_json and regex, §30.11, and url for redaction)
         ^              ^        ^
         |              |        |
     agora-core --------+        agora-game-minecraft, agora-game-creation
@@ -4502,8 +4502,8 @@ they do now get:
 
 **Enforced by script.** `scripts/check_architecture.py` gains three rules:
 - `agora-core` does not reference the Minecraft package.
-- `agora-game-api` depends only on `serde`, `semver` and `thiserror`. (The spec once said "like
-  `agora-plugin-api`", but that crate also uses `serde_json`.)
+- `agora-game-api` depends on the contract libraries above and the archive decoders in §32.3.
+  It uses `url` for parsing and redaction. HTTP transport stays outside the contract crate.
 - A game package depends on `agora-core` only within a budget recorded in
   `scripts/game_package_core_budget.json`. The budget counts the package's `agora_core` references,
   may only fall, and must be lowered whenever the count drops. A package with no entry may not

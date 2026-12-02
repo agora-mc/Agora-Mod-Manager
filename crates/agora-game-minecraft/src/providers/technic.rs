@@ -174,12 +174,9 @@ impl ContentProvider for TechnicProvider {
 
     async fn search(&self, request: SearchRequest) -> LauncherResult<ProviderPage> {
         self.require_usable()?;
-        let results = crate::technic::search_technic_http(
-            &self.ctx.http_clients,
-            &request.query,
-            SEARCH_LIMIT,
-        )
-        .await?;
+        let results =
+            crate::technic::search_technic_http(self.ctx.http(), &request.query, SEARCH_LIMIT)
+                .await?;
         Ok(ProviderPage {
             has_more: false,
             total: None,

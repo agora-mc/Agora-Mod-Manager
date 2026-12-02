@@ -12,13 +12,14 @@
 
 use std::collections::HashMap;
 
+use crate::host_http::{self as http_client, ClientCategory};
 use agora_core::{
     community_image,
     ctx::Ctx,
     error::{LauncherError, LauncherResult},
-    http_client::{self, ClientCategory},
     library::{MetadataSource, ProjectDetails, ProjectVersion},
 };
+use agora_game_api::GameHost;
 use serde::Deserialize;
 
 #[cfg(test)]
@@ -67,7 +68,10 @@ impl MetadataSource for ModrinthMetadataSource {
         // which is where Lockdown Mode is enforced. The gate is the context's, not the process's:
         // a second context in the same process answers by its own settings.
         crate::modrinth::ModrinthService::new(self.ctx.clone()).check_network_enabled()?;
-        self.ctx.network_gate().check(ClientCategory::Modrinth)
+        Ok(self
+            .ctx
+            .outbound_gate()
+            .authorize_request(ClientCategory::Modrinth, PROJECTS_URL)?)
     }
 
     fn projects(&self, project_ids: &[String]) -> LauncherResult<Vec<ProjectDetails>> {
@@ -81,7 +85,7 @@ impl MetadataSource for ModrinthMetadataSource {
             })?;
         let url = format!("{PROJECTS_URL}?ids={}", urlencoding::encode(&encoded));
         let bytes = http_client::blocking_checked_get_bytes(
-            &self.ctx.http_clients,
+            self.ctx.http(),
             ClientCategory::Modrinth,
             &url,
         )?;
@@ -129,7 +133,7 @@ impl MetadataSource for ModrinthMetadataSource {
             "algorithm": "sha512",
         });
         let bytes = http_client::blocking_checked_post_json(
-            &self.ctx.http_clients,
+            self.ctx.http(),
             ClientCategory::Modrinth,
             VERSIONS_FROM_HASHES_URL,
             &body,
@@ -155,10 +159,10 @@ impl MetadataSource for ModrinthMetadataSource {
         // Same rule as the Browse/Library icon path: fetch bytes, then keep them only if their
         // signature says they are an image.
         let bytes = http_client::blocking_checked_get_bytes_with_policy(
-            &self.ctx.http_clients,
+            self.ctx.http(),
             ClientCategory::CommunityImage,
             url,
-            http_client::HostPolicy::AnyPublicHost,
+            agora_game_api::HostRequestPolicy::AnyPublicHost,
         )?;
         if community_image::sniff_image(&bytes).is_none() {
             return Err(LauncherError::Generic {
@@ -178,7 +182,7 @@ mod tests {
     struct PanicGate;
 
     impl agora_core::network_gate::NetworkGate for PanicGate {
-        fn check(&self, _category: ClientCategory) -> LauncherResult<()> {
+        fn check(&self, _category: agora_core::http_client::ClientCategory) -> LauncherResult<()> {
             panic!("the metadata source reached the network gate while the switch was off");
         }
     }

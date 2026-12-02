@@ -26,7 +26,7 @@ pub use core_library::{EnrichOptions, EnrichTarget, FillReport, MetadataSource};
 pub use store::ContentItem;
 
 #[cfg(test)]
-use agora_core::{db, http_client};
+use agora_core::db;
 
 /// The core richness pass used by pack imports and the Library action, so both go through one
 /// narrow door and the game package's core references stay in this module.
@@ -771,7 +771,7 @@ pub fn forbid_network(ctx: &mut Ctx) {
         .timeout(std::time::Duration::from_millis(250))
         .build()
         .expect("test HTTP client");
-    ctx.http_clients = http_client::HttpClients::for_testing(client);
+    ctx.http_clients = agora_core::http_client::HttpClients::for_testing(client);
 }
 
 /// Turn file sharing on (`true`) or off (`false`) for this context's placements.

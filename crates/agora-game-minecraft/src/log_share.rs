@@ -5,9 +5,10 @@
 //! the Minecraft community already uses. User folder names and anything shaped
 //! like a token are removed first, as is the signed-in account's own token.
 
+use crate::host_http::{self, ClientCategory};
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::http_client::ClientCategory;
+use agora_game_api::GameHost;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -145,18 +146,19 @@ pub async fn upload(ctx: &Ctx, instance_id: &str, path: &str) -> LauncherResult<
             message: "That log is empty.".into(),
         });
     }
-    let response = agora_core::http_client::checked_post_form(
-        &ctx.http_clients,
-        ClientCategory::LogUpload,
-        UPLOAD_URL,
-        &[("content", preview.text.as_str())],
-        &[],
-    )
-    .await?;
-    let status = response.status();
+    let response = ctx
+        .http()
+        .open_form(
+            ClientCategory::LogUpload,
+            UPLOAD_URL,
+            &[("content", preview.text.as_str())],
+            &[],
+        )
+        .await?;
+    let status = host_http::status(response.status());
     let body: serde_json::Value = response.json().await.map_err(|e| LauncherError::Generic {
         code: "ERR_LOG_UPLOAD".into(),
-        message: format!("mclo.gs sent an unreadable reply ({status}): {e}"),
+        message: format!("mclo.gs sent an unreadable reply ({status}): {}", e.message),
     })?;
     parse_reply(&body)
 }

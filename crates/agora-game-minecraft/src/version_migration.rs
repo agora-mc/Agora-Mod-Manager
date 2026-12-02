@@ -157,7 +157,10 @@ pub struct HttpArtifactFetcher;
 #[async_trait]
 impl ArtifactFetcher for HttpArtifactFetcher {
     async fn fetch(&self, url: &str) -> Result<Vec<u8>, LauncherError> {
-        agora_core::download::download_mod_bytes_standalone(url).await
+        Ok(
+            agora_core::game_host::download_standalone(agora_game_api::HostDownload::Mod(url))
+                .await?,
+        )
     }
 }
 

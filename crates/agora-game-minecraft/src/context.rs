@@ -13,7 +13,7 @@ use agora_core::ctx::Ctx;
 use agora_core::error::LauncherResult;
 use agora_core::game_hooks::{CatalogEvent, CompiledServices};
 use agora_core::game_registry::{GameRegistry, GameRegistryBuilder, GameRegistryError};
-use agora_core::network::NetworkCategory;
+use agora_game_api::NetworkCategory;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -240,11 +240,11 @@ mod tests {
     fn classify_mojang_metadata_hosts() {
         assert_eq!(
             super::classify_host("piston-meta.mojang.com"),
-            Some(agora_core::network::NetworkCategory::MojangMetadata)
+            Some(agora_game_api::NetworkCategory::MojangMetadata)
         );
         assert_eq!(
             super::classify_host("launcher.mojang.com"),
-            Some(agora_core::network::NetworkCategory::MojangMetadata)
+            Some(agora_game_api::NetworkCategory::MojangMetadata)
         );
     }
 
@@ -252,15 +252,15 @@ mod tests {
     fn classify_mojang_content_hosts() {
         assert_eq!(
             super::classify_host("piston-data.mojang.com"),
-            Some(agora_core::network::NetworkCategory::MojangContent)
+            Some(agora_game_api::NetworkCategory::MojangContent)
         );
         assert_eq!(
             super::classify_host("libraries.minecraft.net"),
-            Some(agora_core::network::NetworkCategory::MojangContent)
+            Some(agora_game_api::NetworkCategory::MojangContent)
         );
         assert_eq!(
             super::classify_host("resources.download.minecraft.net"),
-            Some(agora_core::network::NetworkCategory::MojangContent)
+            Some(agora_game_api::NetworkCategory::MojangContent)
         );
     }
 
@@ -268,15 +268,15 @@ mod tests {
     fn classify_url_parses_host() {
         assert_eq!(
             super::classify_url("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"),
-            Some(agora_core::network::NetworkCategory::MojangMetadata)
+            Some(agora_game_api::NetworkCategory::MojangMetadata)
         );
         assert_eq!(
             super::classify_url("https://piston-data.mojang.com/v2/1.21/client.jar"),
-            Some(agora_core::network::NetworkCategory::MojangContent)
+            Some(agora_game_api::NetworkCategory::MojangContent)
         );
         assert_eq!(
             super::classify_url("https://maven.fabricmc.net/v2/0.19.0/profile.json"),
-            Some(agora_core::network::NetworkCategory::LoaderMetadataAndContent)
+            Some(agora_game_api::NetworkCategory::LoaderMetadataAndContent)
         );
     }
 
@@ -286,13 +286,13 @@ mod tests {
         if let Some(cat) = super::classify_host("maven.fabricmc.net") {
             assert_eq!(
                 cat,
-                agora_core::network::NetworkCategory::LoaderMetadataAndContent
+                agora_game_api::NetworkCategory::LoaderMetadataAndContent
             );
         }
         if let Some(cat) = super::classify_host("maven.quiltmc.org") {
             assert_eq!(
                 cat,
-                agora_core::network::NetworkCategory::LoaderMetadataAndContent
+                agora_game_api::NetworkCategory::LoaderMetadataAndContent
             );
         }
     }

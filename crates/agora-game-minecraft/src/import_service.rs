@@ -7,7 +7,6 @@ use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink::{
     self, CancellationToken, OperationId, ProgressEvent, ProgressPhase, ProgressSink,
 };
-use agora_core::network::NetworkPolicy;
 use agora_core::operation_manager::OpHandle;
 use agora_core::{models::InstanceRow, staged_apply::new_instance};
 use agora_game_api::{GameHost, HostEvent, HostLock};
@@ -176,10 +175,10 @@ impl ImportService {
         ));
         let progress_sink = sink.clone();
         let progress_operation = download_operation.clone();
-        let bytes = agora_core::download::download_modpack_bytes_with_progress(
-            &self.ctx.http_clients,
-            download_url,
-            move |downloaded, total| {
+        let bytes = self
+            .ctx
+            .http()
+            .download_modpack(download_url, &mut move |downloaded, total| {
                 let mut event = ProgressEvent::new(
                     progress_operation.clone(),
                     ProgressPhase::Downloading,
@@ -190,9 +189,8 @@ impl ImportService {
                     event = event.with_progress((downloaded as f64 / total as f64).min(1.0));
                 }
                 progress_sink.report(event);
-            },
-        )
-        .await?;
+            })
+            .await?;
         let temp_path = self
             .ctx
             .paths
@@ -492,7 +490,7 @@ impl ImportService {
             "Resolving network policy…",
         ));
         check(&op, &cancel)?;
-        let policy = NetworkPolicy::from_ctx(&self.ctx)?;
+        let policy = self.ctx.launch_network_policy()?;
         check(&op, &cancel)?;
 
         // ── Phase 2: Archive / filesystem extraction ─────────────────────
@@ -630,7 +628,7 @@ impl ImportService {
                 &minecraft_root,
                 &result.minecraft_version,
                 &policy,
-                &*self.ctx.network_gate(),
+                self.ctx.outbound_gate(),
             )
             .await
             {
@@ -953,7 +951,7 @@ impl ImportService {
     /// Synchronous archive/filesystem extraction is offloaded via
     /// `spawn_blocking`. Metadata bootstrap, loader installation, health
     /// validation, and DB registration are genuinely async and respect
-    /// the configured [`NetworkPolicy`]. A failure before registration removes
+    /// the configured [`agora_game_api::LaunchNetworkPolicy`]. A failure before registration removes
     /// the published folder (and a crash leaves it for the next start to
     /// remove); once registered, the import stands.
     pub async fn run_import(&self, request: ImportRequest) -> LauncherResult<ImportResult> {

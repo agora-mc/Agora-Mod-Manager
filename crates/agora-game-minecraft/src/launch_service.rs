@@ -7,16 +7,19 @@ use crate::launch_planner::{BuildCommandRequest, LaunchIdentity, ResolveRequest}
 use crate::runtime_manager::RuntimeProgress;
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
+use agora_core::game_host::{check_launch_policy, launch_network_policy_from_db};
 use agora_core::instance_runtime::{clear_failed_start, read as read_lease, RuntimeState};
 use agora_core::lkg::{classify_launch, LaunchEvents, LaunchOutcome};
 use agora_core::lock_manager::{LockGuard, LockResource};
 use agora_core::models::InstanceManifest;
-use agora_core::network::NetworkPolicy;
 use agora_core::process_identity::{self, ProcessIdentity};
 use agora_core::process_session_manager::ProcessSession;
 use agora_core::snapshot::create_snapshot_scoped;
 use agora_core::task_scheduler::BlockingPriority;
-use agora_game_api::{EventStatus, GameHost, HostEvent, HostLock, SharedSettings};
+use agora_game_api::{
+    EventStatus, GameHost, HostEvent, HostLock, LaunchNetworkPolicy as NetworkPolicy,
+    SharedSettings,
+};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -346,7 +349,7 @@ impl LaunchService {
                 // download, and the live gate is asked by each request the download makes. A
                 // runtime that is already installed needs neither, so recovery must not refuse
                 // it here.
-                let policy = agora_core::network::NetworkPolicy::from_ctx(&self.ctx)?;
+                let policy = self.ctx.launch_network_policy()?;
                 let runtimes_root = self.ctx.paths.java_runtimes_root();
                 provision_java_reporting(&self.ctx, runtimes_root, major, policy, progress).await?;
             }
@@ -386,13 +389,14 @@ impl LaunchService {
             })?;
         let manifest_path = self.ctx.paths.instance_manifest(&request.instance_id)?;
         let manifest = agora_core::helpers::read_manifest(&manifest_path)?;
-        let network_policy = NetworkPolicy::from_db(&conn);
+        let network_policy = launch_network_policy_from_db(&conn);
         let (identity, offline_notice) = if request.mode == LaunchMode::Direct {
             let mut online = None;
-            let offline_error = match network_policy
-                .check(agora_core::network::NetworkCategory::MicrosoftAuthentication)
-            {
-                Ok(()) => match crate::msa::get_valid_credentials(&self.ctx.http_clients).await {
+            let offline_error = match check_launch_policy(
+                &network_policy,
+                agora_game_api::NetworkCategory::MicrosoftAuthentication,
+            ) {
+                Ok(()) => match crate::msa::get_valid_credentials(self.ctx.http()).await {
                     crate::msa::MsaCredentialOutcome::Valid(credentials) => {
                         online = Some(LaunchIdentity {
                             username: credentials.username,
@@ -410,7 +414,7 @@ impl LaunchService {
                     }
                     crate::msa::MsaCredentialOutcome::RefreshFailed(error) => Some(error),
                 },
-                Err(error) => Some(error),
+                Err(error) => Some(error.into()),
             };
 
             if let Some(identity) = online {

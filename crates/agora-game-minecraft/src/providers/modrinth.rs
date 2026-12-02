@@ -5,10 +5,10 @@
 //! same `crate::modrinth` code Agora has always used, so moving Browse onto
 //! the provider interface changes no request Modrinth receives.
 
+use crate::host_http::{self as http_client, ClientCategory};
 use crate::modrinth::{ModrinthSearchParams, ModrinthSearchResult, ModrinthSort, ModrinthVersion};
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::http_client::{self, ClientCategory};
 use agora_core::providers::{
     network_unavailable_reason, ContentProvider, NativeHit, ProviderDescriptor, ProviderHit,
     ProviderOrigin, ProviderPage,
@@ -216,7 +216,7 @@ async fn fetch_versions(
         url.push('?');
         url.push_str(&query.join("&"));
     }
-    http_client::checked_get_json(&ctx.http_clients, ClientCategory::Modrinth, &url).await
+    http_client::checked_get_json(ctx.http(), ClientCategory::Modrinth, &url).await
 }
 
 /// Loader tags Modrinth gives non-mod content: resource packs, data packs and

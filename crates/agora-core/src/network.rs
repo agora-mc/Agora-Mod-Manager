@@ -7,21 +7,8 @@
 use crate::ctx::Ctx;
 use crate::db;
 use crate::error::{LauncherError, LauncherResult};
-
-/// Categories of network access controlled by the launch planner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NetworkCategory {
-    /// Microsoft/Xbox Live authentication (MSA refresh, login).
-    MicrosoftAuthentication,
-    /// Mojang metadata: version manifest, version JSON, asset index.
-    MojangMetadata,
-    /// Mojang content: client JAR, libraries, natives, assets, logging config.
-    MojangContent,
-    /// Loader metadata and content: pinned profile JSONs, Maven libraries/sidecars.
-    LoaderMetadataAndContent,
-    /// Java runtime auto-provisioning (Adoptium Temurin JRE downloads).
-    JavaRuntime,
-}
+pub use agora_game_api::{sanitized_url_for_log, NetworkCategory};
+use agora_game_api::{HostClientCategory, LaunchNetworkPolicy};
 
 /// Fixed-size bitmask network policy for the launch planner.
 ///
@@ -30,34 +17,22 @@ pub enum NetworkCategory {
 /// with builder-style `set_*` methods or with `set_category`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub struct NetworkPolicy(u8);
-
-// Bit positions for each category.
-const BIT_MSA: u8 = 1 << 0;
-const BIT_META: u8 = 1 << 1;
-const BIT_CONTENT: u8 = 1 << 2;
-const BIT_LOADER: u8 = 1 << 3;
-const BIT_JAVA: u8 = 1 << 4;
+pub struct NetworkPolicy(pub(crate) LaunchNetworkPolicy);
 
 impl NetworkPolicy {
     /// All categories enabled — unrestricted launch network access.
     pub const fn all_enabled() -> Self {
-        Self(BIT_MSA | BIT_META | BIT_CONTENT | BIT_LOADER | BIT_JAVA)
+        Self(LaunchNetworkPolicy::all_enabled())
     }
 
     /// All categories disabled — no launch network access.
     pub const fn all_disabled() -> Self {
-        Self(0)
+        Self(LaunchNetworkPolicy::all_disabled())
     }
 
     /// Enable or disable a specific category.
     pub fn set_category(&mut self, category: NetworkCategory, enabled: bool) {
-        let bit = category_bit(category);
-        if enabled {
-            self.0 |= bit;
-        } else {
-            self.0 &= !bit;
-        }
+        self.0.set_category(category, enabled);
     }
 
     /// Builder-style: return a new policy with the given category enabled or disabled.
@@ -68,7 +43,7 @@ impl NetworkPolicy {
 
     /// Check whether a category is enabled.
     pub fn is_enabled(&self, category: NetworkCategory) -> bool {
-        self.0 & category_bit(category) != 0
+        self.0.is_enabled(category)
     }
 
     /// Check that the category is enabled. Returns a dedicated
@@ -129,25 +104,6 @@ impl NetworkPolicy {
     }
 }
 
-impl NetworkCategory {
-    /// The client category this launch category is governed by.
-    ///
-    /// The launch planner names five categories and the request gate names the endpoints they
-    /// reach; this is the one place the two vocabularies meet, so a lockout on either side lands
-    /// on the same switch.
-    pub fn client_category(self) -> crate::http_client::ClientCategory {
-        match self {
-            NetworkCategory::MicrosoftAuthentication => {
-                crate::http_client::ClientCategory::Microsoft
-            }
-            NetworkCategory::MojangMetadata => crate::http_client::ClientCategory::MojangMetadata,
-            NetworkCategory::MojangContent => crate::http_client::ClientCategory::MojangContent,
-            NetworkCategory::LoaderMetadataAndContent => crate::http_client::ClientCategory::Loader,
-            NetworkCategory::JavaRuntime => crate::http_client::ClientCategory::JavaRuntime,
-        }
-    }
-}
-
 /// Check one launch-time request: the plan's policy, then the live gate (MASTER_SPEC §32.9).
 ///
 /// The plan carries the policy the settings said when the launch started, which is right for the
@@ -174,31 +130,7 @@ pub fn check_launch_request_with(
     category: NetworkCategory,
 ) -> LauncherResult<()> {
     policy.check(category)?;
-    gate.check(category.client_category())
-}
-
-fn category_bit(category: NetworkCategory) -> u8 {
-    match category {
-        NetworkCategory::MicrosoftAuthentication => BIT_MSA,
-        NetworkCategory::MojangMetadata => BIT_META,
-        NetworkCategory::MojangContent => BIT_CONTENT,
-        NetworkCategory::LoaderMetadataAndContent => BIT_LOADER,
-        NetworkCategory::JavaRuntime => BIT_JAVA,
-    }
-}
-
-/// Remove credentials, query parameters, and fragments before writing a URL
-/// to diagnostic logs. Paths are retained so rejected artifacts can be
-/// identified without leaking signed URL parameters or tokens.
-pub fn sanitized_url_for_log(raw: &str) -> String {
-    let Ok(mut url) = reqwest::Url::parse(raw) else {
-        return "<invalid-url>".to_string();
-    };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
+    gate.check(HostClientCategory::from(category).into())
 }
 
 #[cfg(test)]

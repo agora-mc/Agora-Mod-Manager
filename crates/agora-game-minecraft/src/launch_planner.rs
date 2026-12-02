@@ -33,10 +33,10 @@ use crate::launch::{self, LoaderInfo, VersionInfo};
 use crate::loader_manifests;
 use agora_core::{
     error::{LauncherError, LauncherResult},
-    network::{
-        self, check_launch_request, check_launch_request_with, NetworkCategory, NetworkPolicy,
-    },
-    network_gate,
+    game_host::{self, process_network_gate},
+};
+use agora_game_api::{
+    sanitized_url_for_log, HostNetworkGate, LaunchNetworkPolicy as NetworkPolicy, NetworkCategory,
 };
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
@@ -114,15 +114,15 @@ impl LaunchHttpClients {
                 // A redirect is a new request, so it asks the live gate again (MASTER_SPEC §32.9);
                 // Lockdown turned on during a download stops the hop even though the first request
                 // was allowed. The refusal travels out through the request's own error.
-                if let Err(denial) = network_gate::authorize(category.client_category()) {
-                    return attempt.error(denial);
+                if let Err(denial) = process_network_gate().authorize_request(category.into(), attempt.url().as_str()) {
+                    return attempt.error(LauncherError::from(denial));
                 }
                 if redirect_target_is_safe(attempt.url(), category) {
                     attempt.follow()
                 } else {
                     eprintln!(
                         "[launch-download] rejected stage=redirect expected_category={category:?} url={}",
-                        network::sanitized_url_for_log(attempt.url().as_str())
+                        sanitized_url_for_log(attempt.url().as_str())
                     );
                     attempt.stop()
                 }
@@ -960,7 +960,7 @@ pub async fn resolve(request: ResolveRequest) -> LauncherResult<ResolvedLaunchPl
         &request.network_policy,
         // This path is a launch request built by an adapter and carries no context; the
         // process gate is that adapter's context gate in production, where there is one.
-        &*network_gate::current(),
+        &process_network_gate(),
     )
     .await?;
 
@@ -1489,7 +1489,11 @@ async fn materialize_adopted_profile(
                         // curated pin can cover either a loader-hosted library
                         // or an ordinary Mojang library, so route through the
                         // category established by the artifact URL.
-                        check_launch_request(&policy, lib_category)?;
+                        process_network_gate().authorize_launch_request(
+                            &policy,
+                            lib_category,
+                            &artifact.url,
+                        )?;
                         let bytes = download_verified_inner(
                             clients.for_category(lib_category),
                             &artifact.url,
@@ -3034,13 +3038,13 @@ async fn download_sha1_atomic(
         }
     }
     // Cache miss: check policy before opening a socket.
-    check_launch_request(policy, category)?;
+    process_network_gate().authorize_launch_request(policy, category, url)?;
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(agora_core::http_client::request_error)?;
-    agora_core::connectivity::record_reachable();
+        .map_err(|error| LauncherError::from(game_host::request_error(error)))?;
+    game_host::record_reachable();
     if !response.status().is_success() {
         return Err(LauncherError::Generic {
             code: "ERR_DOWNLOAD_HTTP".into(),
@@ -3053,7 +3057,7 @@ async fn download_sha1_atomic(
     let bytes = response
         .bytes()
         .await
-        .map_err(agora_core::http_client::request_error)?
+        .map_err(|error| LauncherError::from(game_host::request_error(error)))?
         .to_vec();
     if !artifact_matches(&bytes, Some(&resolved_sha1), expected_size) {
         return Err(LauncherError::HashMismatch);
@@ -3099,13 +3103,13 @@ async fn resolve_sidecar_sha1(
     let sidecar_url = format!("{artifact_url}.sha1");
     ensure_artifact_url_for_category(&sidecar_url, category)?;
     // Cache miss: check policy before fetching the sidecar.
-    check_launch_request(policy, category)?;
+    process_network_gate().authorize_launch_request(policy, category, &sidecar_url)?;
     let response = client
         .get(&sidecar_url)
         .send()
         .await
-        .map_err(agora_core::http_client::request_error)?;
-    agora_core::connectivity::record_reachable();
+        .map_err(|error| LauncherError::from(game_host::request_error(error)))?;
+    game_host::record_reachable();
     let final_url = response.url().as_str();
     ensure_artifact_url_for_category(final_url, category)?;
     if !response.status().is_success() {
@@ -3120,7 +3124,7 @@ async fn resolve_sidecar_sha1(
     let text = response
         .text()
         .await
-        .map_err(agora_core::http_client::request_error)?;
+        .map_err(|error| LauncherError::from(game_host::request_error(error)))?;
     let hash = parse_sha1_sidecar(&text).ok_or_else(|| LauncherError::Generic {
         code: "ERR_ARTIFACT_HASH_INVALID".into(),
         message: format!("Artifact SHA-1 sidecar is invalid: {sidecar_url}"),
@@ -3154,7 +3158,7 @@ fn ensure_artifact_url(raw: &str) -> LauncherResult<()> {
     let host = url.host_str().ok_or_else(|| {
         eprintln!(
             "[launch-download] rejected stage=missing-host url={}",
-            network::sanitized_url_for_log(raw)
+            sanitized_url_for_log(raw)
         );
         LauncherError::UntrustedSource
     })?;
@@ -3175,7 +3179,7 @@ fn ensure_artifact_url(raw: &str) -> LauncherResult<()> {
         eprintln!(
             "[launch-download] rejected stage=initial-allowlist host={host} classified={:?} url={}",
             crate::context::classify_host(host),
-            network::sanitized_url_for_log(raw)
+            sanitized_url_for_log(raw)
         );
         Err(LauncherError::UntrustedSource)
     }
@@ -3191,7 +3195,7 @@ fn ensure_artifact_url_for_category(raw: &str, expected: NetworkCategory) -> Lau
         eprintln!(
             "[launch-download] rejected stage=category expected={expected:?} actual={:?} url={}",
             crate::context::classify_url(raw),
-            network::sanitized_url_for_log(raw)
+            sanitized_url_for_log(raw)
         );
         return Err(LauncherError::UntrustedSource);
     }
@@ -3203,7 +3207,7 @@ fn artifact_network_category(raw: &str) -> LauncherResult<NetworkCategory> {
     crate::context::classify_url(raw).ok_or_else(|| {
         eprintln!(
             "[launch-download] rejected stage=unclassified-artifact url={}",
-            network::sanitized_url_for_log(raw)
+            sanitized_url_for_log(raw)
         );
         LauncherError::UntrustedSource
     })
@@ -4032,7 +4036,7 @@ pub(crate) async fn load_json_cache_first<T: serde::de::DeserializeOwned>(
     cache_path: &Path,
     expected_sha1: Option<&str>,
     policy: &NetworkPolicy,
-    gate: &dyn network_gate::NetworkGate,
+    gate: &dyn HostNetworkGate,
     category: NetworkCategory,
 ) -> LauncherResult<T> {
     // Phase 1: Try to serve from cache. Hold onto a stale-but-valid parse
@@ -4067,18 +4071,18 @@ pub(crate) async fn load_json_cache_first<T: serde::de::DeserializeOwned>(
     // Phase 2: Check policy. If the category is disabled, return the stale
     // cache (if valid) rather than a policy error. This enables offline
     // launches from a stale-but-valid manifest.
-    if let Err(policy_err) = check_launch_request_with(gate, policy, category) {
+    if let Err(policy_err) = gate.authorize_launch_request(policy, category, url) {
         if let Some(parsed) = stale_parsed {
             return Ok(parsed);
         }
-        return Err(policy_err);
+        return Err(policy_err.into());
     }
 
     // Phase 3: Fetch fresh data from the network. Transport errors fall back
     // to the stale cache; integrity/parse errors never do.
     let response = match client.get(url).send().await {
         Ok(r) => {
-            agora_core::connectivity::record_reachable();
+            game_host::record_reachable();
             r
         }
         Err(error) => {
@@ -4086,13 +4090,13 @@ pub(crate) async fn load_json_cache_first<T: serde::de::DeserializeOwned>(
             // as "offline". Like the policy check above, it falls back to a valid stale cache, so
             // Lockdown turned on mid-launch still plays offline; with no cache, the refusal names
             // Lockdown or the switch that stopped it.
-            if let Some(denial) = agora_core::http_client::denial_from_request_error(&error) {
+            if let Some(denial) = game_host::redirect_refusal(&error) {
                 if let Some(parsed) = stale_parsed {
                     return Ok(parsed);
                 }
-                return Err(denial);
+                return Err(denial.into());
             }
-            agora_core::connectivity::record_unreachable();
+            game_host::record_unreachable();
             if let Some(parsed) = stale_parsed {
                 return Ok(parsed);
             }
@@ -4113,7 +4117,7 @@ pub(crate) async fn load_json_cache_first<T: serde::de::DeserializeOwned>(
             if let Some(parsed) = stale_parsed {
                 return Ok(parsed);
             }
-            return Err(agora_core::http_client::transport_failure());
+            return Err(game_host::transport_failure().into());
         }
     };
 
@@ -4269,7 +4273,7 @@ async fn download_library_with_pin(
                 return Ok(());
             }
         }
-        check_launch_request(policy, lib_category)?;
+        process_network_gate().authorize_launch_request(policy, lib_category, &artifact.url)?;
         let bytes = download_verified_inner(client, &artifact.url, lib_category).await?;
         if crate::hash::sha256_hex(&bytes) != sha256.as_str() {
             return Err(LauncherError::HashMismatch);
@@ -4299,7 +4303,7 @@ async fn download_library_with_pin(
     if observed_cache_matches(path, artifact.size) {
         return Ok(());
     }
-    check_launch_request(policy, lib_category)?;
+    process_network_gate().authorize_launch_request(policy, lib_category, &artifact.url)?;
     let bytes = download_verified_inner(client, &artifact.url, lib_category).await?;
     let observed = crate::hash::sha256_hex(&bytes);
     atomic_write(path, &bytes)?;
@@ -4356,8 +4360,8 @@ async fn download_verified_inner(
         .get(url)
         .send()
         .await
-        .map_err(agora_core::http_client::request_error)?;
-    agora_core::connectivity::record_reachable();
+        .map_err(|error| LauncherError::from(game_host::request_error(error)))?;
+    game_host::record_reachable();
     // Defense-in-depth: verify the final response URL is category-safe.
     let final_url = response.url().as_str();
     ensure_artifact_url_for_category(final_url, category)?;
@@ -4371,7 +4375,7 @@ async fn download_verified_inner(
         .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(agora_core::http_client::request_error)
+        .map_err(|error| LauncherError::from(game_host::request_error(error)))
 }
 
 #[cfg(test)]

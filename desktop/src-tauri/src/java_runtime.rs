@@ -259,10 +259,13 @@ pub async fn ensure_java_runtime(
     let ctx = crate::core_context(&app)?;
     let runtimes_root = ctx.paths.java_runtimes_root();
     let catalog = agora_game_minecraft::context::runtime_catalog(&ctx).snapshot();
-    let policy = agora_core::network::NetworkPolicy::from_ctx(&ctx)?;
+    let policy = agora_game_api::GameHost::launch_network_policy(&ctx)?;
 
     // Check network policy.
-    policy.check(agora_core::network::NetworkCategory::JavaRuntime)?;
+    agora_core::game_host::check_launch_policy(
+        &policy,
+        agora_game_api::NetworkCategory::JavaRuntime,
+    )?;
 
     // Acquire per-major mutex to prevent concurrent download of the same version.
     let major_mutex = java_runtime_mutex(major);

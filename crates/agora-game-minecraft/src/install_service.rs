@@ -19,6 +19,7 @@ use ac::{
 use std::path::PathBuf;
 
 use agora_core as ac;
+use agora_game_api::GameHost;
 
 // ---------------------------------------------------------------------------
 // InstanceLoadResult
@@ -613,9 +614,13 @@ impl InstallService {
         let dir = self.ctx.paths.instance_dir(instance_id)?;
         ac::helpers::check_disk_space(&dir)?;
 
-        let bytes =
-            ac::download::download_mod_bytes(&self.ctx.http_clients, &request.target.download_url)
-                .await?;
+        let bytes = self
+            .ctx
+            .http()
+            .download(agora_game_api::HostDownload::Mod(
+                &request.target.download_url,
+            ))
+            .await?;
         let guard = self.mutation_guard(instance_id, "install_artifact")?;
 
         self.commit_verified_artifact(&guard, request, bytes)

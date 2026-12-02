@@ -173,9 +173,9 @@ thread; every test that installs a seam asserts the seam counted a hit.
 
 The [game package core budget](../scripts/game_package_core_budget.json) counts remaining
 `agora_core` references. The same check rejects direct paths from packages to `settings`,
-`shared_settings`, `instance_runtime`, and `lock_manager` in favor of `GameHost`. The exact exceptions
-are `instance_runtime::InstanceGuard` and the lease-read and failed-spawn lock items named for
-`agora-game-minecraft/src/launch_service.rs` in
+`shared_settings`, `instance_runtime`, `lock_manager`, `http_client`, `network`, `network_gate`,
+`connectivity` and `download` in favor of `GameHost`. Exact-item exceptions for lease cleanup,
+proxy configuration and test fixtures are listed in
 [`check_architecture.py`](../scripts/check_architecture.py). Grouped imports and tests are checked too.
 
 Rust:

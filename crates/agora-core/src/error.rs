@@ -742,6 +742,36 @@ pub type LauncherResult<T> = Result<T, LauncherError>;
 
 impl From<agora_game_api::GameError> for LauncherError {
     fn from(error: agora_game_api::GameError) -> Self {
+        let typed = match error.code.as_str() {
+            "ERR_NETWORK_OFFLINE" => error
+                .message
+                .strip_prefix("Couldn't ")
+                .and_then(|message| message.strip_suffix(": no internet connection."))
+                .map(|action| Self::NetworkUnavailable {
+                    action: action.to_owned(),
+                })
+                .or(Some(Self::NetworkOffline)),
+            "ERR_UNTRUSTED_SOURCE" => Some(Self::UntrustedSource),
+            "ERR_HASH_MISMATCH" => Some(Self::HashMismatch),
+            "ERR_HTTP_STATUS" => error
+                .message
+                .strip_prefix("HTTP ")
+                .and_then(|message| message.split_whitespace().next())
+                .and_then(|status| status.parse().ok())
+                .map(|status| Self::HttpStatus {
+                    status,
+                    message: error.message.clone(),
+                }),
+            "ERR_NETWORK_MOJANG_METADATA_DISABLED" => Some(Self::NetworkMojangMetadataDisabled),
+            "ERR_NETWORK_MOJANG_CONTENT_DISABLED" => Some(Self::NetworkMojangContentDisabled),
+            "ERR_NETWORK_LOADER_DISABLED" => Some(Self::NetworkLoaderDisabled),
+            "ERR_NETWORK_MSA_DISABLED" => Some(Self::NetworkMsaDisabled),
+            "ERR_NETWORK_JAVA_DISABLED" => Some(Self::NetworkJavaDisabled),
+            _ => None,
+        };
+        if let Some(typed) = typed.filter(|typed| typed.to_string() == error.message) {
+            return typed;
+        }
         Self::Generic {
             code: error.code,
             message: error.message,

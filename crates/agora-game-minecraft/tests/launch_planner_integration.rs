@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use agora_core::lkg;
-use agora_core::network::{NetworkCategory, NetworkPolicy};
+use agora_game_api::{LaunchNetworkPolicy as NetworkPolicy, NetworkCategory};
 use agora_game_minecraft::launch;
 use agora_game_minecraft::launch_planner;
 

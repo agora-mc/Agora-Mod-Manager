@@ -511,12 +511,14 @@ def check_game_api_dependencies() -> None:
     # runtime: no process, no network, no operating-system store, and the workspace already carried
     # all four for core and the Minecraft package. RAR has no such library, so the reader declares a
     # seam and core fills it in out of process.
+    # URL parsing in the shared redaction helper has no transport.
     allowed = {
         "serde",
         "serde_json",
         "semver",
         "thiserror",
         "regex",
+        "url",
         "zip",
         "sevenz-rust2",
         "tar",
@@ -542,12 +544,12 @@ def check_game_api_dependencies() -> None:
             forbidden.append(alias)
     if forbidden:
         err(
-            "agora-game-api dependencies must be serde, serde_json, semver, thiserror, regex or "
+            "agora-game-api dependencies must be serde, serde_json, semver, thiserror, regex, url or "
             f"the archive decoders (zip, sevenz-rust2, tar, flate2) only: {sorted(forbidden)}"
         )
     else:
         print(
-            "OK: agora-game-api depends only on serde, serde_json, semver, thiserror, regex and "
+            "OK: agora-game-api depends only on serde, serde_json, semver, thiserror, regex, url and "
             "the archive decoders"
         )
 
@@ -614,7 +616,10 @@ check_core_no_minecraft_package = check_core_no_game_packages
 # into the budget file, so a gain cannot be quietly given back.
 GAME_PACKAGE_CORE_BUDGET = REPO_ROOT / "scripts" / "game_package_core_budget.json"
 CRATES_DIR = REPO_ROOT / "crates"
-GAME_HOST_ONLY_MODULES = {"settings", "shared_settings", "instance_runtime", "lock_manager"}
+GAME_HOST_ONLY_MODULES = {
+    "settings", "shared_settings", "instance_runtime", "lock_manager",
+    "http_client", "network", "network_gate", "connectivity", "download",
+}
 GAME_HOST_CORE_EXCEPTIONS = {
     # Launch still reads lease state and passes a concrete LockGuard to failed-spawn
     # cleanup. The instance lock that supplies that guard must stay concrete too.
@@ -624,6 +629,37 @@ GAME_HOST_CORE_EXCEPTIONS = {
         ("instance_runtime", "clear_failed_start"),
         ("lock_manager", "LockGuard"),
         ("lock_manager", "LockResource"),
+    },
+    # The existing reqwest builders have their own redirect behavior or init
+    # error contract. Applying the saved proxy requires the concrete builder.
+    ("agora-game-minecraft", "src/launch_planner.rs"): {("http_client", "apply_proxy")},
+    ("agora-game-minecraft", "src/import_service.rs"): {("http_client", "apply_proxy")},
+    ("agora-game-minecraft", "src/state.rs"): {("http_client", "apply_proxy")},
+    # The bridge fixture replaces actual transport with a local test proxy.
+    ("agora-game-minecraft", "src/content_bridge.rs"): {("http_client", "HttpClients")},
+    # F1a compares the moved pure hashes against their original core implementations.
+    ("agora-game-minecraft", "src/hash.rs"): {
+        ("download", "md5_hex"), ("download", "sha1_hex"),
+        ("download", "sha256_hex"), ("download", "sha512_hex"),
+    },
+    # This test installs a panicking core gate to assert that a disabled
+    # Modrinth preference stops the call before the real gate is reached.
+    ("agora-game-minecraft", "src/metadata_source.rs"): {
+        ("network_gate", "NetworkGate"), ("http_client", "ClientCategory"),
+    },
+    # These tests exercise the process gate and its real settings/cache behavior
+    # using scoped overrides. The game host exposes neither gate replacement
+    # nor the guard that restores the prior process gate.
+    ("agora-game-minecraft", "src/runtime_service.rs"): {
+        ("network_gate", "install_for_test"), ("network_gate", "SettingsGate"),
+        ("network_gate", "TestGate"),
+    },
+    ("agora-game-minecraft", "src/server_export.rs"): {
+        ("network_gate", "install_for_test"), ("network_gate", "SettingsGate"),
+    },
+    ("agora-game-minecraft", "tests/settings_launch.rs"): {
+        ("network_gate", "install_for_test"), ("network_gate", "SettingsGate"),
+        ("network_gate", "TestGate"),
     },
 }
 
