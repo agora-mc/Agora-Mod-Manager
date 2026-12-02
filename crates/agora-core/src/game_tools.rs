@@ -5567,7 +5567,7 @@ mod tests {
 
         let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("app_data"));
         let resource = crate::lock_manager::LockResource::GameUserFiles(
-            GameId::new("test-game").unwrap(),
+            agora_game_api::GameId::new("test-game").unwrap(),
             StoreId::steam(),
         );
         let swap_path = game_tool_swap::journal_path(&ctx, "test-game", "steam");
@@ -5615,7 +5615,7 @@ mod tests {
             matches!(
                 game_tool_swap::sibling_run_state(
                     &ctx,
-                    &GameId::new("test-game").unwrap(),
+                    &agora_game_api::GameId::new("test-game").unwrap(),
                     &StoreId::steam()
                 ),
                 game_tool_swap::SiblingSwapRun::Running(_)
