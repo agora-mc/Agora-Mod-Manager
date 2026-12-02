@@ -18,6 +18,7 @@ use agora_core::providers::{
     network_unavailable_reason, ContentProvider, NativeHit, ProviderDescriptor, ProviderHit,
     ProviderOrigin, ProviderPage,
 };
+use agora_game_api::GameHost;
 use agora_plugin_api::provider::{
     FileHashes, InstallPlan, PackFile, PackPlan, PlannedDownload, ProjectDetail, ProjectLink,
     ProjectSummary, ProjectVersion, ProviderSort, ReleaseChannel, ResolveRequest, SearchRequest,
@@ -54,9 +55,7 @@ impl TechnicProvider {
     }
 
     fn setting(&self, key: &str) -> bool {
-        agora_core::settings::SettingsService::new(self.ctx.clone())
-            .get_bool(key)
-            .unwrap_or(false)
+        self.ctx.get_bool_setting(key, false).unwrap_or(false)
     }
 
     fn require_usable(&self) -> LauncherResult<()> {

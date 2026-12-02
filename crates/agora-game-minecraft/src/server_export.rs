@@ -19,6 +19,7 @@ use crate::gc::{generate_args_for_java, GcProfile};
 use crate::loader_manifests::{self, LoaderEntry};
 use agora_core as core_api;
 use agora_game_api::path::is_safe_file_name;
+use agora_game_api::GameHost;
 use agora_game_api::{ArchiveLimits, SafeArchive};
 use core_api::artifact_hash::verify_download;
 use core_api::ctx::Ctx;
@@ -261,7 +262,7 @@ async fn export_ready_server_impl(
     world: Option<&str>,
     allow_unverified_loader: bool,
 ) -> LauncherResult<ExportResult> {
-    agora_core::settings::admit_major_action(ctx)?;
+    ctx.admit_major_action()?;
     let id = agora_game_api::path::sanitize_id(instance_id);
     let instance_dir = ctx.paths.instance_dir(&id)?;
     if !instance_dir.is_dir() {

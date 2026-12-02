@@ -15,9 +15,8 @@ use crate::install_service::InstallService;
 use agora_core::bisect::{self, BisectSession, BisectTrial, TrialOutcome};
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::instance_runtime;
-use agora_core::lock_manager::LockResource;
 use agora_core::models::InstanceManifest;
+use agora_game_api::{GameHost, HostLock, HostLockGuard};
 
 /// A session plus the trial it currently wants, in one read.
 #[derive(Debug, Serialize)]
@@ -51,7 +50,7 @@ impl BisectService {
     ) -> LauncherResult<BisectView> {
         let instance_dir = self.instance_dir(instance_id)?;
         self.refuse_locked(instance_id)?;
-        self.refuse_running(instance_id)?;
+        self.ctx.legacy_instance_lease_idle(instance_id)?;
         if bisect::read_session(&instance_dir)
             .map_err(bisect_error)?
             .is_some()
@@ -75,10 +74,11 @@ impl BisectService {
     /// recording an outcome because the user has to launch the game in between.
     /// Holds the instance lock.
     pub fn apply_trial(&self, instance_id: &str) -> LauncherResult<BisectView> {
-        let _guard = self.lock(instance_id, "bisect-trial")?;
+        let guard = self.lock(instance_id, "bisect-trial")?;
         let instance_dir = self.instance_dir(instance_id)?;
         self.refuse_locked(instance_id)?;
-        self.refuse_running(instance_id)?;
+        self.ctx
+            .instance_idle_holding(guard.as_ref(), instance_id)?;
         let view = self.view_of(&instance_dir, instance_id)?;
         let Some(trial) = view.trial.as_ref() else {
             return Err(bisect_error("No bisect is in progress.".into()));
@@ -131,24 +131,21 @@ impl BisectService {
     /// A locked instance can still be restored: putting the baseline back is
     /// the way out, so only a running game refuses it.
     pub fn cancel(&self, instance_id: &str) -> LauncherResult<()> {
-        let _guard = self.lock(instance_id, "bisect-cancel")?;
+        let guard = self.lock(instance_id, "bisect-cancel")?;
         let instance_dir = self.instance_dir(instance_id)?;
         if let Some(session) = bisect::read_session(&instance_dir).map_err(bisect_error)? {
-            self.refuse_running(instance_id)?;
+            self.ctx
+                .instance_idle_holding(guard.as_ref(), instance_id)?;
             bisect::apply_enabled_set(&instance_dir, &session.baseline_enabled)
                 .map_err(bisect_error)?;
         }
         bisect::clear_session(&instance_dir).map_err(bisect_error)
     }
 
-    fn lock(
-        &self,
-        instance_id: &str,
-        operation: &str,
-    ) -> LauncherResult<agora_core::lock_manager::LockGuard> {
+    fn lock(&self, instance_id: &str, operation: &str) -> LauncherResult<Box<dyn HostLockGuard>> {
         self.ctx
-            .lock_manager
-            .acquire(LockResource::Instance(instance_id.to_string()), operation)
+            .lock(HostLock::Instance(instance_id.to_string()), operation)
+            .map_err(Into::into)
     }
 
     /// The refusals [`crate::loadout_service::LoadoutService`] makes before it
@@ -156,10 +153,6 @@ impl BisectService {
     /// starting.
     fn refuse_locked(&self, instance_id: &str) -> LauncherResult<()> {
         InstallService::new(self.ctx.clone()).check_not_locked(instance_id)
-    }
-
-    fn refuse_running(&self, instance_id: &str) -> LauncherResult<()> {
-        instance_runtime::check_idle(&self.ctx.paths, instance_id)
     }
 
     fn instance_dir(&self, instance_id: &str) -> LauncherResult<PathBuf> {
@@ -555,15 +548,14 @@ mod tests {
     fn a_running_game_refuses_start_apply_and_cancel_and_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let (ctx, dir) = setup(&tmp, &four_mods());
-        let paths = ctx.paths.clone();
-        let service = BisectService::new(ctx);
+        let service = BisectService::new(ctx.clone());
         service.start("demo", &[]).unwrap();
         service.apply_trial("demo").unwrap();
         let session_before = fs::read_to_string(bisect::session_path(&dir)).unwrap();
         let on_before = enabled_files(&dir);
 
         // A launch that has not finished starting counts as running.
-        agora_core::instance_runtime::publish_starting(&paths, "demo").unwrap();
+        ctx.publish_starting("demo").unwrap();
         assert!(
             service.cancel("demo").is_err(),
             "cancel must refuse a starting game"
@@ -578,17 +570,17 @@ mod tests {
             session_before,
             "a refused cancel keeps the session"
         );
-        agora_core::instance_runtime::clear(&paths, "demo", None).unwrap();
+        ctx.clear_runtime_lease("demo", None).unwrap();
 
         // A launch whose process is alive counts as running too.
         let mut identity = agora_core::process_identity::capture(std::process::id()).unwrap();
-        agora_core::instance_runtime::publish_running(&paths, "demo", "gen-test", identity.clone())
+        ctx.publish_running("demo", "gen-test", Some(identity.clone()))
             .unwrap();
         let cancel = service.cancel("demo").unwrap_err();
         assert_eq!(cancel.code(), "ERR_INSTANCE_RUNNING");
         assert_eq!(enabled_files(&dir), on_before);
         identity.pid = u32::MAX - 2;
-        agora_core::instance_runtime::publish_running(&paths, "demo", "gen-test", identity)
+        ctx.publish_running("demo", "gen-test", Some(identity))
             .unwrap();
 
         // Once the game is gone, the same cancel goes through.
@@ -600,7 +592,7 @@ mod tests {
     fn a_running_game_refuses_start() {
         let tmp = tempfile::tempdir().unwrap();
         let (ctx, dir) = setup(&tmp, &four_mods());
-        agora_core::instance_runtime::publish_starting(&ctx.paths, "demo").unwrap();
+        ctx.publish_starting("demo").unwrap();
         assert!(BisectService::new(ctx).start("demo", &[]).is_err());
         assert!(!bisect::session_path(&dir).exists());
     }

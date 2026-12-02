@@ -65,7 +65,7 @@ impl RuntimeService {
         // refused a runtime that is already installed, which needs no network at all.
         let runtimes_root = self.ctx.paths.java_runtimes_root();
         let catalog = self.effective_catalog();
-        let lock_manager = self.ctx.lock_manager.clone();
+        let host = self.ctx.clone();
         tokio::task::spawn_blocking(move || {
             runtime_manager::ensure_runtime(
                 &runtimes_root,
@@ -73,7 +73,7 @@ impl RuntimeService {
                 &catalog,
                 &policy,
                 Some(progress.as_ref()),
-                Some(&lock_manager),
+                Some(&host),
             )
         })
         .await

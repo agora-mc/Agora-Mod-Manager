@@ -31,7 +31,8 @@ use agora_core::db::{
     InstanceImportRecord,
 };
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::event_sink::{CancellationToken, ProgressEvent, ProgressPhase};
+use agora_core::event_sink::CancellationToken;
+use agora_game_api::{GameHost, HostLock, ProgressEvent, ProgressPhase};
 
 use crate::health::{self, HealthScore};
 use crate::launcher_import::{
@@ -39,8 +40,6 @@ use crate::launcher_import::{
     LoaderTuple,
 };
 use crate::loader_service::LoaderService;
-use agora_core::instance_runtime;
-use agora_core::lock_manager::LockResource;
 use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow};
 use agora_core::network::NetworkPolicy;
 use agora_core::recovery::{path_identity, PathIdentity};
@@ -1403,7 +1402,7 @@ impl LauncherImportService {
                 bytes_before: batch_bytes_done,
                 bytes_total: batch_bytes_total,
             };
-            self.ctx.progress_sink.report(
+            self.ctx.report_progress(
                 ProgressEvent::new(
                     operation_id.clone(),
                     ProgressPhase::Staging,
@@ -1435,7 +1434,7 @@ impl LauncherImportService {
             }
         }
 
-        self.ctx.progress_sink.report(
+        self.ctx.report_progress(
             ProgressEvent::new(
                 operation_id,
                 ProgressPhase::Done,
@@ -1506,15 +1505,14 @@ impl LauncherImportService {
         // ── Acquire destination lock ─────────────────────────────────────
         let lock = self
             .ctx
-            .lock_manager
-            .acquire_async(
-                LockResource::Instance(dest_id.clone()),
+            .lock_async(
+                HostLock::Instance(dest_id.clone()),
                 "launcher-import-execute",
             )
             .await
             .map_err(|e| LauncherError::Generic {
                 code: "ERR_LOCK_ACQUIRE".into(),
-                message: format!("Cannot lock instance '{}': {e}", dest_id),
+                message: format!("Cannot lock instance '{}': {}", dest_id, e.message),
             })?;
 
         // ── Create import job ────────────────────────────────────────────
@@ -1612,7 +1610,7 @@ impl LauncherImportService {
                 // Bytes are reported for the whole run, so the bar moves across
                 // instances instead of restarting at each one.
                 let run_bytes = batch.bytes_before.saturating_add(copied_bytes);
-                self.ctx.progress_sink.report(
+                self.ctx.report_progress(
                     ProgressEvent::new(
                         operation_id.clone(),
                         ProgressPhase::Staging,
@@ -1801,7 +1799,7 @@ impl LauncherImportService {
         // ── Health scan ──────────────────────────────────────────────────
         let health_report =
             health::health(&staging, &manifest, Some(&self.ctx.paths.registry_db()));
-        self.ctx.progress_sink.report(
+        self.ctx.report_progress(
             ProgressEvent::new(
                 operation_id.clone(),
                 ProgressPhase::HealthScan,
@@ -2114,18 +2112,17 @@ impl LauncherImportService {
                 // neither tree — the case in which it frees the blobs the returning tree needs
                 // (MASTER_SPEC §32.8). A busy lock means another move is in flight: refuse and
                 // leave both trees where they are.
-                let _locations = self
-                    .ctx
-                    .lock_manager
-                    .wait_instance_locations("launcher-import-update")
-                    .map_err(|error| LauncherError::Generic {
-                        code: "ERR_IMPORT_LOCATIONS_BUSY".into(),
-                        message: format!(
-                        "the update of {} could not start: instance locations are busy ({error}); \
+                let _locations =
+                    self.ctx
+                        .wait_instance_locations("launcher-import-update")
+                        .map_err(|error| LauncherError::Generic {
+                            code: "ERR_IMPORT_LOCATIONS_BUSY".into(),
+                            message: format!(
+                        "the update of {} could not start: instance locations are busy ({}); \
                          nothing was changed",
-                        final_dir.display()
+                        final_dir.display(), error.message
                     ),
-                    })?;
+                        })?;
                 if final_dir.exists() {
                     std::fs::rename(&final_dir, quarantine).map_err(|e| {
                         LauncherError::Generic {
@@ -2696,19 +2693,18 @@ fn recover_one_job(
 ) -> Option<String> {
     let paths = &ctx.paths;
     // Never wait on the lock at startup: a live import in another process may hold it.
-    let lock = ctx.lock_manager.acquire_with_timeout(
-        LockResource::Instance(listed.instance_id.clone()),
+    let lock = ctx.lock_with_timeout(
+        HostLock::Instance(listed.instance_id.clone()),
         "import-recover",
         std::time::Duration::ZERO,
-        None,
     );
-    let _guard = match lock {
+    let guard = match lock {
         Ok(guard) => guard,
         Err(error) => {
             return Some(format!(
                 "The interrupted import for {} was left alone: another Agora holds the \
-                 instance's lock right now ({error}). Nothing was changed.",
-                listed.instance_id
+                 instance's lock right now ({}). Nothing was changed.",
+                listed.instance_id, error.message
             ));
         }
     };
@@ -2743,7 +2739,10 @@ fn recover_one_job(
     // Launch releases the instance lock once the game is running and relies on a durable runtime
     // lease instead. Check it before ANY rename or quarantine in this function: a live lease, or a
     // lease whose state cannot be read, means the folder may belong to a running game.
-    if let Err(error) = instance_runtime::check_idle(&ctx.paths, &job.instance_id) {
+    if let Err(error) = ctx
+        .instance_idle_holding(guard.as_ref(), &job.instance_id)
+        .map_err(LauncherError::from)
+    {
         return Some(format!(
             "The interrupted import for {} is in use; will retry next start ({}). Nothing was \
              changed.",
@@ -2854,12 +2853,16 @@ fn recover_one_job(
         let line = if let QuarantineState::Present(quarantine) = quarantine {
             // The instance guard is already held. Keep the returning tree in one of the two
             // locations a collector sees throughout its scan, including a rollback of this move.
-            let _locations = match ctx.lock_manager.try_instance_locations("import-recover") {
+            let _locations = match ctx.lock_with_timeout(
+                HostLock::InstanceLocations,
+                "import-recover",
+                std::time::Duration::ZERO,
+            ) {
                 Ok(guard) => guard,
                 Err(error) => {
                     return Some(format!(
-                        "The interrupted import for {} was left alone: instance locations are busy ({error}). Nothing was changed.",
-                        job.instance_id
+                        "The interrupted import for {} was left alone: instance locations are busy ({}). Nothing was changed.",
+                        job.instance_id, error.message
                     ));
                 }
             };
@@ -3302,9 +3305,7 @@ mod tests {
 
     use super::*;
     use crate::launcher_import::{ContentInventory, LaunchStrategy};
-    use agora_core::{
-        content_store, instance_runtime, lock_manager::LockManager, process_identity, snapshot,
-    };
+    use agora_core::{content_store, process_identity, snapshot};
 
     /// A fresh temp directory for one test. The random component matters:
     /// `%TEMP%` is shared, and a name built from the process id and a
@@ -4338,8 +4339,7 @@ name=Dup Instance
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             let _held = other
-                .lock_manager
-                .acquire(LockResource::InstanceLocations, "test-holds-locations")
+                .lock(HostLock::InstanceLocations, "test-holds-locations")
                 .unwrap();
             held_tx.send(()).unwrap();
             let _ = release_rx.recv();
@@ -5248,7 +5248,8 @@ name=Dup Instance
 
         // A real, live process identity — the same lease a launch publishes for a running game.
         let identity = process_identity::capture(std::process::id()).unwrap();
-        instance_runtime::publish_running(&ctx.paths, "live-game", "gen-live", identity).unwrap();
+        ctx.publish_running("live-game", "gen-live", Some(identity))
+            .unwrap();
 
         let warnings = recover_interrupted_jobs(&ctx);
 
@@ -5263,7 +5264,7 @@ name=Dup Instance
                 .any(|w| w.contains("in use") && w.contains("retry next start")),
             "the skip must say it will retry: {warnings:?}"
         );
-        instance_runtime::clear(&ctx.paths, "live-game", None).unwrap();
+        ctx.clear_runtime_lease("live-game", None).unwrap();
     }
 
     /// Two processes: an import job whose instance lock another Agora process holds belongs to a
@@ -5301,10 +5302,10 @@ name=Dup Instance
         drop(connection);
 
         // A second lock manager on the same locks root is what another Agora process sees.
-        let other_process = LockManager::new(ctx.paths.locks_root());
+        let other_process = Ctx::for_testing(ctx.paths.root().to_path_buf());
         let held = other_process
-            .acquire(
-                LockResource::Instance("recover-live".into()),
+            .lock(
+                HostLock::Instance("recover-live".into()),
                 "launcher-import-execute",
             )
             .expect("the live import takes the instance lock");

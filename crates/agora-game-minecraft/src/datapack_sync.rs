@@ -18,8 +18,8 @@
 
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::lock_manager::LockResource;
 use agora_core::models::{InstalledMod, InstanceManifest};
+use agora_game_api::{GameHost, HostLock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -569,10 +569,7 @@ pub fn set_artifact_enabled(
 
 fn sync_worlds_after_toggle(ctx: &Ctx, instance_id: &str, filename: &str) {
     let id = agora_game_api::path::sanitize_id(instance_id);
-    let Ok(_guard) = ctx
-        .lock_manager
-        .acquire(LockResource::Instance(id.clone()), "sync_datapacks")
-    else {
+    let Ok(guard) = ctx.lock(HostLock::Instance(id.clone()), "sync_datapacks") else {
         return;
     };
     let (Ok(dir), Ok(manifest_path)) = (
@@ -588,7 +585,7 @@ fn sync_worlds_after_toggle(ctx: &Ctx, instance_id: &str, filename: &str) {
         .datapacks
         .iter()
         .any(|entry| entry.filename == filename)
-        || agora_core::instance_runtime::check_idle(&ctx.paths, &id).is_err()
+        || ctx.instance_idle_holding(guard.as_ref(), &id).is_err()
     {
         return;
     }
@@ -609,9 +606,7 @@ pub fn set_world_scope(
     worlds: Option<Vec<String>>,
 ) -> LauncherResult<DatapackSyncReport> {
     let id = agora_game_api::path::sanitize_id(instance_id);
-    let _guard = ctx
-        .lock_manager
-        .acquire(LockResource::Instance(id.clone()), "set_datapack_scope")?;
+    let guard = ctx.lock(HostLock::Instance(id.clone()), "set_datapack_scope")?;
     let dir = ctx.paths.instance_dir(&id)?;
     let manifest_path = ctx.paths.instance_manifest(&id)?;
     let mut manifest = agora_core::helpers::read_manifest(&manifest_path)?;
@@ -622,7 +617,7 @@ pub fn set_world_scope(
     set_scope(&mut manifest, filename, scope)?;
     agora_core::helpers::atomic_write_manifest(&manifest_path, &manifest)?;
     let _ = agora_core::snapshot::mark_instance_mutated(&dir);
-    if agora_core::instance_runtime::check_idle(&ctx.paths, &id).is_err() {
+    if ctx.instance_idle_holding(guard.as_ref(), &id).is_err() {
         return Ok(DatapackSyncReport {
             warnings: vec![
                 "Minecraft is running; the new world choice will be applied at the next sync \

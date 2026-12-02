@@ -15,6 +15,7 @@ use agora_core::db;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::http_client::{self, ClientCategory, HttpClients};
 use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow};
+use agora_game_api::GameHost;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1449,8 +1450,9 @@ impl ModrinthService {
 
         let mut candidates =
             list_raw_modrinth_versions_http(instance.as_ref(), project_id, project_type).await?;
-        let sort_by_date_only = agora_core::settings::SettingsService::new(self.ctx.clone())
-            .get_bool("version_sort_by_date")
+        let sort_by_date_only = self
+            .ctx
+            .get_bool_setting("version_sort_by_date", false)
             .unwrap_or(false);
         candidates.sort_by(|a, b| {
             if !sort_by_date_only {

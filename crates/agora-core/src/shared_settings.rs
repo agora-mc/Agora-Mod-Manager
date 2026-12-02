@@ -12,12 +12,10 @@
 
 use crate::ctx::Ctx;
 use crate::models::InstanceManifest;
+use agora_game_api::SharedSettings;
+pub use agora_game_api::{SHARE_OPTIONS_KEY, SHARE_SERVERS_KEY};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-/// `user_preferences` switches for the two kinds of sharing.
-pub const SHARE_OPTIONS_KEY: &str = "agora_share_options";
-pub const SHARE_SERVERS_KEY: &str = "agora_share_servers";
 
 /// Keys that describe this instance rather than the player's preferences.
 const NOT_SHARED: &[&str] = &[
@@ -31,20 +29,11 @@ fn shared_dir(ctx: &Ctx) -> PathBuf {
     ctx.paths.root().join("shared-game-settings")
 }
 
-fn flag(manifest: &InstanceManifest, key: &str) -> bool {
-    manifest
-        .user_preferences
-        .get(key)
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
-}
-
 /// Which kinds of sharing an instance has switched on.
 pub fn sharing(manifest: &InstanceManifest) -> (bool, bool) {
-    (
-        flag(manifest, SHARE_OPTIONS_KEY),
-        flag(manifest, SHARE_SERVERS_KEY),
-    )
+    let SharedSettings { options, servers } =
+        SharedSettings::from_preferences(&manifest.user_preferences);
+    (options, servers)
 }
 
 fn parse_options(text: &str) -> BTreeMap<String, String> {
@@ -102,7 +91,15 @@ fn copy_atomically(from: &Path, to: &Path) -> std::io::Result<()> {
 /// effort: a failure here must never stop a launch, so problems are returned
 /// as messages for the console rather than errors.
 pub fn apply_before_launch(ctx: &Ctx, game_dir: &Path, manifest: &InstanceManifest) -> Vec<String> {
-    let (options, servers) = sharing(manifest);
+    apply(
+        ctx,
+        game_dir,
+        SharedSettings::from_preferences(&manifest.user_preferences),
+    )
+}
+
+pub(crate) fn apply(ctx: &Ctx, game_dir: &Path, sharing: SharedSettings) -> Vec<String> {
+    let SharedSettings { options, servers } = sharing;
     let dir = shared_dir(ctx);
     let mut problems = Vec::new();
     if options {
@@ -131,7 +128,15 @@ pub fn apply_before_launch(ctx: &Ctx, game_dir: &Path, manifest: &InstanceManife
 /// Take an instance's settings back as the shared copy after the game closes,
 /// or when sharing is first switched on.
 pub fn capture(ctx: &Ctx, game_dir: &Path, manifest: &InstanceManifest) -> Vec<String> {
-    let (options, servers) = sharing(manifest);
+    capture_from(
+        ctx,
+        game_dir,
+        SharedSettings::from_preferences(&manifest.user_preferences),
+    )
+}
+
+pub(crate) fn capture_from(ctx: &Ctx, game_dir: &Path, sharing: SharedSettings) -> Vec<String> {
+    let SharedSettings { options, servers } = sharing;
     let dir = shared_dir(ctx);
     let mut problems = Vec::new();
     if options {

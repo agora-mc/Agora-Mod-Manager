@@ -13,6 +13,7 @@ use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::providers::{ProviderDescriptor, ProviderRegistry, ProviderSort, SearchRequest};
 use agora_core::registry::{RegistryService, SortOption};
+use agora_game_api::GameHost;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -78,13 +79,11 @@ pub struct BrowseResult {
 /// A missing setting defaults to on, so curated content never silently
 /// disappears.
 pub fn enabled_curated_strategies(ctx: &Ctx) -> Vec<String> {
-    let settings = agora_core::settings::SettingsService::new(ctx.clone());
     agora_core::registry::CURATED_DOWNLOAD_STRATEGIES
         .iter()
         .map(|strategy| strategy.to_string())
         .filter(|strategy| {
-            settings
-                .get_bool_or(&format!("curated_source_{strategy}_enabled"), true)
+            ctx.get_bool_setting(&format!("curated_source_{strategy}_enabled"), true)
                 .unwrap_or(true)
         })
         .collect()

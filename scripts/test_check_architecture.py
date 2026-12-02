@@ -177,6 +177,47 @@ class GamePackageCoreBudgetTests(unittest.TestCase):
         self.write(3, budget={"agora-game-test": 3})
         self.assertEqual(self.check(), 0)
 
+    def test_at_budget_cannot_reintroduce_a_host_service(self):
+        self.write(1, budget={"agora-game-test": 1})
+        source = self.package / "src" / "lib.rs"
+        for use in [
+            "use agora_core::settings::SettingsService;",
+            "use agora_core::{shared_settings::{capture}, x};",
+            "use agora_core::{instance_runtime::{InstanceGuard, check_idle}};",
+            "use agora_core::instance_runtime::InstanceGuardExtra;",
+            "use agora_core::instance_runtime::{self as runtime, InstanceGuard};",
+            "use agora_core::lock_manager as locks;",
+            "use agora_core as core; use core::lock_manager::LockResource;",
+            "use agora_core::{self as core}; use core::instance_runtime::*;",
+            "use agora_core::*;",
+        ]:
+            with self.subTest(use=use):
+                source.write_text(use, encoding="utf-8")
+                self.assertEqual(architecture.count_core_references(self.package), 1)
+                self.assertEqual(self.check(), 1)
+        source.write_text(
+            "use agora_core::{instance_runtime::{InstanceGuard as Guard}, x};\n"
+            "// agora_core::lock_manager\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.check(), 0)
+
+    def test_launch_exception_is_for_exact_items_in_one_file(self):
+        source = (
+            "use agora_core::{instance_runtime::{clear_failed_start, read as read_lease, RuntimeState}, "
+            "lock_manager::{LockGuard, LockResource}};"
+        )
+        read = architecture.game_host_core_violations
+        package = "agora-game-minecraft"
+        self.assertEqual(list(read(source, package, "src/launch_service.rs")), [])
+        self.assertTrue(list(read(source, package, "tests/launch_service.rs")))
+        self.assertTrue(list(read(source, "agora-game-test", "src/launch_service.rs")))
+        source = "use agora_core::instance_runtime::{read, publish_starting};"
+        self.assertEqual(
+            list(read(source, package, "src/launch_service.rs")),
+            [(1, "agora_core::instance_runtime::publish_starting")],
+        )
+
     def test_over_budget_fails(self):
         self.write(4, budget={"agora-game-test": 3})
         self.assertEqual(self.check(), 1)

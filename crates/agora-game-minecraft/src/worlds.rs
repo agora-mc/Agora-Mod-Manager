@@ -13,6 +13,7 @@ use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::instance_runtime::InstanceGuard;
 use agora_game_api::path::is_safe_file_name;
+use agora_game_api::GameHost;
 use agora_game_api::{
     classify_entry_name, ArchiveError, ArchiveLimits, EntryName, NamePolicy, SafeArchive, Select,
 };
@@ -278,7 +279,7 @@ impl WorldService {
     /// Change the name the game shows. The folder keeps its name, so data
     /// pack choices and Quick Play shortcuts that point at it keep working.
     pub fn rename(&self, instance_id: &str, folder: &str, new_name: &str) -> LauncherResult<()> {
-        agora_core::settings::admit_major_action(&self.ctx)?;
+        self.ctx.admit_major_action()?;
         let new_name = new_name.trim();
         if new_name.is_empty() {
             return Err(error("ERR_WORLD_NAME", "A world needs a name."));
@@ -968,7 +969,7 @@ mod tests {
     fn a_delegated_session_blocks_a_world_change_unless_the_user_overrides_it() {
         let (_root, service) = fixture();
         // A delegated launch publishes a lease but keeps no child handle.
-        agora_core::instance_runtime::publish_starting(&service.ctx.paths, "inst").unwrap();
+        service.ctx.publish_starting("inst").unwrap();
 
         let refused = service.rename("inst", "Alpha", "Blocked");
         assert!(
@@ -988,7 +989,7 @@ mod tests {
             .find(|w| w.folder == "Alpha")
             .unwrap();
         assert_eq!(world.name, "Allowed");
-        agora_core::instance_runtime::clear(&service.ctx.paths, "inst", None).unwrap();
+        service.ctx.clear_runtime_lease("inst", None).unwrap();
     }
 
     #[test]

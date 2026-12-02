@@ -79,8 +79,8 @@ pub enum OverridePolicy {
 
 impl OverridePolicy {
     /// The policy the user's settings ask for.
-    pub fn from_settings(ctx: &agora_core::ctx::Ctx) -> Self {
-        if agora_core::settings::reduced_security_enabled(ctx) {
+    pub fn from_settings(ctx: &dyn agora_game_api::GameHost) -> Self {
+        if ctx.reduced_security_enabled() {
             Self::Permissive
         } else {
             Self::Standard

@@ -5,10 +5,9 @@ use crate::java::JavaInstallation;
 use crate::launch::LoaderInfo;
 use crate::launch_planner::{BuildCommandRequest, LaunchIdentity, ResolveRequest};
 use crate::runtime_manager::RuntimeProgress;
-use agora_core::app_paths::AppPaths;
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::instance_runtime;
+use agora_core::instance_runtime::{clear_failed_start, read as read_lease, RuntimeState};
 use agora_core::lkg::{classify_launch, LaunchEvents, LaunchOutcome};
 use agora_core::lock_manager::{LockGuard, LockResource};
 use agora_core::models::InstanceManifest;
@@ -17,6 +16,7 @@ use agora_core::process_identity::{self, ProcessIdentity};
 use agora_core::process_session_manager::ProcessSession;
 use agora_core::snapshot::create_snapshot_scoped;
 use agora_core::task_scheduler::BlockingPriority;
+use agora_game_api::{EventStatus, GameHost, HostEvent, HostLock, SharedSettings};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,7 +128,7 @@ async fn provision_java_reporting(
 
     let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
     let catalog = crate::context::runtime_catalog(ctx).snapshot();
-    let lock_manager = ctx.lock_manager.clone();
+    let host = ctx.clone();
     let task = ctx
         .task_scheduler
         .run_blocking(BlockingPriority::Launch, move || {
@@ -139,7 +139,7 @@ async fn provision_java_reporting(
                 &catalog,
                 &policy,
                 Some(&reporter as &dyn RuntimeProgress),
-                Some(&lock_manager),
+                Some(&host),
             )
         });
     tokio::pin!(task);
@@ -281,7 +281,7 @@ impl LaunchService {
         request: LaunchRequest,
         progress: &dyn LaunchProgress,
     ) -> LauncherResult<LaunchResult> {
-        agora_core::settings::admit_major_action(&self.ctx)?;
+        self.ctx.admit_major_action()?;
         validate_instance_id(&request.instance_id)?;
         let lock = self
             .ctx
@@ -305,10 +305,9 @@ impl LaunchService {
         let inputs = self.load_inputs(request, progress).await?;
         progress.phase_completed("loading-inputs", started.elapsed().as_millis());
         // Before the pre-launch snapshot, so the snapshot holds what launched.
-        for problem in agora_core::shared_settings::apply_before_launch(
-            &self.ctx,
+        for problem in self.ctx.apply_shared_settings(
             &inputs.game_dir,
-            &inputs.manifest,
+            SharedSettings::from_preferences(&inputs.manifest.user_preferences),
         ) {
             progress.log("stderr", &format!("[agora] {problem}"));
         }
@@ -329,7 +328,7 @@ impl LaunchService {
         action: LaunchRecoveryAction,
         progress: &dyn LaunchProgress,
     ) -> LauncherResult<LaunchResult> {
-        agora_core::settings::admit_major_action(&self.ctx)?;
+        self.ctx.admit_major_action()?;
         validate_instance_id(&request.instance_id)?;
         let lock = self
             .ctx
@@ -650,10 +649,9 @@ impl LaunchService {
             // gets the same durable runtime lease a direct launch publishes.
             // Publish before the spawn, while the instance lock is held, so a
             // mutation cannot slip in between the handoff and the record.
-            let lease_generation =
-                instance_runtime::publish_starting(&self.ctx.paths, &request.instance_id)?;
+            let lease_generation = self.ctx.publish_starting(&request.instance_id)?;
             if let Err(error) = progress.handoff(&request.identity) {
-                let _ = instance_runtime::clear_failed_start(
+                let _ = clear_failed_start(
                     &self.ctx.paths,
                     &request.instance_id,
                     &lease_generation,
@@ -661,19 +659,11 @@ impl LaunchService {
                 );
                 return Err(error);
             }
-            match identify_delegated_process(&request.game_dir) {
-                Some(identity) => instance_runtime::publish_running(
-                    &self.ctx.paths,
-                    &request.instance_id,
-                    &lease_generation,
-                    identity,
-                )?,
-                None => instance_runtime::publish_running_unverified(
-                    &self.ctx.paths,
-                    &request.instance_id,
-                    &lease_generation,
-                )?,
-            }
+            self.ctx.publish_running(
+                &request.instance_id,
+                &lease_generation,
+                identify_delegated_process(&request.game_dir),
+            )?;
             // The lock covers only the mutation and the spawn. From here the
             // runtime lease alone says "in use".
             drop(lock);
@@ -706,14 +696,12 @@ impl LaunchService {
                 process_identity: process_identity.clone(),
             };
             progress.started(&started);
-            self.ctx
-                .event_sink
-                .emit(agora_core::event_sink::CoreEvent::Launch {
-                    operation_id,
-                    instance_id: request.instance_id.clone(),
-                    status: agora_core::event_sink::EventStatus::Started,
-                    pid: None,
-                });
+            self.ctx.emit_event(HostEvent::Launch {
+                operation_id,
+                instance_id: request.instance_id.clone(),
+                status: EventStatus::Started,
+                pid: None,
+            });
 
             let result = LaunchResult {
                 pid: 0,
@@ -824,8 +812,7 @@ impl LaunchService {
         let materialize_started = Instant::now();
         let _materialization_lock = self
             .ctx
-            .lock_manager
-            .acquire_async(LockResource::Materialization, "launch-materialize")
+            .lock_async(HostLock::Materialization, "launch-materialize")
             .await?;
         // Asset verification can report thousands of updates in a second; keep
         // the first, last and roughly ten per second so adapters stay cheap.
@@ -930,13 +917,12 @@ impl LaunchService {
         // launch on record, which blocks mutation until someone confirms the
         // game is gone — the safe answer, because a dead launcher says nothing
         // about whether Minecraft is still writing to this instance.
-        let lease_generation =
-            instance_runtime::publish_starting(&self.ctx.paths, &request.instance_id)?;
+        let lease_generation = self.ctx.publish_starting(&request.instance_id)?;
         let child = match crate::launch_planner::spawn(&prepared) {
             Ok(child) => child,
             Err(error) => {
                 // Nothing was spawned, so the lease is definitively ours to drop.
-                let _ = instance_runtime::clear_failed_start(
+                let _ = clear_failed_start(
                     &self.ctx.paths,
                     &request.instance_id,
                     &lease_generation,
@@ -949,18 +935,12 @@ impl LaunchService {
             code: "ERR_NO_PID".into(),
             message: "Spawned process has no PID.".into(),
         })?;
-        let process_identity = capture_game_identity(
-            &self.ctx.paths,
+        let process_identity =
+            capture_game_identity(&self.ctx, &request.instance_id, &lease_generation, pid).await;
+        self.ctx.publish_running(
             &request.instance_id,
             &lease_generation,
-            pid,
-        )
-        .await;
-        instance_runtime::publish_running(
-            &self.ctx.paths,
-            &request.instance_id,
-            &lease_generation,
-            process_identity.clone(),
+            Some(process_identity.clone()),
         )?;
         // The lock covers the materialization, snapshot and spawn. The game is
         // now identified and its lease is published, so the runtime lease alone
@@ -990,14 +970,12 @@ impl LaunchService {
             process_identity: process_identity.clone(),
         };
         progress.started(&started);
-        self.ctx
-            .event_sink
-            .emit(agora_core::event_sink::CoreEvent::Launch {
-                operation_id: operation_id.clone(),
-                instance_id: request.instance_id.clone(),
-                status: agora_core::event_sink::EventStatus::Started,
-                pid: Some(pid),
-            });
+        self.ctx.emit_event(HostEvent::Launch {
+            operation_id: operation_id.clone(),
+            instance_id: request.instance_id.clone(),
+            status: EventStatus::Started,
+            pid: Some(pid),
+        });
 
         progress.phase("running", "Minecraft is running and still loading");
         let secret = request.identity.access_token.as_str();
@@ -1035,12 +1013,9 @@ impl LaunchService {
         // above the lease is deliberately left in place: we no longer know
         // whether the process is alive, and `check_idle` will verify the
         // recorded identity and clear it once the process is provably gone.
-        let _ = instance_runtime::clear_after_child_exit(
-            &self.ctx.paths,
-            &request.instance_id,
-            &lease_generation,
-            pid,
-        );
+        let _ =
+            self.ctx
+                .clear_runtime_after_child_exit(&request.instance_id, &lease_generation, pid);
 
         // The game already ran to completion, so a failed LKG write must not
         // retroactively fail the launch: that would skip `finished` and leave
@@ -1074,9 +1049,10 @@ impl LaunchService {
         // Session completed successfully — remove from manager.
         self.ctx.process_session_manager.remove(session_id);
 
-        for problem in
-            agora_core::shared_settings::capture(&self.ctx, &request.game_dir, &request.manifest)
-        {
+        for problem in self.ctx.capture_shared_settings(
+            &request.game_dir,
+            SharedSettings::from_preferences(&request.manifest.user_preferences),
+        ) {
             progress.log("stderr", &format!("[agora] {problem}"));
         }
 
@@ -1097,14 +1073,12 @@ impl LaunchService {
             }
         }
 
-        self.ctx
-            .event_sink
-            .emit(agora_core::event_sink::CoreEvent::Launch {
-                operation_id,
-                instance_id: request.instance_id,
-                status: agora_core::event_sink::EventStatus::Completed,
-                pid: Some(pid),
-            });
+        self.ctx.emit_event(HostEvent::Launch {
+            operation_id,
+            instance_id: request.instance_id,
+            status: EventStatus::Completed,
+            pid: Some(pid),
+        });
         _op_handle.complete();
 
         let result = LaunchResult {
@@ -1222,10 +1196,9 @@ impl LaunchService {
         // The monitor can end while the game is still running. The lease is
         // released only when its recorded process and job are proven gone.
         if !superseded {
-            if let Ok(Some(lease)) = instance_runtime::read(&ctx.paths, instance_id) {
-                if lease.state == instance_runtime::RuntimeState::Running {
-                    let _ =
-                        instance_runtime::clear(&ctx.paths, instance_id, Some(&lease.generation));
+            if let Ok(Some(lease)) = read_lease(&ctx.paths, instance_id) {
+                if lease.state == RuntimeState::Running {
+                    let _ = ctx.clear_runtime_lease(instance_id, Some(&lease.generation));
                 }
             }
         }
@@ -1248,7 +1221,10 @@ impl LaunchService {
         if let Ok(manifest) =
             agora_core::helpers::read_manifest(&game_dir.join("instance_manifest.json"))
         {
-            let _ = agora_core::shared_settings::capture(ctx, game_dir, &manifest);
+            let _ = ctx.capture_shared_settings(
+                game_dir,
+                SharedSettings::from_preferences(&manifest.user_preferences),
+            );
         }
 
         outcome
@@ -1665,7 +1641,7 @@ fn normalise_process_text(text: &str) -> String {
 /// launcher process a delegated launch starts may exit before the game does,
 /// so the game itself is the better thing to verify.
 fn upgrade_delegated_lease(ctx: &Ctx, instance_id: &str, game_dir: &Path) {
-    let Ok(Some(lease)) = instance_runtime::read(&ctx.paths, instance_id) else {
+    let Ok(Some(lease)) = read_lease(&ctx.paths, instance_id) else {
         return;
     };
     if lease.identity.as_ref().is_some_and(|identity| {
@@ -1684,7 +1660,7 @@ fn upgrade_delegated_lease(ctx: &Ctx, instance_id: &str, game_dir: &Path) {
     let Some(identity) = find_game_process(game_dir) else {
         return;
     };
-    let _ = instance_runtime::publish_running(&ctx.paths, instance_id, &lease.generation, identity);
+    let _ = ctx.publish_running(instance_id, &lease.generation, Some(identity));
 }
 
 /// Learn the spawned game's identity so the running lease can be verified.
@@ -1701,7 +1677,7 @@ fn upgrade_delegated_lease(ctx: &Ctx, instance_id: &str, game_dir: &Path) {
 /// verify, so that lease is treated as an unfinished launch and must be
 /// cleared explicitly.
 async fn capture_game_identity(
-    paths: &AppPaths,
+    host: &dyn GameHost,
     instance_id: &str,
     lease_generation: &str,
     pid: u32,
@@ -1712,11 +1688,9 @@ async fn capture_game_identity(
             eprintln!(
                 "[launch] could not read the identity of {instance_id}'s game (PID {pid}):                  {error}. The game is running; Agora cannot re-attach to this session after a                  restart."
             );
-            if let Err(error) =
-                instance_runtime::publish_running_unverified(paths, instance_id, lease_generation)
-            {
+            if let Err(error) = host.publish_running(instance_id, lease_generation, None) {
                 eprintln!(
-                    "[launch] could not record the unverifiable running lease for {instance_id}:                      {error}"
+                    "[launch] could not record the unverifiable running lease for {instance_id}:                      {}", error.message
                 );
             }
             // A zero start time is deliberately unverifiable: Stop and
@@ -1767,24 +1741,23 @@ mod tests {
     #[tokio::test]
     async fn a_capture_failure_keeps_the_child_and_records_an_unverifiable_lease() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let paths = AppPaths::from_root(tmp.path().to_path_buf());
-        std::fs::create_dir_all(paths.locks_root()).unwrap();
-        let generation = instance_runtime::publish_starting(&paths, "demo").unwrap();
+        let ctx = Ctx::for_testing(tmp.path().to_path_buf());
+        let generation = ctx.publish_starting("demo").unwrap();
 
         // A blocker stands in for the player's game. A PID no process has
         // forces the same failure a vanished child gives, without touching it.
         let mut child = blocker_command().spawn().expect("start the blocker");
-        let identity = capture_game_identity(&paths, "demo", &generation, u32::MAX).await;
+        let identity = capture_game_identity(&ctx, "demo", &generation, u32::MAX).await;
         assert_eq!(identity.pid, u32::MAX);
         assert_eq!(
             identity.start_time, 0,
             "a missing identity must be unverifiable"
         );
 
-        let lease = instance_runtime::read(&paths, "demo")
+        let lease = read_lease(&ctx.paths, "demo")
             .unwrap()
             .expect("a running lease remains");
-        assert_eq!(lease.state, instance_runtime::RuntimeState::Running);
+        assert_eq!(lease.state, RuntimeState::Running);
         assert!(
             lease.identity.is_none(),
             "the lease records that there is nothing to verify"
@@ -1796,7 +1769,7 @@ mod tests {
 
         let _ = child.kill().await;
         let _ = child.wait().await;
-        let _ = instance_runtime::clear(&paths, "demo", Some(&generation));
+        let _ = ctx.clear_runtime_lease("demo", Some(&generation));
     }
 
     /// A single process that blocks until killed, so the test leaves nothing behind.

@@ -25,10 +25,10 @@
 use crate::java::{self, JavaInstallation, JavaSource};
 use crate::runtime_catalog::{RuntimeCatalog, RuntimeCatalogEntry};
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::lock_manager::{LockManager, LockResource};
 use agora_core::network::{NetworkCategory, NetworkPolicy};
 use agora_core::operation_manager::OpHandle;
 use agora_game_api::{ArchiveError, ArchiveLimits, NamePolicy, SafeArchive, Select};
+use agora_game_api::{GameHost, HostLock};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -369,12 +369,12 @@ pub fn ensure_runtime(
     catalog: &RuntimeCatalog,
     network_policy: &NetworkPolicy,
     progress: Option<&dyn RuntimeProgress>,
-    lock_manager: Option<&LockManager>,
+    host: Option<&dyn GameHost>,
 ) -> LauncherResult<JavaInstallation> {
     // Acquire cross-process JavaMajor lock to prevent concurrent provisioning
     // of the same major version from multiple processes.
-    let _java_lock = if let Some(lm) = lock_manager {
-        Some(lm.acquire(LockResource::JavaMajor(major), "java-provision")?)
+    let _java_lock = if let Some(host) = host {
+        Some(host.lock(HostLock::JavaMajor(major), "java-provision")?)
     } else {
         None
     };

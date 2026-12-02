@@ -17,6 +17,7 @@ use agora_core::dependency_ops::{DepSource, Requirement};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::models::{InstalledMod, InstanceManifest};
 use agora_core::providers::{authorize_plan, parse_item_id, ProviderRegistry, ResolveRequest};
+use agora_game_api::GameHost;
 use agora_plugin_api::provider::{DependencyKind, FilePlan, InstallPlan};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -505,8 +506,8 @@ pub async fn install_catalog_pack(
             message: format!("'{}' is not a provider pack.", item.name),
         });
     }
-    let enabled = agora_core::settings::SettingsService::new(ctx.clone())
-        .get_bool_or("curated_source_provider_pack_enabled", true)
+    let enabled = ctx
+        .get_bool_setting("curated_source_provider_pack_enabled", true)
         .unwrap_or(true);
     if !enabled {
         return Err(LauncherError::Generic {
@@ -674,7 +675,7 @@ pub async fn preview(
         low_security: verdict.low_security,
         low_security_allowed,
         outside_content_folders: verdict.outside_content_folders,
-        reduced_security_enabled: agora_core::settings::reduced_security_enabled(ctx),
+        reduced_security_enabled: ctx.reduced_security_enabled(),
         hosts,
     })
 }

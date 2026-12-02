@@ -298,7 +298,6 @@ pub async fn ensure_java_runtime(
     });
 
     let cancel_for_progress = cancel_flag.clone();
-    let lock_manager = ctx.lock_manager().clone();
     let ensured = tokio::task::spawn_blocking(move || {
         struct ChannelProgress {
             sender: tokio::sync::mpsc::UnboundedSender<(String, Option<f64>)>,
@@ -322,7 +321,7 @@ pub async fn ensure_java_runtime(
             &catalog,
             &policy,
             Some(&progress),
-            Some(&lock_manager),
+            Some(&ctx),
         )
     })
     .await

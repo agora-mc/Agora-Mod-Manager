@@ -15,6 +15,7 @@ use agora_core::db;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::models::{InstalledMod, ModVersionCandidate};
 use agora_core::task_scheduler::BlockingPriority;
+use agora_game_api::{GameHost, HostLock};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -403,7 +404,8 @@ fn sweep_result_still_current(before: &Option<String>, after: &Option<String>) -
 /// - All network work is bounded and best-effort; a cold start never awaits
 ///   this beyond spawning it.
 pub async fn sweep_all_updates(ctx: Ctx) -> Result<SweepSummary, String> {
-    agora_core::settings::admit_major_action(&ctx)
+    ctx.admit_major_action()
+        .map_err(LauncherError::from)
         .map_err(|error| format!("the update sweep was refused: {error}"))?;
     // Phase 1: list instances on the background scheduler lane.
     let scheduler = ctx.task_scheduler.clone();
@@ -476,12 +478,10 @@ pub async fn sweep_all_updates(ctx: Ctx) -> Result<SweepSummary, String> {
 
         // Respect per-instance lock like maintenance.rs:66-80.
         let lock = match ctx
-            .lock_manager
-            .acquire_with_timeout_async(
-                agora_core::lock_manager::LockResource::Instance(row.instance_id.clone()),
+            .lock_with_timeout_async(
+                HostLock::Instance(row.instance_id.clone()),
                 "update-sweep",
                 Duration::from_millis(25),
-                None,
             )
             .await
         {
@@ -509,12 +509,10 @@ pub async fn sweep_all_updates(ctx: Ctx) -> Result<SweepSummary, String> {
                 // Re-take the lock to write, so the comparison and the write
                 // cannot be split by the very operation being guarded against.
                 let write_lock = ctx
-                    .lock_manager
-                    .acquire_with_timeout_async(
-                        agora_core::lock_manager::LockResource::Instance(row.instance_id.clone()),
+                    .lock_with_timeout_async(
+                        HostLock::Instance(row.instance_id.clone()),
                         "update-sweep-commit",
                         Duration::from_millis(250),
-                        None,
                     )
                     .await;
                 if write_lock.is_err() {
