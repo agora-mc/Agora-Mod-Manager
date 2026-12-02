@@ -203,11 +203,9 @@ pub fn set_instance_icon(
 ) -> LauncherResult<String> {
     validate_path_component(instance_id)?;
     let instance_dir = ctx.paths.instance_dir(instance_id)?;
-    let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: error.to_string(),
-        }
+    let conn = ctx.db().map_err(|error| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: error.to_string(),
     })?;
     let row = db::get_instance(&conn, instance_id)
         .map_err(|error| icon_error(error.to_string()))?
@@ -283,11 +281,9 @@ pub fn get_custom_icon(
     validate_path_component(instance_id)?;
     let instance_dir = ctx.paths.instance_dir(instance_id)?;
     let relative = if target == "instance" {
-        let conn = db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-            LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            }
+        let conn = ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
         })?;
         db::get_instance(&conn, instance_id)
             .map_err(|error| icon_error(error.to_string()))?

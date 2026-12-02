@@ -575,7 +575,9 @@ fn launch_history(
         .and_then(|value| value.as_u64())
         .unwrap_or(25)
         .clamp(1, 200) as usize;
-    let conn = crate::db::local_state_connection(&cx.ctx.paths.local_state_db())
+    let conn = cx
+        .ctx
+        .db()
         .map_err(|e| PluginError::new(PluginErrorCode::OperationFailed, e.to_string()))?;
     let records = crate::launch_history::list_history(&conn, &instance_id, limit)
         .map_err(|e| PluginError::new(PluginErrorCode::OperationFailed, e.to_string()))?;
@@ -601,7 +603,8 @@ fn launch_history(
 // ---------------------------------------------------------------------------
 
 fn storage_conn(cx: &DispatchContext<'_>) -> PluginResult<rusqlite::Connection> {
-    crate::db::local_state_connection(&cx.ctx.paths.local_state_db())
+    cx.ctx
+        .db()
         .map_err(|e| PluginError::new(PluginErrorCode::OperationFailed, e.to_string()))
 }
 

@@ -415,7 +415,7 @@ pub async fn run(ctx: &agora_core::ctx::Ctx, args: AnalyzeArgs) -> anyhow::Resul
         instance_inspector.as_ref(),
     ) {
         (Some(instance_id), Some(game_id), Some(resolver), Some(inspector)) => {
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+            let conn = ctx.db()?;
             let exclude_hashes: Vec<String> = crash_files
                 .iter()
                 .map(|file| crash_history::content_hash(&file.bytes))
@@ -694,7 +694,7 @@ pub fn run_patterns(ctx: &agora_core::ctx::Ctx, instance: &str, json: bool) -> a
         },
     );
 
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+    let conn = ctx.db()?;
     let stored = crash_history::stored_log_count(&conn, instance)?;
     let latest = agora_core::session_ledger::list(&conn, instance, 1)
         .ok()

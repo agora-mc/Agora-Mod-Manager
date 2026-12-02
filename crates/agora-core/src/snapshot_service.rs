@@ -298,8 +298,7 @@ impl SnapshotService {
             return Ok(());
         }
         let manifest = crate::helpers::read_manifest(&manifest_path)?;
-        let conn = crate::db::local_state_connection(&self.ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         crate::db::sync_instance_row_from_manifest(&conn, instance_id, &manifest).map_err(
             |error| LauncherError::Generic {
                 code: "ERR_RESTORE_ROW_SYNC".into(),
@@ -325,8 +324,7 @@ impl SnapshotService {
     /// a guess at an older state.
     pub fn revert_to_lock(&self, instance_id: &str) -> LauncherResult<RestoreOutcome> {
         let instance_dir = self.ctx.paths.instance_dir(instance_id)?;
-        let conn = crate::db::local_state_connection(&self.ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let row = crate::db::get_instance(&conn, instance_id)
             .map_err(|error| LauncherError::Generic {
                 code: "ERR_LOCAL_STATE_FAILED".into(),

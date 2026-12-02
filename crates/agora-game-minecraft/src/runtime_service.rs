@@ -94,11 +94,10 @@ impl RuntimeService {
         if !db_path.exists() {
             return Ok("automatic".to_string());
         }
-        let conn =
-            db::local_state_connection(&db_path).map_err(|error| LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            })?;
+        let conn = self.ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
+        })?;
         Ok(db::get_setting(&conn, "java_runtime_mode")
             .ok()
             .flatten()
@@ -118,11 +117,10 @@ impl RuntimeService {
         if !db_path.exists() {
             return Ok(NetworkPolicy::all_enabled());
         }
-        let conn =
-            db::local_state_connection(&db_path).map_err(|error| LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            })?;
+        let conn = self.ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
+        })?;
         Ok(NetworkPolicy::from_db(&conn))
     }
 }

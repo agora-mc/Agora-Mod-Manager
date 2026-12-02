@@ -23,6 +23,9 @@ Checks:
     non-test code of core and the Minecraft package is on a checked-in allowlist
 15. Fail-closed reads (error-read-as-absent sites) in recovery, trust, lease, GC and staging
     code stay within a budget that only shrinks (MASTER_SPEC §32.13)
+19. Direct database opens (`local_state_connection(`, `local_state_connection_read_only(`,
+    `Connection::open`/`open_with_flags`/`open_in_memory`) outside `crates/agora-core/src/db.rs`
+    and `ctx.rs` stay within a budget that only shrinks (MASTER_SPEC §32.9)
 """
 
 import json
@@ -1717,6 +1720,161 @@ def check_direct_instance_writes() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 19. Direct database opens outside db.rs and ctx.rs: counted, only shrinks
+# ---------------------------------------------------------------------------
+# MASTER_SPEC §32.9: `ctx.db()` (and `ctx.db_read_only()`) is the one way into
+# the local state database for callers holding a context, so every open gets
+# the pragmas and tests can substitute the opener via `TestSeams`. Direct
+# opens outside `crates/agora-core/src/db.rs` and `ctx.rs` are counted per
+# production file (comments, strings and `#[cfg(test)]` items excluded, on the
+# same rules as §15) and may only shrink.
+DB_OPEN_BUDGET = REPO_ROOT / "scripts" / "db_open_budget.json"
+DB_OPEN_OWNER_MODULES = (
+    "crates/agora-core/src/db.rs",
+    "crates/agora-core/src/ctx.rs",
+)
+DB_OPEN_ROOTS = (
+    CORE_SRC,
+    MC_SRC,
+    REPO_ROOT / "crates" / "agora-game-api" / "src",
+    REPO_ROOT / "crates" / "agora-game-creation" / "src",
+    REPO_ROOT / "crates" / "agora-plugin-api" / "src",
+    REPO_ROOT / "crates" / "agora-plugin-host" / "src",
+    CLI_SRC,
+    DESKTOP_SRC,
+)
+DB_OPEN_PATTERNS = (
+    re.compile(r"\blocal_state_connection\s*\("),
+    re.compile(r"\blocal_state_connection_read_only\s*\("),
+    re.compile(r"\bConnection\s*::\s*open(?:_with_flags|_in_memory)?\s*\("),
+)
+
+
+def is_db_open_test_file(path: Path, root: Path) -> bool:
+    if is_test_only_module_file(path):
+        return True
+    relative = path.relative_to(root)
+    return (
+        "tests" in relative.parts[:-1]
+        or path.stem == "tests"
+        or path.stem.endswith("_tests")
+    )
+
+
+def db_opens_in(path: Path) -> int:
+    """Direct database opens in one Rust file's production code."""
+    cleaned = blank_test_items(blank_rust_noise(path.read_text(encoding="utf-8", errors="replace")))
+    return sum(len(pattern.findall(cleaned)) for pattern in DB_OPEN_PATTERNS)
+
+
+def committed_db_open_budget() -> dict[str, Any] | None:
+    """The DB-open budget as the branch point has it, or `None` when there is no git to ask."""
+    reference = budget_baseline_ref()
+    if reference is None:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{reference}:{DB_OPEN_BUDGET.relative_to(REPO_ROOT).as_posix()}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        return None
+
+
+def check_db_opens() -> None:
+    try:
+        budget_document = json.loads(DB_OPEN_BUDGET.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        err(f"{DB_OPEN_BUDGET.name} is missing: the DB-open budget is checked in")
+        return
+    except (OSError, ValueError) as exc:
+        err(f"Cannot read {DB_OPEN_BUDGET.name}: {exc}")
+        return
+    allowed_counts = budget_document.get("opens", {})
+    if not isinstance(allowed_counts, dict):
+        err(f"{DB_OPEN_BUDGET.name}: 'opens' must be an object of file to count")
+        return
+
+    found: dict[str, int] = {}
+    for root in DB_OPEN_ROOTS:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*.rs")):
+            if is_db_open_test_file(path, root):
+                continue
+            relative = path.relative_to(REPO_ROOT).as_posix()
+            if relative in DB_OPEN_OWNER_MODULES:
+                continue
+            count = db_opens_in(path)
+            if count:
+                found[relative] = count
+
+    problems: list[str] = []
+    for name in sorted(set(found) - set(allowed_counts)):
+        problems.append(
+            f"  {name}: {found[name]} direct database open(s) not in the budget; use ctx.db() / "
+            f"ctx.db_read_only(), or add its count to {DB_OPEN_BUDGET.name}"
+        )
+    for name in sorted(set(allowed_counts) - set(found)):
+        problems.append(f"  {name}: budgeted but no direct database open found; remove its entry")
+
+    committed = committed_db_open_budget()
+    if committed is None:
+        print(
+            "note: no committed db-open budget to compare against (no git, no parent commit, or "
+            "the file is new at the branch point); the only-goes-down rule is unchecked this run",
+            file=sys.stderr,
+        )
+    elif budget_document.get("rule") != committed.get("rule"):
+        print(
+            f"note: the counting rule changed ({committed.get('rule')} -> "
+            f"{budget_document.get('rule')}), so the numbers are re-taken; the only-goes-down rule "
+            "starts from this commit",
+            file=sys.stderr,
+        )
+    else:
+        was = committed.get("opens", {})
+        for name in sorted(set(found) | set(was)):
+            if found.get(name, 0) > was.get(name, 0):
+                problems.append(
+                    f"  {name}: direct database opens raised from {was.get(name, 0)} to "
+                    f"{found.get(name, 0)}; this budget only shrinks"
+                )
+
+    for name in sorted(set(found) & set(allowed_counts)):
+        allowed = allowed_counts[name]
+        if not isinstance(allowed, int):
+            problems.append(f"  {name}: budget must be a whole number, not {allowed!r}")
+        elif found[name] > allowed:
+            problems.append(
+                f"  {name}: {found[name]} direct database open(s), budget {allowed}; this budget "
+                "only shrinks. Use ctx.db() / ctx.db_read_only()"
+            )
+        elif found[name] < allowed:
+            problems.append(
+                f"  {name}: {found[name]} direct database open(s), below the budget of {allowed}; "
+                f"lower the budget to {found[name]} in {DB_OPEN_BUDGET.name}"
+            )
+
+    if problems:
+        err("Direct database opens outside db.rs and ctx.rs (MASTER_SPEC §32.9)")
+        for problem in problems:
+            print(problem, file=sys.stderr)
+    else:
+        total = sum(found.values())
+        print(f"OK: {total} direct database opens left outside db.rs and ctx.rs, within budget")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main() -> int:
@@ -1790,6 +1948,10 @@ def main() -> int:
 
     print("--- 18. Direct instance writes ---")
     check_direct_instance_writes()
+    print()
+
+    print("--- 19. Direct database opens outside db.rs and ctx.rs ---")
+    check_db_opens()
     print()
 
     if EXIT_CODE == 0:

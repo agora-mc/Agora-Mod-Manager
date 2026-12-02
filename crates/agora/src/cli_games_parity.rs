@@ -574,8 +574,7 @@ pub fn save_backup_command(ctx: &Ctx, json: bool, action: SaveBackupCmd) -> anyh
             )
             .unwrap_or_else(|e| ini_fail(json, e.to_string()));
             if let Some(session) = session.as_deref() {
-                let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-                    .unwrap_or_else(|e| ini_fail(json, e.to_string()));
+                let conn = ctx.db().unwrap_or_else(|e| ini_fail(json, e.to_string()));
                 save_backup::set_session_backup(&conn, &instance_id, session, &backup.id)
                     .unwrap_or_else(|e| ini_fail(json, e.to_string()));
             }
@@ -603,8 +602,7 @@ pub fn save_backup_command(ctx: &Ctx, json: bool, action: SaveBackupCmd) -> anyh
             session: Some(session),
         } => {
             require_instance(ctx, json, &instance_id);
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-                .unwrap_or_else(|e| ini_fail(json, e.to_string()));
+            let conn = ctx.db().unwrap_or_else(|e| ini_fail(json, e.to_string()));
             let backup_id = save_backup::session_backup(&conn, &instance_id, &session)
                 .unwrap_or_else(|e| ini_fail(json, e.to_string()));
             if json {

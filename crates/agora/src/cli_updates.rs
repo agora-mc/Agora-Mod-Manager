@@ -401,7 +401,7 @@ fn load_pack_preview(
     mrpack: &Path,
 ) -> anyhow::Result<(PathBuf, PackUpdatePreview)> {
     let load = InstallService::new(ctx.clone()).load_instance(instance)?;
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+    let conn = ctx.db()?;
     let sanitized = agora_core::paths::sanitize_id(instance);
     let preview = agora_game_minecraft::pack_update::preview_pack_update(
         &conn,

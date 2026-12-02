@@ -335,12 +335,12 @@ pub fn latest_analyzed_answer(
     ctx: &Ctx,
     instance_id: &str,
 ) -> crate::error::LauncherResult<Option<CrashAnswer>> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).map_err(|error| {
-        crate::error::LauncherError::Generic {
+    let conn = ctx
+        .db()
+        .map_err(|error| crate::error::LauncherError::Generic {
             code: "ERR_LOCAL_STATE_FAILED".into(),
             message: error.to_string(),
-        }
-    })?;
+        })?;
     let stored = latest_answer(&conn, instance_id).map_err(|error| {
         crate::error::LauncherError::Generic {
             code: "ERR_CRASH_ANSWER".into(),
@@ -459,7 +459,8 @@ pub const INVESTIGATION_RECENT_WINDOW: std::time::Duration =
 /// and the same pack sources; this only decides which span an unwatched search covers.
 pub fn investigation_window(ctx: &Ctx, instance_id: &str) -> SessionWindow {
     let now = ctx.clock.now();
-    let latest = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let latest = ctx
+        .db()
         .ok()
         .and_then(|conn| crate::session_ledger::list(&conn, instance_id, 1).ok())
         .and_then(|mut sessions| sessions.pop());
@@ -1041,7 +1042,7 @@ pub fn diagnose_session(ctx: &Ctx, session_id: &str, live: LivePacks<'_>) -> Opt
 /// returns fewer entries, never an error that could block the caller. An unknown ending is stored
 /// as an answer only when the evidence names a crash, so a clean unwatched session stays quiet.
 pub fn catch_up(ctx: &Ctx, instance_id: &str, live: LivePacks<'_>) -> CatchUpReport {
-    let Ok(conn) = crate::db::local_state_connection(&ctx.paths.local_state_db()) else {
+    let Ok(conn) = ctx.db() else {
         return CatchUpReport::default();
     };
     let now = chrono::DateTime::<chrono::Utc>::from(ctx.clock.now()).to_rfc3339();
@@ -1219,7 +1220,7 @@ fn diagnose_session_with(
     live: &LivePacks<'_>,
     allow_unknown: bool,
 ) -> Option<SessionAnswer> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+    let conn = ctx.db().ok()?;
     let record = session_ledger::get(&conn, session_id).ok().flatten()?;
     // A long session that exits non-zero is judged `ClosedUnknown` only because no artifact was
     // known when the verdict was written. Losing that race must not lose the crash: the evidence
@@ -1410,7 +1411,7 @@ fn bound_files_for_probe(collection: &SourceCollection) -> Vec<CrashFile> {
 /// Store "could not analyze" for a session whose packs or host could not even be prepared. This is
 /// still an answer, never a silent absence. Returns `None` for a session Agora does not diagnose.
 pub fn record_could_not_analyze(ctx: &Ctx, session_id: &str, why: String) -> Option<SessionAnswer> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db()).ok()?;
+    let conn = ctx.db().ok()?;
     let record = session_ledger::get(&conn, session_id).ok().flatten()?;
     let needed = diagnoses(record.verdict) || is_unexplained_nonzero_exit(&record);
     if !needed || record.ended_at.is_none() {

@@ -56,7 +56,7 @@ pub fn set_placement_mode(ctx: &crate::ctx::Ctx, mode: PlacementMode) -> Result<
 }
 
 fn connection(ctx: &crate::ctx::Ctx) -> Result<Connection, ContentError> {
-    crate::db::local_state_connection(&ctx.paths.local_state_db())
+    ctx.db()
         .map_err(|e| ContentError::InvalidSetting(e.to_string()))
 }
 

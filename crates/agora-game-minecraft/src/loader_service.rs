@@ -62,8 +62,7 @@ impl LoaderService {
         instance_id: &str,
         allow_unverified_loader: bool,
     ) -> LauncherResult<InstallReceiptSummary> {
-        let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let row = agora_core::db::get_instance(&conn, instance_id)
             .map_err(|_| LauncherError::LocalStateFailed)?
             .ok_or_else(|| LauncherError::Generic {
@@ -244,8 +243,7 @@ impl LoaderService {
             .await?;
 
         let manifest_path = self.ctx.paths.instance_manifest(instance_id)?;
-        let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         commit_loader_version_change(
             &manifest_path,
             &manifest,
@@ -324,8 +322,7 @@ impl LoaderService {
         &self,
         instance_id: &str,
     ) -> LauncherResult<(InstanceRow, InstanceManifest)> {
-        let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
-            .map_err(|_| LauncherError::LocalStateFailed)?;
+        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let row = agora_core::db::get_instance(&conn, instance_id)
             .map_err(|_| LauncherError::LocalStateFailed)?
             .ok_or_else(|| LauncherError::Generic {
@@ -459,7 +456,7 @@ impl LoaderService {
             )
             .await?;
 
-        let conn = match agora_core::db::local_state_connection(&self.ctx.paths.local_state_db()) {
+        let conn = match self.ctx.db() {
             Ok(c) => c,
             Err(_) => {
                 op.fail("local state failed");

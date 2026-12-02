@@ -1043,7 +1043,7 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
         if publication {
             if !conn_tried {
                 conn_tried = true;
-                match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+                match ctx.db() {
                     Ok(opened) => conn = Some(opened),
                     Err(error) => warnings.push(format!(
                         "Agora could not open the local database to finish interrupted changes: \
@@ -1219,7 +1219,7 @@ pub(crate) fn settle_under_new_guard(
     }
     // Without the database an apply or a publication with a receipt is left alone, never guessed
     // (and refuses below).
-    let conn = match crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+    let conn = match ctx.db() {
         Ok(conn) => Some(conn),
         Err(error) => {
             eprintln!("[staged-apply] the local database could not be opened to settle: {error}");

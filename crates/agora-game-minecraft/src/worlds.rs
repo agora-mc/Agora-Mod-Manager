@@ -218,7 +218,9 @@ impl WorldService {
     /// The most recently played worlds across every instance, and servers
     /// joined through Agora, newest first.
     pub fn recent(&self, limit: usize) -> LauncherResult<Vec<RecentPlay>> {
-        let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
+        let conn = self
+            .ctx
+            .db()
             .map_err(|e| error("ERR_LOCAL_STATE_FAILED", e.to_string()))?;
         let instances = agora_core::db::list_instances(&conn)
             .map_err(|e| error("ERR_LOCAL_STATE_FAILED", e.to_string()))?;

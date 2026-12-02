@@ -353,7 +353,7 @@ pub fn clear_launch(ctx: &Ctx, instance_id: &str) -> LauncherResult<ClearedLaunc
         }
     }
 
-    if let Ok(conn) = crate::db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         if let Ok(open) = crate::session_ledger::open_sessions_for_instance(&conn, instance_id) {
             for session in &open {
                 if let Some(process) = &session.game_process {
@@ -1162,7 +1162,8 @@ fn instance_game_and_store(
 }
 
 fn ledger_session_running(ctx: &Ctx, instance_id: &str) -> Result<bool, String> {
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| format!("the session store could not be read: {error}"))?;
     let open = crate::session_ledger::open_sessions_for_instance(&conn, instance_id)
         .map_err(|error| format!("the session store could not be read: {error}"))?;

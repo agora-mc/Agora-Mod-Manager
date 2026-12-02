@@ -2053,11 +2053,9 @@ impl InstanceService {
     }
 
     fn connection(&self) -> LauncherResult<rusqlite::Connection> {
-        agora_core::db::local_state_connection(&self.ctx.paths.local_state_db()).map_err(|error| {
-            LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            }
+        self.ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
         })
     }
 
@@ -4717,7 +4715,7 @@ fn loader_display_name(loader: &str) -> &str {
 
 #[cfg(test)]
 mod loader_label_tests {
-    use super::loader_display_name;
+    use super::{loader_display_name, Ctx, InstanceService};
 
     #[test]
     fn known_loaders_get_player_facing_names() {
@@ -4730,5 +4728,27 @@ mod loader_label_tests {
         assert_eq!(loader_display_name(""), "");
         assert_eq!(loader_display_name("Fabric"), "Fabric");
         assert_eq!(loader_display_name("fabric "), "fabric ");
+    }
+
+    #[test]
+    fn list_uses_ctx_db_hook_when_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::for_testing(dir.path().to_path_buf());
+        agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        ctx.test_seams
+            .set_db_open_hook(Some(std::sync::Arc::new(|_| {
+                anyhow::bail!("injected instance_service db hook error")
+            })));
+
+        let svc = InstanceService::new(ctx.clone());
+        let err = svc
+            .list()
+            .expect_err("InstanceService::list should fail via db_open hook");
+        assert!(
+            err.to_string()
+                .contains("injected instance_service db hook error"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(ctx.test_seams.db_open_hits(), 1);
     }
 }

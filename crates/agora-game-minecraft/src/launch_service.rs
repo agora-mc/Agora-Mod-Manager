@@ -372,11 +372,10 @@ impl LaunchService {
         request: LaunchRequest,
         progress: &dyn LaunchProgress,
     ) -> LauncherResult<LaunchInputs> {
-        let conn = agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
-            .map_err(|error| LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: error.to_string(),
-            })?;
+        let conn = self.ctx.db().map_err(|error| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: error.to_string(),
+        })?;
         let row = agora_core::db::get_instance(&conn, &request.instance_id)
             .map_err(|error| LauncherError::Generic {
                 code: "ERR_LOCAL_STATE_FAILED".into(),
@@ -688,9 +687,7 @@ impl LaunchService {
             if let Some(crate::launch_planner::QuickPlay::Multiplayer(address)) =
                 &request.quick_play
             {
-                if let Ok(conn) =
-                    agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
-                {
+                if let Ok(conn) = self.ctx.db() {
                     crate::worlds::record_server_join(&conn, &request.instance_id, address);
                 }
             }
@@ -1303,14 +1300,9 @@ fn cached_java_candidates(
 }
 
 fn record_launch_started(ctx: &Ctx, instance_id: &str) {
-    let result =
-        agora_core::db::local_state_connection(&ctx.paths.local_state_db()).and_then(|conn| {
-            agora_core::db::touch_last_launched(
-                &conn,
-                instance_id,
-                &chrono::Utc::now().to_rfc3339(),
-            )
-        });
+    let result = ctx.db().and_then(|conn| {
+        agora_core::db::touch_last_launched(&conn, instance_id, &chrono::Utc::now().to_rfc3339())
+    });
     if let Err(error) = result {
         eprintln!("[launch] could not record launch start for {instance_id}: {error}");
     }

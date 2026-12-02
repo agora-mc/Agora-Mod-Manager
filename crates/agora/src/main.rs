@@ -5898,15 +5898,13 @@ fn print_lkg_file_diff(diff: &agora_core::lkg::Diff) {
 
 async fn run_auth_command(
     action: AuthCmd,
-    data_dir: &Path,
     ctx: &agora_core::ctx::Ctx,
     output_fmt: OutputFormat,
 ) -> anyhow::Result<()> {
     let json = output_fmt.is_json_output();
     match action {
         AuthCmd::Login { no_browser } => {
-            let db_path = data_dir.join("local_state.db");
-            let flow = agora_game_minecraft::msa::begin_login(&ctx.http_clients, &db_path).await?;
+            let flow = agora_game_minecraft::msa::begin_login(ctx).await?;
 
             // In --json mode stdout must stay machine-readable, so the
             // human-facing prompt goes to stderr.
@@ -5945,9 +5943,7 @@ async fn run_auth_command(
                 }
             });
 
-            let account =
-                agora_game_minecraft::msa::poll_login(&ctx.http_clients, &flow, &db_path, &cancel)
-                    .await?;
+            let account = agora_game_minecraft::msa::poll_login(ctx, &flow, &cancel).await?;
             if json {
                 println!(
                     "{}",
@@ -6079,7 +6075,7 @@ async fn run_auth_command(
                 println!("Now using {}.", active.username);
             }
         }
-        AuthCmd::Refresh => cli_misc_parity::run_msa_refresh(ctx, data_dir, output_fmt).await?,
+        AuthCmd::Refresh => cli_misc_parity::run_msa_refresh(ctx, output_fmt).await?,
         AuthCmd::Github { action } => cli_misc_parity::run_github_auth(action, output_fmt).await?,
         AuthCmd::Repair => {
             let report = agora_game_minecraft::msa::repair_account_store()?;
@@ -6212,7 +6208,7 @@ async fn run_crash_command(
         CrashCmd::Parity(action) => cli_content_parity::run_crash(action, ctx, output_fmt)?,
         CrashCmd::List { instance } => {
             catch_up_crash_answers(ctx, &instance);
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+            let conn = ctx.db()?;
             let answers = agora_core::crash_live::answers_for_instance(&conn, &instance)?;
             if answers.is_empty() {
                 anyhow::bail!("No crash answer is stored for instance '{instance}'.");
@@ -6290,7 +6286,7 @@ async fn run_crash_command(
         }
         CrashCmd::Last { instance } => {
             catch_up_crash_answers(ctx, &instance);
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+            let conn = ctx.db()?;
             let context = agora_core::crash_live::latest_answer_with_context(&conn, &instance)?;
             let newest_session = context.newest_session.as_ref();
             let newest_has_answer = newest_session.is_some_and(|newest| {
@@ -6360,11 +6356,11 @@ async fn run_crash_command(
             }
         }
         CrashCmd::Show { session } => {
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+            let conn = ctx.db()?;
             if let Some(record) = agora_core::session_ledger::get(&conn, &session)? {
                 catch_up_crash_answers(ctx, &record.instance_id);
             }
-            let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+            let conn = ctx.db()?;
             let Some(stored) = agora_core::crash_live::answer_for_session(&conn, &session)? else {
                 anyhow::bail!("No crash answer is stored for session '{session}'.");
             };
@@ -7361,9 +7357,7 @@ async fn run_command(
                 .or(server.map(QuickPlay::Multiplayer));
             run_launch_service(ctx, &instance, yes, timings, quick_play, output_fmt).await?;
         }
-        Commands::Auth { action } => {
-            Box::pin(run_auth_command(action, data_dir, ctx, output_fmt)).await?
-        }
+        Commands::Auth { action } => Box::pin(run_auth_command(action, ctx, output_fmt)).await?,
         Commands::Sync => {
             let repo =
                 agora_core::registry_sync::resolve_registry_repo(cli.registry_repo.as_deref());

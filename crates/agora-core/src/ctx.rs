@@ -867,6 +867,31 @@ impl CoreContext {
         crate::registry_sync::verified_registry_digest(self.paths.root(), &self.registry_trust)
     }
 
+    /// Open a read-write connection to the local state database with the
+    /// required pragmas (`WAL`, `foreign_keys = ON`).
+    ///
+    /// This is the one opener every caller holding a context should use; tests
+    /// can substitute it via [`crate::test_seams::TestSeams::set_db_open_hook`].
+    pub fn db(&self) -> anyhow::Result<rusqlite::Connection> {
+        let path = self.paths.local_state_db();
+        if let Some(res) = self.test_seams.open_db(&path) {
+            return res;
+        }
+        crate::db::local_state_connection(&path)
+    }
+
+    /// Open a read-only connection to the local state database (`query_only = ON`,
+    /// no WAL switch or migration).
+    ///
+    /// Consults [`crate::test_seams::TestSeams::set_db_open_hook`] when installed.
+    pub fn db_read_only(&self) -> anyhow::Result<rusqlite::Connection> {
+        let path = self.paths.local_state_db();
+        if let Some(res) = self.test_seams.open_db(&path) {
+            return res;
+        }
+        crate::db::local_state_connection_read_only(&path)
+    }
+
     pub fn paths(&self) -> &AppPaths {
         &self.paths
     }
@@ -1035,6 +1060,68 @@ mod tests {
         assert!(result.is_err(), "should fail when db cannot be created");
         let err = result.unwrap_err();
         assert_eq!(err.code(), "ERR_LOCAL_STATE_FAILED");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_db_opens_wal_with_foreign_keys() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agora-ctx-db-pragmas-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ctx = CoreContext::for_testing(tmp.clone());
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+
+        let conn = ctx.db().unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(journal_mode.eq_ignore_ascii_case("wal"));
+        assert_eq!(foreign_keys, 1);
+
+        let ro = ctx.db_read_only().unwrap();
+        let query_only: i64 = ro
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1);
+
+        drop(ro);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_db_hook_errors_and_counts_hits() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agora-ctx-db-hook-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ctx = CoreContext::for_testing(tmp.clone());
+        ctx.test_seams.set_db_open_hook(Some(Arc::new(|path| {
+            anyhow::bail!("injected db open failure for {}", path.display())
+        })));
+
+        let err = ctx.db().unwrap_err();
+        assert!(
+            err.to_string().contains("injected db open failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(ctx.test_seams.db_open_hits(), 1);
+
+        let ro_err = ctx.db_read_only().unwrap_err();
+        assert!(
+            ro_err.to_string().contains("injected db open failure"),
+            "unexpected read-only error: {ro_err}"
+        );
+        assert_eq!(ctx.test_seams.db_open_hits(), 2);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

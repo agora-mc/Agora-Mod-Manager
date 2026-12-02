@@ -158,7 +158,7 @@ pub async fn manifest_for_export(
     let mut manifest = agora_core::helpers::read_manifest(&manifest_path)?;
     // Instances renamed before the manifest followed renames still carry the
     // old name there; the exported pack must carry the one the user sees.
-    if let Ok(conn) = agora_core::db::local_state_connection(&ctx.paths.local_state_db()) {
+    if let Ok(conn) = ctx.db() {
         if let Ok(Some(row)) = agora_core::db::get_instance(&conn, instance_id) {
             manifest.name = row.name;
         }

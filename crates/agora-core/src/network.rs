@@ -92,12 +92,10 @@ impl NetworkPolicy {
     /// Opens the database through [`Ctx::paths`] and delegates to [`from_db`].
     /// Returns a [`LauncherError`] if the database cannot be opened.
     pub fn from_ctx(ctx: &Ctx) -> LauncherResult<Self> {
-        let db_path = ctx.paths.local_state_db();
-        let conn =
-            crate::db::local_state_connection(&db_path).map_err(|e| LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: format!("Failed to open local state database: {e}"),
-            })?;
+        let conn = ctx.db().map_err(|e| LauncherError::Generic {
+            code: "ERR_LOCAL_STATE_FAILED".into(),
+            message: format!("Failed to open local state database: {e}"),
+        })?;
         Ok(Self::from_db(&conn))
     }
 

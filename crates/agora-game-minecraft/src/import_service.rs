@@ -271,7 +271,8 @@ impl ImportService {
     }
 
     fn existing_instance_names(&self) -> Vec<String> {
-        agora_core::db::local_state_connection(&self.ctx.paths.local_state_db())
+        self.ctx
+            .db()
             .ok()
             .and_then(|conn| agora_core::db::list_instances(&conn).ok())
             .map(|rows| rows.into_iter().map(|row| row.name).collect())
@@ -707,7 +708,7 @@ impl ImportService {
             total_play_ms: 0,
         };
 
-        let conn = match agora_core::db::local_state_connection(&self.ctx.paths.local_state_db()) {
+        let conn = match self.ctx.db() {
             Ok(c) => c,
             Err(error) => {
                 let _ = rollback();

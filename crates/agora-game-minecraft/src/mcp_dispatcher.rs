@@ -718,7 +718,8 @@ fn handle_read_latest_crash(ctx: &Ctx, instance_id: &str) -> Result<serde_json::
     if instance_id.trim().is_empty() {
         return Err("instance_id is required.".to_string());
     }
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
+    let conn = ctx
+        .db()
         .map_err(|error| format!("Could not open the local state database: {error}"))?;
     let stored = agora_core::crash_live::latest_answer(&conn, instance_id)
         .map_err(|error| format!("Could not read the stored crash answers: {error}"))?;
@@ -877,12 +878,10 @@ pub fn check_approval(
         return Ok(());
     }
 
-    let db_path = ctx.paths.local_state_db();
-    let conn =
-        agora_core::db::local_state_connection(&db_path).map_err(|_| LauncherError::Generic {
-            code: "ERR_LOCAL_STATE_FAILED".into(),
-            message: "Failed to open local state database for approval check.".into(),
-        })?;
+    let conn = ctx.db().map_err(|_| LauncherError::Generic {
+        code: "ERR_LOCAL_STATE_FAILED".into(),
+        message: "Failed to open local state database for approval check.".into(),
+    })?;
 
     let mut stmt = conn
         .prepare(
@@ -984,9 +983,7 @@ pub fn set_approval_grant(
         None
     };
 
-    let db_path = ctx.paths.local_state_db();
-    let conn = agora_core::db::local_state_connection(&db_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+    let conn = ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
 
     conn.execute(
         "INSERT INTO mcp_approval_grants (tool_name, instance_id, state, granted_at, expires_at)

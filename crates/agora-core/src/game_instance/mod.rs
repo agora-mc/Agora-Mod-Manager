@@ -458,8 +458,7 @@ pub fn create_with_options(
         name.trim()
     };
 
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
 
     let instance_id = if let Some(chosen_id) = id {
         ctx.paths
@@ -676,8 +675,7 @@ pub fn register_manifest(
         crate::snapshot::atomic_write_pub(&manifest_path, &bytes).map_err(InstanceError::Other)?;
     }
 
-    let conn = crate::db::local_state_connection(&ctx.paths.local_state_db())
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let registered: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM instances WHERE instance_id = ?1",
@@ -782,7 +780,7 @@ pub fn game_of(ctx: &Ctx, id: &str) -> Result<Option<GameId>, String> {
     if !db_path.exists() {
         return Ok(None);
     }
-    let conn = crate::db::local_state_connection(&db_path).map_err(|e| e.to_string())?;
+    let conn = ctx.db().map_err(|e| e.to_string())?;
     let game: Option<String> = conn
         .query_row(
             "SELECT game FROM instances WHERE instance_id = ?1",
@@ -804,8 +802,7 @@ pub fn get(ctx: &Ctx, id: &str) -> Result<Option<GameInstanceRecord>, InstanceEr
     if !db_path.exists() {
         return Ok(None);
     }
-    let conn = crate::db::local_state_connection(&db_path)
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let mut stmt = conn.prepare(
         "SELECT instances.instance_id, instances.game, instances.name,
                 game_instance_bases.base_json, instances.created_at, instances.last_launched_at
@@ -936,8 +933,7 @@ pub fn list(ctx: &Ctx) -> Result<Vec<GameInstanceRecord>, InstanceError> {
     if !db_path.exists() {
         return Ok(Vec::new());
     }
-    let conn = crate::db::local_state_connection(&db_path)
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let mut stmt = match conn.prepare(
         "SELECT instances.instance_id, instances.game, instances.name,
                 game_instance_bases.base_json, instances.created_at, instances.last_launched_at
@@ -991,7 +987,7 @@ pub fn is_minecraft_instance(ctx: &Ctx, id: &str) -> bool {
     if !db_path.exists() {
         return false;
     }
-    let Ok(conn) = crate::db::local_state_connection(&db_path) else {
+    let Ok(conn) = ctx.db() else {
         return false;
     };
     conn.query_row(
@@ -1142,9 +1138,7 @@ pub fn delete_with_options(
         }
     };
 
-    let db_path = ctx.paths.local_state_db();
-    let conn = crate::db::local_state_connection(&db_path)
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
 
     // Refuse an id that has Minecraft columns beside it (a Minecraft instance)
     let in_mc = conn
@@ -1348,9 +1342,7 @@ fn move_orphaned_deployment(folder: &Path, id: &str) -> Result<PathBuf, Instance
 
 /// Update `last_launched_at` timestamp for a game instance.
 pub fn record_launch(ctx: &Ctx, id: &str) -> Result<(), InstanceError> {
-    let db_path = ctx.paths.local_state_db();
-    let conn = crate::db::local_state_connection(&db_path)
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let count = conn.execute(
         "UPDATE instances SET last_launched_at = datetime('now') WHERE instance_id = ?1",
         [id],
@@ -1381,9 +1373,7 @@ pub fn rename(ctx: &Ctx, id: &str, name: &str) -> Result<(), InstanceError> {
             return Err(InstanceError::Other(error.to_string()))
         }
     };
-    let db_path = ctx.paths.local_state_db();
-    let conn = crate::db::local_state_connection(&db_path)
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     // The manifest is updated first: a row renamed over an unreadable manifest would be a
     // half-renamed instance. A failed row update puts the manifest back.
     let mut manifest = get_manifest(ctx, id)?;
@@ -1412,9 +1402,7 @@ pub struct PlayStats {
 
 /// The instance's recorded play time and last session end.
 pub fn play_stats(ctx: &Ctx, id: &str) -> Result<PlayStats, InstanceError> {
-    let db_path = ctx.paths.local_state_db();
-    let conn = crate::db::local_state_connection(&db_path)
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     conn.query_row(
         "SELECT total_play_ms, last_played_at FROM instances WHERE instance_id = ?1",
         [id],
@@ -1438,9 +1426,7 @@ pub fn record_play_time(
 ) -> Result<PlayStats, InstanceError> {
     let now = chrono::DateTime::<chrono::Utc>::from(ctx.clock.now());
     let elapsed = (now - started_at).num_milliseconds().max(0);
-    let db_path = ctx.paths.local_state_db();
-    let conn = crate::db::local_state_connection(&db_path)
-        .map_err(|e| InstanceError::Other(e.to_string()))?;
+    let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let count = conn.execute(
         "UPDATE instances
             SET total_play_ms = total_play_ms + ?1,

@@ -37,6 +37,9 @@ pub struct TestSeams(Arc<Seams>);
 struct Seams {
     settings_cache: Mutex<Option<SettingsCacheHook>>,
     settings_cache_hook_installed: AtomicBool,
+    db_open: Mutex<Option<DbOpenHook>>,
+    db_open_installed: AtomicBool,
+    db_open_hits: AtomicUsize,
     settings_refresh_period: Mutex<Option<Duration>>,
     settings_refresh_period_hits: AtomicUsize,
     volume: Mutex<Option<VolumeSeam>>,
@@ -140,6 +143,10 @@ pub enum SettingsCacheEvent {
 
 type SettingsCacheHook = Arc<dyn Fn(SettingsCacheEvent) -> rusqlite::Result<()> + Send + Sync>;
 
+/// Test hook that opens the local state database in place of
+/// `db::local_state_connection` / `db::local_state_connection_read_only`.
+pub type DbOpenHook = Arc<dyn Fn(&Path) -> anyhow::Result<rusqlite::Connection> + Send + Sync>;
+
 impl TestSeams {
     /// Observe cache I/O and pause after the version SELECT, before reading values.
     /// A fault at `ReadVersion` or `ReadValues` stands in for an error from that read.
@@ -180,6 +187,35 @@ impl TestSeams {
     /// Count how often a refresh used the test's period override.
     pub fn settings_refresh_period_hits(&self) -> usize {
         self.0.settings_refresh_period_hits.load(Ordering::Relaxed)
+    }
+
+    /// Install a hook that opens the local state database in place of
+    /// `db::local_state_connection` / `db::local_state_connection_read_only`, or clear it.
+    pub fn set_db_open_hook(&self, hook: Option<DbOpenHook>) {
+        let installed = hook.is_some();
+        *slot(&self.0.db_open) = hook;
+        self.0.db_open_installed.store(installed, Ordering::Release);
+    }
+
+    /// Clear the local state database open hook.
+    pub fn clear_db_open_hook(&self) {
+        self.set_db_open_hook(None);
+    }
+
+    /// Consult an installed database-open hook for `path`. Returns `None` in production (one
+    /// atomic load) and `Some(result)` when a test installed a hook, counting one hit.
+    pub(crate) fn open_db(&self, path: &Path) -> Option<anyhow::Result<rusqlite::Connection>> {
+        if !self.0.db_open_installed.load(Ordering::Acquire) {
+            return None;
+        }
+        let hook = slot(&self.0.db_open).clone()?;
+        self.0.db_open_hits.fetch_add(1, Ordering::Relaxed);
+        Some(hook(path))
+    }
+
+    /// How many times an installed database-open hook was called with this context.
+    pub fn db_open_hits(&self) -> usize {
+        self.0.db_open_hits.load(Ordering::Relaxed)
     }
 }
 

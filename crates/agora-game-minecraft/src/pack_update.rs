@@ -2256,8 +2256,7 @@ pub fn apply_pack_update(
         InstanceGuard::for_mutation(ctx, &sanitized, "pack-update")
     }
     .map_err(|e| e.to_string())?;
-    let mut conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())
-        .map_err(|e| e.to_string())?;
+    let mut conn = ctx.db().map_err(|e| e.to_string())?;
     let outcome = update_pack(
         &guard,
         Some(ctx),

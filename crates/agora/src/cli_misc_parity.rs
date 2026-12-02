@@ -4,7 +4,7 @@
 //! diagnostics and repairs, and editing templates. Thin adapters over the
 //! same core functions the desktop calls.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use agora_core::ctx::Ctx;
 use agora_core::download_watch::{self, AddDownloadOutcome, DownloadRow};
@@ -254,22 +254,13 @@ pub async fn run_github_auth(
 }
 
 /// Renew the active Microsoft account's tokens now, as the desktop's refresh does.
-pub async fn run_msa_refresh(
-    ctx: &Ctx,
-    data_dir: &Path,
-    output_fmt: OutputFormat,
-) -> anyhow::Result<()> {
+pub async fn run_msa_refresh(ctx: &Ctx, output_fmt: OutputFormat) -> anyhow::Result<()> {
     let creds =
         agora_game_minecraft::msa::load_credentials()?.ok_or_else(|| LauncherError::Generic {
             code: "ERR_MSA_NOT_AUTHENTICATED".into(),
             message: "Not signed in. Sign in with your Microsoft account first.".into(),
         })?;
-    let refreshed = agora_game_minecraft::msa::refresh_credentials(
-        &ctx.http_clients,
-        &creds,
-        &data_dir.join("local_state.db"),
-    )
-    .await?;
+    let refreshed = agora_game_minecraft::msa::refresh_credentials(ctx, &creds).await?;
     if output_fmt.is_json_output() {
         print_json(&serde_json::json!({
             "username": refreshed.username,

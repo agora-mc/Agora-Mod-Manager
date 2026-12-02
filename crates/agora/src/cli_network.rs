@@ -110,7 +110,7 @@ pub fn run_proxy_command(
     ctx: &Ctx,
     output_fmt: OutputFormat,
 ) -> anyhow::Result<()> {
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
+    let conn = ctx.db()?;
     let save = |setting: ProxySetting, password: Option<String>| -> anyhow::Result<()> {
         agora_core::http_client::save_proxy(&conn, &setting, password.as_deref())?;
         Ok(())
