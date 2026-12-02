@@ -24,11 +24,12 @@
 //! handed to the game, and only the *Microsoft* refresh token is persisted for
 //! renewal.
 
+use crate::host_http::{self, ClientCategory};
 use agora_core::auth;
 use agora_core::ctx::Ctx;
 use agora_core::db;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::http_client::{self, ClientCategory, HttpClients};
+use agora_game_api::{GameHost, GameHttp};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -311,19 +312,18 @@ fn clamp_interval(interval: u64) -> u64 {
 pub async fn begin_login(ctx: &Ctx) -> LauncherResult<MsaDeviceCodeFlow> {
     check_msa_network_enabled(ctx)?;
 
-    let response = http_client::checked_post_form(
-        &ctx.http_clients,
-        ClientCategory::Microsoft,
-        DEVICE_CODE_URL,
-        &[("client_id", AGORA_MSA_CLIENT_ID), ("scope", MSA_SCOPE)],
-        &[("Accept".into(), "application/json".into())],
-    )
-    .await?;
+    let response = ctx
+        .http()
+        .open_form(
+            ClientCategory::Microsoft,
+            DEVICE_CODE_URL,
+            &[("client_id", AGORA_MSA_CLIENT_ID), ("scope", MSA_SCOPE)],
+            &[("Accept".into(), "application/json".into())],
+        )
+        .await?;
 
-    let status = response.status();
-    let body = http_client::checked_response_text(response, ClientCategory::Microsoft)
-        .await
-        .unwrap_or_default();
+    let status = host_http::status(response.status());
+    let body = response.checked_text().await.unwrap_or_default();
 
     if !status.is_success() {
         if let Some(oauth_error) = oauth_error_code(&body) {
@@ -522,23 +522,23 @@ struct LiveDeviceTokenPoller<'a> {
 impl DeviceTokenPoller for LiveDeviceTokenPoller<'_> {
     async fn poll_once(&self) -> LauncherResult<DevicePoll> {
         check_msa_network_enabled(self.ctx)?;
-        let response = http_client::checked_post_form(
-            &self.ctx.http_clients,
-            ClientCategory::Microsoft,
-            TOKEN_URL,
-            &[
-                ("client_id", AGORA_MSA_CLIENT_ID),
-                ("grant_type", DEVICE_CODE_GRANT),
-                ("device_code", self.device_code),
-            ],
-            &[("Accept".into(), "application/json".into())],
-        )
-        .await?;
+        let response = self
+            .ctx
+            .http()
+            .open_form(
+                ClientCategory::Microsoft,
+                TOKEN_URL,
+                &[
+                    ("client_id", AGORA_MSA_CLIENT_ID),
+                    ("grant_type", DEVICE_CODE_GRANT),
+                    ("device_code", self.device_code),
+                ],
+                &[("Accept".into(), "application/json".into())],
+            )
+            .await?;
 
-        let status = response.status();
-        let body = http_client::checked_response_text(response, ClientCategory::Microsoft)
-            .await
-            .unwrap_or_default();
+        let status = host_http::status(response.status());
+        let body = response.checked_text().await.unwrap_or_default();
         Ok(classify_device_poll(status, &body))
     }
 
@@ -569,7 +569,7 @@ pub async fn poll_login(
     };
     let oauth = run_device_poll(&poller, flow.interval_secs, flow.expires_at, cancel).await?;
 
-    let credentials = run_minecraft_chain(&ctx.http_clients, &oauth, true).await?;
+    let credentials = run_minecraft_chain(ctx.http(), &oauth, true).await?;
     store_signed_in_account(&credentials)?;
     Ok(credentials)
 }
@@ -579,27 +579,25 @@ pub async fn poll_login(
 // ---------------------------------------------------------------------------
 
 async fn refresh_oauth_token(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     refresh_token: &str,
 ) -> LauncherResult<OAuthToken> {
-    let response = http_client::checked_post_form(
-        clients,
-        ClientCategory::Microsoft,
-        TOKEN_URL,
-        &[
-            ("client_id", AGORA_MSA_CLIENT_ID),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("scope", MSA_SCOPE),
-        ],
-        &[("Accept".into(), "application/json".into())],
-    )
-    .await?;
+    let response = clients
+        .open_form(
+            ClientCategory::Microsoft,
+            TOKEN_URL,
+            &[
+                ("client_id", AGORA_MSA_CLIENT_ID),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("scope", MSA_SCOPE),
+            ],
+            &[("Accept".into(), "application/json".into())],
+        )
+        .await?;
 
-    let status = response.status();
-    let body = http_client::checked_response_text(response, ClientCategory::Microsoft)
-        .await
-        .unwrap_or_default();
+    let status = host_http::status(response.status());
+    let body = response.checked_text().await.unwrap_or_default();
 
     if !status.is_success() {
         return Err(refresh_http_failure(status, &body));
@@ -728,7 +726,7 @@ impl xbox_types::XboxToken {
 
 /// Step 3: exchange the Microsoft access token for an Xbox Live user token.
 async fn xbl_authenticate(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     ms_access_token: &str,
 ) -> LauncherResult<(String, String)> {
     let body = serde_json::json!({
@@ -742,22 +740,20 @@ async fn xbl_authenticate(
         "TokenType": "JWT"
     });
 
-    let response = http_client::checked_post_json(
-        clients,
-        ClientCategory::Microsoft,
-        XBL_AUTH_URL,
-        &body,
-        &[
-            ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-        ],
-    )
-    .await?;
+    let response = clients
+        .open_json(
+            ClientCategory::Microsoft,
+            XBL_AUTH_URL,
+            &body,
+            &[
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), USER_AGENT.into()),
+            ],
+        )
+        .await?;
 
-    let status = response.status();
-    let raw = http_client::checked_response_bytes(response, ClientCategory::Microsoft)
-        .await
-        .unwrap_or_default();
+    let status = host_http::status(response.status());
+    let raw = response.checked_bytes(None).await.unwrap_or_default();
 
     if !status.is_success() {
         if status.is_server_error() {
@@ -821,7 +817,7 @@ fn parse_xerr(body: &str) -> Option<u64> {
 
 /// Step 4: exchange the Xbox user token for an XSTS token scoped to Minecraft.
 async fn xsts_authorize(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     xbl_token: &str,
 ) -> LauncherResult<(String, String)> {
     let body = serde_json::json!({
@@ -833,22 +829,20 @@ async fn xsts_authorize(
         "TokenType": "JWT"
     });
 
-    let response = http_client::checked_post_json(
-        clients,
-        ClientCategory::Microsoft,
-        XSTS_AUTHORIZE_URL,
-        &body,
-        &[
-            ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-        ],
-    )
-    .await?;
+    let response = clients
+        .open_json(
+            ClientCategory::Microsoft,
+            XSTS_AUTHORIZE_URL,
+            &body,
+            &[
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), USER_AGENT.into()),
+            ],
+        )
+        .await?;
 
-    let status = response.status();
-    let raw = http_client::checked_response_text(response, ClientCategory::Microsoft)
-        .await
-        .unwrap_or_default();
+    let status = host_http::status(response.status());
+    let raw = response.checked_text().await.unwrap_or_default();
 
     if !status.is_success() {
         if let Some(specific) = parse_xerr(&raw).and_then(xsts_error_for) {
@@ -887,7 +881,7 @@ async fn xsts_authorize(
 
 /// Step 5: trade the XSTS token for a Minecraft access token and its lifetime.
 async fn minecraft_login(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     uhs: &str,
     xsts_token: &str,
 ) -> LauncherResult<(String, Option<u64>)> {
@@ -895,22 +889,20 @@ async fn minecraft_login(
         "identityToken": format!("XBL3.0 x={uhs};{xsts_token}"),
     });
 
-    let response = http_client::checked_post_json(
-        clients,
-        ClientCategory::Microsoft,
-        MC_LOGIN_URL,
-        &body,
-        &[
-            ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-        ],
-    )
-    .await?;
+    let response = clients
+        .open_json(
+            ClientCategory::Microsoft,
+            MC_LOGIN_URL,
+            &body,
+            &[
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), USER_AGENT.into()),
+            ],
+        )
+        .await?;
 
-    let status = response.status();
-    let raw = http_client::checked_response_bytes(response, ClientCategory::Microsoft)
-        .await
-        .unwrap_or_default();
+    let status = host_http::status(response.status());
+    let raw = response.checked_bytes(None).await.unwrap_or_default();
 
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::UNAUTHORIZED {
         // Minecraft Services rejects tokens from applications it has not
@@ -953,23 +945,21 @@ pub(crate) fn entitlements_grant_java(body: &str) -> bool {
 }
 
 /// Step 6: confirm the account owns Minecraft: Java Edition.
-async fn check_entitlements(clients: &HttpClients, mc_access_token: &str) -> LauncherResult<()> {
-    let response = http_client::checked_request_with_headers(
-        clients,
-        ClientCategory::Microsoft,
-        MC_ENTITLEMENTS_URL,
-        vec![
-            ("Authorization".into(), format!("Bearer {mc_access_token}")),
-            ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-        ],
-    )
-    .await?;
+async fn check_entitlements(clients: &dyn GameHttp, mc_access_token: &str) -> LauncherResult<()> {
+    let response = clients
+        .open_get_with_headers(
+            ClientCategory::Microsoft,
+            MC_ENTITLEMENTS_URL,
+            vec![
+                ("Authorization".into(), format!("Bearer {mc_access_token}")),
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), USER_AGENT.into()),
+            ],
+        )
+        .await?;
 
-    let status = response.status();
-    let raw = http_client::checked_response_text(response, ClientCategory::Microsoft)
-        .await
-        .unwrap_or_default();
+    let status = host_http::status(response.status());
+    let raw = response.checked_text().await.unwrap_or_default();
 
     if !status.is_success() {
         if status.is_server_error() {
@@ -993,25 +983,23 @@ async fn check_entitlements(clients: &HttpClients, mc_access_token: &str) -> Lau
 
 /// Step 7: fetch the Java profile (username + UUID).
 async fn minecraft_profile(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     mc_access_token: &str,
 ) -> LauncherResult<(String, String)> {
-    let response = http_client::checked_request_with_headers(
-        clients,
-        ClientCategory::Microsoft,
-        MC_PROFILE_URL,
-        vec![
-            ("Authorization".into(), format!("Bearer {mc_access_token}")),
-            ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-        ],
-    )
-    .await?;
+    let response = clients
+        .open_get_with_headers(
+            ClientCategory::Microsoft,
+            MC_PROFILE_URL,
+            vec![
+                ("Authorization".into(), format!("Bearer {mc_access_token}")),
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), USER_AGENT.into()),
+            ],
+        )
+        .await?;
 
-    let status = response.status();
-    let raw = http_client::checked_response_bytes(response, ClientCategory::Microsoft)
-        .await
-        .unwrap_or_default();
+    let status = host_http::status(response.status());
+    let raw = response.checked_bytes(None).await.unwrap_or_default();
 
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(err(
@@ -1044,7 +1032,7 @@ async fn minecraft_profile(
 /// The profile is always re-read, so a renamed account stays correct across a
 /// refresh as well as a fresh sign-in.
 async fn run_minecraft_chain(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     oauth: &OAuthToken,
     verify_entitlements: bool,
 ) -> LauncherResult<MsaCredentials> {
@@ -1096,8 +1084,8 @@ pub async fn refresh_credentials(
         ));
     }
 
-    let oauth = refresh_oauth_token(&ctx.http_clients, &creds.refresh_token).await?;
-    let refreshed = run_minecraft_chain(&ctx.http_clients, &oauth, false).await?;
+    let oauth = refresh_oauth_token(ctx.http(), &creds.refresh_token).await?;
+    let refreshed = run_minecraft_chain(ctx.http(), &oauth, false).await?;
     commit_refreshed(&refreshed)?;
     Ok(refreshed)
 }
@@ -2253,7 +2241,7 @@ static MSA_REFRESH_MUTEX: LazyLock<tokio::sync::Mutex<()>> =
 pub(crate) trait MsaRefreshHttp: Send + Sync {
     async fn refresh_credentials(
         &self,
-        clients: &HttpClients,
+        clients: &dyn GameHttp,
         credentials: &MsaCredentials,
     ) -> LauncherResult<MsaCredentials>;
 }
@@ -2265,7 +2253,7 @@ pub(crate) struct LiveMsaRefreshHttp;
 impl MsaRefreshHttp for LiveMsaRefreshHttp {
     async fn refresh_credentials(
         &self,
-        clients: &HttpClients,
+        clients: &dyn GameHttp,
         credentials: &MsaCredentials,
     ) -> LauncherResult<MsaCredentials> {
         let oauth = refresh_oauth_token(clients, &credentials.refresh_token).await?;
@@ -2324,7 +2312,7 @@ impl MockMsaRefreshHttp {
 impl MsaRefreshHttp for MockMsaRefreshHttp {
     async fn refresh_credentials(
         &self,
-        _clients: &HttpClients,
+        _clients: &dyn GameHttp,
         credentials: &MsaCredentials,
     ) -> LauncherResult<MsaCredentials> {
         self.call_count.fetch_add(1, AtomicOrdering::SeqCst);
@@ -2357,12 +2345,12 @@ impl MsaRefreshHttp for MockMsaRefreshHttp {
 ///    - On `invalid_grant` / `expired_token`, clears credentials and returns `SignInRequired`.
 ///    - On network / 5xx / malformed responses, preserves credentials and returns `RefreshFailed`.
 ///    - On success, persists the result and returns `Valid`.
-pub async fn get_valid_credentials(clients: &HttpClients) -> MsaCredentialOutcome {
+pub async fn get_valid_credentials(clients: &dyn GameHttp) -> MsaCredentialOutcome {
     // A refused request is a temporary condition — Lockdown Mode or a disabled
     // endpoint — so stored credentials must be preserved rather than treated as
     // an invalidated session.
-    if let Err(error) = clients.authorize(ClientCategory::Microsoft) {
-        return MsaCredentialOutcome::RefreshFailed(error);
+    if let Err(error) = clients.authorize_request(ClientCategory::Microsoft, TOKEN_URL) {
+        return MsaCredentialOutcome::RefreshFailed(error.into());
     }
     get_valid_credentials_inner(&LiveMsaRefreshHttp, clients).await
 }
@@ -2370,7 +2358,7 @@ pub async fn get_valid_credentials(clients: &HttpClients) -> MsaCredentialOutcom
 /// Internal variant with injectable HTTP — enables deterministic testing.
 async fn get_valid_credentials_inner(
     http: &dyn MsaRefreshHttp,
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
 ) -> MsaCredentialOutcome {
     // 1. Load stored credentials
     let creds = match load_credentials() {
@@ -2840,8 +2828,8 @@ mod tests {
         TestMsaCredDir(dir)
     }
 
-    fn test_clients() -> HttpClients {
-        HttpClients::new().expect("http clients")
+    fn test_clients() -> impl GameHttp {
+        agora_core::game_host::standalone_http().expect("http clients")
     }
 
     fn account(uuid: &str, name: &str) -> MsaCredentials {
@@ -3249,7 +3237,7 @@ mod tests {
     impl MsaRefreshHttp for BlockingRefreshHttp {
         async fn refresh_credentials(
             &self,
-            _clients: &HttpClients,
+            _clients: &dyn GameHttp,
             credentials: &MsaCredentials,
         ) -> LauncherResult<MsaCredentials> {
             self.started.notify_one();
@@ -3577,6 +3565,38 @@ mod tests {
             assert!(
                 !is_offline_refresh_failure(&error),
                 "must not launch offline: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_error_round_trip_preserves_msa_classification() {
+        for before in [
+            LauncherError::NetworkOffline,
+            LauncherError::NetworkOffline.while_attempting("renew the Microsoft session"),
+            LauncherError::NetworkMsaDisabled,
+            err("ERR_NETWORK", "request failed"),
+            err("ERR_NETWORK_LOCKDOWN", "Lockdown Mode is on."),
+            err("ERR_NETWORK_ENDPOINT_DISABLED", "Endpoint is disabled."),
+            LauncherError::UntrustedSource,
+            LauncherError::HashMismatch,
+        ] {
+            let after = LauncherError::from(agora_game_api::GameError {
+                code: before.code(),
+                message: before.to_string(),
+            });
+            assert_eq!(
+                is_transient_poll_error(&after),
+                is_transient_poll_error(&before)
+            );
+            assert_eq!(
+                is_offline_refresh_failure(&after),
+                is_offline_refresh_failure(&before)
+            );
+            assert_eq!(offline_play_note(&after), offline_play_note(&before));
+            assert_eq!(
+                serde_json::to_vec(&after).unwrap(),
+                serde_json::to_vec(&before).unwrap()
             );
         }
     }

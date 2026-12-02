@@ -195,6 +195,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 1.0.69",
+ "url",
  "zip",
 ]
 

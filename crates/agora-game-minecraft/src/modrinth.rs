@@ -8,12 +8,13 @@
 //! desktop crate's `modrinth_raw` shim, which resolves `AppHandle` â†’ paths
 //! and delegates to these core functions.
 
+use crate::host_http::{self as http_client, ClientCategory};
 use crate::install_service::InstallService;
 use crate::instance_service::InstanceService;
 use agora_core::ctx::Ctx;
 use agora_core::db;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::http_client::{self, ClientCategory, HttpClients};
+use agora_core::game_host::standalone_http;
 use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow};
 use agora_game_api::GameHost;
 
@@ -616,7 +617,7 @@ pub async fn search_modrinth_http(
         facets = urlencoding::encode(&facets_json),
     );
 
-    let clients = HttpClients::new()?;
+    let clients = standalone_http()?;
     let resp: ModrinthSearchResponse =
         http_client::checked_get_json(&clients, ClientCategory::Modrinth, &url).await?;
 
@@ -731,7 +732,7 @@ pub async fn list_modrinth_game_versions(
 /// Internal: GET a JSON endpoint from the Modrinth v2 API with the standard
 /// user agent and the project's error mapping.
 async fn modrinth_get_json<T: serde::de::DeserializeOwned>(url: &str) -> LauncherResult<T> {
-    let clients = HttpClients::new()?;
+    let clients = standalone_http()?;
     http_client::checked_get_json(&clients, ClientCategory::Modrinth, url).await
 }
 
@@ -754,7 +755,7 @@ pub async fn fetch_project_full(
         pid = urlencoding::encode(project_id),
     );
 
-    let clients = HttpClients::new()?;
+    let clients = standalone_http()?;
     let resp: ModrinthProjectFullRaw =
         http_client::checked_get_json(&clients, ClientCategory::Modrinth, &url).await?;
 
@@ -797,7 +798,7 @@ pub async fn resolve_modrinth_file_metadata(
     project_id: &str,
     filename: &str,
 ) -> Option<ModrinthFileMetadata> {
-    let clients = HttpClients::new().ok()?;
+    let clients = standalone_http().ok()?;
 
     let url = format!(
         "https://api.modrinth.com/v2/project/{pid}/version",
@@ -882,7 +883,7 @@ pub async fn list_raw_modrinth_versions_http(
         }
     }
 
-    let clients = HttpClients::new()?;
+    let clients = standalone_http()?;
     let versions: Vec<ModrinthVersion> =
         http_client::checked_get_json(&clients, ClientCategory::Modrinth, &url).await?;
 
@@ -1252,7 +1253,7 @@ impl ModrinthService {
             pid = urlencoding::encode(project_id),
         );
 
-        let clients = HttpClients::new()?;
+        let clients = standalone_http()?;
         let resp: ModrinthProjectFullRaw =
             http_client::checked_get_json(&clients, ClientCategory::Modrinth, &url).await?;
 
@@ -1299,7 +1300,7 @@ impl ModrinthService {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let clients = HttpClients::new()?;
+        let clients = standalone_http()?;
         let mut projects = Vec::new();
         for chunk in ids.chunks(100) {
             let encoded_ids =

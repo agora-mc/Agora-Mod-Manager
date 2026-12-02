@@ -18,6 +18,7 @@ pub mod export_service;
 pub mod gc;
 pub mod hash;
 pub mod health;
+mod host_http;
 pub mod import;
 pub mod import_service;
 pub mod install_pipeline;

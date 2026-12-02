@@ -11,6 +11,9 @@ use agora_game_api::{
 };
 use std::{any::Any, path::Path, time::Duration};
 
+mod network;
+pub use network::*;
+
 fn host_error(error: LauncherError) -> GameError {
     GameError {
         code: error.code(),
@@ -43,6 +46,20 @@ fn host_guard(result: LauncherResult<LockGuard>) -> GameResult<Box<dyn HostLockG
 }
 
 impl GameHost for CoreContext {
+    fn http(&self) -> &dyn agora_game_api::GameHttp {
+        &self.http_clients
+    }
+
+    fn outbound_gate(&self) -> &dyn agora_game_api::HostNetworkGate {
+        self
+    }
+
+    fn launch_network_policy(&self) -> GameResult<agora_game_api::LaunchNetworkPolicy> {
+        crate::network::NetworkPolicy::from_ctx(self)
+            .map(|policy| policy.0)
+            .map_err(host_error)
+    }
+
     fn admit_major_action(&self) -> GameResult<()> {
         settings::admit_major_action(self).map_err(host_error)
     }

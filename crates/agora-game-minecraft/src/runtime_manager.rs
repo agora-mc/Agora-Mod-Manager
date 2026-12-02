@@ -25,8 +25,12 @@
 use crate::java::{self, JavaInstallation, JavaSource};
 use crate::runtime_catalog::{RuntimeCatalog, RuntimeCatalogEntry};
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::network::{NetworkCategory, NetworkPolicy};
+use agora_core::game_host::{check_launch_policy, standalone_http};
 use agora_core::operation_manager::OpHandle;
+use agora_game_api::{
+    sanitized_url_for_log, GameHttp, HostClientCategory, LaunchNetworkPolicy as NetworkPolicy,
+    NetworkCategory,
+};
 use agora_game_api::{ArchiveError, ArchiveLimits, NamePolicy, SafeArchive, Select};
 use agora_game_api::{GameHost, HostLock};
 use chrono::{DateTime, Utc};
@@ -412,7 +416,7 @@ pub fn ensure_runtime(
     //    request itself (`blocking_checked_request`, and again for each redirect hop), so a
     //    Lockdown committed while this ran still stops the download; asking it here too would
     //    refuse a runtime that is already in the archive cache and needs no network at all.
-    network_policy.check(NetworkCategory::JavaRuntime)?;
+    check_launch_policy(network_policy, NetworkCategory::JavaRuntime)?;
     check_cancelled(progress, major, "ensure_runtime")?;
 
     // 4. Download (or reuse cached) archive — no recursion.
@@ -814,25 +818,22 @@ fn download_archive_verified(
     // Validate URL first.
     validate_runtime_url(url)?;
 
-    let clients = agora_core::http_client::HttpClients::new()?;
-    let response = agora_core::http_client::blocking_checked_request(
-        &clients,
-        agora_core::http_client::ClientCategory::JavaRuntime,
-        url,
-    )?;
+    let clients = standalone_http()?;
+    let response = clients.open_get_blocking(HostClientCategory::JavaRuntime, url)?;
+    let status = crate::host_http::status(response.status);
 
-    if !response.status().is_success() {
+    if !status.is_success() {
         return Err(LauncherError::Generic {
             code: "ERR_DOWNLOAD_HTTP".into(),
-            message: format!("Download {url} returned HTTP {}", response.status()),
+            message: format!("Download {url} returned HTTP {status}"),
         });
     }
 
     // Verify final URL is safe.
-    if !is_allowed_redirect_target(response.url()) {
+    if !reqwest::Url::parse(&response.url).is_ok_and(|url| is_allowed_redirect_target(&url)) {
         eprintln!(
             "[java-runtime-download] rejected stage=final-url url={}",
-            agora_core::network::sanitized_url_for_log(response.url().as_str())
+            sanitized_url_for_log(&response.url)
         );
         return Err(LauncherError::UntrustedSource);
     }
@@ -849,7 +850,7 @@ fn download_archive_verified(
 
         // Content-Length: None -> skip upfront equality, rely on streamed exact size.
         // Some must equal expected_size.
-        if let Some(total) = response.content_length() {
+        if let Some(total) = response.content_length {
             if total != expected_size {
                 return Err(LauncherError::Generic {
                     code: "ERR_DOWNLOAD_SIZE_MISMATCH".into(),
@@ -864,7 +865,7 @@ fn download_archive_verified(
         let mut downloaded: u64 = 0;
         let mut reported_percent: Option<u64> = None;
         let mut buffer = [0u8; 8192];
-        let mut reader = std::io::BufReader::new(response);
+        let mut reader = std::io::BufReader::new(response.body);
 
         loop {
             // Check cancellation at every chunk.
@@ -954,14 +955,14 @@ fn validate_runtime_url(url: &str) -> LauncherResult<()> {
     let host = parsed.host_str().ok_or_else(|| {
         eprintln!(
             "[java-runtime-download] rejected stage=missing-host url={}",
-            agora_core::network::sanitized_url_for_log(url)
+            sanitized_url_for_log(url)
         );
         LauncherError::UntrustedSource
     })?;
     if parsed.scheme() != "https" || parsed.port_or_known_default() != Some(443) {
         eprintln!(
             "[java-runtime-download] rejected stage=scheme-or-port url={}",
-            agora_core::network::sanitized_url_for_log(url)
+            sanitized_url_for_log(url)
         );
         return Err(LauncherError::UntrustedSource);
     }
@@ -982,7 +983,7 @@ fn validate_runtime_url(url: &str) -> LauncherResult<()> {
 
     eprintln!(
         "[java-runtime-download] rejected stage=initial-allowlist host={host} url={}",
-        agora_core::network::sanitized_url_for_log(url)
+        sanitized_url_for_log(url)
     );
     Err(LauncherError::UntrustedSource)
 }

@@ -5,8 +5,8 @@ use agora_core::{
     ctx::Ctx,
     db,
     error::{LauncherError, LauncherResult},
-    network::NetworkPolicy,
 };
+use agora_game_api::LaunchNetworkPolicy as NetworkPolicy;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -121,7 +121,7 @@ impl RuntimeService {
             code: "ERR_LOCAL_STATE_FAILED".into(),
             message: error.to_string(),
         })?;
-        Ok(NetworkPolicy::from_db(&conn))
+        Ok(agora_core::game_host::launch_network_policy_from_db(&conn))
     }
 }
 
@@ -130,7 +130,6 @@ mod tests {
     use super::*;
     use crate::runtime_catalog::{RuntimeCatalog, RuntimeCatalogEntry};
     use crate::runtime_manager::{managed_entry_path, NoopProgress, RuntimeReceipt};
-    use agora_core::network::NetworkPolicy;
     use agora_core::network_gate::{install_for_test, SettingsGate, TestGate};
     use serde_json::json;
     use std::sync::Arc;

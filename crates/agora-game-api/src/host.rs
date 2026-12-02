@@ -1,4 +1,6 @@
-use crate::{GamePath, InstallId, LayerId, LoadOrder, ToolId};
+use crate::{
+    GameHttp, GamePath, HostNetworkGate, InstallId, LaunchNetworkPolicy, LayerId, LoadOrder, ToolId,
+};
 use serde::{Deserialize, Serialize};
 use std::{any::Any, collections::BTreeMap, future::Future, path::Path, pin::Pin, time::Duration};
 
@@ -15,6 +17,10 @@ pub type GameFuture<'a, T> = Pin<Box<dyn Future<Output = GameResult<T>> + Send +
 
 /// Core-owned services available to a game package.
 pub trait GameHost: Send + Sync {
+    fn http(&self) -> &dyn GameHttp;
+    fn outbound_gate(&self) -> &dyn HostNetworkGate;
+    fn launch_network_policy(&self) -> GameResult<LaunchNetworkPolicy>;
+
     fn admit_major_action(&self) -> GameResult<()>;
     fn get_setting(&self, key: &str) -> GameResult<Option<serde_json::Value>>;
     fn set_setting(&self, key: &str, value: &serde_json::Value) -> GameResult<()>;

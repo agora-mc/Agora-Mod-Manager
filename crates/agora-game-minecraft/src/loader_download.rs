@@ -7,9 +7,11 @@ use crate::loader_manifests;
 use agora_core::{
     artifact_hash::verify_download,
     error::{LauncherError, LauncherResult},
-    http_client::{self, ClientCategory, HttpClients},
-    network::sanitized_url_for_log,
 };
+
+use crate::host_http::{self as http_client, ClientCategory};
+use agora_core::game_host::standalone_http;
+use agora_game_api::{sanitized_url_for_log, GameHttp, HostRequestPolicy};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -37,13 +39,13 @@ pub async fn download_bytes(url: &str) -> LauncherResult<Vec<u8>> {
             sanitized_url_for_log(url)
         );
     })?;
-    let clients = HttpClients::new()?;
+    let clients = standalone_http()?;
     http_client::checked_get_bytes(&clients, ClientCategory::Loader, url).await
 }
 
 /// Download bytes through an already initialized category-aware client set.
 pub async fn download_bytes_with_clients(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     url: &str,
 ) -> LauncherResult<Vec<u8>> {
     profile_response_bytes(clients, url, false)
@@ -55,7 +57,7 @@ pub async fn download_bytes_with_clients(
 }
 
 async fn profile_response_bytes(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     url: &str,
     optional: bool,
 ) -> LauncherResult<Option<Vec<u8>>> {
@@ -64,42 +66,44 @@ async fn profile_response_bytes(
     let host = parsed.host_str().ok_or(LauncherError::UntrustedSource)?;
     #[cfg(test)]
     let test_origin = TEST_LOADER_ORIGIN.try_with(Clone::clone).ok();
+    let checked = async {
+        let response = clients
+            .open_get(
+                ClientCategory::Loader,
+                url,
+                HostRequestPolicy::SignedManifest(host),
+            )
+            .await?;
+        loader_manifests::ensure_allowed_domain(response.url())?;
+        LauncherResult::Ok(response)
+    };
     #[cfg(not(test))]
-    let test_origin: Option<(reqwest::Client, String)> = None;
+    let response = checked.await?;
+    #[cfg(test)]
     let response = if let Some((client, origin)) = &test_origin {
-        client
+        let response = client
             .get(format!("{origin}{}", parsed.path()))
             .send()
             .await
             .map_err(|error| LauncherError::Generic {
                 code: "ERR_TEST_HTTP".into(),
                 message: error.to_string(),
-            })?
+            })?;
+        agora_core::game_host::checked_reply_for_test(response, ClientCategory::Loader)?
     } else {
-        let response = http_client::checked_request_with_policy(
-            clients,
-            ClientCategory::Loader,
-            url,
-            http_client::HostPolicy::SignedManifest(host),
-        )
-        .await?;
-        loader_manifests::ensure_allowed_domain(response.url().as_str())?;
-        response
+        checked.await?
     };
-    if optional && response.status() == reqwest::StatusCode::NOT_FOUND {
+    let status = crate::host_http::status(response.status());
+    if optional && status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if !response.status().is_success() {
+    if !status.is_success() {
         return Err(LauncherError::HttpStatus {
-            status: response.status().as_u16(),
-            message: format!(
-                "HTTP {} for {}",
-                response.status(),
-                sanitized_url_for_log(url)
-            ),
+            status: status.as_u16(),
+            message: format!("HTTP {} for {}", status, sanitized_url_for_log(url)),
         });
     }
-    let bytes = http_client::checked_response_bytes(response, ClientCategory::Loader).await?;
+    let bytes = response.checked_bytes(None).await?;
     if bytes.is_empty() {
         return Err(LauncherError::Generic {
             code: "ERR_LOADER_EMPTY_DOWNLOAD".into(),
@@ -117,7 +121,7 @@ async fn profile_response_bytes(
 /// Only a sidecar 404 permits trying a weaker one, falling back to the
 /// profile's own digests, or accepting an explicit missing-checksum override.
 pub(crate) async fn download_maven_library(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     artifact: &LibraryArtifact,
     allow_unverified: bool,
 ) -> LauncherResult<(Vec<u8>, bool)> {
@@ -290,7 +294,7 @@ pub async fn download_verified(
 
 /// Download and verify a pinned loader file with shared core clients.
 pub async fn download_verified_with_clients(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     loader: &str,
     file_name: &str,
     file_type: &str,

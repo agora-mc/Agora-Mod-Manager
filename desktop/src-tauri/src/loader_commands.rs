@@ -110,11 +110,11 @@ pub async fn list_snapshot_versions(
     app: tauri::AppHandle,
 ) -> crate::error::LauncherResult<Vec<String>> {
     let ctx = crate::core_context(&app)?;
-    let policy = agora_core::network::NetworkPolicy::from_ctx(&ctx)?;
+    let policy = agora_game_api::GameHost::launch_network_policy(&ctx)?;
     agora_game_minecraft::minecraft_metadata::list_snapshot_versions(
         &ctx.paths.minecraft_runtime_root(),
         &policy,
-        &*ctx.network_gate(),
+        agora_game_api::GameHost::outbound_gate(&ctx),
     )
     .await
 }

@@ -98,8 +98,8 @@ const MRPACK_DOWNLOAD_ALLOWLIST: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
-fn mrpack_download_category() -> agora_core::http_client::ClientCategory {
-    agora_core::http_client::ClientCategory::Modpack
+fn mrpack_download_category() -> crate::host_http::ClientCategory {
+    crate::host_http::ClientCategory::Modpack
 }
 
 fn validate_mrpack_download_url(raw_url: &str) -> LauncherResult<reqwest::Url> {
@@ -1766,16 +1766,12 @@ fn download_bytes(url: &str) -> LauncherResult<Vec<u8>> {
     // Pack entries can be substantially larger than individual mods. The
     // modpack category covers every MRPACK_DOWNLOAD_ALLOWLIST host and keeps
     // the checked API's redirect validation and 500 MiB response limit.
-    let clients =
-        agora_core::http_client::HttpClients::new().map_err(|e| LauncherError::Generic {
-            code: "ERR_IMPORT_HTTP_CLIENT".into(),
-            message: format!("Could not create download client: {e}"),
-        })?;
-    let bytes = agora_core::http_client::blocking_checked_get_bytes(
-        &clients,
-        mrpack_download_category(),
-        url,
-    )?;
+    let clients = agora_core::game_host::standalone_http().map_err(|e| LauncherError::Generic {
+        code: "ERR_IMPORT_HTTP_CLIENT".into(),
+        message: format!("Could not create download client: {}", e.message),
+    })?;
+    let bytes =
+        crate::host_http::blocking_checked_get_bytes(&clients, mrpack_download_category(), url)?;
     if bytes.len() > MAX_MRPACK_FILE_BYTES {
         return Err(import_error(
             "ERR_IMPORT_FILE_TOO_LARGE",
@@ -2465,7 +2461,7 @@ pub fn import_technic_solder_pack(
                     ),
                 )
             })?;
-            let bytes = agora_core::download::download_consented_bytes_blocking(&entry.url)?;
+            let bytes = agora_core::game_host::download_consented_blocking(&entry.url)?;
             if let Some(md5) = entry.md5.as_deref().filter(|md5| !md5.trim().is_empty()) {
                 let actual = crate::hash::md5_hex(&bytes);
                 if !actual.eq_ignore_ascii_case(md5.trim()) {
@@ -2617,7 +2613,7 @@ pub fn import_technic_zip_pack(
     ctx: Option<&Ctx>,
 ) -> LauncherResult<ImportResult> {
     let instance_name = apply_name_override(pack.display_name.clone(), name_override);
-    let bytes = agora_core::download::download_consented_bytes_blocking(&pack.download_url)?;
+    let bytes = agora_core::game_host::download_consented_blocking(&pack.download_url)?;
     if let Some(pinned) = pack.sha256.as_deref().filter(|sha| !sha.trim().is_empty()) {
         if pinned.len() != 64 || !pinned.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(import_error(
@@ -3217,7 +3213,7 @@ mod tests {
     fn test_mrpack_entries_use_large_modpack_download_policy() {
         assert_eq!(
             mrpack_download_category(),
-            agora_core::http_client::ClientCategory::Modpack
+            crate::host_http::ClientCategory::Modpack
         );
     }
 
@@ -4675,11 +4671,11 @@ pub struct ProviderPackImport {
 /// through the consented-content policy, which still honours Lockdown and
 /// refuses private and loopback addresses.
 fn fetch_provider_file(
-    clients: &agora_core::http_client::HttpClients,
+    clients: &dyn agora_game_api::GameHttp,
     download: &agora_plugin_api::provider::PlannedDownload,
     pack: &ProviderPackImport,
 ) -> LauncherResult<Vec<u8>> {
-    use agora_core::http_client::{ClientCategory, HostPolicy};
+    use agora_game_api::{HostClientCategory as ClientCategory, HostRequestPolicy as HostPolicy};
     let in_scope = agora_core::providers::url_in_scope(&download.url, &pack.download_hosts);
     if download.hashes.integrity() == agora_plugin_api::provider::Integrity::None
         && !pack.low_security_accepted
@@ -4697,7 +4693,7 @@ fn fetch_provider_file(
     } else {
         HostPolicy::UserConsented
     };
-    let bytes = agora_core::http_client::blocking_checked_get_bytes_with_policy(
+    let bytes = crate::host_http::blocking_checked_get_bytes_with_policy(
         clients,
         ClientCategory::ConsentedContent,
         &download.url,
@@ -4740,11 +4736,10 @@ pub fn import_provider_pack(
 ) -> LauncherResult<ImportResult> {
     let plan = &pack.plan;
     let instance_name = apply_name_override(plan.name.clone(), name_override);
-    let clients =
-        agora_core::http_client::HttpClients::new().map_err(|e| LauncherError::Generic {
-            code: "ERR_HTTP_CLIENT_INIT".into(),
-            message: format!("Failed to initialize HTTP clients: {e}"),
-        })?;
+    let clients = agora_core::game_host::standalone_http().map_err(|e| LauncherError::Generic {
+        code: "ERR_HTTP_CLIENT_INIT".into(),
+        message: format!("Failed to initialize HTTP clients: {}", e.message),
+    })?;
     let target = prepare_import_target(instances_root, &instance_name)?;
 
     let result = (|| -> LauncherResult<usize> {

@@ -1931,7 +1931,7 @@ impl InstanceService {
                 return Err(error);
             }
         };
-        let policy = agora_core::network::NetworkPolicy::from_db(&conn);
+        let policy = agora_core::game_host::launch_network_policy_from_db(&conn);
         drop(conn);
         self.ctx.report_progress(ProgressEvent::new(
             operation_id.clone(),
@@ -1945,7 +1945,7 @@ impl InstanceService {
             &minecraft_root,
             &request.minecraft_version,
             &policy,
-            &*self.ctx.network_gate(),
+            self.ctx.outbound_gate(),
         )
         .await
         .map_err(|e| {

@@ -5,9 +5,10 @@
 //! the active Microsoft account's token. The library is local files only;
 //! choosing a skin from it uploads that file.
 
+use crate::host_http::{self, ClientCategory};
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::http_client::ClientCategory;
+use agora_game_api::{GameHost, HostHttpMethod, HostHttpReply, HostHttpRequest};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -80,7 +81,7 @@ fn error(code: &str, message: impl Into<String>) -> LauncherError {
 }
 
 async fn token(ctx: &Ctx) -> LauncherResult<String> {
-    match crate::msa::get_valid_credentials(&ctx.http_clients).await {
+    match crate::msa::get_valid_credentials(ctx.http()).await {
         crate::msa::MsaCredentialOutcome::Valid(creds) => Ok(creds.access_token),
         crate::msa::MsaCredentialOutcome::SignInRequired => Err(LauncherError::MsaAuthRequired),
         crate::msa::MsaCredentialOutcome::RefreshFailed(error) => Err(error),
@@ -130,32 +131,34 @@ async fn texture(ctx: &Ctx, url: &str) -> Option<String> {
     if !url.starts_with("https://textures.minecraft.net/") {
         return None;
     }
-    let bytes = agora_core::http_client::checked_get_bytes(
-        &ctx.http_clients,
-        ClientCategory::Microsoft,
-        &url,
-    )
-    .await
-    .ok()?;
+    let bytes = host_http::checked_get_bytes(ctx.http(), ClientCategory::Microsoft, &url)
+        .await
+        .ok()?;
     (bytes.len() <= MAX_SKIN_BYTES && bytes.starts_with(b"\x89PNG")).then(|| png_data_url(&bytes))
 }
 
 async fn profile_json(ctx: &Ctx, token: &str) -> LauncherResult<serde_json::Value> {
-    let response = agora_core::http_client::checked_send(
-        &ctx.http_clients,
-        ClientCategory::Microsoft,
-        reqwest::Method::GET,
-        PROFILE_URL,
-        &bearer(token),
-        None,
-        None,
-    )
-    .await?;
+    let response = ctx
+        .http()
+        .open_http(HostHttpRequest {
+            method: HostHttpMethod::Get,
+            url: PROFILE_URL,
+            headers: &bearer(token),
+            body: None,
+            content_type: None,
+            category: ClientCategory::Microsoft,
+            timeout: None,
+            max_response_bytes: None,
+        })
+        .await?;
     read_reply(response, "read your Minecraft profile").await
 }
 
-async fn read_reply(response: reqwest::Response, doing: &str) -> LauncherResult<serde_json::Value> {
-    let status = response.status();
+async fn read_reply(
+    response: Box<dyn HostHttpReply>,
+    doing: &str,
+) -> LauncherResult<serde_json::Value> {
+    let status = host_http::status(response.status());
     let text = response.text().await.unwrap_or_default();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(LauncherError::MsaAuthRequired);
@@ -265,32 +268,38 @@ pub async fn upload_skin(ctx: &Ctx, png: &[u8], variant: SkinVariant) -> Launche
     body.extend_from_slice(png);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let content_type = format!("multipart/form-data; boundary={boundary}");
-    let response = agora_core::http_client::checked_send(
-        &ctx.http_clients,
-        ClientCategory::Microsoft,
-        reqwest::Method::POST,
-        SKINS_URL,
-        &bearer(&token),
-        Some(body),
-        Some(&content_type),
-    )
-    .await?;
+    let response = ctx
+        .http()
+        .open_http(HostHttpRequest {
+            method: HostHttpMethod::Post,
+            url: SKINS_URL,
+            headers: &bearer(&token),
+            body: Some(body),
+            content_type: Some(&content_type),
+            category: ClientCategory::Microsoft,
+            timeout: None,
+            max_response_bytes: None,
+        })
+        .await?;
     read_reply(response, "change your skin").await.map(|_| ())
 }
 
 /// Go back to the default skin.
 pub async fn reset_skin(ctx: &Ctx) -> LauncherResult<()> {
     let token = token(ctx).await?;
-    let response = agora_core::http_client::checked_send(
-        &ctx.http_clients,
-        ClientCategory::Microsoft,
-        reqwest::Method::DELETE,
-        ACTIVE_SKIN_URL,
-        &bearer(&token),
-        None,
-        None,
-    )
-    .await?;
+    let response = ctx
+        .http()
+        .open_http(HostHttpRequest {
+            method: HostHttpMethod::Delete,
+            url: ACTIVE_SKIN_URL,
+            headers: &bearer(&token),
+            body: None,
+            content_type: None,
+            category: ClientCategory::Microsoft,
+            timeout: None,
+            max_response_bytes: None,
+        })
+        .await?;
     read_reply(response, "reset your skin").await.map(|_| ())
 }
 
@@ -301,28 +310,32 @@ pub async fn set_cape(ctx: &Ctx, cape_id: Option<&str>) -> LauncherResult<()> {
         Some(id) => {
             let body = serde_json::to_vec(&serde_json::json!({ "capeId": id }))
                 .map_err(|e| error("ERR_SKIN_API", e.to_string()))?;
-            agora_core::http_client::checked_send(
-                &ctx.http_clients,
-                ClientCategory::Microsoft,
-                reqwest::Method::PUT,
-                ACTIVE_CAPE_URL,
-                &bearer(&token),
-                Some(body),
-                Some("application/json"),
-            )
-            .await?
+            ctx.http()
+                .open_http(HostHttpRequest {
+                    method: HostHttpMethod::Put,
+                    url: ACTIVE_CAPE_URL,
+                    headers: &bearer(&token),
+                    body: Some(body),
+                    content_type: Some("application/json"),
+                    category: ClientCategory::Microsoft,
+                    timeout: None,
+                    max_response_bytes: None,
+                })
+                .await?
         }
         None => {
-            agora_core::http_client::checked_send(
-                &ctx.http_clients,
-                ClientCategory::Microsoft,
-                reqwest::Method::DELETE,
-                ACTIVE_CAPE_URL,
-                &bearer(&token),
-                None,
-                None,
-            )
-            .await?
+            ctx.http()
+                .open_http(HostHttpRequest {
+                    method: HostHttpMethod::Delete,
+                    url: ACTIVE_CAPE_URL,
+                    headers: &bearer(&token),
+                    body: None,
+                    content_type: None,
+                    category: ClientCategory::Microsoft,
+                    timeout: None,
+                    max_response_bytes: None,
+                })
+                .await?
         }
     };
     read_reply(response, "change your cape").await.map(|_| ())

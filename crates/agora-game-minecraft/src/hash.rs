@@ -39,15 +39,18 @@ pub fn md5_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agora_core::download;
+    use agora_core::download::{
+        md5_hex as core_md5, sha1_hex as core_sha1, sha256_hex as core_sha256,
+        sha512_hex as core_sha512,
+    };
 
     #[test]
     fn hex_digests_match_core() {
         for input in [b"".as_slice(), b"abc", b"\0\x01\x80\xff"] {
-            assert_eq!(sha1_hex(input), download::sha1_hex(input));
-            assert_eq!(sha256_hex(input), download::sha256_hex(input));
-            assert_eq!(sha512_hex(input), download::sha512_hex(input));
-            assert_eq!(md5_hex(input), download::md5_hex(input));
+            assert_eq!(sha1_hex(input), core_sha1(input));
+            assert_eq!(sha256_hex(input), core_sha256(input));
+            assert_eq!(sha512_hex(input), core_sha512(input));
+            assert_eq!(md5_hex(input), core_md5(input));
         }
     }
 }

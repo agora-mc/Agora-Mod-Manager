@@ -41,8 +41,8 @@ use crate::launcher_import::{
 };
 use crate::loader_service::LoaderService;
 use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow};
-use agora_core::network::NetworkPolicy;
 use agora_core::recovery::{path_identity, PathIdentity};
+use agora_game_api::LaunchNetworkPolicy as NetworkPolicy;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -1347,7 +1347,7 @@ impl LauncherImportService {
         }
         agora_core::helpers::check_disk_space_for(&self.ctx.paths.staging_root(), plan.peak_bytes)?;
         // Validate network policy once for the batch.
-        let policy = NetworkPolicy::from_ctx(&self.ctx)?;
+        let policy = self.ctx.launch_network_policy()?;
         let operation = self
             .ctx
             .operation_manager
@@ -1822,7 +1822,7 @@ impl LauncherImportService {
                         &minecraft_root,
                         &mc_version,
                         policy,
-                        &*self.ctx.network_gate(),
+                        self.ctx.outbound_gate(),
                     )
                     .await
                     {
@@ -2047,7 +2047,7 @@ impl LauncherImportService {
                         &minecraft_root,
                         &mc_version,
                         policy,
-                        &*self.ctx.network_gate(),
+                        self.ctx.outbound_gate(),
                     )
                     .await
                     {

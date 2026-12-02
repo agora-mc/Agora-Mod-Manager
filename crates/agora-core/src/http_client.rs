@@ -1342,6 +1342,27 @@ pub async fn checked_send(
     body: Option<Vec<u8>>,
     content_type: Option<&str>,
 ) -> LauncherResult<reqwest::Response> {
+    checked_send_with_timeout(
+        clients,
+        category,
+        method,
+        url,
+        headers,
+        body,
+        (content_type, None),
+    )
+    .await
+}
+
+pub(crate) async fn checked_send_with_timeout(
+    clients: &HttpClients,
+    category: ClientCategory,
+    method: reqwest::Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    (content_type, timeout): (Option<&str>, Option<Duration>),
+) -> LauncherResult<reqwest::Response> {
     clients.authorize(category)?;
     clients.validate_url(category, url, HostPolicy::Allowlist)?;
     let client = clients.get(category);
@@ -1353,6 +1374,9 @@ pub async fn checked_send(
 
     loop {
         let mut request = client.request(current_method.clone(), &current_url);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout.min(category.timeout()));
+        }
         if first_request {
             for (key, value) in headers {
                 request = request.header(key, value);
@@ -1569,10 +1593,19 @@ where
 
 /// Read an already-validated response with the category size limit.
 pub async fn checked_response_bytes(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     category: ClientCategory,
 ) -> LauncherResult<Vec<u8>> {
-    let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024) as usize;
+    checked_response_bytes_with_cap(response, category, None).await
+}
+
+pub(crate) async fn checked_response_bytes_with_cap(
+    mut response: reqwest::Response,
+    category: ClientCategory,
+    cap: Option<u64>,
+) -> LauncherResult<Vec<u8>> {
+    let category_max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024);
+    let max = cap.unwrap_or(category_max).min(category_max) as usize;
     if response
         .content_length()
         .is_some_and(|length| length as usize > max)

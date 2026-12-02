@@ -8,16 +8,18 @@ use crate::loader_compatibility::{
     evaluate_loader_compatibility, LoaderCompatibilityReport, LoaderCompatibilityRequest,
 };
 use crate::loader_manifests::{self, LoaderEntry};
+use agora_core::game_host::{launch_network_policy_from_db, process_network_gate};
 use agora_core::{
     ctx::Ctx,
     error::{LauncherError, LauncherResult},
     models::{InstanceManifest, InstanceRow},
-    network::{check_launch_request_with, NetworkCategory, NetworkPolicy},
     operation_manager::OpHandle,
 };
 use agora_game_api::{
-    EventStatus, GameHost, HostEvent, HostLock, ModAction, ProgressEvent, ProgressPhase,
+    EventStatus, GameHost, HostEvent, HostLock, HostNetworkGate, ModAction, ProgressEvent,
+    ProgressPhase,
 };
+use agora_game_api::{LaunchNetworkPolicy as NetworkPolicy, NetworkCategory};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -453,7 +455,7 @@ impl LoaderService {
                 return Err(LauncherError::LocalStateFailed);
             }
         };
-        let policy = NetworkPolicy::from_db(&conn);
+        let policy = launch_network_policy_from_db(&conn);
         drop(conn);
 
         // A loader profile inherits from the base Minecraft version, and
@@ -466,7 +468,7 @@ impl LoaderService {
             &minecraft_root,
             &tuple.minecraft_version,
             &policy,
-            &*self.ctx.network_gate(),
+            self.ctx.outbound_gate(),
         )
         .await
         {
@@ -533,12 +535,12 @@ impl LoaderService {
             }
         }
 
-        if let Err(e) = check_launch_request_with(
-            &*self.ctx.network_gate(),
+        if let Err(e) = self.ctx.outbound_gate().authorize_launch_request(
             &policy,
             NetworkCategory::LoaderMetadataAndContent,
+            &entry.source_url,
         ) {
-            let e = attach_reinstall_context(e, adopt_failure.as_deref());
+            let e = attach_reinstall_context(e.into(), adopt_failure.as_deref());
             op.fail(e.to_string());
             return Err(e);
         }
@@ -557,7 +559,7 @@ impl LoaderService {
                     Some(bytes) => bytes,
                     None => {
                         let bytes = crate::loader_download::download_verified_with_clients(
-                            &self.ctx.http_clients,
+                            self.ctx.http(),
                             &loader,
                             &entry.file_name,
                             &entry.file_type,
@@ -634,7 +636,7 @@ impl LoaderService {
         allow_unverified_loader: bool,
         op: &OpHandle,
     ) -> LauncherResult<InstallReceiptSummary> {
-        let clients = &self.ctx.http_clients;
+        let clients = self.ctx.http();
         let data =
             crate::loader_download::download_bytes_with_clients(clients, &entry.source_url).await?;
         let mut profile: serde_json::Value =
@@ -705,10 +707,10 @@ impl LoaderService {
             None
         };
         let result = async {
-            check_launch_request_with(
-                &*self.ctx.network_gate(),
+            self.ctx.outbound_gate().authorize_launch_request(
                 policy,
                 NetworkCategory::LoaderMetadataAndContent,
+                &entry.source_url,
             )?;
             let java_path = self
                 .resolve_installer_java(minecraft_root, &tuple.minecraft_version, policy, op)
@@ -791,7 +793,7 @@ impl LoaderService {
             minecraft_root,
             minecraft_version,
             policy,
-            &*self.ctx.network_gate(),
+            self.ctx.outbound_gate(),
         )
         .await?;
         let required = crate::java::java_requirement_from_version(&version).major;
@@ -1121,9 +1123,8 @@ async fn run_installer_process(
     // sit in front of. Every one of those downloads would therefore bypass the request gate, so
     // the gate is asked before the process exists at all (MASTER_SPEC §32.9). The installer only
     // runs for loaders that install this way.
-    agora_core::network_gate::authorize(
-        NetworkCategory::LoaderMetadataAndContent.client_category(),
-    )?;
+    process_network_gate()
+        .authorize_request(NetworkCategory::LoaderMetadataAndContent.into(), "")?;
     let mut command = tokio::process::Command::new(java_path);
     command
         .args([

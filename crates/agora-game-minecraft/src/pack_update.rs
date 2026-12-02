@@ -2280,10 +2280,10 @@ pub struct NetworkFetcher;
 impl PackFileFetcher for NetworkFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
         validate_download_url(url)?;
-        let clients = agora_core::http_client::HttpClients::new().map_err(|e| e.to_string())?;
-        agora_core::http_client::blocking_checked_get_bytes(
+        let clients = agora_core::game_host::standalone_http().map_err(|e| e.message)?;
+        crate::host_http::blocking_checked_get_bytes(
             &clients,
-            agora_core::http_client::ClientCategory::Modpack,
+            crate::host_http::ClientCategory::Modpack,
             url,
         )
         .map_err(|e| e.to_string())

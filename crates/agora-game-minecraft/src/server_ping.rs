@@ -10,7 +10,7 @@
 //! so Lockdown Mode and its Privacy switch stop it.
 
 use agora_core::error::LauncherResult;
-use agora_core::http_client::ClientCategory;
+use agora_game_api::{HostClientCategory as ClientCategory, HostNetworkGate};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,7 +53,8 @@ impl ServerStatus {
 /// Ping one server. An unreachable server is a normal answer (`online:
 /// false`), not an error; an error means the request was not allowed.
 pub async fn ping(address: &str) -> LauncherResult<ServerStatus> {
-    agora_core::network_gate::authorize(ClientCategory::GameServer)?;
+    agora_core::game_host::process_network_gate()
+        .authorize_request(ClientCategory::GameServer, address)?;
     Ok(status(address).await)
 }
 

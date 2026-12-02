@@ -12,6 +12,7 @@
 //! - Registry known-conflict checking
 //! - Artifact construction with hash specs
 
+use crate::host_http::{self as http_client, ClientCategory};
 use crate::install_pipeline::{
     ArtifactMetadata, ArtifactSource, ConflictKind, ConflictResolution, DepConflict,
     DepDisposition, HashAlgorithm, HashSpec, HashedValue, InstallAction, InstallIntent,
@@ -24,10 +25,10 @@ use agora_core::ctx::Ctx;
 use agora_core::dependency_ops::{AliasMap, DepSource, Requirement};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::github_release::{self, GitHubAuth, GitHubRelease};
-use agora_core::http_client::{self, ClientCategory, HttpClients};
 use agora_core::models::{InstalledMod, InstanceManifest, ModVersionCandidate};
 use agora_core::registry::{self, ManifestDeps};
 use agora_game_api::GameHost;
+use agora_game_api::{GameHttp, HostDownload};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -1292,7 +1293,7 @@ impl Resolver {
             }
             "modrinth_id" => {
                 fetch_modrinth_versions_for_item(
-                    &self.ctx.http_clients,
+                    self.ctx.http(),
                     &source.identifier,
                     None,
                     mc_version,
@@ -1621,8 +1622,7 @@ impl Resolver {
         url: &str,
     ) -> LauncherResult<Vec<RawModrinthVersionCandidate>> {
         let versions: Vec<ModrinthApiVersion> =
-            http_client::checked_get_json(&self.ctx.http_clients, ClientCategory::Modrinth, url)
-                .await?;
+            http_client::checked_get_json(self.ctx.http(), ClientCategory::Modrinth, url).await?;
 
         {
             let mut candidates: Vec<RawModrinthVersionCandidate> = versions
@@ -1706,12 +1706,12 @@ impl Resolver {
         if expected_sha1.is_empty() {
             return None;
         }
-        let bytes = agora_core::download::download_mod_bytes(
-            &self.ctx.http_clients,
-            &candidate.download_url,
-        )
-        .await
-        .ok()?;
+        let bytes = self
+            .ctx
+            .http()
+            .download(HostDownload::Mod(&candidate.download_url))
+            .await
+            .ok()?;
         if !crate::hash::sha1_hex(&bytes).eq_ignore_ascii_case(expected_sha1) {
             return None;
         }
@@ -2155,7 +2155,7 @@ pinned_version: None,
                 urlencoding::encode(&query)
             );
             let Ok(response) = http_client::checked_get_json::<ModrinthSearchResponse>(
-                &self.ctx.http_clients,
+                self.ctx.http(),
                 ClientCategory::Modrinth,
                 &url,
             )
@@ -2188,7 +2188,7 @@ pinned_version: None,
                 urlencoding::encode(&encoded)
             );
             let projects = match http_client::checked_get_json::<Vec<ModrinthBatchProject>>(
-                &self.ctx.http_clients,
+                self.ctx.http(),
                 ClientCategory::Modrinth,
                 &url,
             )
@@ -2207,7 +2207,7 @@ pinned_version: None,
                             urlencoding::encode(project_id)
                         );
                         if let Ok(project) = http_client::checked_get_json::<ModrinthBatchProject>(
-                            &self.ctx.http_clients,
+                            self.ctx.http(),
                             ClientCategory::Modrinth,
                             &single_url,
                         )
@@ -2988,7 +2988,7 @@ fn modrinth_versions_url(project_id: &str, mc_version: &str, loader: &str) -> St
 }
 
 async fn fetch_modrinth_versions_for_item(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     source_identifier: &str,
     modrinth_id: Option<&str>,
     mc_version: &str,

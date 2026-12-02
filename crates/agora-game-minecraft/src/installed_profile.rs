@@ -18,8 +18,7 @@
 
 use crate::hash::{sha1_hex, sha256_hex};
 use crate::launch::{merge_forge_version, parse_maven_descriptor, VersionInfo};
-use agora_core::download::stable_version_json;
-use agora_core::network;
+use agora_game_api::{stable_version_json, NetworkCategory};
 use agora_game_api::{ArchiveLimits, SafeArchive};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -655,8 +654,9 @@ fn validate_library_url(
     }
 
     match crate::context::classify_url(url) {
-        Some(network::NetworkCategory::MojangContent)
-        | Some(network::NetworkCategory::LoaderMetadataAndContent) => Ok(()),
+        Some(NetworkCategory::MojangContent) | Some(NetworkCategory::LoaderMetadataAndContent) => {
+            Ok(())
+        }
         Some(_) => Err(ProfileIssue::corrupt(
             Some(profile_path.to_path_buf()),
             format!("Library '{lib_name}' URL '{url}' is HTTPS but unrecognized category"),

@@ -3658,13 +3658,16 @@ pub(crate) async fn fetch_download_bytes(
                 download.item_id
             )
         })?;
-        agora_core::download::download_pinned_bytes_standalone(url, pinned_host)
-            .await
-            .map_err(|e| format!("failed to download {}: {e}", download.item_id))
+        agora_core::game_host::download_standalone(agora_game_api::HostDownload::Pinned {
+            url,
+            pinned_host,
+        })
+        .await
+        .map_err(|e| format!("failed to download {}: {}", download.item_id, e.message))
     } else {
-        agora_core::download::download_mod_bytes_standalone(url)
+        agora_core::game_host::download_standalone(agora_game_api::HostDownload::Mod(url))
             .await
-            .map_err(|e| format!("failed to download {}: {e}", download.item_id))
+            .map_err(|e| format!("failed to download {}: {}", download.item_id, e.message))
     }
 }
 
@@ -3681,13 +3684,14 @@ async fn stage_provider_download(
     url: &str,
     download: &ResolvedDownload,
 ) -> agora_core::error::LauncherResult<Vec<u8>> {
-    use agora_core::http_client::{self, ClientCategory, HostPolicy, HttpClients};
+    use crate::host_http::{self as http_client, ClientCategory};
+    use agora_game_api::HostRequestPolicy as HostPolicy;
     let provider = download
         .metadata
         .provider
         .as_ref()
         .ok_or(agora_core::error::LauncherError::UntrustedSource)?;
-    let clients = HttpClients::new()?;
+    let clients = agora_core::game_host::standalone_http()?;
     let policy = if agora_core::providers::url_in_scope(url, &provider.download_hosts) {
         HostPolicy::ProviderDeclared(&provider.download_hosts)
     } else {

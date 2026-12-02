@@ -16,17 +16,21 @@
 //! with `eula=false`.
 
 use crate::gc::{generate_args_for_java, GcProfile};
+use crate::host_http::{self as http_client, ClientCategory};
 use crate::loader_manifests::{self, LoaderEntry};
 use agora_core as core_api;
 use agora_game_api::path::is_safe_file_name;
 use agora_game_api::GameHost;
+use agora_game_api::{
+    sanitized_url_for_log, GameHttp, HostNetworkGate, LaunchNetworkPolicy as NetworkPolicy,
+    NetworkCategory,
+};
 use agora_game_api::{ArchiveLimits, SafeArchive};
 use core_api::artifact_hash::verify_download;
 use core_api::ctx::Ctx;
 use core_api::error::{LauncherError, LauncherResult};
+use core_api::game_host::{launch_network_policy_from_db, process_network_gate};
 use core_api::helpers::read_manifest;
-use core_api::http_client::{self, ClientCategory, HttpClients};
-use core_api::network::{check_launch_request, NetworkCategory, NetworkPolicy};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -278,7 +282,7 @@ async fn export_ready_server_impl(
 
     let mut policy = NetworkPolicy::all_disabled();
     if let Ok(conn) = ctx.db() {
-        policy = NetworkPolicy::from_db(&conn);
+        policy = launch_network_policy_from_db(&conn);
     }
     preflight_loader(
         &manifest.loader,
@@ -410,7 +414,7 @@ async fn required_java_major(
         &ctx.paths.minecraft_runtime_root(),
         mc_version,
         policy,
-        &*ctx.network_gate(),
+        ctx.outbound_gate(),
     )
     .await
     {
@@ -776,7 +780,7 @@ async fn prepare_loader(
     loader_version: &str,
     allow_unverified: bool,
 ) -> LauncherResult<PreparedLoader> {
-    let clients = &ctx.http_clients;
+    let clients = ctx.http();
     prepare_loader_with(
         ctx,
         policy,
@@ -972,6 +976,29 @@ fn is_http_not_found(error: &LauncherError) -> bool {
     error.http_status() == Some(404)
 }
 
+#[cfg(test)]
+#[test]
+fn host_error_round_trip_preserves_optional_server_download_classification() {
+    for status in [404, 503] {
+        let before = LauncherError::HttpStatus {
+            status,
+            message: format!(
+                "HTTP {} for https://fixture.invalid/",
+                crate::host_http::status(status)
+            ),
+        };
+        let after = LauncherError::from(agora_game_api::GameError {
+            code: before.code(),
+            message: before.to_string(),
+        });
+        assert_eq!(is_http_not_found(&after), is_http_not_found(&before));
+        assert_eq!(
+            serde_json::to_vec(&after).unwrap(),
+            serde_json::to_vec(&before).unwrap()
+        );
+    }
+}
+
 /// `<release>` first, then `<latest>`, then the last `<version>` in a Maven
 /// `maven-metadata.xml`.
 fn parse_maven_metadata_latest(xml: &str) -> LauncherResult<String> {
@@ -1066,7 +1093,7 @@ async fn download_vanilla_server(
         &ctx.paths.minecraft_runtime_root(),
         mc_version,
         policy,
-        &*ctx.network_gate(),
+        ctx.outbound_gate(),
     )
     .await?;
     let server = info
@@ -1076,13 +1103,14 @@ async fn download_vanilla_server(
             code: "ERR_EXPORT_NO_SERVER_JAR".into(),
             message: format!("Minecraft {mc_version} publishes no server jar."),
         })?;
-    check_launch_request(policy, NetworkCategory::MojangContent)?;
-    let bytes = http_client::checked_get_bytes(
-        &ctx.http_clients,
-        ClientCategory::MojangContent,
+    process_network_gate().authorize_launch_request(
+        policy,
+        NetworkCategory::MojangContent,
         &server.url,
-    )
-    .await?;
+    )?;
+    let bytes =
+        http_client::checked_get_bytes(ctx.http(), ClientCategory::MojangContent, &server.url)
+            .await?;
     let check = verify_download(
         &bytes,
         server.sha1.as_deref(),
@@ -1134,16 +1162,20 @@ fn pinned_entry(
 }
 
 async fn fetch_loader_bytes(
-    clients: &HttpClients,
+    clients: &dyn GameHttp,
     policy: &NetworkPolicy,
     url: &str,
     file_name: &str,
 ) -> LauncherResult<Vec<u8>> {
-    check_launch_request(policy, NetworkCategory::LoaderMetadataAndContent)?;
+    process_network_gate().authorize_launch_request(
+        policy,
+        NetworkCategory::LoaderMetadataAndContent,
+        url,
+    )?;
     loader_manifests::ensure_allowed_domain(url).inspect_err(|_| {
         eprintln!(
             "[server-export] rejected loader host file={file_name} url={}",
-            core_api::network::sanitized_url_for_log(url)
+            sanitized_url_for_log(url)
         );
     })?;
     http_client::checked_get_bytes(clients, ClientCategory::Loader, url).await
