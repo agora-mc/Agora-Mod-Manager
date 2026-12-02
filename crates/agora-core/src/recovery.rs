@@ -486,15 +486,15 @@ fn rename_no_replace(from: &Path, to: &Path, fallback: NoReplaceFallback) -> std
         ) {
             return Err(error);
         }
-        return finish_no_replace(
+        finish_no_replace(
             from,
             to,
             error,
             fallback,
             allow_non_atomic_rename(),
             |path| std::fs::symlink_metadata(path),
-            std::fs::rename,
-        );
+            |a: &Path, b: &Path| std::fs::rename(a, b),
+        )
     }
     #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
     {
@@ -508,7 +508,7 @@ fn rename_no_replace(from: &Path, to: &Path, fallback: NoReplaceFallback) -> std
             fallback,
             allow_non_atomic_rename(),
             |path| std::fs::symlink_metadata(path),
-            std::fs::rename,
+            |a: &Path, b: &Path| std::fs::rename(a, b),
         )
     }
 }
