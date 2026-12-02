@@ -966,8 +966,8 @@ pub fn set_approval_grant(
         });
     }
 
-    let tool_name = agora_core::paths::sanitize_id(tool_name);
-    let instance_id = agora_core::paths::sanitize_id(instance_id);
+    let tool_name = agora_game_api::path::sanitize_id(tool_name);
+    let instance_id = agora_game_api::path::sanitize_id(instance_id);
 
     if tool_name.is_empty() || instance_id.is_empty() {
         return Err(LauncherError::Generic {

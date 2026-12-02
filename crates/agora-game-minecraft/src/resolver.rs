@@ -22,7 +22,6 @@ use crate::jar_metadata::is_platform_dependency;
 use agora_core::artifact_hash::{ConfirmableHash, HashOrigin};
 use agora_core::ctx::Ctx;
 use agora_core::dependency_ops::{AliasMap, DepSource, Requirement};
-use agora_core::download;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::github_release::{self, GitHubAuth, GitHubRelease};
 use agora_core::http_client::{self, ClientCategory, HttpClients};
@@ -1713,7 +1712,7 @@ impl Resolver {
         )
         .await
         .ok()?;
-        if !agora_core::download::sha1_hex(&bytes).eq_ignore_ascii_case(expected_sha1) {
+        if !crate::hash::sha1_hex(&bytes).eq_ignore_ascii_case(expected_sha1) {
             return None;
         }
 
@@ -3764,7 +3763,7 @@ fn resolve_manual_install(
         code: "ERR_MANUAL_READ".into(),
         message: format!("Could not read manual artifact: {e}"),
     })?;
-    let sha256 = download::sha256_hex(&bytes);
+    let sha256 = crate::hash::sha256_hex(&bytes);
 
     Ok(PreparedPlan {
         operation: ResolvedOperation::Install {

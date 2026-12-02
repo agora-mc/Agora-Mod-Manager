@@ -156,7 +156,7 @@ mod tests {
 
         let mut receipt = RuntimeReceipt::from_entry(entry);
         receipt.java_relative_path = relative;
-        receipt.java_sha256 = Some(agora_core::download::sha256_hex(&java_bytes));
+        receipt.java_sha256 = Some(crate::hash::sha256_hex(&java_bytes));
         std::fs::write(
             entry_dir.join("receipt.json"),
             serde_json::to_vec(&receipt).unwrap(),

@@ -538,7 +538,7 @@ pub fn sync_instance_datapacks(
 /// Sync one instance by id, for the explicit "sync now" action. Refuses while
 /// the game is running (its worlds hold the data pack files open).
 pub fn sync_instance(ctx: &Ctx, instance_id: &str) -> LauncherResult<DatapackSyncReport> {
-    let id = agora_core::paths::sanitize_id(instance_id);
+    let id = agora_game_api::path::sanitize_id(instance_id);
     let _guard =
         agora_core::instance_runtime::InstanceGuard::for_mutation(ctx, &id, "sync_datapacks")?;
     let dir = ctx.paths.instance_dir(&id)?;
@@ -568,7 +568,7 @@ pub fn set_artifact_enabled(
 }
 
 fn sync_worlds_after_toggle(ctx: &Ctx, instance_id: &str, filename: &str) {
-    let id = agora_core::paths::sanitize_id(instance_id);
+    let id = agora_game_api::path::sanitize_id(instance_id);
     let Ok(_guard) = ctx
         .lock_manager
         .acquire(LockResource::Instance(id.clone()), "sync_datapacks")
@@ -608,7 +608,7 @@ pub fn set_world_scope(
     filename: &str,
     worlds: Option<Vec<String>>,
 ) -> LauncherResult<DatapackSyncReport> {
-    let id = agora_core::paths::sanitize_id(instance_id);
+    let id = agora_game_api::path::sanitize_id(instance_id);
     let _guard = ctx
         .lock_manager
         .acquire(LockResource::Instance(id.clone()), "set_datapack_scope")?;

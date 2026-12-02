@@ -1,4 +1,5 @@
-use agora_core::{content_store::protect, paths};
+use agora_core::content_store::protect;
+use agora_game_api::path::sanitize_id;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -153,7 +154,7 @@ pub fn clone_instance(
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let instance_id = paths::sanitize_id(&name);
+    let instance_id = sanitize_id(&name);
 
     let src_resolved = fs::canonicalize(src_dir)
         .map_err(|e| format!("Cannot resolve source directory {src_dir:?}: {e}"))?;

@@ -18,8 +18,8 @@
 use crate::gc::{generate_args_for_java, GcProfile};
 use crate::loader_manifests::{self, LoaderEntry};
 use agora_core as core_api;
+use agora_game_api::path::is_safe_file_name;
 use agora_game_api::{ArchiveLimits, SafeArchive};
-use core_api::app_paths::is_safe_file_name;
 use core_api::artifact_hash::verify_download;
 use core_api::ctx::Ctx;
 use core_api::error::{LauncherError, LauncherResult};
@@ -226,7 +226,7 @@ pub async fn export_ready_server(
     world: Option<&str>,
     allow_unverified_loader: bool,
 ) -> LauncherResult<ExportResult> {
-    let id = core_api::paths::sanitize_id(instance_id);
+    let id = agora_game_api::path::sanitize_id(instance_id);
     let instance_dir = ctx.paths.instance_dir(&id)?;
     if !instance_dir.is_dir() {
         return Err(LauncherError::Generic {
@@ -262,7 +262,7 @@ async fn export_ready_server_impl(
     allow_unverified_loader: bool,
 ) -> LauncherResult<ExportResult> {
     agora_core::settings::admit_major_action(ctx)?;
-    let id = core_api::paths::sanitize_id(instance_id);
+    let id = agora_game_api::path::sanitize_id(instance_id);
     let instance_dir = ctx.paths.instance_dir(&id)?;
     if !instance_dir.is_dir() {
         return Err(LauncherError::Generic {
@@ -1037,7 +1037,7 @@ fn verify_published_hash(
     match published {
         Some(text) => {
             let expected = parse_published_hash(text)?;
-            let actual = core_api::download::sha512_hex(bytes);
+            let actual = crate::hash::sha512_hex(bytes);
             if actual.eq_ignore_ascii_case(&expected) {
                 Ok(true)
             } else {
@@ -1981,7 +1981,7 @@ side = "CLIENT"
 
     #[test]
     fn the_published_sha512_is_parsed_and_checked() {
-        let digest = core_api::download::sha512_hex(b"installer bytes");
+        let digest = crate::hash::sha512_hex(b"installer bytes");
         assert_eq!(
             parse_published_hash(&format!("{digest}  fabric-installer.jar\n")).unwrap(),
             digest
@@ -2391,7 +2391,7 @@ side = "CLIENT"
             let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = urls.clone();
             let installer = b"invented installer bytes".to_vec();
-            let installer_hash = core_api::download::sha512_hex(&installer);
+            let installer_hash = crate::hash::sha512_hex(&installer);
             let fetch = |url: String, _file: String| {
                 let seen = seen.clone();
                 let installer = installer.clone();

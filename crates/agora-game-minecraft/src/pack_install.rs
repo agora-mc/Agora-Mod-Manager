@@ -1,5 +1,5 @@
 use crate::override_sanitizer;
-use agora_core::{ctx::Ctx, download};
+use agora_core::ctx::Ctx;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -219,7 +219,7 @@ fn extract_verified_overrides(
         ));
     }
 
-    let actual_sha256 = download::sha256_hex(data);
+    let actual_sha256 = crate::hash::sha256_hex(data);
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
         return Err(format!(
             "SHA-256 mismatch for override bundle: expected {expected_sha256} got {actual_sha256}"
@@ -306,7 +306,7 @@ pub async fn install_simple_pack(
                 .map_err(|e| format!("Failed to download mod {}: {e}", entry.id))?;
 
                 if !sha1.is_empty() {
-                    let actual_sha1 = download::sha1_hex(&data);
+                    let actual_sha1 = crate::hash::sha1_hex(&data);
                     if actual_sha1 != sha1.to_lowercase() {
                         return Err(format!(
                             "SHA-1 mismatch for mod '{}': expected {} got {}",
@@ -339,7 +339,7 @@ pub async fn install_simple_pack(
         }
     }
 
-    let instance_id = agora_core::paths::sanitize_id(&manifest.name);
+    let instance_id = agora_game_api::path::sanitize_id(&manifest.name);
 
     Ok(PackInstallResult {
         instance_id,
@@ -529,7 +529,7 @@ mod tests {
         zip_writer.finish().unwrap();
 
         let zip_data = std::fs::read(&zip_path).unwrap();
-        let sha256 = agora_core::download::sha256_hex(&zip_data);
+        let sha256 = crate::hash::sha256_hex(&zip_data);
 
         let mismatch = extract_verified_overrides(&zip_data, &"0".repeat(64), &target_dir);
         assert!(mismatch.unwrap_err().contains("SHA-256 mismatch"));

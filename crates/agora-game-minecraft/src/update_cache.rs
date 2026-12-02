@@ -377,7 +377,7 @@ fn is_network_available_for_updates(conn: &Connection) -> bool {
 fn instance_manifest_fingerprint(ctx: &Ctx, instance_id: &str) -> Option<String> {
     let path = ctx.paths.instance_manifest(instance_id).ok()?;
     let bytes = std::fs::read(path).ok()?;
-    Some(agora_core::download::sha256_hex(&bytes))
+    Some(crate::hash::sha256_hex(&bytes))
 }
 
 /// Whether a sweep result computed against `before` is still safe to persist.
@@ -1044,7 +1044,7 @@ pub async fn check_and_cache_instance_updates(
     instance_id: &str,
     opts: UpdateCheckOptions<'_>,
 ) -> LauncherResult<Vec<UpdateInfo>> {
-    let sanitized = agora_core::paths::sanitize_id(instance_id);
+    let sanitized = agora_game_api::path::sanitize_id(instance_id);
     let updates = check_single_instance_updates_with(ctx, &sanitized, opts).await?;
 
     // Persist so the result survives restart and can be read back without network.
@@ -1073,7 +1073,7 @@ pub async fn check_single_instance_updates_with(
     instance_id: &str,
     opts: UpdateCheckOptions<'_>,
 ) -> LauncherResult<Vec<UpdateInfo>> {
-    let instance_id = agora_core::paths::sanitize_id(instance_id);
+    let instance_id = agora_game_api::path::sanitize_id(instance_id);
     let manifest_path = ctx.paths.instance_manifest(&instance_id)?;
     let manifest = agora_core::helpers::read_manifest(&manifest_path)
         .map_err(|_| LauncherError::LocalStateFailed)?;

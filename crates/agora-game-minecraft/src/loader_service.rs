@@ -1,5 +1,6 @@
 //! Core-owned loader installation, repair, and version switching.
 
+use crate::hash::{sha1_hex, sha256_hex};
 use crate::health::HealthReport;
 use crate::installed_profile::{self, InstallReceiptSummary, LoaderTuple};
 use crate::java::JavaInstallation;
@@ -9,7 +10,6 @@ use crate::loader_compatibility::{
 use crate::loader_manifests::{self, LoaderEntry};
 use agora_core::{
     ctx::Ctx,
-    download::{sha1_hex, sha256_hex},
     error::{LauncherError, LauncherResult},
     event_sink::{CoreEvent, EventStatus, ProgressEvent, ProgressPhase},
     models::{InstanceManifest, InstanceRow},
@@ -295,8 +295,8 @@ impl LoaderService {
     }
 
     fn sanitize_instance_id(&self, instance_id: &str) -> LauncherResult<String> {
-        let sanitized = agora_core::paths::sanitize_id(instance_id);
-        agora_core::app_paths::validate_path_component(&sanitized)?;
+        let sanitized = agora_game_api::path::sanitize_id(instance_id);
+        agora_game_api::path::validate_path_component(&sanitized)?;
         Ok(sanitized)
     }
 

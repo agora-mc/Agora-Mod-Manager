@@ -170,7 +170,7 @@ async fn import_agora_json(
     let name = chosen
         .map(str::to_string)
         .unwrap_or_else(|| agora_pack_import::pack_display_name(inst));
-    let instance_id = agora_core::paths::sanitize_id(match chosen {
+    let instance_id = agora_game_api::path::sanitize_id(match chosen {
         Some(chosen) => chosen,
         None => inst.id.as_deref().unwrap_or(&name),
     });

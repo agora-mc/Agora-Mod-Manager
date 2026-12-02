@@ -1,12 +1,12 @@
 use crate::content_bridge::{EnrichOptions, EnrichTarget, MetadataSource};
+use crate::hash::{sha1_hex, sha256_hex, sha512_hex};
 use crate::override_sanitizer::OverridePolicy;
-use agora_core::download::{sha1_hex, sha256_hex, sha512_hex};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink::{OperationId, ProgressEvent, ProgressPhase, ProgressSink};
 use agora_core::models::{
     InstalledMod, InstanceManifest, PackOrigin, PackPlatform, CURRENT_MANIFEST_VERSION,
 };
-use agora_core::{ctx::Ctx, paths, staged_apply::new_instance};
+use agora_core::{ctx::Ctx, staged_apply::new_instance};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -83,7 +83,7 @@ struct PrismComponent {
 }
 
 fn sanitize(name: &str) -> String {
-    paths::sanitize_id(name)
+    agora_game_api::path::sanitize_id(name)
 }
 
 const MAX_MRPACK_FILE_BYTES: usize = 500 * 1024 * 1024;
@@ -2467,7 +2467,7 @@ pub fn import_technic_solder_pack(
             })?;
             let bytes = agora_core::download::download_consented_bytes_blocking(&entry.url)?;
             if let Some(md5) = entry.md5.as_deref().filter(|md5| !md5.trim().is_empty()) {
-                let actual = agora_core::download::md5_hex(&bytes);
+                let actual = crate::hash::md5_hex(&bytes);
                 if !actual.eq_ignore_ascii_case(md5.trim()) {
                     return Err(import_error(
                         "ERR_HASH_MISMATCH",
@@ -2625,7 +2625,7 @@ pub fn import_technic_zip_pack(
                 "The curated Technic pack has an invalid pinned SHA-256.",
             ));
         }
-        let actual = agora_core::download::sha256_hex(&bytes);
+        let actual = crate::hash::sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(pinned) {
             return Err(import_error(
                 "ERR_HASH_MISMATCH",
@@ -3474,7 +3474,7 @@ mod tests {
             mrpack_hash_problems(&listed(&[("md5", "abc")]), bytes).len(),
             1
         );
-        let good1 = agora_core::download::sha1_hex(bytes);
+        let good1 = crate::hash::sha1_hex(bytes);
         for bad in [
             "",
             "   ",
@@ -3653,7 +3653,7 @@ mod tests {
         let file = |rel: &str, bytes: &[u8]| {
             format!(
                 r#"{{"path":"{rel}","hashes":{{"sha1":"{}"}},"downloads":[],"fileSize":{}}}"#,
-                agora_core::download::sha1_hex(bytes),
+                crate::hash::sha1_hex(bytes),
                 bytes.len()
             )
         };
@@ -3962,7 +3962,7 @@ mod tests {
     }
 
     fn write_mrpack_with_jar(path: &Path, dependencies: &str) {
-        let sha1 = agora_core::download::sha1_hex(b"jar");
+        let sha1 = crate::hash::sha1_hex(b"jar");
         let file = fs::File::create(path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
         writer
@@ -4472,7 +4472,7 @@ mod tests {
     fn test_md5_hex_matches_known_vector() {
         // MD5("abc") is a well-known vector; used only as a transport check.
         assert_eq!(
-            agora_core::download::md5_hex(b"abc"),
+            crate::hash::md5_hex(b"abc"),
             "900150983cd24fb0d6963f7d28e17f72"
         );
     }

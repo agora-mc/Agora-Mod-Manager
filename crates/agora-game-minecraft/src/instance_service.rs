@@ -817,7 +817,7 @@ impl InstanceService {
             // A stored ID that would not survive sanitizing is damaged data;
             // it is reported, not repaired.
             let result = if !instance_id.is_empty()
-                && agora_core::paths::sanitize_id(&instance_id) == instance_id
+                && agora_game_api::path::sanitize_id(&instance_id) == instance_id
             {
                 self.health_report(&instance_id)
             } else {
@@ -1392,8 +1392,8 @@ impl InstanceService {
                 message: "Clone name must not be empty.".into(),
             });
         }
-        let new_id = agora_core::paths::sanitize_id(request.new_name.trim());
-        agora_core::app_paths::validate_path_component(&new_id).map_err(|_| {
+        let new_id = agora_game_api::path::sanitize_id(request.new_name.trim());
+        agora_game_api::path::validate_path_component(&new_id).map_err(|_| {
             LauncherError::Generic {
                 code: "ERR_INVALID_INSTANCE_NAME".into(),
                 message: format!("'{new_id}' is not a valid instance identifier."),
@@ -2060,8 +2060,8 @@ impl InstanceService {
     }
 
     fn validate_id(&self, instance_id: &str) -> LauncherResult<String> {
-        let sanitized = agora_core::paths::sanitize_id(instance_id);
-        agora_core::app_paths::validate_path_component(&sanitized)?;
+        let sanitized = agora_game_api::path::sanitize_id(instance_id);
+        agora_game_api::path::validate_path_component(&sanitized)?;
         Ok(sanitized)
     }
 
@@ -4631,9 +4631,9 @@ $#
 
         #[test]
         fn instance_ids_with_a_colon_are_refused() {
-            assert!(agora_core::app_paths::validate_path_component("pack:stream").is_err());
-            assert!(agora_core::app_paths::validate_path_component("C:pack").is_err());
-            assert!(agora_core::app_paths::validate_path_component("pack").is_ok());
+            assert!(agora_game_api::path::validate_path_component("pack:stream").is_err());
+            assert!(agora_game_api::path::validate_path_component("C:pack").is_err());
+            assert!(agora_game_api::path::validate_path_component("pack").is_ok());
         }
     }
 }

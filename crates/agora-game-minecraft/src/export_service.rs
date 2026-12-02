@@ -47,7 +47,7 @@ fn sha1_and_sha512(path: &Path) -> Option<(String, String)> {
 /// Unknown formats are rejected here, so the desktop can refuse before it asks
 /// the user where to save.
 pub fn default_export_file_name(instance_id: &str, format: &str) -> LauncherResult<String> {
-    let safe_id = agora_core::paths::sanitize_id(instance_id);
+    let safe_id = agora_game_api::path::sanitize_id(instance_id);
     if safe_id.is_empty() {
         return Err(LauncherError::Generic {
             code: "ERR_INVALID_INSTANCE".into(),

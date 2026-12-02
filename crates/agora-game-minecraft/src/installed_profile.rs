@@ -16,8 +16,9 @@
 //!   `trusted_unhashed_library_paths` **only** when a valid receipt binds
 //!   the current profile hash + curated installer SHA.
 
+use crate::hash::{sha1_hex, sha256_hex};
 use crate::launch::{merge_forge_version, parse_maven_descriptor, VersionInfo};
-use agora_core::download::{sha1_hex, sha256_hex, stable_version_json};
+use agora_core::download::stable_version_json;
 use agora_core::network;
 use agora_game_api::{ArchiveLimits, SafeArchive};
 use serde::{Deserialize, Serialize};
@@ -1820,7 +1821,7 @@ pub fn create_receipt_for_installed_profile(
             }
         }
 
-        let sha = agora_core::download::sha256_hex(&data);
+        let sha = crate::hash::sha256_hex(&data);
 
         // Before these bytes become the trusted SHA-256 for this artifact,
         // check them against every SHA-1 the profile publishes for it.
@@ -1894,7 +1895,7 @@ pub fn create_receipt_for_installed_profile(
 /// Read an entire regular file with a size bound, returning SHA-256 hex.
 pub fn file_sha256_hex(path: &Path, max_bytes: u64) -> Result<String, ProfileIssue> {
     let data = read_bounded_file(path, max_bytes)?;
-    Ok(agora_core::download::sha256_hex(&data))
+    Ok(crate::hash::sha256_hex(&data))
 }
 
 // ---------------------------------------------------------------------------
@@ -3724,7 +3725,7 @@ mod tests {
         // The unhashed library should have a SHA-256 entry.
         assert!(generated.contains_key("net/minecraft/legacy/1.0/legacy-1.0.jar"));
         // The hash should be the SHA-256 of "generated library content".
-        let expected = agora_core::download::sha256_hex(b"generated library content");
+        let expected = crate::hash::sha256_hex(b"generated library content");
         assert_eq!(
             generated
                 .get("net/minecraft/legacy/1.0/legacy-1.0.jar")
@@ -3865,7 +3866,7 @@ mod tests {
             1,
             "should have exactly one generated artifact entry"
         );
-        let expected_hash = agora_core::download::sha256_hex(b"exact content for hash check");
+        let expected_hash = crate::hash::sha256_hex(b"exact content for hash check");
         assert_eq!(
             generated
                 .get("net/minecraft/legacy/1.0/legacy-1.0.jar")

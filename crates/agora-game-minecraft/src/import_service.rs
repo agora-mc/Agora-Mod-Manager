@@ -1004,7 +1004,7 @@ impl ImportService {
             }
         };
 
-        let sanitized = agora_core::paths::sanitize_id(&target_instance_id);
+        let sanitized = agora_game_api::path::sanitize_id(&target_instance_id);
         let instance_dir = match self.ctx.paths.instance_dir(&sanitized) {
             Ok(d) => d,
             Err(e) => {

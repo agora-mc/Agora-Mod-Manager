@@ -1031,7 +1031,7 @@ pub async fn install_raw_modrinth(
     let bytes = download_mod_bytes(&candidate.download_url).await?;
 
     // Verify SHA-1 against the Modrinth-published hash.
-    let actual_sha1 = agora_core::download::sha1_hex(&bytes);
+    let actual_sha1 = crate::hash::sha1_hex(&bytes);
     if actual_sha1 != expected_sha1 {
         return Err(LauncherError::HashMismatch);
     }
@@ -1066,7 +1066,7 @@ pub async fn install_raw_modrinth(
     // We store SHA-256 of the bytes in the manifest (consistent with the rest
     // of the manifest schema which uses sha256 for all entries), while the
     // install was verified against Modrinth's SHA-1.
-    let sha256 = agora_core::download::sha256_hex(&bytes);
+    let sha256 = crate::hash::sha256_hex(&bytes);
     let metadata = parse_jar_metadata(&mod_path);
     let installed_mod = InstalledMod {
         hash_verified: true,

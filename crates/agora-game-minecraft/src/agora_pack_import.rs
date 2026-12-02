@@ -674,7 +674,7 @@ async fn install_one(
             ),
         );
     };
-    if !agora_core::app_paths::is_safe_file_name(&candidate.filename) {
+    if !agora_game_api::path::is_safe_file_name(&candidate.filename) {
         return failed(
             entry,
             "The source offers a file with an unsafe name; it was not installed.",
@@ -1769,8 +1769,8 @@ pub async fn retry_agora_pack_entries_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::{sha1_hex, sha256_hex, sha512_hex};
     use crate::install_service::{ExpectedHashes, InstallRequest, InstallSource, InstallTarget};
-    use agora_core::download::{sha1_hex, sha256_hex, sha512_hex};
     use agora_core::helpers::read_manifest;
     use std::sync::Mutex;
 
@@ -2376,7 +2376,7 @@ mod tests {
         let (ctx, root) = temp_ctx_with_instance();
         let bytes = b"jar bytes";
         let sha1 = sha1_hex(bytes);
-        let sha256 = agora_core::download::sha256_hex(bytes);
+        let sha256 = crate::hash::sha256_hex(bytes);
         commit(&ctx, bytes, &sha1, Some(&sha256)).unwrap();
         assert!(ctx
             .paths
@@ -3394,7 +3394,7 @@ mod tests {
         let (ctx, root) = temp_ctx_with_instance();
         let bytes = b"jar bytes";
         let sha1 = sha1_hex(bytes);
-        let wrong = agora_core::download::sha512_hex(b"other bytes");
+        let wrong = crate::hash::sha512_hex(b"other bytes");
         let err = commit_with_sha512(&ctx, bytes, &sha1, None, Some(&wrong)).unwrap_err();
         assert_eq!(err.code(), "ERR_HASH_MISMATCH");
         assert!(!ctx
@@ -3404,7 +3404,7 @@ mod tests {
             .join("mods")
             .join("m.jar")
             .exists());
-        let right = agora_core::download::sha512_hex(bytes);
+        let right = crate::hash::sha512_hex(bytes);
         commit_with_sha512(&ctx, bytes, &sha1, None, Some(&right)).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }

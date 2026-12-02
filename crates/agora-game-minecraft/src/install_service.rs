@@ -288,10 +288,12 @@ impl InstallService {
 
     /// Validate instance ID and load its manifest + registry revision.
     pub fn load_instance(&self, instance_id: &str) -> LauncherResult<InstanceLoadResult> {
-        let sanitized = ac::paths::sanitize_id(instance_id);
-        ac::app_paths::validate_path_component(&sanitized).map_err(|_| LauncherError::Generic {
-            code: "ERR_INVALID_INSTANCE".into(),
-            message: "Invalid instance ID.".into(),
+        let sanitized = agora_game_api::path::sanitize_id(instance_id);
+        agora_game_api::path::validate_path_component(&sanitized).map_err(|_| {
+            LauncherError::Generic {
+                code: "ERR_INVALID_INSTANCE".into(),
+                message: "Invalid instance ID.".into(),
+            }
         })?;
         let instance_dir = self.ctx.paths.instance_dir(&sanitized)?;
         let manifest_path = self.ctx.paths.instance_manifest(&sanitized)?;
@@ -554,7 +556,7 @@ impl InstallService {
         filename: &str,
         pinned: bool,
     ) -> LauncherResult<bool> {
-        let sanitized = ac::paths::sanitize_id(instance_id);
+        let sanitized = agora_game_api::path::sanitize_id(instance_id);
         let _guard = self.mutation_guard(&sanitized, "set_update_pinned")?;
         let manifest_path = self.ctx.paths.instance_manifest(&sanitized)?;
         let mut manifest = ac::helpers::read_manifest(&manifest_path)?;
@@ -644,7 +646,7 @@ impl InstallService {
         }
         // The name becomes a path under the instance: it must be one portable
         // file name, whatever the source or the pack claims.
-        if !agora_core::app_paths::is_safe_file_name(filename) {
+        if !agora_game_api::path::is_safe_file_name(filename) {
             return Err(LauncherError::Generic {
                 code: "ERR_INVALID_FILENAME".into(),
                 message: format!("'{filename}' is not a safe file name; nothing was installed."),

@@ -1,11 +1,11 @@
 //! Downloads from the loader catalog's allowlist. Installer jars use
 //! catalog pins, and generated profile libraries use Maven checksums.
 
+use crate::hash::{sha1_hex, sha256_hex, sha512_hex};
 use crate::launch::LibraryArtifact;
 use crate::loader_manifests;
 use agora_core::{
     artifact_hash::verify_download,
-    download::{sha1_hex, sha256_hex, sha512_hex},
     error::{LauncherError, LauncherResult},
     http_client::{self, ClientCategory, HttpClients},
     network::sanitized_url_for_log,

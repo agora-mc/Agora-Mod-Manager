@@ -153,7 +153,7 @@ pub fn templates_root(app_data_dir: &Path) -> PathBuf {
 }
 
 fn template_dir(root: &Path, id: &str) -> Result<PathBuf, String> {
-    let sanitized = agora_core::paths::sanitize_id(id);
+    let sanitized = agora_game_api::path::sanitize_id(id);
     if sanitized.is_empty() || sanitized != id {
         return Err(format!("Invalid template id '{id}'."));
     }
@@ -354,7 +354,7 @@ fn write_template(root: &Path, template: &InstanceTemplate) -> Result<(), String
 /// what the default-template setting and instance rows point at. The name slug
 /// is appended only so the directory is recognizable on disk.
 pub fn new_template_id(name: &str) -> Result<String, String> {
-    let slug: String = agora_core::paths::sanitize_id(name)
+    let slug: String = agora_game_api::path::sanitize_id(name)
         .chars()
         .take(24)
         .collect();

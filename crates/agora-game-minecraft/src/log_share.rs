@@ -42,8 +42,8 @@ pub struct SharedLog {
 }
 
 fn instance_dir(ctx: &Ctx, instance_id: &str) -> LauncherResult<PathBuf> {
-    let id = agora_core::paths::sanitize_id(instance_id);
-    agora_core::app_paths::validate_path_component(&id)?;
+    let id = agora_game_api::path::sanitize_id(instance_id);
+    agora_game_api::path::validate_path_component(&id)?;
     ctx.paths.instance_dir(&id)
 }
 
@@ -72,7 +72,7 @@ pub fn shareable_logs(ctx: &Ctx, instance_id: &str) -> LauncherResult<Vec<Sharea
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            if !name.ends_with(".txt") || !agora_core::app_paths::is_safe_file_name(&name) {
+            if !name.ends_with(".txt") || !agora_game_api::path::is_safe_file_name(&name) {
                 return None;
             }
             describe(

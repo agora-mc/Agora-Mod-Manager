@@ -25,11 +25,11 @@
 
 use crate::instance_service::TrashFn;
 use agora_core::{
-    app_paths::validate_path_component,
     ctx::Ctx,
     error::{LauncherError, LauncherResult},
     lock_manager::LockResource,
 };
+use agora_game_api::path::validate_path_component;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};

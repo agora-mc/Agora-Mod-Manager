@@ -2245,7 +2245,7 @@ pub fn apply_pack_update(
     resolutions: &BTreeMap<String, ConflictResolution>,
     allow_while_running: bool,
 ) -> Result<PackUpdateOutcome, String> {
-    let sanitized = agora_core::paths::sanitize_id(instance_id);
+    let sanitized = agora_game_api::path::sanitize_id(instance_id);
     let staged_dir = ctx
         .paths
         .staging_dir(&format!("pack-update-{sanitized}"))

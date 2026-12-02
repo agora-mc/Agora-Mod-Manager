@@ -16,6 +16,7 @@ pub mod dependency_service;
 pub mod download_cache;
 pub mod export_service;
 pub mod gc;
+pub mod hash;
 pub mod health;
 pub mod import;
 pub mod import_service;
