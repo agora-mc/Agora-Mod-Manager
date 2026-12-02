@@ -113,6 +113,104 @@ pub async fn run_network_diagnostics(app: &AppHandle) -> Vec<DiagnosticCheck> {
     agora_core::governance::run_network_diagnostics(&ctx).await
 }
 
+pub mod commands {
+    use crate::error::{LauncherError, LauncherResult};
+    use crate::governance::{
+        DiagnosticCheck, GovernanceConfig, GovernanceEvent, GovernanceSummary, ItemVote,
+        ItemVoteState,
+    };
+    use crate::state::LauncherState;
+
+    /// Return the resolved governance configuration.
+    #[tauri::command]
+    pub async fn get_governance_config(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+    ) -> LauncherResult<GovernanceConfig> {
+        Ok(crate::governance::get_governance_config(&app))
+    }
+
+    /// Fetch the governance summary for a single registry item.
+    #[tauri::command]
+    pub async fn get_governance_summary(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+        item_id: String,
+    ) -> LauncherResult<Option<GovernanceSummary>> {
+        tokio::task::spawn_blocking(move || {
+            crate::governance::get_governance_summary(&app, &item_id)
+        })
+        .await
+        .map_err(|_| LauncherError::Generic {
+            code: "ERR_GOVERNANCE_QUERY".to_string(),
+            message: "Governance summary query failed.".to_string(),
+        })?
+    }
+
+    /// Return the signed-in user's vote on an item's GitHub vote issue.
+    #[tauri::command]
+    pub async fn get_item_vote(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+        item_id: String,
+    ) -> LauncherResult<ItemVoteState> {
+        crate::governance::get_item_vote(&app, item_id).await
+    }
+
+    /// Set, switch, or retract the signed-in user's item vote.
+    #[tauri::command]
+    pub async fn set_item_vote(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+        item_id: String,
+        vote: Option<ItemVote>,
+    ) -> LauncherResult<ItemVoteState> {
+        crate::governance::set_item_vote(&app, item_id, vote).await
+    }
+
+    /// List governance events, optionally filtered by item_id.
+    #[tauri::command]
+    pub async fn list_governance_events(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+        item_id: Option<String>,
+    ) -> LauncherResult<Vec<GovernanceEvent>> {
+        tokio::task::spawn_blocking(move || {
+            crate::governance::list_governance_events(&app, item_id.as_deref())
+        })
+        .await
+        .map_err(|_| LauncherError::Generic {
+            code: "ERR_GOVERNANCE_QUERY".to_string(),
+            message: "Governance events query failed.".to_string(),
+        })?
+    }
+
+    /// Run read-only governance diagnostics combining sync + async checks.
+    ///
+    /// 1. Spawn_blocking for sync checks (oauth, token, repo, schema tables, parses).
+    /// 2. Await async network checks (repo metadata, issues, discussions, labels).
+    /// 3. Merge and return all `Vec<DiagnosticCheck>`.
+    #[tauri::command]
+    pub async fn run_governance_diagnostics(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+    ) -> LauncherResult<Vec<DiagnosticCheck>> {
+        let sync_app = app.clone();
+        let mut sync_checks: Vec<DiagnosticCheck> =
+            tokio::task::spawn_blocking(move || crate::governance::run_sync_diagnostics(&sync_app))
+                .await
+                .map_err(|_| LauncherError::Generic {
+                    code: "ERR_GOVERNANCE_DIAGNOSTICS".to_string(),
+                    message: "Governance sync diagnostics task failed.".to_string(),
+                })?;
+
+        let net_checks = crate::governance::run_network_diagnostics(&app).await;
+
+        sync_checks.extend(net_checks);
+        Ok(sync_checks)
+    }
+}
+
 #[cfg(test)]
 mod http_policy_tests {
     #[test]

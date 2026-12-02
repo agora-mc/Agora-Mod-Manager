@@ -171,3 +171,224 @@ pub async fn invalidate(cache: &SharedVersionCache) {
     let mut c = cache.write().await;
     c.entry = None;
 }
+
+/// Global version list cache for paginated mod version resolution.
+static VERSION_CACHE: std::sync::LazyLock<SharedVersionCache> = std::sync::LazyLock::new(new_cache);
+
+/// List available mod versions for a registry item, resolving live data from
+/// the upstream source (GitHub Releases or Modrinth).  Uses a bi-directional
+/// initial fetch: page 1 (newest) first, then tail pages (oldest) when the
+/// user's MC version isn't found on the first page, so older-version users
+/// see compatible versions at the top without scrolling through hundreds of
+/// newer releases.
+///
+/// The result is cached and the first page is returned immediately.  Remaining
+/// pages are fetched lazily via `list_mod_versions_load_more`.
+#[tauri::command]
+pub async fn list_mod_versions(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+    instance_id: Option<String>,
+    item_id: String,
+) -> crate::error::LauncherResult<ModVersionPage> {
+    // When no instance is provided (e.g. the Versions tab browsing without
+    // an instance selected), use empty strings so all releases are fetched
+    // without compatibility filtering.
+    let (mc_ver, loader) = match &instance_id {
+        Some(id) => {
+            let inst = crate::mod_install::load_instance_info(&app, id)?;
+            (inst.minecraft_version, inst.loader)
+        }
+        None => (String::new(), String::new()),
+    };
+    let item = crate::mod_install::load_registry_item(&app, &item_id)?;
+
+    // A GitHub source gets the paginated release browser; everything else
+    // resolves through the generic path, which walks the item's sources in
+    // order.
+    let listing = crate::mod_install::version_listing_source(&app, &item)?;
+    let listing_strategy = listing
+        .as_ref()
+        .map(|source| source.strategy.as_str())
+        .unwrap_or("");
+
+    match listing_strategy {
+        "github_release" => {
+            let repo = listing
+                .as_ref()
+                .map(|source| source.identifier.clone())
+                .unwrap_or_default();
+            let (all_versions, total_pages, pages_fetched) =
+                crate::mod_install::resolve_github_releases_initial(&app, &repo, &mc_ver, &loader)
+                    .await?;
+            let pages_set: BTreeSet<u32> = pages_fetched.into_iter().collect();
+            let total = all_versions.len();
+            load_versions(
+                &VERSION_CACHE,
+                &item_id,
+                &mc_ver,
+                &loader,
+                &repo,
+                listing_strategy,
+                all_versions,
+                total_pages,
+                pages_set,
+            )
+            .await;
+            let page = get_page(&VERSION_CACHE, &item_id, &mc_ver, &loader, 0)
+                .await
+                .unwrap_or_else(|| ModVersionPage {
+                    items: Vec::new(),
+                    has_more: false,
+                    total,
+                });
+            Ok(page)
+        }
+        // Every other strategy returns its whole list in one shot (no
+        // pagination). `mc_ver`/`loader` are empty when no instance is
+        // selected, which asks each source for its unfiltered version list.
+        _ => {
+            let all_versions =
+                crate::mod_install::list_mod_versions_for(&app, &item_id, &mc_ver, &loader).await?;
+            let total = all_versions.len();
+            let pages_set: BTreeSet<u32> = [1].into_iter().collect();
+            // Record the source that actually produced the list, so a later
+            // "load more" targets that source rather than the item's primary.
+            let resolved = all_versions
+                .first()
+                .and_then(|candidate| {
+                    Some((
+                        candidate.source_identifier.clone()?,
+                        candidate.source_strategy.clone()?,
+                    ))
+                })
+                .unwrap_or_else(|| {
+                    (
+                        listing
+                            .as_ref()
+                            .map(|source| source.identifier.clone())
+                            .unwrap_or_else(|| item.source_identifier.clone()),
+                        listing_strategy.to_string(),
+                    )
+                });
+            load_versions(
+                &VERSION_CACHE,
+                &item_id,
+                &mc_ver,
+                &loader,
+                &resolved.0,
+                &resolved.1,
+                all_versions,
+                1,
+                pages_set,
+            )
+            .await;
+            let page = get_page(&VERSION_CACHE, &item_id, &mc_ver, &loader, 0)
+                .await
+                .unwrap_or_else(|| ModVersionPage {
+                    items: Vec::new(),
+                    has_more: false,
+                    total,
+                });
+            Ok(page)
+        }
+    }
+}
+
+/// Load the next page of mod versions from the cache.  If the cache doesn't
+/// have enough data yet, it fetches the next batch of GitHub pages lazily
+/// and extends the cache before returning.
+#[tauri::command]
+pub async fn list_mod_versions_load_more(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+    instance_id: Option<String>,
+    item_id: String,
+    page: usize,
+) -> crate::error::LauncherResult<ModVersionPage> {
+    let (mc_ver, loader) = match &instance_id {
+        Some(id) => {
+            let inst = crate::mod_install::load_instance_info(&app, id)?;
+            (inst.minecraft_version, inst.loader)
+        }
+        None => (String::new(), String::new()),
+    };
+
+    // Check if the cache already has enough data for this page.
+    if let Some(page_data) = get_page(&VERSION_CACHE, &item_id, &mc_ver, &loader, page).await {
+        let need_more = page_data.items.is_empty() && page_data.has_more;
+        if !need_more {
+            return Ok(page_data);
+        }
+    }
+
+    // Cache miss or empty page — fetch more pages from whichever source built
+    // this entry. The item's primary source is not necessarily that source.
+    let entry = get_entry(&VERSION_CACHE, &item_id, &mc_ver, &loader).await;
+    let (pages_fetched, total_pages, source_identifier) = match &entry {
+        Some(e) => (
+            e.pages_fetched.clone(),
+            e.total_pages,
+            e.source_identifier.clone(),
+        ),
+        None => {
+            // Shouldn't happen if list_mod_versions was called first,
+            // but guard against it.
+            return Err(crate::error::LauncherError::Generic {
+                code: "ERR_VERSION_CACHE_MISS".to_string(),
+                message: "Version cache is empty. Call list_mod_versions first.".to_string(),
+            });
+        }
+    };
+
+    // Build the set of unfetched page numbers.
+    let to_fetch: Vec<u32> = (2..=total_pages)
+        .filter(|p| !pages_fetched.contains(p))
+        .collect();
+
+    if to_fetch.is_empty() {
+        // All pages already fetched — nothing more to load.
+        return get_page(&VERSION_CACHE, &item_id, &mc_ver, &loader, page)
+            .await
+            .ok_or_else(|| crate::error::LauncherError::Generic {
+                code: "ERR_VERSION_CACHE_MISS".to_string(),
+                message: "Cache entry vanished.".to_string(),
+            });
+    }
+
+    // Fetch the next up-to-3 unfetched pages concurrently.
+    let batch: Vec<u32> = to_fetch.into_iter().take(3).collect();
+
+    let results = crate::mod_install::fetch_github_versions_batch(
+        &app,
+        &source_identifier,
+        &mc_ver,
+        &loader,
+        &batch,
+    )
+    .await?;
+
+    let page_nums: Vec<u32> = results.iter().map(|(p, _)| *p).collect();
+    let mut all_more: Vec<ModVersionCandidate> = Vec::new();
+    for (_p, cands) in results {
+        all_more.extend(cands);
+    }
+
+    extend_versions(
+        &VERSION_CACHE,
+        &item_id,
+        &mc_ver,
+        &loader,
+        all_more,
+        &page_nums,
+    )
+    .await;
+
+    // Now try again for the requested page.
+    get_page(&VERSION_CACHE, &item_id, &mc_ver, &loader, page)
+        .await
+        .ok_or_else(|| crate::error::LauncherError::Generic {
+            code: "ERR_VERSION_CACHE_MISS".to_string(),
+            message: "Cache entry vanished after extend.".to_string(),
+        })
+}

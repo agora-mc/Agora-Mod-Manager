@@ -125,3 +125,91 @@ pub async fn install_raw_modrinth(
     svc.install_raw_modrinth(instance_id, project_id, candidate, project_type)
         .await
 }
+
+pub mod commands {
+    use crate::error::{LauncherError, LauncherResult};
+    use crate::modrinth_raw;
+    use crate::state::LauncherState;
+
+    /// Whether the Modrinth integration is currently enabled (§6.3 toggle).
+    #[tauri::command]
+    pub async fn is_modrinth_enabled(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+    ) -> LauncherResult<bool> {
+        Ok(modrinth_raw::is_modrinth_enabled(&app))
+    }
+
+    /// Live search of all of Modrinth (uncurated, §6.3). Gated by the
+    /// `modrinth_enabled` setting; returns `Err(ModrinthDisabled)` when off.
+    #[tauri::command]
+    pub async fn search_modrinth(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+        params: modrinth_raw::ModrinthSearchParams,
+    ) -> LauncherResult<modrinth_raw::ModrinthSearchPage> {
+        let ctx = crate::core_context(&app)?;
+        modrinth_raw::search_modrinth(&ctx.http_clients, &app, &params).await
+    }
+
+    /// List Modrinth category tags for the filter UI.
+    #[tauri::command]
+    pub async fn list_modrinth_categories(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+    ) -> LauncherResult<Vec<modrinth_raw::ModrinthCategoryInfo>> {
+        let ctx = crate::core_context(&app)?;
+        modrinth_raw::list_modrinth_categories(&ctx.http_clients, &app).await
+    }
+
+    /// List Modrinth loader tags for the filter UI.
+    #[tauri::command]
+    pub async fn list_modrinth_loaders(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+    ) -> LauncherResult<Vec<modrinth_raw::ModrinthLoaderInfo>> {
+        let ctx = crate::core_context(&app)?;
+        modrinth_raw::list_modrinth_loaders(&ctx.http_clients, &app).await
+    }
+
+    /// List Modrinth game version tags for the filter UI.
+    #[tauri::command]
+    pub async fn list_modrinth_game_versions(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+    ) -> LauncherResult<Vec<modrinth_raw::ModrinthGameVersionInfo>> {
+        let ctx = crate::core_context(&app)?;
+        modrinth_raw::list_modrinth_game_versions(&ctx.http_clients, &app).await
+    }
+
+    /// List raw Modrinth versions for a project, optionally scoped to an
+    /// instance's Minecraft version and loader.
+    #[tauri::command]
+    pub async fn list_raw_modrinth_versions(
+        app: tauri::AppHandle,
+        _state: tauri::State<'_, LauncherState>,
+        instance_id: Option<String>,
+        project_id: String,
+        project_type: Option<String>,
+    ) -> LauncherResult<Vec<modrinth_raw::RawModrinthVersionCandidate>> {
+        let ctx = crate::core_context(&app)?;
+        modrinth_raw::list_raw_modrinth_versions(
+            &ctx.http_clients,
+            &app,
+            instance_id.as_deref(),
+            &project_id,
+            project_type.as_deref(),
+        )
+        .await
+    }
+
+    /// Fetch a single Modrinth project's full details (including body markdown).
+    #[tauri::command]
+    pub async fn fetch_modrinth_project(
+        app: tauri::AppHandle,
+        project_id: String,
+    ) -> Result<modrinth_raw::ModrinthProjectFull, LauncherError> {
+        let ctx = crate::core_context(&app)?;
+        modrinth_raw::fetch_project_full(&ctx.http_clients, &app, &project_id).await
+    }
+}

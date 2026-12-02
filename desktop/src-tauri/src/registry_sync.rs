@@ -86,3 +86,32 @@ pub fn seed_from_local_build<R: tauri::Runtime>(
         })?;
     agora_core::registry_sync::seed_from_local_build(&base)
 }
+
+/// Check GitHub Releases for a registry.db update and download + verify it.
+#[tauri::command]
+pub async fn check_registry_update(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+    force: Option<bool>,
+) -> agora_core::error::LauncherResult<RegistryStatus> {
+    check_and_download_update(&app, force.unwrap_or(false)).await
+}
+
+/// Return current registry status without network check.
+#[tauri::command]
+pub async fn get_registry_status(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+) -> agora_core::error::LauncherResult<RegistryStatus> {
+    Ok(get_status(&app))
+}
+
+/// What the most recent outbound requests reported: reachable, unreachable, or
+/// nothing tried yet. The Privacy page and offline banner show this instead of
+/// the browser's `navigator.onLine`, which says nothing about whether requests
+/// actually get through.
+#[tauri::command]
+pub async fn get_connectivity_status(
+) -> agora_core::error::LauncherResult<agora_core::connectivity::ConnectivitySnapshot> {
+    Ok(agora_core::connectivity::snapshot())
+}
