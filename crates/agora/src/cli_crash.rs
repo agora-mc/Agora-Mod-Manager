@@ -26,6 +26,65 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use clap::Subcommand;
+
+use crate::{cli_content_parity, OutputFormat};
+
+#[derive(Subcommand)]
+pub(crate) enum CrashCmd {
+    /// List crash reports for an instance.
+    List { instance: String },
+    /// Read the content of a crash report file.
+    Inspect { instance: String, file: String },
+    /// Print the newest stored crash answer for an instance.
+    Last { instance: String },
+    /// Print a stored crash answer by session id.
+    Show { session: String },
+    /// Print the pattern across this instance's crash logs and stored crash answers.
+    Patterns { instance: String },
+    /// Collect recent logs and run the full local crash investigation.
+    Investigate {
+        instance: String,
+        /// Add an explicit diagnostic text file. May be repeated.
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Search from an RFC 3339 time, or this long before now (for example `90m`, `2h`, `1d`).
+        /// Without it, the newest session's window is used, or the last hour.
+        #[arg(long, value_name = "TIME")]
+        since: Option<String>,
+    },
+    /// Diagnose crash files against an instance, or on their own when none is named.
+    Analyze {
+        /// The crash file to read. May be repeated. Not needed with --paste.
+        #[arg(required_unless_present = "paste")]
+        files: Vec<PathBuf>,
+        /// Read the crash text from stdin as a pasted fragment. The crash rules' snippet parsers
+        /// may read it, and the answer says the text was a snippet.
+        #[arg(long)]
+        paste: bool,
+        /// Analyze each file as its own crash, then summarize the pattern across them.
+        #[arg(long)]
+        each: bool,
+        /// The instance the crash came from. Lets an inspector open a file in its deployed view.
+        #[arg(long = "instance")]
+        instance: Option<String>,
+        /// A plugin development folder to read crash rules from. May be repeated.
+        #[arg(long = "plugin-dir")]
+        plugin_dirs: Vec<PathBuf>,
+        /// The game version the crash came from, when you know it.
+        #[arg(long = "game-version")]
+        game_version: Option<String>,
+        /// Run a script parser from a --plugin-dir folder. Without it, such a folder is refused.
+        #[arg(long = "allow-code")]
+        allow_code: bool,
+        /// With --json, also print what each parser found. For writing and checking rules.
+        #[arg(long, requires = "json")]
+        facts: bool,
+    },
+    #[command(flatten)]
+    Parity(crate::cli_content_parity::CrashParityCmd),
+}
+
 /// The packs and script host a live session analysis runs with, loaded the same way `crash
 /// analyze` loads them: every installed plugin's packs, the packs compiled into Agora, and the
 /// script host activated for any that need one.
@@ -1281,9 +1340,276 @@ fn reason_words(reason: CouldNotCheckReason) -> &'static str {
     }
 }
 
+/// When a session ran and how it ended, for telling a reader which answer they are seeing.
+fn describe_session(session: &agora_core::crash_live::SessionBrief) -> String {
+    let how = match session.verdict {
+        Some(SessionVerdict::Crashed { .. }) => "crashed",
+        Some(SessionVerdict::FailedToStart) => "did not start",
+        Some(SessionVerdict::Froze) => "froze",
+        Some(SessionVerdict::Stopped) => "was stopped",
+        Some(SessionVerdict::Normal) => "closed normally",
+        Some(SessionVerdict::ClosedUnknown) => "ended, but Agora could not tell how",
+        None => "its ending was not recorded",
+    };
+    match &session.ended_at {
+        Some(ended) => format!("that ended {ended} ({how})"),
+        None => format!("that started {} ({how})", session.started_at),
+    }
+}
+
+/// The one-line answer for `crash list`: the engine's headline, or why it has none.
+fn crash_answer_summary(answer: &agora_core::crash_live::StoredAnswer) -> String {
+    use agora_core::crash_live::StoredAnswer;
+    match answer {
+        StoredAnswer::Analyzed { answer, .. } => answer
+            .headline
+            .get("en")
+            .cloned()
+            .unwrap_or_else(|| "an answer with no headline".to_string()),
+        StoredAnswer::NothingToRead { why } => format!("nothing to read: {why}"),
+        StoredAnswer::CouldNotAnalyze { why } => format!("could not analyze: {why}"),
+    }
+}
+
+/// Close this instance's sessions nobody watched to the end and diagnose the evidence written
+/// since they started, before a stored answer is read. Best effort: a failed pack load is reported
+/// and the answers already stored are still read.
+pub(crate) fn catch_up_crash_answers(ctx: &agora_core::ctx::Ctx, instance: &str) {
+    let live = match load_live_packs(ctx) {
+        Ok(live) => live,
+        Err(error) => {
+            eprintln!("Warning: unwatched crash sessions were not checked: {error}");
+            return;
+        }
+    };
+    let instances = agora_game_minecraft::installed_content::MinecraftInstanceProvider;
+    let report = agora_core::crash_live::catch_up(
+        ctx,
+        instance,
+        agora_core::crash_live::LivePacks {
+            packs: &live.packs,
+            built_in: &live.built_in,
+            host: live.host.as_ref(),
+            instances: Some(&instances),
+        },
+    );
+    for session in report.sessions {
+        if session.answer.is_some() {
+            eprintln!(
+                "Closed session '{}', which was not watched to the end, and checked it for a crash.",
+                session.session_id
+            );
+        }
+    }
+    report_user_files_catch_up(report.user_files.as_ref());
+}
+
+/// Say what a catch-up did with per-user files, including the command to finish a restore that is
+/// still blocked. Never returns success for a journal that is still swapped in.
+pub(crate) fn report_user_files_catch_up(user: Option<&agora_core::crash_live::UserFilesCatchUp>) {
+    let Some(user) = user else {
+        return;
+    };
+    if let Some(error) = &user.error {
+        eprintln!(
+            "Warning: {}",
+            agora_core::game_user_files::restore_failure_message(error, &user.game, &user.store)
+        );
+    } else if user.restored > 0 {
+        eprintln!(
+            "Restored {} per-user file(s); {} changed during the session and stayed in the instance.",
+            user.restored, user.changed
+        );
+    }
+}
+
+pub(crate) async fn run_crash_command(
+    action: CrashCmd,
+    ctx: &agora_core::ctx::Ctx,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    match action {
+        CrashCmd::Parity(action) => cli_content_parity::run_crash(action, ctx, output_fmt)?,
+        CrashCmd::List { instance } => {
+            catch_up_crash_answers(ctx, &instance);
+            let conn = ctx.db()?;
+            let answers = agora_core::crash_live::answers_for_instance(&conn, &instance)?;
+            if answers.is_empty() {
+                anyhow::bail!("No crash answer is stored for instance '{instance}'.");
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&answers)?);
+            } else {
+                let rows: Vec<Vec<String>> = answers
+                    .iter()
+                    .map(|stored| {
+                        vec![
+                            stored.session_id.clone(),
+                            stored.created_at.clone(),
+                            crash_answer_summary(&stored.answer),
+                        ]
+                    })
+                    .collect();
+                crate::print_table(&["Session", "When", "Answer"], &rows);
+            }
+        }
+        CrashCmd::Inspect { instance, file } => {
+            // Reading one raw crash report is a file operation, not a diagnosis: keep it and
+            // name no parser. The stored answers are read by `last` and `show`.
+            let valid = std::path::Path::new(&file)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == file);
+            if !valid {
+                anyhow::bail!("Invalid crash log filename.");
+            }
+            let path = ctx
+                .paths
+                .instance_dir(&instance)?
+                .join("crash-reports")
+                .join(&file);
+            let content = std::fs::read_to_string(&path)
+                .map_err(|error| anyhow::anyhow!("Could not read crash log '{file}': {error}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "filename": file,
+                        "content": content,
+                    })
+                );
+            } else {
+                println!("{}", content);
+            }
+        }
+        CrashCmd::Analyze {
+            files,
+            paste,
+            each,
+            instance,
+            plugin_dirs,
+            game_version,
+            allow_code,
+            facts,
+        } => {
+            run(
+                ctx,
+                AnalyzeArgs {
+                    files,
+                    paste,
+                    each,
+                    instance,
+                    plugin_dirs,
+                    game_version,
+                    allow_code,
+                    facts,
+                    json,
+                },
+            )
+            .await?;
+        }
+        CrashCmd::Last { instance } => {
+            catch_up_crash_answers(ctx, &instance);
+            let conn = ctx.db()?;
+            let context = agora_core::crash_live::latest_answer_with_context(&conn, &instance)?;
+            let newest_session = context.newest_session.as_ref();
+            let newest_has_answer = newest_session.is_some_and(|newest| {
+                context
+                    .answer
+                    .as_ref()
+                    .is_some_and(|answer| answer.session_id == newest.session_id)
+            });
+            if json {
+                let mut value = match &context.answer {
+                    Some(answer) => match serde_json::to_value(answer)? {
+                        serde_json::Value::Object(map) => map,
+                        _ => serde_json::Map::new(),
+                    },
+                    None => serde_json::Map::new(),
+                };
+                value.insert(
+                    "newest_session".to_string(),
+                    serde_json::to_value(newest_session)?,
+                );
+                value.insert(
+                    "answer_session".to_string(),
+                    serde_json::to_value(&context.answer_session)?,
+                );
+                value.insert(
+                    "newest_session_has_answer".to_string(),
+                    serde_json::Value::Bool(newest_has_answer),
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::Value::Object(value))?
+                );
+            } else {
+                if let Some(newest) = newest_session {
+                    if !newest_has_answer {
+                        println!(
+                            "The newest session {} has no crash answer yet.",
+                            describe_session(newest)
+                        );
+                    }
+                }
+                match (&context.answer, &context.answer_session) {
+                    (Some(stored), Some(session)) => {
+                        println!(
+                            "This answer is for the session {}.",
+                            describe_session(session)
+                        );
+                        print_stored(stored, false)?;
+                    }
+                    (Some(stored), None) => {
+                        println!(
+                            "This answer is for session {}, which the session history no longer lists.",
+                            stored.session_id
+                        );
+                        print_stored(stored, false)?;
+                    }
+                    (None, _) => {
+                        if newest_session.is_none() {
+                            println!(
+                                "No session or crash answer is stored for instance '{instance}'."
+                            );
+                        } else {
+                            println!("No earlier crash answer is stored for this instance.");
+                        }
+                    }
+                }
+            }
+        }
+        CrashCmd::Show { session } => {
+            let conn = ctx.db()?;
+            if let Some(record) = agora_core::session_ledger::get(&conn, &session)? {
+                catch_up_crash_answers(ctx, &record.instance_id);
+            }
+            let conn = ctx.db()?;
+            let Some(stored) = agora_core::crash_live::answer_for_session(&conn, &session)? else {
+                anyhow::bail!("No crash answer is stored for session '{session}'.");
+            };
+            print_stored(&stored, json)?;
+        }
+        CrashCmd::Patterns { instance } => {
+            run_patterns(ctx, &instance, json)?;
+        }
+        CrashCmd::Investigate {
+            instance,
+            files,
+            since,
+        } => {
+            investigate(ctx, &instance, &files, since.as_deref(), json).await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Cli, Commands};
+    use clap::Parser;
 
     fn check(reason: CouldNotCheckReason) -> CouldNotCheck {
         CouldNotCheck {
@@ -1331,5 +1657,173 @@ mod tests {
             player_could_not_check(std::slice::from_ref(&limitation)).len(),
             1
         );
+    }
+
+    // --- CLI parser tests for crash commands ---
+
+    #[test]
+    fn crash_list_parses() {
+        let cli =
+            Cli::try_parse_from(["agora", "crash", "list", "my-instance"]).expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Crash {
+                action: CrashCmd::List { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn crash_inspect_parses() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "crash",
+            "inspect",
+            "my-instance",
+            "crash-2024-01-01.txt",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Crash {
+                action: CrashCmd::Inspect { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn crash_last_and_show_parse() {
+        let last =
+            Cli::try_parse_from(["agora", "crash", "last", "my-instance"]).expect("should parse");
+        assert!(matches!(
+            last.command,
+            Commands::Crash {
+                action: CrashCmd::Last { .. }
+            }
+        ));
+        let show =
+            Cli::try_parse_from(["agora", "crash", "show", "session-1"]).expect("should parse");
+        assert!(matches!(
+            show.command,
+            Commands::Crash {
+                action: CrashCmd::Show { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn crash_patterns_parses() {
+        let cli = Cli::try_parse_from(["agora", "crash", "patterns", "my-instance"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Crash {
+                action: CrashCmd::Patterns { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn crash_investigate_parses() {
+        let cli = Cli::try_parse_from(["agora", "crash", "investigate", "my-instance"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Crash {
+                action: CrashCmd::Investigate { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn crash_analyze_parses_files_and_flags() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "crash",
+            "analyze",
+            "friend-crash.txt",
+            "forum-log.txt",
+            "--plugin-dir",
+            "./crash-rules",
+            "--game-version",
+            "1.2.3",
+            "--allow-code",
+        ])
+        .expect("should parse");
+        match cli.command {
+            Commands::Crash {
+                action:
+                    CrashCmd::Analyze {
+                        files,
+                        paste,
+                        each,
+                        instance,
+                        plugin_dirs,
+                        game_version,
+                        allow_code,
+                        facts,
+                    },
+            } => {
+                assert_eq!(files.len(), 2);
+                assert!(!paste);
+                assert!(!each);
+                assert_eq!(instance, None);
+                assert_eq!(plugin_dirs.len(), 1);
+                assert_eq!(game_version.as_deref(), Some("1.2.3"));
+                assert!(allow_code);
+                assert!(!facts);
+            }
+            _ => panic!("expected crash analyze"),
+        }
+    }
+
+    #[test]
+    fn crash_analyze_takes_an_instance_for_inspection() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "crash",
+            "analyze",
+            "friend-crash.txt",
+            "--instance",
+            "my-instance",
+        ])
+        .expect("should parse");
+        match cli.command {
+            Commands::Crash {
+                action: CrashCmd::Analyze { instance, .. },
+            } => assert_eq!(instance.as_deref(), Some("my-instance")),
+            _ => panic!("expected crash analyze"),
+        }
+    }
+
+    #[test]
+    fn crash_analyze_each_parses_as_a_flag_with_files() {
+        let cli =
+            Cli::try_parse_from(["agora", "crash", "analyze", "--each", "one.log", "two.log"])
+                .expect("should parse");
+        match cli.command {
+            Commands::Crash {
+                action: CrashCmd::Analyze { files, each, .. },
+            } => {
+                assert!(each);
+                assert_eq!(files.len(), 2);
+            }
+            _ => panic!("expected crash analyze"),
+        }
+    }
+
+    #[test]
+    fn crash_analyze_paste_reads_stdin_without_files() {
+        let cli = Cli::try_parse_from(["agora", "crash", "analyze", "--paste"])
+            .expect("--paste alone is enough");
+        match cli.command {
+            Commands::Crash {
+                action: CrashCmd::Analyze { files, paste, .. },
+            } => {
+                assert!(paste);
+                assert!(files.is_empty());
+            }
+            _ => panic!("expected crash analyze"),
+        }
     }
 }

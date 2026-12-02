@@ -111,7 +111,7 @@ pub async fn run(service: &PluginService, action: OfficialCmd, json: bool) -> an
             no_code,
             file,
         } => {
-            let plugin_id = crate::parse_plugin_id(&id)?;
+            let plugin_id = crate::cli_plugins::parse_plugin_id(&id)?;
             // `--yes` is the answer to both questions; `--no-code` withholds the
             // second. Core only applies the code answer to a first install.
             let consent = agora_core::plugins::Consent {
@@ -140,14 +140,14 @@ pub async fn run(service: &PluginService, action: OfficialCmd, json: bool) -> an
             report(&id, outcome, install_verb(was_installed), json, no_code)?;
         }
         OfficialCmd::Update { id, yes } => {
-            let plugin_id = crate::parse_plugin_id(&id)?;
+            let plugin_id = crate::cli_plugins::parse_plugin_id(&id)?;
             let outcome = service
                 .update_official(plugin_id.as_str(), yes, &service.http_fetcher())
                 .await?;
             report(&id, outcome, "Updated", json, false)?;
         }
         OfficialCmd::Rollback { id, yes } => {
-            let plugin_id = crate::parse_plugin_id(&id)?;
+            let plugin_id = crate::cli_plugins::parse_plugin_id(&id)?;
             let outcome = service
                 .rollback_official(plugin_id.as_str(), yes, &service.http_fetcher())
                 .await?;

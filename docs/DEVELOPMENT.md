@@ -262,6 +262,11 @@ A new or renamed Tauri command also needs `python scripts/check_tauri_bindings.p
   literals, `#[cfg(test)]` items and test-only files using the same rules as
   `fail_closed_read_budget.json`. A count that rises fails `check_architecture.py` (including
   against the branch point), and one that falls fails until the lower number is written back.
+- `scripts/adapter_size_budget.json` records the line counts of CLI and desktop Rust adapter
+  files that exceed 2,000 lines (MASTER_SPEC §32.6). `check_architecture.py` counts all lines
+  in every `.rs` file under `crates/agora/src` and `desktop/src-tauri/src`, including tests and
+  nested files. Budgeted files cannot exceed their recorded counts. When a file shrinks, lower
+  its entry or remove it once the file is at or below 2,000 lines.
 - A static export of `web/` built on Windows writes its segment-prefetch files into nested
   folders (`docs/__next.docs/__PAGE__.txt` instead of `docs/__next.docs.__PAGE__.txt`), so a
   local preview logs RSC prefetch 404s even though navigation still works. This is upstream

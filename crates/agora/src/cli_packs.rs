@@ -1,9 +1,12 @@
 //! `agora pack export|review|import`, `agora import launchers|plan|run` and
 //! `agora backup ...`: thin adapters over the same core services the desktop uses.
 
-use crate::{print_table, wait_for_initial_snapshot, OutputFormat};
+use crate::cli_instances::wait_for_initial_snapshot;
+use crate::{print_table, OutputFormat};
 use agora_core::ctx::Ctx;
 use agora_game_minecraft::agora_pack_import::{PackImportPlan, PlannedSource};
+use agora_game_minecraft::install_service::InstallService;
+use agora_game_minecraft::instance_service::InstanceService;
 use agora_game_minecraft::launcher_import::{CandidateStatus, ImportCandidate, LauncherKind};
 use agora_game_minecraft::launcher_import_service::{
     ImportSelection, LauncherImportPlan, LauncherImportService, PerItemOutcome,
@@ -11,6 +14,129 @@ use agora_game_minecraft::launcher_import_service::{
 use clap::{Args, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+
+#[derive(Subcommand)]
+pub(crate) enum PackCmd {
+    /// Export an instance as a .mrpack, an Agora pack, or a lockfile.
+    Export(PackExportArgs),
+    /// Show what importing a pack file would do and stage the reviewed copy.
+    Review(PackReviewArgs),
+    /// Import a pack file that `pack review` staged.
+    Import(PackImportArgs),
+    /// Install a pack manifest JSON file into an existing instance, or a
+    /// content provider's modpack as a new instance (with --provider).
+    Install {
+        /// Path to the pack manifest JSON file (omit with --provider).
+        #[arg(required_unless_present = "provider", conflicts_with = "provider")]
+        path: Option<PathBuf>,
+        /// Target instance ID (omit with --provider).
+        #[arg(required_unless_present = "provider", conflicts_with = "provider")]
+        instance: Option<String>,
+        /// Content provider to install from, e.g. `modrinth`.
+        #[arg(long, requires = "project")]
+        provider: Option<String>,
+        /// Project ID on that provider (with --provider).
+        #[arg(long, requires = "provider")]
+        project: Option<String>,
+        /// Version ID on that provider (with --provider; omit to let the provider choose).
+        #[arg(long, requires = "provider")]
+        version: Option<String>,
+        /// Name for the new instance (with --provider).
+        #[arg(long, requires = "provider")]
+        name: Option<String>,
+        /// Install provider files that publish no integrity information, for this command only. Agora cannot tell whether they were changed on the way; the Allow low security downloads setting answers this for every install.
+        #[arg(long, requires = "provider")]
+        allow_unverified: bool,
+    },
+    /// List a curated registry pack's locked releases, newest first.
+    Versions {
+        /// Curated pack ID.
+        pack: String,
+    },
+    /// Install a curated registry pack into an existing instance.
+    ///
+    /// With --release, installs that locked release (the instance must be on
+    /// its Minecraft version and loader). Without it, installs the flexible
+    /// recipe against the instance's own version: each mod gets its newest
+    /// build that fits, recommended/optional mods with no build are left out,
+    /// and a missing required mod stops the install.
+    Curated {
+        /// Curated pack ID.
+        pack: String,
+        /// Target instance ID.
+        instance: String,
+        #[arg(long, help = "Locked release to install (default: flexible recipe)")]
+        release: Option<String>,
+        #[arg(long, help = "Print the plan without installing")]
+        dry_run: bool,
+    },
+    /// Preview what a newer .mrpack would change in an instance. Changes nothing.
+    UpdatePreview {
+        /// Target instance ID.
+        instance: String,
+        /// The newer .mrpack file.
+        mrpack: PathBuf,
+    },
+    /// Apply a newer .mrpack to an instance. Every conflict needs --keep-ours or
+    /// --take-theirs; without --yes nothing is changed.
+    Update {
+        /// Target instance ID.
+        instance: String,
+        /// The newer .mrpack file.
+        mrpack: PathBuf,
+        #[arg(
+            long,
+            help = "Change the instance even while its game is running (the file the game already has open will not change on disk until it exits)"
+        )]
+        while_running: bool,
+        #[arg(
+            long = "keep-ours",
+            value_name = "KEY",
+            help = "Keep the instance's file for this conflict (repeatable)"
+        )]
+        keep_ours: Vec<String>,
+        #[arg(
+            long = "take-theirs",
+            value_name = "KEY",
+            help = "Take the new pack's file for this conflict (repeatable)"
+        )]
+        take_theirs: Vec<String>,
+        #[arg(long, help = "Apply the update without asking")]
+        yes: bool,
+    },
+    #[command(flatten)]
+    Parity(crate::cli_content_parity::PackParityCmd),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum LockfileCmd {
+    /// Export a lockfile from the current state of an instance.
+    Export {
+        instance: String,
+        #[arg(long = "out", short = 'o', help = "Write path (default: stdout)")]
+        out: Option<PathBuf>,
+    },
+    /// Verify a lockfile's structure and content hash.
+    Verify {
+        /// Path to the lockfile JSON.
+        path: PathBuf,
+    },
+    /// Repair an instance's lockfile by re-exporting.
+    Repair {
+        instance: String,
+        #[arg(long = "out", short = 'o', help = "Write path (default: stdout)")]
+        out: Option<PathBuf>,
+    },
+    /// Import a lockfile and restore the instance to match.
+    Import {
+        /// Path to the lockfile JSON.
+        path: PathBuf,
+        /// Target instance ID.
+        instance: String,
+        #[arg(long, help = "Skip health scan after import")]
+        skip_health_scan: bool,
+    },
+}
 
 // ---------------------------------------------------------------------------
 // pack export
@@ -809,4 +935,674 @@ pub async fn run_backup(
         }
     }
     Ok(())
+}
+
+pub(crate) async fn run_pack_command(
+    action: PackCmd,
+    data_dir: &Path,
+    ctx: &agora_core::ctx::Ctx,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    match action {
+        PackCmd::Export(args) => pack_export(args, data_dir, ctx, output_fmt).await?,
+        PackCmd::Parity(action) => {
+            Box::pin(crate::cli_content_parity::run_pack(action, ctx, output_fmt)).await?
+        }
+        PackCmd::Review(args) => pack_review(args, ctx, output_fmt).await?,
+        PackCmd::Import(args) => pack_import(args, ctx, output_fmt).await?,
+        PackCmd::Install {
+            provider: Some(provider),
+            project: Some(project),
+            version,
+            name,
+            allow_unverified,
+            ..
+        } => {
+            crate::cli_govniche::install_provider_pack(
+                ctx,
+                &provider,
+                &project,
+                version.as_deref(),
+                name.as_deref(),
+                allow_unverified,
+                json,
+            )
+            .await?;
+        }
+        PackCmd::Install {
+            path: Some(path),
+            instance: Some(instance),
+            ..
+        } => {
+            let json_text = std::fs::read_to_string(&path).map_err(|e| {
+                anyhow::anyhow!("Cannot read pack manifest '{}': {}", path.display(), e)
+            })?;
+            let svc = agora_game_minecraft::import_service::ImportService::new(ctx.clone());
+            let request = agora_game_minecraft::import_service::ImportRequest {
+                source: agora_game_minecraft::import_service::ImportSource::PackManifest {
+                    manifest_json: json_text,
+                    target_instance_id: instance.clone(),
+                },
+                symlink_saves: false,
+            };
+            let result = svc.install_pack(request).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "Installed pack '{}' ({} mods)",
+                    result.name, result.mods_installed
+                );
+            }
+        }
+        PackCmd::Install { .. } => {
+            anyhow::bail!(
+                "Give a pack manifest path and an instance, or --provider with --project."
+            );
+        }
+        PackCmd::Versions { pack } => {
+            let releases = agora_game_minecraft::curated_pack::CuratedPackService::new(ctx.clone())
+                .versions(&pack)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&releases)?);
+            } else if releases.is_empty() {
+                println!("'{pack}' has no locked releases; it installs in flexible mode only.");
+            } else {
+                let rows: Vec<Vec<String>> = releases
+                    .iter()
+                    .map(|release| {
+                        vec![
+                            release.version.clone(),
+                            release.minecraft_version.clone(),
+                            format!("{} {}", release.loader, release.loader_version),
+                        ]
+                    })
+                    .collect();
+                print_table(&["Release", "Minecraft", "Loader"], &rows);
+            }
+        }
+        PackCmd::Curated {
+            pack,
+            instance,
+            release,
+            dry_run,
+        } => {
+            use agora_game_minecraft::curated_pack::{CuratedPackSelection, CuratedPackService};
+            let detail = InstanceService::new(ctx.clone())
+                .get(&instance)?
+                .ok_or_else(|| anyhow::anyhow!("Instance '{}' not found", instance))?;
+            let selection = match release {
+                Some(pack_version) => CuratedPackSelection::Locked { pack_version },
+                None => CuratedPackSelection::Flexible {
+                    minecraft_version: detail.row.minecraft_version.clone(),
+                    loader: detail.row.loader.clone(),
+                },
+            };
+            let plan = CuratedPackService::new(ctx.clone())
+                .plan(&pack, &selection)
+                .await?;
+            if plan.target.minecraft_version != detail.row.minecraft_version
+                || plan.target.loader != detail.row.loader
+            {
+                anyhow::bail!(
+                    "Release {} targets Minecraft {} with {}, but '{}' is on {} with {}.",
+                    plan.pack_version.as_deref().unwrap_or("?"),
+                    plan.target.minecraft_version,
+                    plan.target.loader,
+                    instance,
+                    detail.row.minecraft_version,
+                    detail.row.loader
+                );
+            }
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                println!(
+                    "{} mod(s) resolved for Minecraft {} with {}.",
+                    plan.mods.len(),
+                    plan.target.minecraft_version,
+                    plan.target.loader
+                );
+                for dropped in &plan.dropped {
+                    println!(
+                        "  [LEFT OUT] {} ({}): {}",
+                        dropped.mod_id, dropped.status, dropped.reason
+                    );
+                }
+                for blocking in &plan.blocking {
+                    eprintln!(
+                        "  [BLOCK] {} (required): {}",
+                        blocking.mod_id, blocking.reason
+                    );
+                }
+            }
+            if !plan.can_install() {
+                anyhow::bail!("Pack '{}' cannot be installed on this instance.", pack);
+            }
+            if dry_run {
+                return Ok(());
+            }
+
+            let svc = InstallService::new(ctx.clone());
+            let intent = agora_game_minecraft::install_pipeline::InstallIntent {
+                action: agora_game_minecraft::install_pipeline::InstallAction::BatchInstall {
+                    items: plan.batch_items(),
+                },
+                target_instance: instance.clone(),
+                // The pack names its mods explicitly; a CLI run cannot answer a
+                // prompt for extra optional dependencies, so it takes none.
+                optional_deps:
+                    agora_game_minecraft::install_pipeline::OptionalDepsPolicy::ExcludeAll,
+                requested_by: agora_game_minecraft::install_pipeline::RequestSource::CLI,
+                overrides: agora_game_minecraft::install_pipeline::PlanOverrides::default(),
+            };
+            let reporter = crate::cli_mods::SilentReporter;
+            let cancel = agora_game_minecraft::install_pipeline::CancellationToken::new();
+            let resolved = svc.resolve(intent, &reporter).await?;
+            if !resolved.is_fully_resolved() {
+                crate::cli_mods::report_unresolved_plan(&resolved, json);
+                anyhow::bail!("Install blocked: unresolved errors, conflicts, or pending choices");
+            }
+            match svc.execute(&resolved, &reporter, &cancel).await {
+                agora_game_minecraft::install_pipeline::InstallOutcome::Success { .. } => {
+                    if !json {
+                        println!("Installed pack '{}' into '{}'.", pack, instance);
+                    }
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::HealthRollback {
+                    health_report,
+                    snapshot_id,
+                    ..
+                } => {
+                    anyhow::bail!(
+                        "Install has {} health blocker(s) (install kept; snapshot {} available for rollback)",
+                        health_report.blockers.len(),
+                        snapshot_id
+                    );
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::Cancelled {
+                    phase, ..
+                } => {
+                    anyhow::bail!("Install was cancelled during {}.", phase);
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::Failed {
+                    error, ..
+                } => {
+                    anyhow::bail!("Install failed and rolled back: {}", error);
+                }
+            }
+        }
+        PackCmd::UpdatePreview { instance, mrpack } => {
+            crate::cli_updates::pack_update_preview(ctx, &instance, &mrpack, json)?
+        }
+        PackCmd::Update {
+            instance,
+            mrpack,
+            keep_ours,
+            take_theirs,
+            yes,
+            while_running,
+        } => {
+            crate::cli_updates::pack_update(
+                ctx,
+                &instance,
+                &mrpack,
+                &keep_ours,
+                &take_theirs,
+                yes,
+                while_running,
+                json,
+            )
+            .await?
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_import_file_or_url(
+    path: Option<PathBuf>,
+    url: Option<String>,
+    symlink_saves: bool,
+    name: Option<String>,
+    ctx: &Ctx,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    let svc = agora_game_minecraft::import_service::ImportService::new(ctx.clone());
+    if let Some(url) = url {
+        if symlink_saves {
+            anyhow::bail!("--symlink-saves is not supported for URL imports");
+        }
+        let result = svc.run_mrpack_url(&url).await?;
+        wait_for_initial_snapshot(ctx, &result.instance_id)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            println!("Imported: {} ({} mods)", result.name, result.imported_mods);
+        }
+        return Ok(());
+    }
+    let path = path.expect("clap requires either path or --url");
+    if !path.exists() {
+        anyhow::bail!("Path '{}' does not exist", path.display());
+    }
+    let import_source = if path.is_dir() {
+        agora_game_minecraft::import_service::ImportSource::Directory(path)
+    } else {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        match ext {
+            "mrpack" => agora_game_minecraft::import_service::ImportSource::mrpack(path),
+            "zip" => agora_game_minecraft::import_service::ImportSource::PrismZip(path),
+            _ => anyhow::bail!("Unsupported file type '.{ext}'. Use .mrpack, .zip, or a directory"),
+        }
+    };
+    let request = agora_game_minecraft::import_service::ImportRequest {
+        source: import_source,
+        symlink_saves,
+    };
+    let result = svc
+        .run_import_named(
+            request,
+            name,
+            ctx.progress_sink.clone(),
+            agora_core::event_sink::CancellationToken::new(),
+        )
+        .await
+        .map_err(|error| {
+            if error.code() == "ERR_INSTANCE_EXISTS" {
+                anyhow::anyhow!("{error} Re-run with --name \"<new name>\" to import it as a copy.")
+            } else {
+                anyhow::Error::from(error)
+            }
+        })?;
+    wait_for_initial_snapshot(ctx, &result.instance_id)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("Imported: {} ({} mods)", result.name, result.imported_mods);
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_export(
+    instance: String,
+    dest: PathBuf,
+    world: Option<String>,
+    allow_unverified_loader: bool,
+    data_dir: &Path,
+    ctx: &Ctx,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    let instance_dir = agora_core::paths::instance_dir(data_dir, &instance)?;
+    if !instance_dir.exists() {
+        anyhow::bail!("Instance '{}' not found", instance);
+    }
+    std::fs::create_dir_all(&dest)
+        .map_err(|e| anyhow::anyhow!("Cannot create destination '{}': {}", dest.display(), e))?;
+    let result = agora_game_minecraft::server_export::export_ready_server(
+        ctx,
+        &instance,
+        &dest,
+        world.as_deref(),
+        allow_unverified_loader,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("Export failed: {e}"))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!(
+            "Exported {} mods ({} server, {} client-only removed) to {}",
+            result.total_mods,
+            result.server_mods,
+            result.removed_client_only.len(),
+            dest.display()
+        );
+        if let Some(world) = &result.world {
+            println!("World: {world}");
+        }
+        if let Some(artifact) = &result.loader_artifact {
+            println!("Loader: {artifact}");
+        }
+        if result.start_scripts_created {
+            println!("Start: start.bat (Windows) or ./start.sh (Linux/macOS)");
+        }
+        println!("Accept the EULA in eula.txt before the first start.");
+        for note in &result.notes {
+            println!("Note: {note}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_lockfile_command(
+    action: LockfileCmd,
+    data_dir: &Path,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    match action {
+        LockfileCmd::Export {
+            instance,
+            out: output,
+        } => {
+            let instance_dir = agora_core::paths::instance_dir(data_dir, &instance)?;
+            if !instance_dir.exists() {
+                anyhow::bail!("Instance '{}' not found", instance);
+            }
+            let lockfile = agora_game_minecraft::lockfile::build_from_instance(&instance_dir)
+                .map_err(|e| anyhow::anyhow!("Failed to build lockfile: {e}"))?;
+            let lockfile_json = lockfile
+                .to_pretty_json()
+                .map_err(|e| anyhow::anyhow!("Failed to serialize lockfile: {e}"))?;
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, &lockfile_json)
+                        .map_err(|e| anyhow::anyhow!("Failed to write lockfile: {e}"))?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status": "exported", "path": path.display().to_string()})
+                        );
+                    } else {
+                        println!("Exported lockfile to {}", path.display());
+                    }
+                }
+                None => {
+                    println!("{lockfile_json}");
+                }
+            }
+        }
+        LockfileCmd::Verify { path } => {
+            let json_text = std::fs::read_to_string(&path)
+                .map_err(|e| anyhow::anyhow!("Cannot read '{}': {}", path.display(), e))?;
+            match agora_game_minecraft::lockfile::InstanceLockfile::parse_and_validate(&json_text) {
+                Ok(lockfile) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "valid",
+                                "instance": lockfile.instance.name,
+                                "artifacts": lockfile.artifacts.len(),
+                                "schemaVersion": lockfile.schema_version,
+                            })
+                        );
+                    } else {
+                        println!("Lockfile is valid");
+                        println!(
+                            "  Instance: {} {} ({}/{})",
+                            lockfile.instance.name,
+                            lockfile.instance.minecraft_version,
+                            lockfile.instance.loader,
+                            lockfile.instance.loader_version
+                        );
+                        println!("  Artifacts: {}", lockfile.artifacts.len());
+                        println!("  Schema:   v{}", lockfile.schema_version);
+                        if lockfile.signature.is_some() {
+                            println!("  Signed:   yes");
+                        }
+                    }
+                }
+                Err(e) => {
+                    if json {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "invalid",
+                                "error": e,
+                            })
+                        );
+                    } else {
+                        eprintln!("Lockfile is invalid: {e}");
+                    }
+                    anyhow::bail!("Lockfile verification failed: {e}");
+                }
+            }
+        }
+        LockfileCmd::Repair {
+            instance,
+            out: output,
+        } => {
+            let instance_dir = agora_core::paths::instance_dir(data_dir, &instance)?;
+            if !instance_dir.exists() {
+                anyhow::bail!("Instance '{}' not found", instance);
+            }
+            // Repair re-exports the lockfile from the current state.
+            let lockfile = agora_game_minecraft::lockfile::build_from_instance(&instance_dir)
+                .map_err(|e| anyhow::anyhow!("Failed to rebuild lockfile: {e}"))?;
+            let lockfile_json = lockfile
+                .to_pretty_json()
+                .map_err(|e| anyhow::anyhow!("Failed to serialize lockfile: {e}"))?;
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, &lockfile_json)
+                        .map_err(|e| anyhow::anyhow!("Failed to write lockfile: {e}"))?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status": "repaired", "path": path.display().to_string()})
+                        );
+                    } else {
+                        println!("Repaired lockfile written to {}", path.display());
+                    }
+                }
+                None => {
+                    println!("{lockfile_json}");
+                }
+            }
+        }
+        LockfileCmd::Import {
+            path,
+            instance,
+            skip_health_scan: _,
+        } => {
+            let instance_dir = agora_core::paths::instance_dir(data_dir, &instance)?;
+            if !instance_dir.exists() {
+                anyhow::bail!("Instance '{}' not found", instance);
+            }
+            let json_text = std::fs::read_to_string(&path)
+                .map_err(|e| anyhow::anyhow!("Cannot read '{}': {}", path.display(), e))?;
+            let lockfile =
+                agora_game_minecraft::lockfile::InstanceLockfile::parse_and_validate(&json_text)
+                    .map_err(|e| anyhow::anyhow!("Invalid lockfile: {e}"))?;
+
+            // Build a lockfile from the current instance to detect drift.
+            let _current = agora_game_minecraft::lockfile::build_from_instance(&instance_dir)
+                .map_err(|e| anyhow::anyhow!("Cannot read current instance: {e}"))?;
+
+            // Compute the drift between the lockfile and current instance
+            let mut live_files: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            let content_dirs = ["mods", "resourcepacks", "shaderpacks", "datapacks", "saves"];
+            for dir_name in &content_dirs {
+                let dir = instance_dir.join(dir_name);
+                if !dir.is_dir() {
+                    continue;
+                }
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file() {
+                            if let Ok(data) = std::fs::read(&path) {
+                                let sha256 = agora_core::download::sha256_hex(&data);
+                                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                                    live_files.insert(format!("{dir_name}/{name}"), sha256);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let drift = agora_game_minecraft::lockfile::detect_drift(&lockfile, &live_files, None);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&drift)?);
+            } else {
+                if drift.status == agora_game_minecraft::lockfile::DriftStatus::InSync {
+                    println!("Instance is already in sync with lockfile");
+                } else {
+                    println!("Drift detected ({} differences):", drift.differences.len());
+                    for diff in &drift.differences {
+                        println!("  [{:?}] {}", diff.kind, diff.path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn pack_install_parses() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "pack",
+            "install",
+            "/path/to/pack.json",
+            "my-instance",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Pack {
+                action: PackCmd::Install { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn pack_curated_parses_release_and_flexible() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "pack",
+            "curated",
+            "optimized-survival",
+            "my-instance",
+            "--release",
+            "1.0.0",
+        ])
+        .expect("should parse");
+        match cli.command {
+            Commands::Pack {
+                action:
+                    PackCmd::Curated {
+                        release, dry_run, ..
+                    },
+            } => {
+                assert_eq!(release.as_deref(), Some("1.0.0"));
+                assert!(!dry_run);
+            }
+            _ => panic!("expected pack curated"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "agora",
+            "pack",
+            "curated",
+            "optimized-survival",
+            "my-instance",
+            "--dry-run",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Pack {
+                action: PackCmd::Curated {
+                    release: None,
+                    dry_run: true,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn export_parses() {
+        let cli = Cli::try_parse_from(["agora", "export", "my-instance", "/path/to/dest"])
+            .expect("should parse");
+        assert!(matches!(cli.command, Commands::Export { .. }));
+    }
+
+    #[test]
+    fn lockfile_export_parses() {
+        let cli = Cli::try_parse_from(["agora", "lockfile", "export", "my-instance"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Lockfile {
+                action: LockfileCmd::Export { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn lockfile_export_with_output_parses() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "lockfile",
+            "export",
+            "my-instance",
+            "--out",
+            "lockfile.json",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Lockfile {
+                action: LockfileCmd::Export { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn lockfile_verify_parses() {
+        let cli = Cli::try_parse_from(["agora", "lockfile", "verify", "lockfile.json"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Lockfile {
+                action: LockfileCmd::Verify { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn lockfile_repair_parses() {
+        let cli = Cli::try_parse_from(["agora", "lockfile", "repair", "my-instance"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Lockfile {
+                action: LockfileCmd::Repair { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn lockfile_import_parses() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "lockfile",
+            "import",
+            "lockfile.json",
+            "my-instance",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Lockfile {
+                action: LockfileCmd::Import { .. }
+            }
+        ));
+    }
 }

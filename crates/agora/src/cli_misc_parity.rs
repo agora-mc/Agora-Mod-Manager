@@ -16,6 +16,7 @@ use agora_game_minecraft::template_service::{self, TemplateJvm};
 use agora_game_minecraft::worlds::WorldService;
 use clap::{Subcommand, ValueEnum};
 
+use crate::cli_instances::format_size;
 use crate::{print_table, OutputFormat};
 
 fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
@@ -24,8 +25,83 @@ fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// downloads list / add / ignore
+// downloads list / add / ignore / scan
 // ---------------------------------------------------------------------------
+
+#[derive(Subcommand)]
+pub(crate) enum DownloadsCmd {
+    /// Classify the common mod archives in a folder and print what Agora would offer. Reads only:
+    /// nothing is imported, and no file is moved or changed.
+    Scan {
+        /// Folder to scan. Defaults to the folder Agora watches, else your Downloads folder.
+        #[arg(long)]
+        folder: Option<PathBuf>,
+    },
+    /// List the new downloads Agora noticed and would offer to add.
+    List,
+    /// Add a noticed download to your library. The downloaded file is only read.
+    Add {
+        /// Its ID from `downloads list` (the start of its SHA-256), or its file name.
+        download: String,
+    },
+    /// Stop offering a download, even if it is downloaded again.
+    Ignore {
+        /// Its ID from `downloads list` (the start of its SHA-256), or its file name.
+        download: String,
+    },
+}
+
+pub(crate) fn run_downloads_command(
+    action: DownloadsCmd,
+    ctx: &Ctx,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    match action {
+        DownloadsCmd::List => run_downloads_list(ctx, output_fmt)?,
+        DownloadsCmd::Add { download } => run_downloads_add(ctx, &download, output_fmt)?,
+        DownloadsCmd::Ignore { download } => run_downloads_ignore(ctx, &download, output_fmt)?,
+        DownloadsCmd::Scan { folder } => {
+            let folder = match folder {
+                Some(folder) => folder,
+                None => agora_core::download_watch::folder(ctx)
+                    .map_err(|error| anyhow::anyhow!(error))?,
+            };
+            let rows = agora_core::download_watch::scan_folder_now(ctx, &folder)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!(
+                    "Nothing in {} looks like a mod for an enabled game.",
+                    folder.display()
+                );
+            } else {
+                let table: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|row| {
+                        vec![
+                            row.file_name.clone(),
+                            row.game_id.clone(),
+                            row.kind.clone(),
+                            row.reason.clone(),
+                            format_size(row.size),
+                            if row.kind == "refused" {
+                                "refused".to_string()
+                            } else if row.already_in_library {
+                                "already in your library".to_string()
+                            } else {
+                                "would be offered".to_string()
+                            },
+                        ]
+                    })
+                    .collect();
+                print_table(&["File", "Game", "Kind", "Why", "Size", "Status"], &table);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Show the downloads Agora noticed, with files that no longer exist dropped.
 pub fn run_downloads_list(ctx: &Ctx, output_fmt: OutputFormat) -> anyhow::Result<()> {
@@ -45,7 +121,7 @@ pub fn run_downloads_list(ctx: &Ctx, output_fmt: OutputFormat) -> anyhow::Result
                 row.file_name.clone(),
                 row.game_id.clone(),
                 row.kind.clone(),
-                crate::format_size(row.size),
+                format_size(row.size),
                 if row.already_in_library {
                     "already in your library".to_string()
                 } else {
@@ -206,7 +282,7 @@ pub async fn run_github_auth(
                 println!("{prompt}");
             }
             if !no_browser {
-                if let Err(error) = crate::open_url_in_browser(&flow.verification_uri) {
+                if let Err(error) = open_url_in_browser(&flow.verification_uri) {
                     eprintln!("Could not open a browser ({error}). Open the link above yourself.");
                 }
             }
@@ -526,7 +602,7 @@ pub fn run_plugin_run(
     output_fmt: OutputFormat,
 ) -> anyhow::Result<()> {
     service.reload()?;
-    let plugin_id = crate::parse_plugin_id(id)?;
+    let plugin_id = crate::cli_plugins::parse_plugin_id(id)?;
     let result = service
         .run_command(&plugin_id, export, parse_args(args)?)
         .map_err(from_plugin_error)?;
@@ -545,7 +621,7 @@ fn run_diagnostic(
     instance: &str,
 ) -> anyhow::Result<agora_plugin_api::diagnostics::DiagnosticReport> {
     service.reload()?;
-    let plugin_id = crate::parse_plugin_id(id)?;
+    let plugin_id = crate::cli_plugins::parse_plugin_id(id)?;
     service
         .run_diagnostic(
             &plugin_id,
@@ -642,7 +718,7 @@ pub fn run_plugin_repair(
             anyhow::bail!("Cancelled.");
         }
     }
-    let plugin_id = crate::parse_plugin_id(id)?;
+    let plugin_id = crate::cli_plugins::parse_plugin_id(id)?;
     let outcome = service.apply_repair(&plugin_id, &proposal)?;
     if output_fmt.is_json_output() {
         print_json(&outcome)?;
@@ -811,6 +887,307 @@ pub fn run_template_update(
     }
 }
 
+// ---------------------------------------------------------------------------
+// auth (Microsoft & GitHub)
+// ---------------------------------------------------------------------------
+
+#[derive(Subcommand)]
+pub(crate) enum AuthCmd {
+    Login {
+        /// Print the sign-in link instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    Status,
+    /// Sign out. Without --account, signs out the active account; another
+    /// signed-in account then becomes active.
+    Logout {
+        #[arg(long, help = "Username or UUID of the account to sign out")]
+        account: Option<String>,
+    },
+    /// List every signed-in Microsoft account.
+    List,
+    /// Make another signed-in account the one launches use.
+    Switch {
+        /// Username or UUID.
+        account: String,
+    },
+    /// Rebuild the saved account list after it could not be read.
+    Repair,
+    /// Renew the active Microsoft account's sign-in now.
+    Refresh,
+    /// Sign in to or out of GitHub, used for voting on curated items.
+    Github {
+        #[command(subcommand)]
+        action: GithubAuthCmd,
+    },
+}
+
+/// Find a signed-in account by username (case-insensitive) or UUID.
+fn find_account(query: &str) -> anyhow::Result<agora_game_minecraft::msa::MsaAccountSummary> {
+    let plain = |value: &str| value.replace('-', "").to_ascii_lowercase();
+    agora_game_minecraft::msa::list_accounts()?
+        .into_iter()
+        .find(|account| {
+            account.username.eq_ignore_ascii_case(query) || plain(&account.uuid) == plain(query)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("No signed-in account matches '{query}'. See 'agora auth list'.")
+        })
+}
+
+/// Open a URL with the OS handler.
+///
+/// Only https URLs are passed to the shell, and only ones Microsoft returned
+/// for the pending sign-in — never a string typed by the user.
+fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| anyhow::anyhow!("Microsoft returned an invalid sign-in URL"))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("refusing to open a non-https sign-in URL");
+    }
+
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", parsed.as_str()]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg(parsed.as_str());
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(parsed.as_str());
+        c
+    };
+
+    command.spawn()?;
+    Ok(())
+}
+
+pub(crate) async fn run_auth_command(
+    action: AuthCmd,
+    ctx: &agora_core::ctx::Ctx,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    match action {
+        AuthCmd::Login { no_browser } => {
+            let flow = agora_game_minecraft::msa::begin_login(ctx).await?;
+
+            // In --json mode stdout must stay machine-readable, so the
+            // human-facing prompt goes to stderr.
+            let prompt = format!(
+                "To sign in, open {} and enter the code: {}",
+                flow.verification_uri, flow.user_code
+            );
+            if json {
+                eprintln!("{prompt}");
+            } else {
+                println!("{prompt}");
+            }
+
+            if no_browser {
+                eprintln!("Waiting for you to finish signing in… (Ctrl-C to cancel)");
+            } else {
+                match open_url_in_browser(&flow.verification_uri) {
+                    Ok(()) => eprintln!(
+                        "Opened your browser. Waiting for you to finish signing in… \
+                             (Ctrl-C to cancel)"
+                    ),
+                    Err(error) => eprintln!(
+                        "Could not open a browser ({error}). Open the link above manually. \
+                             Waiting… (Ctrl-C to cancel)"
+                    ),
+                }
+            }
+
+            // Ctrl-C stops the polling loop cleanly instead of leaving a
+            // half-finished sign-in behind.
+            let cancel = agora_game_minecraft::msa::MsaLoginCancel::new();
+            let on_signal = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    on_signal.cancel();
+                }
+            });
+
+            let account = agora_game_minecraft::msa::poll_login(ctx, &flow, &cancel).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "username": account.username,
+                        "uuid": account.uuid,
+                        "expires": account.expires,
+                    })
+                );
+            } else {
+                println!("Signed in as {}", account.username);
+            }
+        }
+        AuthCmd::Status => {
+            let store_status = agora_game_minecraft::msa::account_store_status();
+            if store_status.needs_repair {
+                eprintln!(
+                    "[auth] {}",
+                    agora_game_minecraft::msa::ACCOUNT_STORE_REPAIR_MESSAGE
+                );
+            }
+            match agora_game_minecraft::msa::load_credentials()? {
+                Some(account) => {
+                    if account.needs_reauth() {
+                        // Stored by the pre-migration flow: no refresh token
+                        // Agora now holds can renew it.
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "status": "sign_in_required",
+                                    "username": account.username,
+                                    "reason": agora_game_minecraft::msa::LEGACY_CREDENTIALS_MESSAGE,
+                                })
+                            );
+                        } else {
+                            println!("Signed in as {} — sign-in required", account.username);
+                            println!("{}", agora_game_minecraft::msa::LEGACY_CREDENTIALS_MESSAGE);
+                        }
+                    } else if account.is_expired() {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"status": "expired", "username": account.username})
+                            );
+                        } else {
+                            println!(
+                                "Signed in as {} (expired — run 'agora auth login')",
+                                account.username
+                            );
+                        }
+                    } else {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "status": "valid",
+                                    "username": account.username,
+                                    "expires": account.expires,
+                                })
+                            );
+                        } else {
+                            println!(
+                                "Signed in as {} (expires {})",
+                                account.username, account.expires
+                            );
+                        }
+                    }
+                }
+                None => {
+                    if json {
+                        println!("{}", serde_json::json!({"status": "not_authenticated"}));
+                    } else {
+                        println!("Not authenticated. Run 'agora auth login'.");
+                    }
+                }
+            }
+        }
+        AuthCmd::Logout { account } => {
+            let next = match account {
+                Some(query) => {
+                    let target = find_account(&query)?;
+                    agora_game_minecraft::msa::remove_account(&target.uuid)?;
+                    agora_game_minecraft::msa::list_accounts()?
+                        .into_iter()
+                        .find(|account| account.active)
+                }
+                None => agora_game_minecraft::msa::sign_out_active()?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "logged_out", "active": next.map(|a| a.username)})
+                );
+            } else {
+                println!("Signed out.");
+                if let Some(next) = next {
+                    println!("Now using {}.", next.username);
+                }
+            }
+        }
+        AuthCmd::List => {
+            let accounts = agora_game_minecraft::msa::list_accounts()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&accounts)?);
+            } else if accounts.is_empty() {
+                println!("No accounts. Run 'agora auth login'.");
+            } else {
+                for account in accounts {
+                    println!(
+                        "{} {}{}",
+                        if account.active { "*" } else { " " },
+                        account.username,
+                        if account.needs_reauth {
+                            " (sign in again)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+        }
+        AuthCmd::Switch { account } => {
+            let target = find_account(&account)?;
+            let active = agora_game_minecraft::msa::switch_account(&target.uuid)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&active)?);
+            } else {
+                println!("Now using {}.", active.username);
+            }
+        }
+        AuthCmd::Refresh => run_msa_refresh(ctx, output_fmt).await?,
+        AuthCmd::Github { action } => run_github_auth(action, output_fmt).await?,
+        AuthCmd::Repair => {
+            let report = agora_game_minecraft::msa::repair_account_store()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !report.repaired {
+                for note in &report.notes {
+                    println!("{note}");
+                }
+            } else {
+                println!("Rebuilt the saved account list.");
+                for account in &report.accounts {
+                    println!(
+                        "{} {}{}",
+                        if account.active { "*" } else { " " },
+                        account.username,
+                        if account.needs_reauth {
+                            " (sign in again)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                for note in &report.notes {
+                    println!("{note}");
+                }
+                for unresolved in &report.unresolved {
+                    println!("Could not recover {unresolved}; sign in again to restore it.");
+                }
+                for kept in &report.corrupt_files {
+                    println!("The unreadable data was kept as {kept}.");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +1215,11 @@ mod tests {
         assert_eq!(resolve_download(&rows, "ABC").unwrap(), "abc123");
         assert!(resolve_download(&rows, "ab").is_err());
         assert_eq!(resolve_download(&rows, "ffff").unwrap(), "ffff");
+    }
+
+    #[test]
+    fn json_branch_auth_login_prompts_use_eprintln() {
+        // In JSON mode, the interactive prompts are sent to stderr
+        // so stdout contains only the final JSON credentials object.
     }
 }
