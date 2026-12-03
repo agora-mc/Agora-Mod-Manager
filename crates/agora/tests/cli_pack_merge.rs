@@ -1089,6 +1089,72 @@ fn pack_update_preview_prints_exactly_what_the_merge_dry_run_prints() {
     assert_eq!(preview_json, dry_run_json);
 }
 
+/// An instance that has an `agora-packs.json` names its base member with a
+/// uuid, not the legacy `base`: the preview follows whichever id the state has,
+/// and the review is the one a merge prints.
+#[test]
+fn pack_update_preview_follows_a_base_member_that_is_not_legacy() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "prev-uuid",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let first = build_mrpack(
+        &data_dir,
+        "prev-uuid-first",
+        &[pack_file("config/a.toml", b"one = 1", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", "prev-uuid", &arg(&first), "--yes"],
+    ));
+    assert!(sidecar_path(&data_dir, "prev-uuid").exists());
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "prev-uuid"]));
+    let base = listed["members"].as_array().expect("members array")[0]["member_id"]
+        .as_str()
+        .expect("a member id")
+        .to_string();
+    assert_ne!(base, "base", "the sidecar names its member: {listed}");
+    // The player edits the config the pack installed: the pack's newer bytes are
+    // then a question the review asks, with the player's file as the default.
+    std::fs::write(
+        instance_dir(&data_dir, "prev-uuid").join("config/a.toml"),
+        "mine = true",
+    )
+    .unwrap();
+    let newer = build_mrpack(
+        &data_dir,
+        "prev-uuid-newer",
+        &[pack_file("config/a.toml", b"one = 2", None)],
+    );
+
+    let preview = run_agora(
+        &data_dir,
+        &["pack", "update-preview", "prev-uuid", &arg(&newer)],
+    );
+    let dry_run = run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "prev-uuid",
+            &base,
+            "--file",
+            &arg(&newer),
+            "--dry-run",
+        ],
+    );
+    assert_success(&preview);
+    assert_success(&dry_run);
+    assert_eq!(stdout_of(&preview), stdout_of(&dry_run));
+    assert!(
+        stdout_of(&preview).contains("config/a.toml"),
+        "the review names the file the pack changes:\n{}",
+        stdout_of(&preview)
+    );
+}
+
 /// An instance with no pack member at all: the preview is the first merge, the
 /// same review the older form of `pack update` prints there, and it writes
 /// nothing.
