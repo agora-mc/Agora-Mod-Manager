@@ -208,11 +208,15 @@ fn untracked_content_at_pack_destination_fails_with_path_collision() {
     );
 
     assert!(
-        !plan
-            .issues
-            .iter()
-            .any(|issue| matches!(issue, Issue::PathCollision { .. })),
-        "colliding untracked player content at a pack destination should be a resolvable choice, not PathCollision"
+        plan.decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::PathCollision { path, default: Some(version), options, .. }
+                if path == "shaderpacks/complementary.zip"
+                    && version.sha256 == "player-shader"
+                    && options.contains(&None)
+                    && options.iter().flatten().any(|option| option.sha256 == "pack-shader")
+        )),
+        "the collision must offer both versions and absence, with the installed shader as default"
     );
     assert!(
         plan.applicable,
