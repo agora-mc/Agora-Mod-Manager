@@ -83,7 +83,7 @@ fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn is_mod_entry(entry: &InstalledMod) -> bool {
+fn is_mod_content(entry: &InstalledMod) -> bool {
     entry.content_type.trim().eq_ignore_ascii_case("mod")
 }
 
@@ -187,7 +187,7 @@ fn unknown_for_missing_pin(
         .iter()
         .cloned()
         .map(|entry| {
-            let is_mod = is_mod_entry(&entry);
+            let is_mod = is_mod_content(&entry);
             let project_id = is_mod.then(|| modrinth_project_id(&entry)).flatten();
             let reason = if is_mod {
                 mod_reason
@@ -246,7 +246,7 @@ pub async fn adapt_pack(
             .iter()
             .cloned()
             .map(|entry| {
-                let project_id = is_mod_entry(&entry)
+                let project_id = is_mod_content(&entry)
                     .then(|| modrinth_project_id(&entry))
                     .flatten();
                 unchanged_entry(entry, project_id)
@@ -290,7 +290,7 @@ pub async fn adapt_pack(
     // so `generate_migration_report` resolves it via the shared path.
     let mut mod_inputs: Vec<(usize, InstalledMod, Option<String>)> = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
-        if !is_mod_entry(entry) {
+        if !is_mod_content(entry) {
             continue;
         }
         let pid = modrinth_project_id(entry);
