@@ -2422,6 +2422,7 @@ pub(crate) mod tests {
     use std::io::Write;
     use tempfile::TempDir;
 
+    mod apply_review_tests;
     mod service_tests;
 
     fn sha(c: char) -> String {

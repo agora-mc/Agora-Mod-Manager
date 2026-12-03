@@ -5,7 +5,7 @@ use crate::pack_service::{PackOperation, PackService};
 const CONFIG: &str = "config/merged.toml";
 const JAR: &str = "mods/personal.jar";
 
-fn fixture() -> (TempDir, Ctx, PathBuf) {
+pub(super) fn fixture() -> (TempDir, Ctx, PathBuf) {
     let root = TempDir::new().unwrap();
     let ctx = crate::testing_context(root.path().to_path_buf());
     init_local_state_db(&ctx.paths.local_state_db()).unwrap();
@@ -16,7 +16,7 @@ fn fixture() -> (TempDir, Ctx, PathBuf) {
     (root, ctx, dir)
 }
 
-fn archive(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+pub(super) fn archive(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     let paths: Vec<_> = files
         .iter()
         .map(|(p, _)| format!("overrides/{p}"))
@@ -29,12 +29,12 @@ fn archive(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     build_mrpack(root, name, vec![], overrides)
 }
 
-fn apply(service: &PackService, operation: PackOperation) -> service::PackApplyOutcome {
+pub(super) fn apply(service: &PackService, operation: PackOperation) -> service::PackApplyOutcome {
     let plan = service.plan("inst", operation).unwrap();
     service.apply(&plan, &ReviewChoices::default()).unwrap()
 }
 
-fn read_state(dir: &Path) -> pack_state::PackState {
+pub(super) fn read_state(dir: &Path) -> pack_state::PackState {
     pack_state::read_existing(dir).unwrap().unwrap()
 }
 
@@ -194,7 +194,7 @@ fn case_only_path_collision_defaults_to_the_installed_file() {
     assert_eq!(fs::read(dir.join(existing)).unwrap(), b"player");
 }
 
-fn mod_archive(root: &Path, name: &str, path: &str, bytes: &[u8]) -> PathBuf {
+pub(super) fn mod_archive(root: &Path, name: &str, path: &str, bytes: &[u8]) -> PathBuf {
     let sha1 = sha1_hex(bytes);
     let sha512 = sha512_hex(bytes);
     let url = serde_json::json!([format!(
