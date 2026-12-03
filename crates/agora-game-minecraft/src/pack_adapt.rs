@@ -824,3 +824,7 @@ mod tests {
         assert_eq!(report.entries[0].target.as_ref(), Some(&build));
     }
 }
+
+#[cfg(test)]
+#[path = "pack_adapt_review_tests.rs"]
+mod review_tests;
