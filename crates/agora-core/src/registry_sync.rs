@@ -4,6 +4,7 @@
 //! This module is pure (no Tauri types) so it can be consumed by the Tauri
 //! GUI, the standalone `agora` CLI, and the in-process MCP listener.
 
+use crate::ctx::Ctx;
 use crate::db;
 use crate::error::{LauncherError, LauncherResult};
 use crate::lock_manager::LockManager;
@@ -117,24 +118,20 @@ pub struct RegistryStatus {
 /// When `operation_manager` is provided, a "Update registry" operation is
 /// registered for the duration of the download and verification.
 pub async fn check_and_download_update(
-    app_data_dir: &Path,
-    local_state_path: &Path,
+    ctx: &Ctx,
     force: bool,
     github_token: Option<String>,
     operation_manager: Option<&OperationManager>,
     registry_repo: &str,
-    lock_manager: &LockManager,
 ) -> LauncherResult<RegistryStatus> {
     let transport = GitHubTransport;
     let trust = RegistryTrust::production();
     check_and_download_update_inner(
-        app_data_dir,
-        local_state_path,
+        ctx,
         force,
         github_token,
         operation_manager,
         registry_repo,
-        lock_manager,
         &transport,
         &trust,
         chrono::Utc::now().timestamp(),
@@ -163,66 +160,45 @@ pub struct InstalledBundle {
 /// `RegistryUpdate` lock sync does, so the rollback check and the single-rename
 /// commit cannot race a concurrent sync. The tag named by the signed bundle
 /// header is kept for display, and no release asset id is recorded.
-pub fn install_bundle_from_file(
-    app_data_dir: &Path,
-    local_state_path: &Path,
-    bundle_path: &Path,
-    lock_manager: &LockManager,
-) -> LauncherResult<InstalledBundle> {
+pub fn install_bundle_from_file(ctx: &Ctx, bundle_path: &Path) -> LauncherResult<InstalledBundle> {
     let trust = RegistryTrust::production();
-    install_bundle_from_file_with_trust(
-        app_data_dir,
-        local_state_path,
-        bundle_path,
-        &trust,
-        lock_manager,
-    )
+    install_bundle_from_file_with_trust(ctx, bundle_path, &trust)
 }
 
 /// As [`install_bundle_from_file`], with an explicit trust list. This is the
 /// entry point tests use to install a locally built signed bundle.
 pub fn install_bundle_from_file_with_trust(
-    app_data_dir: &Path,
-    local_state_path: &Path,
+    ctx: &Ctx,
     bundle_path: &Path,
     trust: &RegistryTrust,
-    lock_manager: &LockManager,
 ) -> LauncherResult<InstalledBundle> {
-    install_local_inner(
-        app_data_dir,
-        local_state_path,
-        bundle_path,
-        trust,
-        lock_manager,
-        None,
-    )
+    install_local_inner(ctx, bundle_path, trust, None)
 }
 
 /// The local install body. `timeout` lets a test prove the lock is taken
 /// without waiting the production timeout; production always waits.
 fn install_local_inner(
-    app_data_dir: &Path,
-    local_state_path: &Path,
+    ctx: &Ctx,
     bundle_path: &Path,
     trust: &RegistryTrust,
-    lock_manager: &LockManager,
     timeout: Option<Duration>,
 ) -> LauncherResult<InstalledBundle> {
+    let app_data_dir = ctx.paths.root();
     // A catalog import replaces what every page shows, so it is a major action (§32.9): refuse
     // before the promotion if the settings that decide what the launcher may publish cannot be
     // read at all.
-    crate::settings::admit_action_at(local_state_path)?;
+    crate::settings::admit_major_action(ctx)?;
     // The rollback comparison in `install_bundle_bytes_checked` and the commit
     // it guards must see the same catalog. Sync holds this lock across its
     // check-and-commit, so a local install must hold it too.
     let _registry_lock = match timeout {
-        Some(duration) => lock_manager.acquire_with_timeout(
+        Some(duration) => ctx.lock_manager().acquire_with_timeout(
             crate::lock_manager::LockResource::RegistryUpdate,
             "registry-local-install",
             duration,
             None,
         )?,
-        None => lock_manager.acquire(
+        None => ctx.lock_manager().acquire(
             crate::lock_manager::LockResource::RegistryUpdate,
             "registry-local-install",
         )?,
@@ -243,42 +219,38 @@ fn install_local_inner(
     )?;
     // Display metadata is written after the commit; a failure here must not
     // report failure for a bundle that is already installed.
-    let _ = set_cached_tag(local_state_path, &installed.tag);
-    let _ = set_cached_asset_id(local_state_path, None);
+    let _ = set_cached_tag(ctx, &installed.tag);
+    let _ = set_cached_asset_id(ctx, None);
     Ok(installed)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn check_and_download_update_inner(
-    app_data_dir: &Path,
-    local_state_path: &Path,
+    ctx: &Ctx,
     force: bool,
     github_token: Option<String>,
     operation_manager: Option<&OperationManager>,
     registry_repo: &str,
-    lock_manager: &LockManager,
     transport: &dyn RegistryTransport,
     compiled: &RegistryTrust,
     now: i64,
 ) -> LauncherResult<RegistryStatus> {
+    let app_data_dir = ctx.paths.root();
     // Before the transport and before anything is promoted: a catalog update is a major action,
-    // and its settings must be readable (§32.9). The network switch below says whether syncing is
-    // wanted; this says whether the answer can be trusted at all.
-    crate::settings::admit_action_at(local_state_path)?;
-    let conn =
-        db::local_state_connection(local_state_path).map_err(|e| LauncherError::Generic {
-            code: "ERR_DB".into(),
-            message: e.to_string(),
-        })?;
-    if !db::is_network_enabled(&conn, "network_registry_sync_enabled") {
+    // and its settings must be readable (§32.9). Reading through the context's settings cache
+    // checks the settings version and evaluates Lockdown + `network_registry_sync_enabled` on the
+    // same verified snapshot.
+    let settings = ctx
+        .settings_cache
+        .load(&crate::settings::SettingsReads::of(ctx))?;
+    if !settings.network_enabled("network_registry_sync_enabled") {
         return Err(LauncherError::Generic {
             code: "ERR_NETWORK_DISABLED".into(),
             message: "Catalog sync is disabled in Privacy settings.".into(),
         });
     }
-    drop(conn);
-    let cached_tag = get_cached_tag(local_state_path)?;
-    let failed_tag = get_failed_update_tag(local_state_path)?;
+    let cached_tag = get_cached_tag(ctx)?;
+    let failed_tag = get_failed_update_tag(ctx)?;
 
     // A recent check can short-circuit without doing any work, and its status
     // needs the cached catalog: that is the one read of the trust log for this
@@ -292,7 +264,7 @@ async fn check_and_download_update_inner(
             let has_cached_db = true;
             let cached_schema_version = cached.schema_version;
             if let Some(failed_tag_name) = failed_tag.as_ref() {
-                if let Some(last_failure) = get_last_failure_time(local_state_path)? {
+                if let Some(last_failure) = get_last_failure_time(ctx)? {
                     if now - last_failure < FAILED_UPDATE_RETRY_INTERVAL_SECS {
                         return Ok(RegistryStatus {
                             has_cached_db,
@@ -309,7 +281,7 @@ async fn check_and_download_update_inner(
                         });
                     }
                 }
-            } else if let Some(last_success) = get_last_success_time(local_state_path)? {
+            } else if let Some(last_success) = get_last_success_time(ctx)? {
                 if now - last_success < UPDATE_CHECK_INTERVAL_SECS {
                     return Ok(RegistryStatus {
                         has_cached_db,
@@ -329,7 +301,8 @@ async fn check_and_download_update_inner(
 
     // Acquire cross-process RegistryUpdate lock for the entire
     // check / download / atomic-replace / cached-tag update transaction.
-    let _registry_lock = lock_manager
+    let _registry_lock = ctx
+        .lock_manager()
         .acquire_async(
             crate::lock_manager::LockResource::RegistryUpdate,
             "registry-sync",
@@ -344,11 +317,11 @@ async fn check_and_download_update_inner(
     // local install may have filled or changed them while we waited, and the
     // fallback and download decisions below must see what is really there. The
     // reads above only served the early, display-only returns.
-    let cached_tag = get_cached_tag(local_state_path)?;
+    let cached_tag = get_cached_tag(ctx)?;
     let cached = cached_catalog_summary_with_trust(app_data_dir, trust);
     let has_cached_db = cached.is_some();
     let cached_schema_version = cached.as_ref().and_then(|summary| summary.schema_version);
-    let failed_tag = get_failed_update_tag(local_state_path)?;
+    let failed_tag = get_failed_update_tag(ctx)?;
 
     let latest =
         match query_latest_catalog_release(transport, registry_repo, github_token.as_deref()).await
@@ -378,14 +351,14 @@ async fn check_and_download_update_inner(
             }
         };
 
-    set_last_check_time(local_state_path, now)?;
+    set_last_check_time(ctx, now)?;
 
     // A merely *different* tag is not grounds to update: a signature stays
     // valid forever, so an older release republished as "latest" (or promoted
     // by release pruning) would otherwise be installed over a newer registry,
     // reinstating entries that curation has since quarantined.
     let latest_asset = latest.find_asset("registry.bundle");
-    let cached_asset = get_cached_asset_id(local_state_path)?;
+    let cached_asset = get_cached_asset_id(ctx)?;
     // Decide whether to fetch a candidate from the signed build stamp, not the
     // signed display tag. An unverifiable cached bundle yields no date, which
     // makes the pre-filter fetch so the signed checks can have the last word.
@@ -403,8 +376,8 @@ async fn check_and_download_update_inner(
     );
 
     if !update_available && has_cached_db {
-        let _ = clear_update_failure(local_state_path);
-        let _ = set_last_success_time(local_state_path, now);
+        let _ = clear_update_failure(ctx);
+        let _ = set_last_success_time(ctx, now);
         let cached = cached_catalog_summary_with_trust(app_data_dir, trust);
         return Ok(RegistryStatus {
             has_cached_db,
@@ -465,7 +438,7 @@ async fn check_and_download_update_inner(
         // hand us the bytes we already have. Do not reinstall or claim an
         // update: just learn the asset id so the next check stops fetching it.
         if let Some(current) = unchanged_candidate(app_data_dir, &bundle_bytes, trust)? {
-            let _ = set_cached_asset_id(local_state_path, Some(bundle_id));
+            let _ = set_cached_asset_id(ctx, Some(bundle_id));
             return Ok((current.schema_version, current.expires_at, false, false));
         }
 
@@ -478,8 +451,8 @@ async fn check_and_download_update_inner(
         // Display/asset metadata is written after the commit. The bundle is
         // already current, so a write failure here must not be reported as a
         // failed install; the next sync can set it again.
-        let _ = set_cached_tag(local_state_path, &latest.tag_name);
-        let _ = set_cached_asset_id(local_state_path, Some(bundle_id));
+        let _ = set_cached_tag(ctx, &latest.tag_name);
+        let _ = set_cached_asset_id(ctx, Some(bundle_id));
         Ok((
             installed.schema_version,
             installed.expires_at,
@@ -494,13 +467,13 @@ async fn check_and_download_update_inner(
         Err(error) => {
             // Bookkeeping must never mask the real failure or make a committed
             // bundle look like a failed update.
-            let _ = set_update_failure(local_state_path, now, &latest.tag_name);
+            let _ = set_update_failure(ctx, now, &latest.tag_name);
             return Err(error);
         }
     };
 
-    let _ = clear_update_failure(local_state_path);
-    let _ = set_last_success_time(local_state_path, now);
+    let _ = clear_update_failure(ctx);
+    let _ = set_last_success_time(ctx, now);
 
     if let Some(op) = _op {
         op.complete();
@@ -2531,15 +2504,12 @@ pub fn verified_registry_digest(
 }
 
 /// Return the current registry status without performing a network check.
-pub fn get_status(app_data_dir: &Path, local_state_path: &Path) -> RegistryStatus {
-    get_status_with_trust(app_data_dir, local_state_path, &RegistryTrust::production())
+pub fn get_status(ctx: &Ctx) -> RegistryStatus {
+    get_status_with_trust(ctx, &RegistryTrust::production())
 }
 
-fn get_status_with_trust(
-    app_data_dir: &Path,
-    local_state_path: &Path,
-    compiled: &RegistryTrust,
-) -> RegistryStatus {
+fn get_status_with_trust(ctx: &Ctx, compiled: &RegistryTrust) -> RegistryStatus {
+    let app_data_dir = ctx.paths.root();
     // A log that cannot be trusted is shown as such, never as an empty catalog
     // that silently trusts only the compiled keys.
     let trust = match TrustSnapshot::load(app_data_dir, compiled) {
@@ -2547,7 +2517,7 @@ fn get_status_with_trust(
         Err(error) => {
             return RegistryStatus {
                 has_cached_db: false,
-                cached_tag: get_cached_tag(local_state_path).ok().flatten(),
+                cached_tag: get_cached_tag(ctx).ok().flatten(),
                 cached_schema_version: None,
                 latest_tag: None,
                 update_available: false,
@@ -2560,9 +2530,9 @@ fn get_status_with_trust(
     };
     let cached = cached_catalog_summary_with_trust(app_data_dir, &trust);
     let has_cached_db = cached.is_some();
-    let cached_tag = get_cached_tag(local_state_path).ok().flatten();
+    let cached_tag = get_cached_tag(ctx).ok().flatten();
     let failed_tag = if has_cached_db {
-        get_failed_update_tag(local_state_path).ok().flatten()
+        get_failed_update_tag(ctx).ok().flatten()
     } else {
         None
     };
@@ -3271,17 +3241,19 @@ fn read_cached_schema_version(path: Option<&std::path::Path>) -> LauncherResult<
 // Internal helpers â€” local state (cached tag, check time)
 // ---------------------------------------------------------------------------
 
-fn get_cached_tag(local_state_path: &std::path::Path) -> LauncherResult<Option<String>> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn local_state_db(ctx: &Ctx) -> LauncherResult<rusqlite::Connection> {
+    ctx.db().map_err(|_| LauncherError::LocalStateFailed)
+}
+
+fn get_cached_tag(ctx: &Ctx) -> LauncherResult<Option<String>> {
+    let conn = local_state_db(ctx)?;
     db::get_setting(&conn, "cached_registry_tag")
         .map_err(|_| LauncherError::LocalStateFailed)
         .map(|v| v.and_then(|v| v.as_str().map(|s| s.to_string())))
 }
 
-fn set_cached_tag(local_state_path: &std::path::Path, tag: &str) -> LauncherResult<()> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn set_cached_tag(ctx: &Ctx, tag: &str) -> LauncherResult<()> {
+    let conn = local_state_db(ctx)?;
     db::set_setting(
         &conn,
         "cached_registry_tag",
@@ -3291,20 +3263,15 @@ fn set_cached_tag(local_state_path: &std::path::Path, tag: &str) -> LauncherResu
 }
 
 /// The id of the `registry.db` release asset the cached registry came from.
-fn get_cached_asset_id(local_state_path: &std::path::Path) -> LauncherResult<Option<u64>> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn get_cached_asset_id(ctx: &Ctx) -> LauncherResult<Option<u64>> {
+    let conn = local_state_db(ctx)?;
     db::get_setting(&conn, "cached_registry_asset_id")
         .map_err(|_| LauncherError::LocalStateFailed)
         .map(|v| v.and_then(|v| v.as_u64()))
 }
 
-fn set_cached_asset_id(
-    local_state_path: &std::path::Path,
-    asset_id: Option<u64>,
-) -> LauncherResult<()> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn set_cached_asset_id(ctx: &Ctx, asset_id: Option<u64>) -> LauncherResult<()> {
+    let conn = local_state_db(ctx)?;
     let value = match asset_id {
         Some(id) => serde_json::Value::from(id),
         None => serde_json::Value::Null,
@@ -3314,17 +3281,15 @@ fn set_cached_asset_id(
 }
 
 #[cfg(test)]
-fn get_last_check_time(local_state_path: &std::path::Path) -> LauncherResult<Option<i64>> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn get_last_check_time(ctx: &Ctx) -> LauncherResult<Option<i64>> {
+    let conn = local_state_db(ctx)?;
     db::get_setting(&conn, "last_registry_check")
         .map_err(|_| LauncherError::LocalStateFailed)
         .map(|v| v.and_then(|v| v.as_i64()))
 }
 
-fn set_last_check_time(local_state_path: &std::path::Path, timestamp: i64) -> LauncherResult<()> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn set_last_check_time(ctx: &Ctx, timestamp: i64) -> LauncherResult<()> {
+    let conn = local_state_db(ctx)?;
     db::set_setting(
         &conn,
         "last_registry_check",
@@ -3333,17 +3298,15 @@ fn set_last_check_time(local_state_path: &std::path::Path, timestamp: i64) -> La
     .map_err(|_| LauncherError::LocalStateFailed)
 }
 
-fn get_last_success_time(local_state_path: &std::path::Path) -> LauncherResult<Option<i64>> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn get_last_success_time(ctx: &Ctx) -> LauncherResult<Option<i64>> {
+    let conn = local_state_db(ctx)?;
     db::get_setting(&conn, "last_registry_update_success")
         .map_err(|_| LauncherError::LocalStateFailed)
         .map(|v| v.and_then(|v| v.as_i64()))
 }
 
-fn set_last_success_time(local_state_path: &std::path::Path, timestamp: i64) -> LauncherResult<()> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn set_last_success_time(ctx: &Ctx, timestamp: i64) -> LauncherResult<()> {
+    let conn = local_state_db(ctx)?;
     db::set_setting(
         &conn,
         "last_registry_update_success",
@@ -3352,29 +3315,22 @@ fn set_last_success_time(local_state_path: &std::path::Path, timestamp: i64) -> 
     .map_err(|_| LauncherError::LocalStateFailed)
 }
 
-fn get_last_failure_time(local_state_path: &std::path::Path) -> LauncherResult<Option<i64>> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn get_last_failure_time(ctx: &Ctx) -> LauncherResult<Option<i64>> {
+    let conn = local_state_db(ctx)?;
     db::get_setting(&conn, "last_registry_update_failure")
         .map_err(|_| LauncherError::LocalStateFailed)
         .map(|v| v.and_then(|v| v.as_i64()))
 }
 
-fn get_failed_update_tag(local_state_path: &std::path::Path) -> LauncherResult<Option<String>> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn get_failed_update_tag(ctx: &Ctx) -> LauncherResult<Option<String>> {
+    let conn = local_state_db(ctx)?;
     db::get_setting(&conn, "failed_registry_update_tag")
         .map_err(|_| LauncherError::LocalStateFailed)
         .map(|v| v.and_then(|v| v.as_str().map(|s| s.to_string())))
 }
 
-fn set_update_failure(
-    local_state_path: &std::path::Path,
-    timestamp: i64,
-    tag: &str,
-) -> LauncherResult<()> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn set_update_failure(ctx: &Ctx, timestamp: i64, tag: &str) -> LauncherResult<()> {
+    let conn = local_state_db(ctx)?;
     db::set_setting(
         &conn,
         "last_registry_update_failure",
@@ -3389,9 +3345,8 @@ fn set_update_failure(
     .map_err(|_| LauncherError::LocalStateFailed)
 }
 
-fn clear_update_failure(local_state_path: &std::path::Path) -> LauncherResult<()> {
-    let conn = db::local_state_connection(local_state_path)
-        .map_err(|_| LauncherError::LocalStateFailed)?;
+fn clear_update_failure(ctx: &Ctx) -> LauncherResult<()> {
+    let conn = local_state_db(ctx)?;
     db::set_setting(
         &conn,
         "last_registry_update_failure",
@@ -3414,42 +3369,54 @@ fn clear_update_failure(local_state_path: &std::path::Path) -> LauncherResult<()
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
-    fn temp_db() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "agora-registry-sync-test-{}.db",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = fs::remove_file(&path);
-        db::init_local_state_db(&path).expect("failed to init test db");
-        path
+    fn temp_ctx() -> (tempfile::TempDir, Ctx) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = local_state_in(dir.path());
+        (dir, ctx)
     }
 
     #[test]
     fn test_get_cached_tag_absent() {
-        let path = temp_db();
-        let result = get_cached_tag(&path).unwrap();
+        let (_dir, ctx) = temp_ctx();
+        let result = get_cached_tag(&ctx).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn test_set_and_get_cached_tag() {
-        let path = temp_db();
-        set_cached_tag(&path, "v1.2.3").unwrap();
-        let result = get_cached_tag(&path).unwrap();
+        let (_dir, ctx) = temp_ctx();
+        set_cached_tag(&ctx, "v1.2.3").unwrap();
+        let result = get_cached_tag(&ctx).unwrap();
         assert_eq!(result, Some("v1.2.3".to_string()));
     }
 
     #[test]
     fn test_set_and_get_last_check_time() {
-        let path = temp_db();
-        set_last_check_time(&path, 1_000_000_000).unwrap();
-        let result = get_last_check_time(&path).unwrap();
+        let (_dir, ctx) = temp_ctx();
+        set_last_check_time(&ctx, 1_000_000_000).unwrap();
+        let result = get_last_check_time(&ctx).unwrap();
         assert_eq!(result, Some(1_000_000_000));
+    }
+
+    /// Negative control: `get_cached_tag` and `set_cached_tag` reach the local database through
+    /// `ctx.db()`, so a failing `db_open_hook` on `ctx` fires and returns `LocalStateFailed`.
+    #[test]
+    fn test_cached_tag_helpers_honour_ctx_db_hook_failure() {
+        let (_dir, ctx) = temp_ctx();
+        set_cached_tag(&ctx, "v1.2.3").unwrap();
+        ctx.test_seams
+            .set_db_open_hook(Some(std::sync::Arc::new(|path| {
+                anyhow::bail!("injected db open failure for {}", path.display())
+            })));
+
+        let read_err =
+            get_cached_tag(&ctx).expect_err("ctx.db() hook failure must fail get_cached_tag");
+        assert!(matches!(read_err, LauncherError::LocalStateFailed));
+        let write_err = set_cached_tag(&ctx, "v1.2.4")
+            .expect_err("ctx.db() hook failure must fail set_cached_tag");
+        assert!(matches!(write_err, LauncherError::LocalStateFailed));
+        assert_eq!(ctx.test_seams.db_open_hits(), 2);
     }
 
     #[test]
@@ -3612,10 +3579,10 @@ mod tests {
         bytes
     }
 
-    fn local_state_in(dir: &Path) -> PathBuf {
-        let path = dir.join("local_state.db");
-        db::init_local_state_db(&path).unwrap();
-        path
+    fn local_state_in(dir: &Path) -> Ctx {
+        let ctx = Ctx::for_testing(dir.to_path_buf());
+        db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        ctx
     }
 
     #[test]
@@ -3625,10 +3592,9 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
 
-        let ls_path = tmp_dir.join("local_state.db");
-        db::init_local_state_db(&ls_path).unwrap();
+        let ctx = local_state_in(&tmp_dir);
 
-        let status = get_status(&tmp_dir, &ls_path);
+        let status = get_status(&ctx);
         assert!(!status.has_cached_db);
         assert!(status.cached_tag.is_none());
         assert!(status.cached_schema_version.is_none());
@@ -3864,37 +3830,31 @@ mod tests {
     #[test]
     fn a_local_bundle_file_installs_and_opens() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(60);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db();
         let header = fresh_header(&key, &payload);
         let source_name = "supplied-registry.bundle";
         write_bundle(dir.path(), source_name, &key, &header, &payload);
-        let locks = LockManager::new(dir.path().join("locks"));
         // A previous online asset id must not survive a local install: it would
         // make the next same-day sync look up to date.
-        set_cached_asset_id(&ls_path, Some(4242)).unwrap();
+        set_cached_asset_id(&ctx, Some(4242)).unwrap();
 
-        let installed = install_bundle_from_file_with_trust(
-            dir.path(),
-            &ls_path,
-            &dir.path().join(source_name),
-            &trust,
-            &locks,
-        )
-        .unwrap();
+        let installed =
+            install_bundle_from_file_with_trust(&ctx, &dir.path().join(source_name), &trust)
+                .unwrap();
         assert_eq!(installed.tag, header.tag);
         assert_eq!(installed.schema_version, 10);
         assert_eq!(installed.expires_at, header.expires_at);
         // The signed header's tag is remembered exactly like a release tag, so
         // status shows it and a later sync compares against it.
         assert_eq!(
-            get_cached_tag(&ls_path).unwrap().as_deref(),
+            get_cached_tag(&ctx).unwrap().as_deref(),
             Some("registry-2026-11-16")
         );
-        assert_eq!(get_cached_asset_id(&ls_path).unwrap(), None);
-        let status = get_status(dir.path(), &ls_path);
+        assert_eq!(get_cached_asset_id(&ctx).unwrap(), None);
+        let status = get_status(&ctx);
         assert_eq!(status.cached_tag.as_deref(), Some("registry-2026-11-16"));
         assert_eq!(
             fs::read(paths::registry_bundle_path(dir.path()).unwrap()).unwrap(),
@@ -3921,7 +3881,7 @@ mod tests {
     #[test]
     fn a_tampered_local_bundle_is_refused_with_the_download_message() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(61);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db();
@@ -3931,11 +3891,8 @@ mod tests {
         bytes[last] ^= 0x01;
         let source = dir.path().join("tampered.bundle");
         fs::write(&source, &bytes).unwrap();
-        let locks = LockManager::new(dir.path().join("locks"));
 
-        let error =
-            install_bundle_from_file_with_trust(dir.path(), &ls_path, &source, &trust, &locks)
-                .unwrap_err();
+        let error = install_bundle_from_file_with_trust(&ctx, &source, &trust).unwrap_err();
         assert_eq!(error.code(), "ERR_REGISTRY_BUNDLE_HASH");
         assert_eq!(
             error.to_string(),
@@ -3949,7 +3906,7 @@ mod tests {
     #[test]
     fn an_unknown_key_local_bundle_is_refused_with_the_download_message() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let signer = test_key(62);
         let trust = RegistryTrust::with_key(test_public(&test_key(63)));
         let payload = sample_db();
@@ -3961,16 +3918,10 @@ mod tests {
         );
         let source_name = "unknown-key.bundle";
         write_bundle(dir.path(), source_name, &signer, &header, &payload);
-        let locks = LockManager::new(dir.path().join("locks"));
 
-        let error = install_bundle_from_file_with_trust(
-            dir.path(),
-            &ls_path,
-            &dir.path().join(source_name),
-            &trust,
-            &locks,
-        )
-        .unwrap_err();
+        let error =
+            install_bundle_from_file_with_trust(&ctx, &dir.path().join(source_name), &trust)
+                .unwrap_err();
         assert_eq!(error.code(), "ERR_REGISTRY_SIGNATURE_INVALID");
         assert_eq!(
             error.to_string(),
@@ -3986,7 +3937,7 @@ mod tests {
     #[test]
     fn an_expired_local_bundle_is_refused_with_the_download_message() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(64);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db();
@@ -3998,11 +3949,8 @@ mod tests {
         );
         let source = dir.path().join("expired.bundle");
         write_bundle(dir.path(), "expired.bundle", &key, &header, &payload);
-        let locks = LockManager::new(dir.path().join("locks"));
 
-        let error =
-            install_bundle_from_file_with_trust(dir.path(), &ls_path, &source, &trust, &locks)
-                .unwrap_err();
+        let error = install_bundle_from_file_with_trust(&ctx, &source, &trust).unwrap_err();
         assert_eq!(error.code(), "ERR_REGISTRY_EXPIRED");
         assert_eq!(
             error.to_string(),
@@ -4019,16 +3967,14 @@ mod tests {
     #[test]
     fn an_older_local_bundle_is_refused_with_the_download_message() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(65);
         let trust = RegistryTrust::with_key(test_public(&key));
         let new_payload = sample_db();
         let new_header = fresh_header(&key, &new_payload);
         let new_source = dir.path().join("new.bundle");
         write_bundle(dir.path(), "new.bundle", &key, &new_header, &new_payload);
-        let locks = LockManager::new(dir.path().join("locks"));
-        install_bundle_from_file_with_trust(dir.path(), &ls_path, &new_source, &trust, &locks)
-            .unwrap();
+        install_bundle_from_file_with_trust(&ctx, &new_source, &trust).unwrap();
 
         let old_payload = sample_db_with_built_at("2026-08-26T03:19:02+00:00");
         let old_built_at = "2026-08-26T03:19:02+00:00";
@@ -4041,9 +3987,7 @@ mod tests {
         let old_source = dir.path().join("old.bundle");
         write_bundle(dir.path(), "old.bundle", &key, &old_header, &old_payload);
 
-        let error =
-            install_bundle_from_file_with_trust(dir.path(), &ls_path, &old_source, &trust, &locks)
-                .unwrap_err();
+        let error = install_bundle_from_file_with_trust(&ctx, &old_source, &trust).unwrap_err();
         assert_eq!(error.code(), "ERR_REGISTRY_ROLLBACK");
         assert_eq!(
             error.to_string(),
@@ -4063,7 +4007,7 @@ mod tests {
     #[test]
     fn a_local_bundle_with_an_unsupported_schema_is_refused() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(80);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db();
@@ -4071,11 +4015,8 @@ mod tests {
         header.schema_version = APP_REGISTRY_SCHEMA_VERSION + 1;
         let source = dir.path().join("future.bundle");
         write_bundle(dir.path(), "future.bundle", &key, &header, &payload);
-        let locks = LockManager::new(dir.path().join("locks"));
 
-        let error =
-            install_bundle_from_file_with_trust(dir.path(), &ls_path, &source, &trust, &locks)
-                .unwrap_err();
+        let error = install_bundle_from_file_with_trust(&ctx, &source, &trust).unwrap_err();
         assert_eq!(error.code(), "ERR_REGISTRY_NEWER_SCHEMA");
         assert!(!paths::registry_bundle_path(dir.path()).unwrap().exists());
         assert!(!paths::registry_db_path(dir.path()).unwrap().exists());
@@ -4087,7 +4028,7 @@ mod tests {
     #[test]
     fn a_remembered_revocation_blocks_a_later_local_bundle() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let stolen = test_key(81);
         let recovery = test_key(82);
         let replacement = test_key(83);
@@ -4096,7 +4037,6 @@ mod tests {
             (RegistryKeyRole::Primary, test_public(&stolen)),
             (RegistryKeyRole::Primary, test_public(&replacement)),
         ]);
-        let locks = LockManager::new(dir.path().join("locks"));
         let payload = sample_db();
 
         let mut revoking = header_for(
@@ -4114,8 +4054,7 @@ mod tests {
             &revoking,
             &payload,
         );
-        install_bundle_from_file_with_trust(dir.path(), &ls_path, &revoking_source, &trust, &locks)
-            .unwrap();
+        install_bundle_from_file_with_trust(&ctx, &revoking_source, &trust).unwrap();
         assert!(
             fs::read_to_string(paths::registry_trust_state_path(dir.path()).unwrap())
                 .unwrap()
@@ -4130,14 +4069,7 @@ mod tests {
         );
         let stale_source = dir.path().join("stale.bundle");
         write_bundle(dir.path(), "stale.bundle", &stolen, &stale_header, &payload);
-        let error = install_bundle_from_file_with_trust(
-            dir.path(),
-            &ls_path,
-            &stale_source,
-            &trust,
-            &locks,
-        )
-        .unwrap_err();
+        let error = install_bundle_from_file_with_trust(&ctx, &stale_source, &trust).unwrap_err();
         assert_eq!(error.code(), "ERR_REGISTRY_SIGNATURE_INVALID");
         assert_eq!(
             fs::read(paths::registry_bundle_path(dir.path()).unwrap()).unwrap(),
@@ -4347,7 +4279,7 @@ mod tests {
     #[test]
     fn a_bundle_below_the_floor_is_not_opened_and_looks_stale() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(117);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-17T12:00:00+00:00");
@@ -4359,7 +4291,7 @@ mod tests {
         );
         let bundle = signed_bundle(&key, &header, &payload);
         install_bundle_bytes(dir.path(), &header, &bundle, &trust).unwrap();
-        set_cached_tag(&ls_path, &header.tag).unwrap();
+        set_cached_tag(&ctx, &header.tag).unwrap();
 
         // A signed older bundle is swapped in below the persisted floor.
         let older_payload = sample_db_with_built_at("2026-11-15T12:00:00+00:00");
@@ -4378,7 +4310,7 @@ mod tests {
             "a below-floor bundle must not be opened"
         );
         assert!(
-            get_status_with_trust(dir.path(), &ls_path, &trust).stale,
+            get_status_with_trust(&ctx, &trust).stale,
             "a below-floor bundle must show the expired catalog's stale state"
         );
     }
@@ -4421,11 +4353,11 @@ mod tests {
     #[test]
     fn a_local_install_takes_the_registry_update_lock() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(66);
         let trust = RegistryTrust::with_key(test_public(&key));
-        let locks = LockManager::new(dir.path().join("locks"));
-        let _holder = locks
+        let _holder = ctx
+            .lock_manager()
             .acquire(crate::lock_manager::LockResource::RegistryUpdate, "sync")
             .unwrap();
         let payload = sample_db();
@@ -4433,14 +4365,7 @@ mod tests {
         let source = dir.path().join("source.bundle");
         write_bundle(dir.path(), "source.bundle", &key, &header, &payload);
 
-        let result = install_local_inner(
-            dir.path(),
-            &ls_path,
-            &source,
-            &trust,
-            &locks,
-            Some(Duration::from_millis(200)),
-        );
+        let result = install_local_inner(&ctx, &source, &trust, Some(Duration::from_millis(200)));
         let error =
             result.expect_err("a local install must not commit while sync holds RegistryUpdate");
         assert_eq!(error.code(), "ERR_LOCK_TIMEOUT");
@@ -5829,7 +5754,7 @@ mod tests {
     #[test]
     fn has_cached_db_requires_a_readable_matching_database() {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = local_state_in(dir.path());
+        let ctx = local_state_in(dir.path());
         let key = test_key(98);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db();
@@ -5841,15 +5766,15 @@ mod tests {
         .unwrap();
 
         assert!(
-            !get_status_with_trust(dir.path(), &ls_path, &trust).has_cached_db,
+            !get_status_with_trust(&ctx, &trust).has_cached_db,
             "a bundle with no extracted database is not ready"
         );
         let db_path = paths::registry_db_path(dir.path()).unwrap();
         fs::write(&db_path, &payload).unwrap();
-        assert!(get_status_with_trust(dir.path(), &ls_path, &trust).has_cached_db);
+        assert!(get_status_with_trust(&ctx, &trust).has_cached_db);
         fs::write(&db_path, b"not the database the bundle signed").unwrap();
         assert!(
-            !get_status_with_trust(dir.path(), &ls_path, &trust).has_cached_db,
+            !get_status_with_trust(&ctx, &trust).has_cached_db,
             "a database that does not match the bundle is not ready"
         );
     }
@@ -5857,7 +5782,7 @@ mod tests {
     /// A signed display tag must not make an explicit sync report "up to date".
     #[tokio::test]
     async fn a_future_signed_tag_cannot_suppress_an_explicit_sync() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(78);
         let trust = RegistryTrust::with_key(test_public(&key));
         let local_payload = sample_db_with_built_at("2026-11-16T12:00:00+00:00");
@@ -5866,9 +5791,9 @@ mod tests {
         let local_bundle = signed_bundle(&key, &local_header, &local_payload);
         let source = dir.path().join("local.bundle");
         fs::write(&source, &local_bundle).unwrap();
-        install_bundle_from_file_with_trust(dir.path(), &ls_path, &source, &trust, &locks).unwrap();
+        install_bundle_from_file_with_trust(&ctx, &source, &trust).unwrap();
         assert_eq!(
-            get_cached_tag(&ls_path).unwrap().as_deref(),
+            get_cached_tag(&ctx).unwrap().as_deref(),
             Some("registry-2099-01-01")
         );
 
@@ -5889,13 +5814,11 @@ mod tests {
         transport.push_asset_ok(5001, remote_bundle.clone());
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -6795,7 +6718,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
         // The status report fails closed with the same reason, rather than
         // reporting a readable catalog that trusts the compiled keys.
-        let status = get_status_with_trust(dir.path(), &local_state_in(dir.path()), &trust);
+        let status = get_status_with_trust(&local_state_in(dir.path()), &trust);
         assert!(!status.has_cached_db, "{status:?}");
         assert!(status.message.contains("weaker set of keys"), "{status:?}");
 
@@ -7255,7 +7178,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// own install.
     #[tokio::test]
     async fn a_sync_that_installs_reads_the_trust_log_once() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let primary = test_key(204);
         let recovery = test_key(208);
         let fresh = test_key(209);
@@ -7289,13 +7212,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
         reset_trust_log_reads(dir.path());
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -7324,7 +7245,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// one read serves the status it returns.
     #[tokio::test]
     async fn a_recently_checked_sync_reads_the_trust_log_once() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(205);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-18T02:00:00+00:00");
@@ -7341,19 +7262,17 @@ v1 key deadbeef deadbeef deadbeef deadbeef
             &trust,
         )
         .unwrap();
-        set_cached_tag(&ls_path, "registry-2026-11-18").unwrap();
-        set_last_success_time(&ls_path, 1_000_000).unwrap();
+        set_cached_tag(&ctx, "registry-2026-11-18").unwrap();
+        set_last_success_time(&ctx, 1_000_000).unwrap();
         let transport = FakeRegistryTransport::from_pages(Vec::new());
 
         reset_trust_log_reads(dir.path());
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             false,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -7514,7 +7433,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// remembered key does not force a full download.
     #[tokio::test]
     async fn a_remembered_signer_can_sign_a_delta_catalog() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let primary = test_key(190);
         let stolen = test_key(191);
         let recovery = test_key(192);
@@ -7552,8 +7471,8 @@ v1 key deadbeef deadbeef deadbeef deadbeef
             "second",
         )
         .unwrap();
-        set_cached_tag(&ls_path, "registry-2026-11-18").unwrap();
-        set_cached_asset_id(&ls_path, Some(2999)).unwrap();
+        set_cached_tag(&ctx, "registry-2026-11-18").unwrap();
+        set_cached_asset_id(&ctx, Some(2999)).unwrap();
 
         let new_payload = sample_db_with_built_at("2026-11-19T02:00:00+00:00");
         let new_header = header_for(
@@ -7587,13 +7506,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         transport.push_asset_ok(3003, delta);
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -7675,7 +7592,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// that learns a signer while sync waits must be visible to sync.
     #[tokio::test]
     async fn sync_judges_a_catalog_with_the_trust_learned_while_it_waited() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let primary = test_key(199);
         let stolen = test_key(200);
         let recovery = test_key(201);
@@ -7696,8 +7613,8 @@ v1 key deadbeef deadbeef deadbeef deadbeef
             "first",
         )
         .unwrap();
-        set_cached_tag(&ls_path, "registry-2026-11-17").unwrap();
-        set_cached_asset_id(&ls_path, Some(2999)).unwrap();
+        set_cached_tag(&ctx, "registry-2026-11-17").unwrap();
+        set_cached_asset_id(&ctx, Some(2999)).unwrap();
 
         // The catalog sync will fetch is signed by a key only the local install
         // below teaches us.
@@ -7715,17 +7632,16 @@ v1 key deadbeef deadbeef deadbeef deadbeef
             FakeRegistryTransport::from_pages(vec![(1, release_json_to_list(recorded))]);
         transport.push_asset_ok(3001, newest_bundle);
 
-        let held = locks
+        let held = ctx
+            .lock_manager()
             .acquire(crate::lock_manager::LockResource::RegistryUpdate, "test")
             .unwrap();
         let sync = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -7760,23 +7676,22 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// fills the cache while sync waits means a GitHub failure falls back to it.
     #[tokio::test]
     async fn sync_falls_back_to_a_cache_filled_while_it_waited() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let primary = test_key(203);
         let trust = RegistryTrust::with_key(test_public(&primary));
         // No release at all: the lookup fails the way a GitHub outage would.
         let transport = FakeRegistryTransport::from_pages(vec![]);
 
-        let held = locks
+        let held = ctx
+            .lock_manager()
             .acquire(crate::lock_manager::LockResource::RegistryUpdate, "test")
             .unwrap();
         let sync = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8043,12 +7958,10 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         }
     }
 
-    fn setup_sync_env() -> (tempfile::TempDir, PathBuf, LockManager) {
+    fn setup_sync_env() -> (tempfile::TempDir, Ctx) {
         let dir = tempfile::TempDir::new().unwrap();
-        let ls_path = dir.path().join("local_state.db");
-        db::init_local_state_db(&ls_path).unwrap();
-        let locks = LockManager::new(dir.path().join("locks"));
-        (dir, ls_path, locks)
+        let ctx = local_state_in(dir.path());
+        (dir, ctx)
     }
 
     fn release_json_to_list(raw: &str) -> Vec<GitHubRelease> {
@@ -8057,7 +7970,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
     #[test]
     fn c3_fix_local_catalog_install_refuses_a_missing_settings_version_before_promotion() {
-        let (dir, state, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(11);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-15T12:00:00+00:00");
@@ -8070,11 +7983,10 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         write_bundle(dir.path(), "incoming.bundle", &key, &header, &payload);
         let incoming = dir.path().join("incoming.bundle");
         let active = paths::registry_bundle_path(dir.path()).unwrap();
-        let conn = db::local_state_connection(&state).unwrap();
+        let conn = ctx.db().unwrap();
         assert_eq!(conn.execute("DELETE FROM settings_version", []).unwrap(), 1);
 
-        let result =
-            install_bundle_from_file_with_trust(dir.path(), &state, &incoming, &trust, &locks);
+        let result = install_bundle_from_file_with_trust(&ctx, &incoming, &trust);
         assert!(
             !active.exists(),
             "local install promoted a bundle despite missing settings version"
@@ -8087,13 +7999,13 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     #[tokio::test]
     async fn c3_fix_catalog_update_refuses_a_missing_settings_version_before_transport_or_mutation()
     {
-        let (dir, state, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(40);
         let trust = RegistryTrust::with_key(test_public(&key));
         let release = r#"[{"tag_name":"registry-2026-11-18","draft":false,"prerelease":false,
             "assets":[{"id":3001,"name":"registry.bundle"}]}]"#;
         let transport = FakeRegistryTransport::from_pages(vec![(1, release_json_to_list(release))]);
-        let conn = db::local_state_connection(&state).unwrap();
+        let conn = ctx.db().unwrap();
         db::set_setting(
             &conn,
             "network_registry_sync_enabled",
@@ -8103,13 +8015,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         assert_eq!(conn.execute("DELETE FROM settings_version", []).unwrap(), 1);
 
         let result = check_and_download_update_inner(
-            dir.path(),
-            &state,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8127,7 +8037,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
     #[tokio::test]
     async fn catalog_sync_selects_catalog_release_past_desktop_and_plugin_releases() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (_dir, ctx) = setup_sync_env();
         let key = test_key(40);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-18T02:00:00+00:00");
@@ -8173,13 +8083,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         transport.push_asset_ok(3001, bundle);
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             false,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8195,7 +8103,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     #[tokio::test]
     async fn catalog_sync_with_cached_db_does_not_say_up_to_date_when_only_desktop_and_plugin_exist(
     ) {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(41);
         let trust = RegistryTrust::with_key(test_public(&key));
         let old_payload = sample_db_with_built_at("2026-11-17T02:00:00+00:00");
@@ -8207,8 +8115,8 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         );
         let old_bundle = signed_bundle(&key, &old_header, &old_payload);
         install_bundle_bytes(dir.path(), &old_header, &old_bundle, &trust).unwrap();
-        set_cached_tag(&ls_path, "registry-2026-11-17").unwrap();
-        set_cached_asset_id(&ls_path, Some(2999)).unwrap();
+        set_cached_tag(&ctx, "registry-2026-11-17").unwrap();
+        set_cached_asset_id(&ctx, Some(2999)).unwrap();
 
         let recorded = r#"[
             {"tag_name": "v0.9.5", "draft": false, "prerelease": false, "assets": [{"id": 1001, "name": "latest.json"}]},
@@ -8218,13 +8126,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
             FakeRegistryTransport::from_pages(vec![(1, release_json_to_list(recorded))]);
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8250,7 +8156,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
     #[tokio::test]
     async fn catalog_sync_pages_past_first_page_of_non_catalog_releases() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (_dir, ctx) = setup_sync_env();
         let key = test_key(42);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-18T02:00:00+00:00");
@@ -8286,13 +8192,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         transport.push_asset_ok(4001, bundle);
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8359,7 +8263,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
     #[tokio::test]
     async fn catalog_sync_caps_paging_and_reports_no_catalog_release_found() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (_dir, ctx) = setup_sync_env();
         let trust = RegistryTrust::with_key(test_public(&test_key(44)));
         let non_catalog_page: Vec<GitHubRelease> = (0..RELEASES_PER_PAGE)
             .map(|i| GitHubRelease {
@@ -8390,13 +8294,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         let transport = FakeRegistryTransport::from_pages(pages);
 
         let err = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8418,7 +8320,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
     #[tokio::test]
     async fn failed_catalog_download_retries_sooner_and_never_claims_up_to_date() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(43);
         let trust = RegistryTrust::with_key(test_public(&key));
 
@@ -8431,8 +8333,8 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         );
         let old_bundle = signed_bundle(&key, &old_header, &old_payload);
         install_bundle_bytes(dir.path(), &old_header, &old_bundle, &trust).unwrap();
-        set_cached_tag(&ls_path, "registry-2026-11-17").unwrap();
-        set_cached_asset_id(&ls_path, Some(2999)).unwrap();
+        set_cached_tag(&ctx, "registry-2026-11-17").unwrap();
+        set_cached_asset_id(&ctx, Some(2999)).unwrap();
 
         let new_payload = sample_db_with_built_at("2026-11-18T02:00:00+00:00");
         let new_header = header_for(
@@ -8459,13 +8361,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         transport.push_asset_ok(5001, new_bundle);
 
         let err = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             false,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8473,10 +8373,10 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         .await
         .expect_err("first download fails");
         assert!(matches!(err, LauncherError::RegistryDownloadFailed));
-        assert_eq!(get_last_check_time(&ls_path).unwrap(), Some(1_000_000));
-        assert_eq!(get_last_success_time(&ls_path).unwrap(), None);
+        assert_eq!(get_last_check_time(&ctx).unwrap(), Some(1_000_000));
+        assert_eq!(get_last_success_time(&ctx).unwrap(), None);
 
-        let offline_status = get_status_with_trust(dir.path(), &ls_path, &trust);
+        let offline_status = get_status_with_trust(&ctx, &trust);
         assert!(offline_status.has_cached_db);
         assert!(offline_status.update_available);
         assert_eq!(
@@ -8490,13 +8390,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
         // 1 minute later (within retry cooldown): must NOT claim "Catalog is up to date."
         let immediate_next = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             false,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_060,
@@ -8520,13 +8418,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         // 6 minutes later (well under 1 hour, past the 5-minute retry window):
         // retries automatically; second attempt fails verification.
         let verify_err = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             false,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_360,
@@ -8538,13 +8434,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         // 12 minutes later (still under 1 hour, past another 5-minute retry window):
         // retries again and succeeds!
         let retried = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             false,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_720,
@@ -8557,13 +8451,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
 
         // 1 minute after the successful update: normal 1-hour throttle applies.
         let after_success = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             false,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_780,
@@ -8580,7 +8472,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// the same bytes again just because the tag date looks newer.
     #[tokio::test]
     async fn a_tag_ahead_of_the_signed_stamp_does_not_redownload_the_same_asset() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(96);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-17T23:30:00+00:00");
@@ -8593,8 +8485,8 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         header.tag = "registry-2026-11-17".into();
         let bundle = signed_bundle(&key, &header, &payload);
         install_bundle_bytes(dir.path(), &header, &bundle, &trust).unwrap();
-        set_cached_tag(&ls_path, "registry-2026-11-17").unwrap();
-        set_cached_asset_id(&ls_path, Some(6001)).unwrap();
+        set_cached_tag(&ctx, "registry-2026-11-17").unwrap();
+        set_cached_asset_id(&ctx, Some(6001)).unwrap();
 
         let recorded = r#"[
             {"tag_name": "registry-2026-11-18", "draft": false, "prerelease": false, "assets": [{"id": 6001, "name": "registry.bundle"}]}
@@ -8604,13 +8496,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         transport.push_asset_ok(6001, bundle.clone());
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
@@ -8635,7 +8525,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// update (or refusing it as an equal-stamp conflict).
     #[tokio::test]
     async fn an_identical_candidate_records_its_asset_id_and_reports_up_to_date() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(97);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-17T23:30:00+00:00");
@@ -8648,9 +8538,9 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         header.tag = "registry-2099-01-01".into();
         let bundle = signed_bundle(&key, &header, &payload);
         install_bundle_bytes(dir.path(), &header, &bundle, &trust).unwrap();
-        set_cached_tag(&ls_path, "registry-2099-01-01").unwrap();
+        set_cached_tag(&ctx, "registry-2099-01-01").unwrap();
         // A local install clears the online asset id; the next sync learns it.
-        set_cached_asset_id(&ls_path, None).unwrap();
+        set_cached_asset_id(&ctx, None).unwrap();
 
         let recorded = r#"[
             {"tag_name": "registry-2026-11-18", "draft": false, "prerelease": false, "assets": [{"id": 6002, "name": "registry.bundle"}]}
@@ -8660,23 +8550,21 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         transport.push_asset_ok(6002, bundle.clone());
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
         )
         .await
         .expect("an identical candidate must not be a failure");
-        assert_eq!(get_cached_asset_id(&ls_path).unwrap(), Some(6002));
+        assert_eq!(get_cached_asset_id(&ctx).unwrap(), Some(6002));
         assert!(status.message.contains("up to date"), "{}", status.message);
         assert_eq!(
-            get_cached_tag(&ls_path).unwrap().as_deref(),
+            get_cached_tag(&ctx).unwrap().as_deref(),
             Some("registry-2099-01-01")
         );
         assert_eq!(
@@ -8689,7 +8577,7 @@ v1 key deadbeef deadbeef deadbeef deadbeef
     /// readiness, not a hardcoded `true`, when the readable database is gone.
     #[tokio::test]
     async fn an_identical_download_reports_the_real_readiness() {
-        let (dir, ls_path, locks) = setup_sync_env();
+        let (dir, ctx) = setup_sync_env();
         let key = test_key(111);
         let trust = RegistryTrust::with_key(test_public(&key));
         let payload = sample_db_with_built_at("2026-11-16T12:00:00+00:00");
@@ -8701,10 +8589,10 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         );
         let bundle = signed_bundle(&key, &header, &payload);
         install_bundle_bytes(dir.path(), &header, &bundle, &trust).unwrap();
-        set_cached_tag(&ls_path, "registry-2026-11-16").unwrap();
-        set_cached_asset_id(&ls_path, Some(7000)).unwrap();
+        set_cached_tag(&ctx, "registry-2026-11-16").unwrap();
+        set_cached_asset_id(&ctx, Some(7000)).unwrap();
         fs::remove_file(paths::registry_db_path(dir.path()).unwrap()).unwrap();
-        assert!(!get_status_with_trust(dir.path(), &ls_path, &trust).has_cached_db);
+        assert!(!get_status_with_trust(&ctx, &trust).has_cached_db);
 
         let recorded = r#"[
             {"tag_name": "registry-2026-11-17", "draft": false, "prerelease": false, "assets": [{"id": 7001, "name": "registry.bundle"}]}
@@ -8714,13 +8602,11 @@ v1 key deadbeef deadbeef deadbeef deadbeef
         transport.push_asset_ok(7001, bundle.clone());
 
         let status = check_and_download_update_inner(
-            dir.path(),
-            &ls_path,
+            &ctx,
             true,
             None,
             None,
             "agora-mc/Agora-Mod-Manager",
-            &locks,
             &transport,
             &trust,
             1_000_000,
