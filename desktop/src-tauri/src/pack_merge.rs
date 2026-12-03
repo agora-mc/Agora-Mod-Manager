@@ -738,6 +738,11 @@ pub enum PackIssue {
     MigrationUnavailable {
         reason: String,
     },
+    /// The player's choices leave nothing to add or update from this pack; the
+    /// plan is not applicable until they include something.
+    NothingSelected {
+        pack_name: String,
+    },
     RequiredDependency {
         path: String,
         dependency: String,
@@ -957,6 +962,9 @@ fn issue_view(issue: &Issue) -> PackIssue {
         },
         Issue::MigrationUnavailable { reason } => PackIssue::MigrationUnavailable {
             reason: reason.clone(),
+        },
+        Issue::NothingSelected { pack_name } => PackIssue::NothingSelected {
+            pack_name: pack_name.clone(),
         },
         Issue::RequiredDependency {
             path,
@@ -1765,6 +1773,17 @@ mod tests {
                 "default": false,
                 "selected": false,
             })
+        );
+    }
+
+    #[test]
+    fn nothing_selected_reaches_the_ui_with_the_pack_name() {
+        let issue = issue_view(&Issue::NothingSelected {
+            pack_name: "Example Kit".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(issue).expect("serialise"),
+            serde_json::json!({ "kind": "nothingSelected", "packName": "Example Kit" })
         );
     }
 
