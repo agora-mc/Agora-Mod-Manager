@@ -5,13 +5,13 @@ use crate::version_migration::{ArtifactFetcher, LoaderProvisioner};
 use agora_game_api::GameHost;
 use std::sync::{Arc, Mutex};
 
-const TARGET_MC: &str = "1.21.4";
-const NEW_MOD: &[u8] = b"resolved target build";
+pub(super) const TARGET_MC: &str = "1.21.4";
+pub(super) const NEW_MOD: &[u8] = b"resolved target build";
 
 #[derive(Default)]
-struct OfflineMigration {
-    checks: Mutex<Vec<(String, String, String)>>,
-    provisions: Mutex<Vec<(String, String, String)>>,
+pub(super) struct OfflineMigration {
+    pub checks: Mutex<Vec<(String, String, String)>>,
+    pub provisions: Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -68,7 +68,7 @@ impl LoaderProvisioner for OfflineMigration {
     }
 }
 
-fn offline_service(ctx: &Ctx, offline: &Arc<OfflineMigration>) -> PackService {
+pub(super) fn offline_service(ctx: &Ctx, offline: &Arc<OfflineMigration>) -> PackService {
     PackService::new(ctx.clone()).with_migration_services(
         offline.clone(),
         offline.clone(),
@@ -76,7 +76,7 @@ fn offline_service(ctx: &Ctx, offline: &Arc<OfflineMigration>) -> PackService {
     )
 }
 
-fn pinned_archive(root: &Path, name: &str, loader: &str) -> PathBuf {
+pub(super) fn pinned_archive(root: &Path, name: &str, loader: &str) -> PathBuf {
     build_mrpack_with_dependencies(
         root,
         name,
@@ -192,7 +192,7 @@ fn adapt_and_update_resolve_for_adapted_to_and_report_unavailable_mods() {
         .all(|(_, mc, _)| mc == "1.21"));
 }
 
-fn migration_review(
+pub(super) fn migration_review(
     service: &PackService,
     archive: PathBuf,
     allow_broken: bool,
@@ -210,13 +210,13 @@ fn migration_review(
         .unwrap()
 }
 
-fn target_loader() -> String {
+pub(super) fn target_loader() -> String {
     crate::loader_manifests::list_versions("fabric", TARGET_MC)[0]
         .loader_version
         .clone()
 }
 
-fn assert_runtime(ctx: &Ctx, dir: &Path, minecraft: &str, loader_build: &str) {
+pub(super) fn assert_runtime(ctx: &Ctx, dir: &Path, minecraft: &str, loader_build: &str) {
     let manifest = helpers::read_manifest(&dir.join("instance_manifest.json")).unwrap();
     let row = core_db::get_instance(&ctx.db().unwrap(), "inst")
         .unwrap()

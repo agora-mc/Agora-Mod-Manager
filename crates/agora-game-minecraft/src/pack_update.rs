@@ -2494,7 +2494,11 @@ fn write_staged(staged_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use agora_core::db::{init_local_state_db, run_migrations, InstancePackFile};
+    use agora_core::{
+        backup,
+        db::{init_local_state_db, run_migrations, InstancePackFile},
+        lkg,
+    };
     use rusqlite::Connection;
     use std::io::Write;
     use tempfile::TempDir;
