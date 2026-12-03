@@ -9,15 +9,15 @@ use crate::loader_compatibility::{
 use crate::loader_manifests;
 #[cfg(debug_assertions)]
 use agora_core::db;
-use agora_core::dependency_ops::{
-    AliasMap, DependencyDecl, DependencyImportance, IncompatibilityDecl, JarDeps, ProvidedMod,
-    ProvidedModSource,
+pub(crate) use agora_core::dependency_ops::{
+    self, AliasMap, DependencyDecl, DependencyImportance, IncompatibilityDecl, JarDeps,
+    ProvidedMod, ProvidedModSource,
 };
 use agora_core::models::{InstalledMod, InstanceManifest};
 use agora_core::registry;
 use agora_core::registry_bundle::RegistryTrust;
 use agora_core::registry_sync::{open_verified_registry_with_trust, VerifiedRegistry};
-use agora_core::version_match;
+pub(crate) use agora_core::version_match;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};

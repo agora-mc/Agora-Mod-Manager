@@ -1,0 +1,881 @@
+use super::*;
+
+#[derive(Clone)]
+struct Want {
+    member_id: String,
+    path: String,
+    identity: ContentIdentity,
+    entry: InstalledMod,
+    pin: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct Present {
+    pub(super) path: String,
+    pub(super) entry: InstalledMod,
+    identity: ContentIdentity,
+}
+
+#[derive(Default)]
+struct Group {
+    old: Vec<Want>,
+    wanted: Vec<Want>,
+    live: Vec<Present>,
+}
+
+struct Selected {
+    entry: InstalledMod,
+    source: FileSource,
+}
+
+#[derive(Default)]
+struct Identities(BTreeMap<ContentIdentity, ContentIdentity>);
+
+impl Identities {
+    fn root<'a>(&'a self, mut id: &'a ContentIdentity) -> &'a ContentIdentity {
+        while let Some(parent) = self.0.get(id) {
+            id = parent;
+        }
+        id
+    }
+
+    fn join(&mut self, a: &ContentIdentity, b: &ContentIdentity) {
+        let a = self.root(a);
+        let b = self.root(b);
+        if a != b {
+            let rank = |id: &ContentIdentity| matches!(id, ContentIdentity::Sha256(_));
+            let (root, child) = if (rank(a), a) < (rank(b), b) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            self.0.insert(child.clone(), root.clone());
+        }
+    }
+}
+
+impl Planner<'_> {
+    pub(super) fn plan_content(&mut self, transition: &Transition<'_>) -> Result<(), String> {
+        let current = &self.current;
+        let old: Vec<_> = current
+            .pack_state
+            .members
+            .iter()
+            .flat_map(|member| {
+                wants(
+                    member,
+                    current
+                        .member_entries
+                        .get(&member.member_id)
+                        .map_or(&[], Vec::as_slice),
+                    current.entries,
+                )
+            })
+            .collect();
+        let wanted: Vec<_> = self
+            .plan
+            .pack_state
+            .members
+            .iter()
+            .flat_map(|member| {
+                let artifacts = transition
+                    .incoming
+                    .as_ref()
+                    .filter(|(incoming, _)| incoming.member_id == member.member_id)
+                    .map(|(_, entries)| entries)
+                    .or_else(|| current.member_entries.get(&member.member_id));
+                wants(
+                    member,
+                    artifacts.map_or(&[], Vec::as_slice),
+                    current.entries,
+                )
+            })
+            .collect();
+        let mut live = self.live_content(&old, &wanted);
+        let mut identities = self.review_lookalikes(&old, &wanted, &live, transition);
+        let mut known_by_hash = BTreeMap::<String, BTreeSet<ContentIdentity>>::new();
+        for (id, entry) in old
+            .iter()
+            .chain(&wanted)
+            .map(|want| (&want.identity, &want.entry))
+            .chain(live.iter().map(|live| (&live.identity, &live.entry)))
+        {
+            if !is_hash(id) {
+                known_by_hash
+                    .entry(entry.sha256.to_ascii_lowercase())
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        for (hash, ids) in known_by_hash {
+            if ids.len() == 1 {
+                identities.join(
+                    &ContentIdentity::Sha256(hash),
+                    ids.first().expect("one identity"),
+                );
+            }
+        }
+        // The lazy baseline can contain just paths and hashes. Bridge a three-way
+        // path comparison for that baseline when a provider identity is unavailable.
+        if transition
+            .previous
+            .is_some_and(|member| member.member_id == "base")
+            && transition.incoming.is_some()
+        {
+            for previous in &old {
+                if previous.member_id != "base" {
+                    continue;
+                }
+                for incoming in &wanted {
+                    if incoming.member_id == "base"
+                        && logical_path(&incoming.path) == logical_path(&previous.path)
+                        && (is_hash(&previous.identity) || is_hash(&incoming.identity))
+                    {
+                        identities.join(&previous.identity, &incoming.identity);
+                    }
+                }
+            }
+        }
+        let mut groups: BTreeMap<_, Group> = BTreeMap::new();
+        for want in old {
+            groups
+                .entry(identities.root(&want.identity).clone())
+                .or_default()
+                .old
+                .push(want);
+        }
+        for want in wanted {
+            groups
+                .entry(identities.root(&want.identity).clone())
+                .or_default()
+                .wanted
+                .push(want);
+        }
+        for entry in &mut live {
+            entry.identity = identities.root(&entry.identity).clone();
+            groups
+                .entry(entry.identity.clone())
+                .or_default()
+                .live
+                .push(entry.clone());
+        }
+        for path in live.iter().map(|entry| &entry.path) {
+            self.plan.files.remove(path);
+        }
+        self.plan.entries.clear();
+        let mut selected = Vec::new();
+        let mut removable = Vec::new();
+        for (identity, group) in &groups {
+            if let Some(entry) = self.select_content(identity, group, transition)? {
+                selected.push(entry);
+            } else if group.wanted.is_empty() {
+                removable.extend(group.live.iter().cloned());
+            }
+        }
+        self.plan.overrides_for_remaining(&groups);
+        let mut entries: Vec<_> = selected
+            .iter()
+            .map(|selected| selected.entry.clone())
+            .collect();
+        let retained = self.retain_dependencies(&mut entries, removable);
+        for (entry, path) in retained {
+            selected.push(Selected {
+                entry,
+                source: FileSource::Live(path),
+            });
+        }
+        for Selected { entry, source } in selected {
+            let path = entry_path(&entry);
+            self.observe(&path);
+            self.observe(&physical_path(logical_path(&path), !entry.enabled));
+            let file = DesiredFile {
+                sha256: entry.sha256.clone(),
+                source,
+            };
+            if self.plan.files.insert(path.clone(), file).is_some() {
+                self.plan.issues.push(Issue::PathCollision { path });
+            }
+            self.plan.entries.push(entry);
+        }
+        self.plan.entries.sort_by_key(entry_path);
+        self.check_dependencies(&entries);
+        Ok(())
+    }
+
+    fn live_content(&mut self, old: &[Want], wanted: &[Want]) -> Vec<Present> {
+        let mut tracked = BTreeMap::new();
+        for entry in self.current.entries {
+            let path = entry_path(entry);
+            let logical = logical_path(&path).to_owned();
+            if tracked.insert(logical.clone(), entry.clone()).is_some() {
+                self.plan
+                    .issues
+                    .push(Issue::PathCollision { path: logical });
+            }
+        }
+        let mut candidates = BTreeMap::new();
+        for want in old.iter().chain(wanted) {
+            let path = logical_path(&want.path);
+            candidates.entry(path.to_owned()).or_insert(want);
+        }
+        let paths: BTreeSet<_> = tracked.keys().chain(candidates.keys()).cloned().collect();
+        let mut present = Vec::new();
+        for path in paths {
+            let regular = self.observe(&path).map(str::to_owned);
+            let disabled_path = physical_path(&path, false);
+            let disabled = self.observe(&disabled_path).map(str::to_owned);
+            if regular.is_some() && disabled.is_some() {
+                self.plan
+                    .issues
+                    .push(Issue::PathCollision { path: path.clone() });
+            }
+            let (path, hash) = match (regular, disabled) {
+                (Some(hash), _) => (path, hash),
+                (_, Some(hash)) => (disabled_path, hash),
+                _ => continue,
+            };
+            let logical = logical_path(&path);
+            let (mut entry, identity) = if let Some(entry) = tracked.get(logical) {
+                let identity = content_identity(entry);
+                if same_hash(&hash, &entry.sha256) {
+                    (entry.clone(), identity)
+                } else {
+                    let mut actual = bare_entry(&path, &hash);
+                    set_project_identity(&mut actual, &identity, None);
+                    actual.pack_managed = entry.pack_managed;
+                    actual.installed_as_dependency = entry.installed_as_dependency;
+                    actual.update_pinned = entry.update_pinned;
+                    (actual, identity)
+                }
+            } else {
+                let want = candidates[logical];
+                if same_hash(&hash, &want.entry.sha256) {
+                    (want.entry.clone(), want.identity.clone())
+                } else if old.iter().any(|old| logical_path(&old.path) == logical) {
+                    let mut actual = bare_entry(&path, &hash);
+                    set_project_identity(&mut actual, &want.identity, None);
+                    (actual, want.identity.clone())
+                } else {
+                    // An untracked jar at a future destination is live player content.
+                    let entry = bare_entry(&path, &hash);
+                    let identity = content_identity(&entry);
+                    (entry, identity)
+                }
+            };
+            entry.enabled = !is_disabled(&path);
+            present.push(Present {
+                path,
+                entry,
+                identity,
+            });
+        }
+        present
+    }
+
+    fn review_lookalikes(
+        &mut self,
+        old: &[Want],
+        wanted: &[Want],
+        live: &[Present],
+        transition: &Transition<'_>,
+    ) -> Identities {
+        let mut primary = BTreeMap::<String, BTreeSet<ContentIdentity>>::new();
+        let mut provided = primary.clone();
+        for (id, entry) in wanted
+            .iter()
+            .map(|want| (&want.identity, &want.entry))
+            .chain(
+                live.iter()
+                    .filter(|live| {
+                        transition.detach
+                            || !old.iter().any(|old| old.identity == live.identity)
+                            || wanted.iter().any(|want| want.identity == live.identity)
+                            || self
+                                .current
+                                .pack_state
+                                .user_wanted
+                                .contains(&live.identity.record_key())
+                    })
+                    .map(|live| (&live.identity, &live.entry)),
+            )
+        {
+            if let Some(jar_id) = &entry.mod_jar_id {
+                primary
+                    .entry(jar_id.to_ascii_lowercase())
+                    .or_default()
+                    .insert(id.clone());
+            }
+            for jar_id in &entry.provided_mod_ids {
+                provided
+                    .entry(jar_id.to_ascii_lowercase())
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        for (id, owners) in &mut provided {
+            owners.extend(primary.get(id).into_iter().flatten().cloned());
+        }
+        let mut identities = Identities::default();
+        for answer in &self.plan.pack_state.same_mod {
+            if answer.same {
+                identities.join(&answer.first, &answer.second);
+            }
+        }
+        for (primary_id, ids) in primary {
+            let ids: Vec<_> = ids.into_iter().collect();
+            for (index, first) in ids.iter().enumerate() {
+                for second in &ids[index + 1..] {
+                    let matches = |answer: &&SameModAnswer| {
+                        (&answer.first == first && &answer.second == second)
+                            || (&answer.first == second && &answer.second == first)
+                    };
+                    if let Some(answer) = self.choices.same_mod.iter().find(matches) {
+                        identities = Identities::default();
+                        self.plan
+                            .pack_state
+                            .same_mod
+                            .retain(|saved| !matches(&saved));
+                        self.plan.pack_state.same_mod.push(answer.clone());
+                        for answer in &self.plan.pack_state.same_mod {
+                            if answer.same {
+                                identities.join(&answer.first, &answer.second);
+                            }
+                        }
+                    } else if !self
+                        .plan
+                        .pack_state
+                        .same_mod
+                        .iter()
+                        .any(|answer| matches(&answer))
+                        && identities.root(first) != identities.root(second)
+                    {
+                        self.plan.decisions.push(Decision::SameMod {
+                            primary_id: primary_id.clone(),
+                            first: first.clone(),
+                            second: second.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        for (id, owners) in provided {
+            if owners.len() > 1 {
+                self.plan.issues.push(Issue::ProvidedIdCollision {
+                    id,
+                    identities: owners.into_iter().collect(),
+                });
+            }
+        }
+        identities
+    }
+
+    fn select_content(
+        &mut self,
+        identity: &ContentIdentity,
+        group: &Group,
+        transition: &Transition<'_>,
+    ) -> Result<Option<Selected>, String> {
+        let key = identity.record_key();
+        let previous_override = self.plan.pack_state.overrides.get(&key).cloned();
+        let live = group
+            .live
+            .iter()
+            .find(|live| {
+                previous_override
+                    .as_ref()
+                    .is_some_and(|record| override_matches(record, &live.entry))
+            })
+            .or_else(|| group.live.first());
+        let wanted = &group.wanted;
+        let old_member = transition.previous.map(|member| member.member_id.as_str());
+        let incoming_member = transition
+            .incoming
+            .as_ref()
+            .map(|(member, _)| member.member_id.as_str());
+        let old_owns = !group.old.is_empty();
+        let personal = self.plan.pack_state.user_wanted.contains(&key)
+            || group.live.iter().any(|live| {
+                self.plan
+                    .pack_state
+                    .user_wanted
+                    .contains(&content_identity(&live.entry).record_key())
+            })
+            || live.is_some_and(|live| {
+                !old_owns && !live.entry.pack_managed && !live.entry.installed_as_dependency
+            });
+        let matching_old = group
+            .old
+            .iter()
+            .find(|want| Some(want.member_id.as_str()) == old_member);
+        let detached = transition.detach
+            && live.is_some_and(|live| {
+                matching_old.is_some_and(|old| {
+                    same_hash(&old.entry.sha256, &live.entry.sha256)
+                        || !wanted
+                            .iter()
+                            .any(|want| same_hash(&want.entry.sha256, &live.entry.sha256))
+                })
+            });
+        if (personal && (old_owns || !wanted.is_empty())) || detached {
+            self.plan.pack_state.user_wanted.insert(key.clone());
+        }
+        let mut options: BTreeSet<_> = wanted
+            .iter()
+            .map(|want| Some(want.entry.sha256.clone()))
+            .collect();
+        let live_hash = live.map(|live| live.entry.sha256.clone());
+        let local_change = live.is_some_and(|live| {
+            old_owns
+                && !group
+                    .old
+                    .iter()
+                    .any(|old| same_hash(&old.entry.sha256, &live.entry.sha256))
+        });
+        let removed_deployed_version = live.is_some_and(|live| {
+            transition.incoming.is_none()
+                && !transition.detach
+                && matching_old.is_some_and(|old| same_hash(&old.entry.sha256, &live.entry.sha256))
+                && !wanted
+                    .iter()
+                    .any(|want| same_hash(&want.entry.sha256, &live.entry.sha256))
+        });
+        let deleted = live.is_none()
+            && old_owns
+            && !wanted
+                .iter()
+                .any(|want| !group.old.iter().any(|old| old.member_id == want.member_id));
+        let changed_deleted = deleted
+            && matching_old.is_some_and(|old| {
+                wanted.iter().any(|want| {
+                    Some(want.member_id.as_str()) == incoming_member
+                        && three_way(
+                            logical_path(&old.path),
+                            Some(&old.entry.sha256),
+                            Some(&want.entry.sha256),
+                            None,
+                        )
+                        .conflicts
+                        .iter()
+                        .any(|conflict| conflict.kind == ConflictKind::RemovedVsModified)
+                })
+            });
+        let changed_upstream = matching_old.is_some_and(|old| {
+            wanted.iter().any(|want| {
+                Some(want.member_id.as_str()) == incoming_member
+                    && !same_hash(&old.entry.sha256, &want.entry.sha256)
+            })
+        });
+        let override_hash = previous_override.as_ref().and_then(|record| {
+            live.filter(|live| override_matches(record, &live.entry))
+                .map(|live| live.entry.sha256.clone())
+                .or_else(|| {
+                    wanted
+                        .iter()
+                        .chain(&group.old)
+                        .find(|want| override_matches(record, &want.entry))
+                        .map(|want| want.entry.sha256.clone())
+                })
+        });
+        let mut reason = None;
+        let default;
+        if detached {
+            default = live_hash.clone();
+        } else if deleted {
+            default = None;
+            if changed_deleted {
+                reason = Some(VersionReason::RemovedVsModified);
+            }
+        } else if wanted.is_empty() {
+            default = if personal
+                || !old_owns
+                || (transition.incoming.is_some()
+                    && live.is_some_and(|live| local_change || !live.entry.enabled))
+            {
+                live_hash.clone()
+            } else {
+                None
+            };
+            if !personal
+                && old_owns
+                && transition.incoming.is_some()
+                && live.is_some_and(|live| local_change || !live.entry.enabled)
+            {
+                reason = Some(VersionReason::ModifiedVsRemoved);
+            }
+        } else if let Some(hash) = &override_hash {
+            default = Some(hash.clone());
+            if transition.incoming.is_some()
+                && options.iter().any(|option| option.as_ref() != Some(hash))
+            {
+                reason = Some(VersionReason::DifferentVersions);
+            }
+        } else if let Some(record) = &previous_override {
+            default = live_hash
+                .clone()
+                .or_else(|| options.first().cloned().flatten());
+            reason = Some(VersionReason::OverrideUnavailable);
+            if !self.choices.versions.contains_key(identity) {
+                self.plan.issues.push(Issue::MissingOverride {
+                    identity: identity.clone(),
+                    version_id: record.version_id.clone(),
+                });
+            }
+        } else if options.len() > 1
+            || removed_deployed_version
+            || (personal || local_change) && live_hash.is_some() && !options.contains(&live_hash)
+        {
+            default = live_hash
+                .clone()
+                .or_else(|| options.first().cloned().flatten());
+            if !local_change
+                || changed_upstream
+                || personal
+                || removed_deployed_version
+                || options.len() > 1
+            {
+                reason = Some(VersionReason::DifferentVersions);
+            }
+        } else {
+            default = options.first().cloned().flatten();
+        }
+        let choice = if let Some(reason) = reason {
+            options.extend(
+                group
+                    .live
+                    .iter()
+                    .map(|live| Some(live.entry.sha256.clone())),
+            );
+            options.insert(default.clone());
+            if reason == VersionReason::ModifiedVsRemoved {
+                options.insert(None);
+            }
+            let choice = self
+                .choices
+                .versions
+                .get(identity)
+                .cloned()
+                .unwrap_or_else(|| default.clone());
+            if !options.contains(&choice) {
+                return Err(format!("Unavailable version choice for {identity:?}"));
+            }
+            self.plan.decisions.push(Decision::Version {
+                identity: identity.clone(),
+                reason,
+                options: options.into_iter().collect(),
+                default,
+                selected: choice.clone(),
+            });
+            if reason == VersionReason::DifferentVersions {
+                self.plan.issues.push(Issue::VersionDifference {
+                    identity: identity.clone(),
+                });
+            }
+            choice
+        } else {
+            default
+        };
+        let Some(hash) = choice else { return Ok(None) };
+        let declined_members: BTreeSet<_> = wanted
+            .iter()
+            .filter(|want| !same_hash(&want.entry.sha256, &hash))
+            .map(|want| want.member_id.clone())
+            .collect();
+        let picked_live = group
+            .live
+            .iter()
+            .find(|live| same_hash(&live.entry.sha256, &hash));
+        let picked_want = wanted
+            .iter()
+            .chain(
+                group
+                    .old
+                    .iter()
+                    .filter(|want| override_hash.as_ref() == Some(&want.entry.sha256)),
+            )
+            .find(|want| same_hash(&want.entry.sha256, &hash));
+        if !declined_members.is_empty() {
+            if reason != Some(VersionReason::DifferentVersions) {
+                self.plan.issues.push(Issue::VersionDifference {
+                    identity: identity.clone(),
+                });
+            }
+            self.plan.pack_state.overrides.insert(
+                key.clone(),
+                PlayerOverride {
+                    version_id: format!("sha256:{hash}"),
+                    declined_members,
+                },
+            );
+        } else {
+            self.plan.pack_state.overrides.remove(&key);
+        }
+        let (mut entry, source) = if let Some(picked) = picked_live {
+            (picked.entry.clone(), FileSource::Live(picked.path.clone()))
+        } else if let Some(picked) = picked_want {
+            let displaced = displaced_path(&hash);
+            let source = if self
+                .observe(&displaced)
+                .is_some_and(|found| same_hash(found, &hash))
+            {
+                FileSource::Displaced(displaced)
+            } else {
+                FileSource::Member {
+                    member_id: picked.member_id.clone(),
+                    path: picked.path.clone(),
+                }
+            };
+            let mut entry = picked.entry.clone();
+            if let Some(live) = live {
+                entry.enabled = live.entry.enabled;
+                entry.update_pinned = live.entry.update_pinned;
+                entry.installed_as_dependency = live.entry.installed_as_dependency;
+            }
+            (entry, source)
+        } else {
+            return Err(format!("Selected content {hash} has no artifact"));
+        };
+        for dropped in group
+            .live
+            .iter()
+            .filter(|live| !same_hash(&live.entry.sha256, &hash))
+        {
+            if wanted
+                .iter()
+                .any(|want| same_hash(&want.entry.sha256, &dropped.entry.sha256))
+            {
+                self.displace_file(
+                    &dropped.entry.sha256,
+                    FileSource::Live(dropped.path.clone()),
+                );
+            }
+        }
+        if let Some((member, _)) = &transition.incoming {
+            for want in wanted.iter().filter(|want| {
+                want.member_id == member.member_id
+                    && !same_hash(&want.entry.sha256, &hash)
+                    && !group
+                        .live
+                        .iter()
+                        .any(|live| same_hash(&live.entry.sha256, &want.entry.sha256))
+            }) {
+                self.displace_file(
+                    &want.entry.sha256,
+                    FileSource::Member {
+                        member_id: want.member_id.clone(),
+                        path: want.path.clone(),
+                    },
+                );
+            }
+        }
+        entry.pack_managed =
+            derive_pack_managed(identity, !wanted.is_empty(), &self.plan.pack_state);
+        for want in wanted {
+            if let Some(pin) = &want.pin {
+                let version = entry
+                    .provider
+                    .as_ref()
+                    .map(|origin| &origin.version_id)
+                    .or(entry.version.as_ref());
+                if !same_hash(&want.entry.sha256, &entry.sha256)
+                    && (want.identity != content_identity(&entry) || version != Some(pin))
+                {
+                    self.plan.issues.push(Issue::PackPinNotMet {
+                        member_id: want.member_id.clone(),
+                        path: Some(want.path.clone()),
+                        expected: pin.clone(),
+                        actual: version.cloned(),
+                    });
+                }
+            }
+        }
+        Ok(Some(Selected { entry, source }))
+    }
+}
+
+impl Plan {
+    fn overrides_for_remaining(&mut self, groups: &BTreeMap<ContentIdentity, Group>) {
+        self.pack_state.overrides.retain(|key, _| {
+            groups.iter().any(|(id, group)| {
+                !group.wanted.is_empty()
+                    && (id.record_key() == *key
+                        || group
+                            .wanted
+                            .iter()
+                            .any(|want| want.identity.record_key() == *key))
+            })
+        });
+    }
+}
+
+pub(super) fn derive_pack_managed(
+    identity: &ContentIdentity,
+    wanted: bool,
+    state: &PackState,
+) -> bool {
+    wanted
+        || state
+            .overrides
+            .get(&identity.record_key())
+            .is_some_and(|record| {
+                state
+                    .members
+                    .iter()
+                    .any(|member| record.declined_members.contains(&member.member_id))
+            })
+}
+
+fn override_matches(record: &PlayerOverride, entry: &InstalledMod) -> bool {
+    record
+        .version_id
+        .strip_prefix("sha256:")
+        .is_some_and(|hash| same_hash(hash, &entry.sha256))
+        || entry
+            .provider
+            .as_ref()
+            .is_some_and(|provider| provider.version_id == record.version_id)
+        || entry.version.as_ref() == Some(&record.version_id)
+}
+
+fn is_hash(id: &ContentIdentity) -> bool {
+    matches!(id, ContentIdentity::Sha256(_))
+}
+
+fn wants(member: &PackMember, entries: &[InstalledMod], current: &[InstalledMod]) -> Vec<Want> {
+    member
+        .baseline
+        .iter()
+        .filter(|file| is_content_path(&file.path))
+        .map(|file| {
+            let exact = |entry: &&InstalledMod| {
+                same_hash(&entry.sha256, &file.sha256)
+                    && tracked_content_type(&file.path) == Some(entry.content_type.as_str())
+            };
+            let same_path = |entry: &&InstalledMod| {
+                logical_path(&entry_path(entry)) == logical_path(&file.path)
+            };
+            let found = entries
+                .iter()
+                .find(|entry| exact(entry) && same_path(entry))
+                .or_else(|| {
+                    current
+                        .iter()
+                        .find(|entry| exact(entry) && same_path(entry))
+                })
+                .or_else(|| entries.iter().chain(current).find(exact));
+            let mut entry = found
+                .cloned()
+                .unwrap_or_else(|| bare_entry(&file.path, &file.sha256));
+            entry.filename = logical_path(&file.path)
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .into();
+            entry.enabled = !is_disabled(&file.path);
+            let identity =
+                file.project
+                    .as_ref()
+                    .zip(file.provider.as_ref())
+                    .map(|(project, provider)| project_identity(provider, project))
+                    .or_else(|| found.map(content_identity))
+                    .or_else(|| {
+                        file.project.as_ref().and_then(|project| {
+                            let matching = current
+                                .iter()
+                                .chain(entries)
+                                .filter_map(|entry| {
+                                    let identity = content_identity(entry);
+                                    match &identity {
+                                        ContentIdentity::Project(id)
+                                        | ContentIdentity::ProviderProject {
+                                            project: id, ..
+                                        } if id == project => Some(identity),
+                                        _ => None,
+                                    }
+                                })
+                                .collect::<BTreeSet<_>>();
+                            (matching.len() == 1)
+                                .then(|| matching.into_iter().next())
+                                .flatten()
+                        })
+                    })
+                    .unwrap_or_else(|| ContentIdentity::Sha256(file.sha256.to_ascii_lowercase()));
+            if found.is_none() {
+                set_project_identity(&mut entry, &identity, file.version_id.as_deref());
+            }
+            Want {
+                member_id: member.member_id.clone(),
+                path: file.path.clone(),
+                entry,
+                identity,
+                pin: file.version_id.clone(),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn is_content_path(path: &str) -> bool {
+    let path = logical_path(path);
+    path.split_once('/').is_some_and(|(_, name)| {
+        !name.contains('/')
+            && match tracked_content_type(path) {
+                Some("mod") => name.to_ascii_lowercase().ends_with(".jar"),
+                Some("shader") | Some("resourcepack") | Some("datapack") => {
+                    name.to_ascii_lowercase().ends_with(".zip")
+                }
+                _ => false,
+            }
+    })
+}
+
+fn bare_entry(path: &str, hash: &str) -> InstalledMod {
+    InstalledMod {
+        provider: None,
+        filename: logical_path(path)
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .into(),
+        registry_id: None,
+        modrinth_id: None,
+        source: "manual".into(),
+        source_url: None,
+        version: None,
+        sha256: hash.into(),
+        hash_verified: false,
+        installed_at: String::new(),
+        java_packages: Vec::new(),
+        mod_jar_id: None,
+        provided_mod_ids: Vec::new(),
+        enabled: !is_disabled(path),
+        content_type: tracked_content_type(path).unwrap_or("mod").into(),
+        update_pinned: false,
+        pack_managed: false,
+        installed_as_dependency: false,
+        depends_on: Vec::new(),
+        optional_deps: Vec::new(),
+        incompatible_deps: Vec::new(),
+        content_item_id: None,
+        object_sha256: None,
+    }
+}
+
+fn set_project_identity(
+    entry: &mut InstalledMod,
+    identity: &ContentIdentity,
+    version: Option<&str>,
+) {
+    match identity {
+        ContentIdentity::Project(project) => entry.registry_id = Some(project.clone()),
+        ContentIdentity::ProviderProject { provider, project } => {
+            if provider == "modrinth" {
+                entry.modrinth_id = Some(project.clone());
+            }
+            entry.provider = Some(ProviderOrigin {
+                provider_id: provider.clone(),
+                project_id: project.clone(),
+                version_id: version.unwrap_or_default().into(),
+            });
+        }
+        ContentIdentity::Sha256(_) => {}
+    }
+}

@@ -11,8 +11,11 @@
 //! Hashing is order-independent (sort by `relative_path` before hashing) and
 //! changes if any file's path or content hash changes.
 
-pub(crate) use agora_core::pack_state;
-use agora_core::{db::InstancePackFile, models::InstanceManifest};
+use agora_core::db::InstancePackFile;
+pub(crate) use agora_core::{
+    models::{InstalledMod, InstanceManifest, ProviderOrigin},
+    pack_state,
+};
 use sha2::Digest;
 use std::path::Path;
 
@@ -124,6 +127,12 @@ pub(crate) fn baseline_files(
                     .map(|origin| origin.project_id.clone())
                     .or_else(|| entry.modrinth_id.clone())
                     .or_else(|| entry.registry_id.clone());
+                baseline.provider = entry
+                    .provider
+                    .as_ref()
+                    .map(|origin| origin.provider_id.clone())
+                    .or_else(|| entry.modrinth_id.as_ref().map(|_| "modrinth".into()))
+                    .or_else(|| entry.registry_id.as_ref().map(|_| "agora".into()));
                 baseline.version_id = entry
                     .provider
                     .as_ref()
