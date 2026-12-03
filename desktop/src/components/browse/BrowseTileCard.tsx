@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { Check, ExternalLink } from 'lucide-react';
 import { cacheCatalogIcon } from '../../features/library/api';
 import { BrowseHeroMedia } from './BrowseHeroMedia';
-import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge } from './BrowseContextLabels';
+import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge, KitBadge } from './BrowseContextLabels';
 import type { BrowseCardProps } from './types';
 import { sourceLabel } from './sourceLabel';
 import { openExternalUrl } from '../../lib/tauri';
@@ -45,6 +45,7 @@ export function BrowseTileCard({ item, context, onSelectMod, selected = false, o
         <div className="browse-card-title-row">
           <h3 className="browse-card-title">{item.name}</h3>
           {item.source === 'curated' && <CuratedBadge />}
+          {item.registryItem?.pack_role === 'kit' && <KitBadge />}
         </div>
         <p className="browse-card-source">
           {item.author ? `by ${item.author} · ` : ''}{sourceLabel(item)}

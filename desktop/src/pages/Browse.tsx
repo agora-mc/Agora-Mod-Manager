@@ -329,6 +329,7 @@ function computeQueryKey(params: {
   contentType: string | null;
   mcVersion: string | null;
   loader: string | null;
+  kitsOnly: boolean;
   query: string;
 }): string {
   return JSON.stringify({
@@ -337,6 +338,7 @@ function computeQueryKey(params: {
     contentType: params.contentType,
     mcVersion: params.mcVersion,
     loader: params.loader,
+    kitsOnly: params.kitsOnly,
     query: params.query,
   });
 }
@@ -476,6 +478,17 @@ function BrowseContent({
   const [category, setCategory] = useState<string | null>(null);
   // Every content type by default, so packs are not hidden on a fresh install.
   const [contentType, setContentType] = useState<string | null>(initialContentType ?? null);
+  /**
+   * Only Agora catalog packs the catalog marks as Kits — small packs meant to be
+   * added on top of an instance (MASTER_SPEC §34.1 item 5). Modrinth packs carry
+   * no such marker, so a Kits search never asks a provider and never guesses.
+   */
+  const [kitsOnly, setKitsOnly] = useState(false);
+  const toggleKits = useCallback((next: boolean) => {
+    setKitsOnly(next);
+    // A Kit is a pack: another content type could only empty the list.
+    if (next) setContentType((current) => (current === null || current === 'pack' ? current : null));
+  }, []);
   const [mcVersion, setMcVersion] = useState<string | null>(null);
   // The loader the user (or the instance context) chose. What the search
   // actually uses is `loader`: mod loaders only mean something for mods, so
@@ -847,6 +860,7 @@ function BrowseContent({
   const clearFilters = useCallback(() => {
     setCategory(null);
     setContentType(null);
+    setKitsOnly(false);
     setMcVersion(activeInstance?.row.minecraft_version ?? null);
     setLoader(activeInstance?.row.loader ?? null);
     setQuery('');
@@ -854,7 +868,7 @@ function BrowseContent({
     generationRef.current += 1;
   }, [activeInstance]);
 
-  const hasActiveFilters = category !== null || contentType !== null || mcVersion !== null || loader !== null || query.trim() !== '';
+  const hasActiveFilters = category !== null || contentType !== null || kitsOnly || mcVersion !== null || loader !== null || query.trim() !== '';
   const hiddenSentence = hiddenByFilters
     ? hiddenResultsSentence(hiddenByFilters, mcVersion, loader)
     : null;
@@ -951,9 +965,10 @@ function BrowseContent({
         contentType,
         mcVersion,
         loader,
+        kitsOnly,
         query: debouncedQuery,
       }),
-    [sort, category, contentType, mcVersion, loader, debouncedQuery],
+    [sort, category, contentType, mcVersion, loader, kitsOnly, debouncedQuery],
   );
 
   // The list on screen belongs to an older query, or the typed query is still
@@ -1167,6 +1182,7 @@ function BrowseContent({
             sort,
             mcVersion ?? undefined,
             loader ?? undefined,
+            kitsOnly,
           );
 
           if (!cancelled && inFlightSearchRef.current === generation) {
@@ -1637,6 +1653,25 @@ function BrowseContent({
               onCheckedChange={setHideInstalled}
             />
             Hide installed
+          </div>
+        )}
+        {/* Kits are a claim only the Agora catalog makes (§34.1 item 5), so the
+            filter is not offered while the page runs on live sources alone:
+            Modrinth packs carry no marker and must never be guessed. */}
+        {catalogAvailable && (
+          <div
+            className="flex items-center gap-2 text-sm"
+            title="Only Agora catalog packs marked as Kits: small packs meant to be added on top of an existing instance"
+          >
+            {/* "For You" ranks the whole curated catalog and takes no filters;
+                leaving the switch live there would show non-Kits under it. */}
+            <Switch
+              aria-label="Kits"
+              checked={kitsOnly}
+              onCheckedChange={toggleKits}
+              disabled={sort === 'for_you'}
+            />
+            Kits
           </div>
         )}
       </div>
