@@ -578,7 +578,7 @@ pub(crate) enum RegistryCmd {
 
 pub(crate) async fn run_registry_command(
     action: RegistryCmd,
-    data_dir: &Path,
+    _data_dir: &Path,
     ctx: &agora_core::ctx::Ctx,
     output_fmt: OutputFormat,
     registry_repo: Option<&str>,
@@ -590,9 +590,8 @@ pub(crate) async fn run_registry_command(
             crate::cli_misc_parity::run_registry_vote(ctx, &item, vote, output_fmt).await?
         }
         RegistryCmd::Status => {
-            let local_state = data_dir.join("local_state.db");
             let _repo = agora_core::registry_sync::resolve_registry_repo(registry_repo);
-            let status = agora_core::registry_sync::get_status(data_dir, &local_state);
+            let status = agora_core::registry_sync::get_status(ctx);
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
@@ -616,20 +615,13 @@ pub(crate) async fn run_registry_command(
         }
         RegistryCmd::Sync => {
             let repo = agora_core::registry_sync::resolve_registry_repo(registry_repo);
-            let local_state = data_dir.join("local_state.db");
+            let local_state = ctx.paths.local_state_db();
             if !local_state.exists() {
                 agora_core::db::init_local_state_db(&local_state)?;
             }
-            let report = agora_core::registry_sync::check_and_download_update(
-                data_dir,
-                &local_state,
-                true,
-                None,
-                None,
-                &repo,
-                ctx.lock_manager(),
-            )
-            .await?;
+            let report =
+                agora_core::registry_sync::check_and_download_update(ctx, true, None, None, &repo)
+                    .await?;
             let catalog_warnings = ctx.reload_game_catalogs()?;
             if json {
                 println!(
@@ -647,16 +639,11 @@ pub(crate) async fn run_registry_command(
             }
         }
         RegistryCmd::InstallBundle { file } => {
-            let local_state = data_dir.join("local_state.db");
+            let local_state = ctx.paths.local_state_db();
             if !local_state.exists() {
                 agora_core::db::init_local_state_db(&local_state)?;
             }
-            let installed = agora_core::registry_sync::install_bundle_from_file(
-                data_dir,
-                &local_state,
-                &file,
-                ctx.lock_manager(),
-            )?;
+            let installed = agora_core::registry_sync::install_bundle_from_file(ctx, &file)?;
             let catalog_warnings = ctx.reload_game_catalogs()?;
             if json {
                 println!(
@@ -688,27 +675,19 @@ pub(crate) async fn run_registry_command(
 }
 
 pub(crate) async fn run_sync_command(
-    data_dir: &Path,
+    _data_dir: &Path,
     ctx: &Ctx,
     output_fmt: OutputFormat,
     registry_repo: Option<&str>,
 ) -> anyhow::Result<()> {
     let json = output_fmt.is_json_output();
     let repo = agora_core::registry_sync::resolve_registry_repo(registry_repo);
-    let local_state = data_dir.join("local_state.db");
+    let local_state = ctx.paths.local_state_db();
     if !local_state.exists() {
         agora_core::db::init_local_state_db(&local_state)?;
     }
-    let report = agora_core::registry_sync::check_and_download_update(
-        data_dir,
-        &local_state,
-        true,
-        None,
-        None,
-        &repo,
-        ctx.lock_manager(),
-    )
-    .await?;
+    let report =
+        agora_core::registry_sync::check_and_download_update(ctx, true, None, None, &repo).await?;
     let catalog_warnings = ctx.reload_game_catalogs()?;
     if json {
         println!(
