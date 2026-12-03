@@ -180,6 +180,7 @@ error_codes! {
     ImportReadPack = "ERR_IMPORT_READ_PACK", Install, 1;
     ImportReadZip = "ERR_IMPORT_READ_ZIP", Install, 1;
     ImportRecursiveSource = "ERR_IMPORT_RECURSIVE_SOURCE", Install, 1;
+    ImportRefreshMergedPacks = "ERR_IMPORT_REFRESH_MERGED_PACKS", Install, 1;
     ImportSerialize = "ERR_IMPORT_SERIALIZE", Install, 1;
     ImportSource = "ERR_IMPORT_SOURCE", Install, 1;
     ImportSourceChanged = "ERR_IMPORT_SOURCE_CHANGED", Install, 1;
@@ -208,6 +209,9 @@ error_codes! {
     PackNotReviewed = "ERR_PACK_NOT_REVIEWED", Install, 1;
     PackParse = "ERR_PACK_PARSE", Install, 1;
     PackRead = "ERR_PACK_READ", Install, 1;
+    PackStateInvalid = "ERR_PACK_STATE_INVALID", Instance, 1;
+    PackStateUnsupported = "ERR_PACK_STATE_UNSUPPORTED", Instance, 1;
+    PackStateWrite = "ERR_PACK_STATE_WRITE", Instance, 1;
     PackUpdate = "ERR_PACK_UPDATE", Install, 1;
     PackVersionNotFound = "ERR_PACK_VERSION_NOT_FOUND", Install, 1;
     Path = "ERR_PATH", Install, 1;
