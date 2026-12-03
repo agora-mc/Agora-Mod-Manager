@@ -316,3 +316,276 @@ fn tier_manifest_parser_must_reject_agora_source_directly() {
         "parse_pack_manifest must reject source: \"agora\" in tier-1/2 manifests"
     );
 }
+
+struct PinnedCatalogSources {
+    base: FakeSources,
+    minecraft: &'static str,
+    mods: Vec<ResolvedMod>,
+}
+
+impl Sources for PinnedCatalogSources {
+    fn catalog(
+        &self,
+        id: &str,
+        selection: &CatalogSelection,
+        instance: &pack_state::PackPins,
+    ) -> LauncherResult<ResolvedPack> {
+        let mut pack = self.base.catalog(id, selection, instance)?;
+        pack.pins.minecraft = Some(self.minecraft.into());
+        pack.mods = self
+            .mods
+            .iter()
+            .map(|entry| ResolvedMod {
+                id: entry.id.clone(),
+                status: entry.status.clone(),
+                candidate: entry.candidate.clone(),
+            })
+            .collect();
+        Ok(pack)
+    }
+
+    fn manifest(&self, manifest: PackManifest) -> LauncherResult<ResolvedPack> {
+        self.base.manifest(manifest)
+    }
+
+    fn fetch_mod(&self, url: &str) -> LauncherResult<Vec<u8>> {
+        self.base.fetch_mod(url)
+    }
+
+    fn fetch_overrides(&self, url: &str) -> LauncherResult<Vec<u8>> {
+        self.base.fetch_overrides(url)
+    }
+}
+
+struct MapFetcher(HashMap<String, Vec<u8>>);
+
+impl PackFileFetcher for MapFetcher {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.0
+            .get(url)
+            .cloned()
+            .ok_or_else(|| format!("no fake bytes for {url}"))
+    }
+}
+
+#[test]
+fn adapting_to_all_unavailable_mods_must_not_apply_empty_member_or_wipe_update() {
+    let (_root, ctx, dir) = fixture();
+    let offline = std::sync::Arc::new(super::mismatch_tests::OfflineMigration::default());
+    let service = super::mismatch_tests::offline_service(&ctx, &offline);
+
+    let review = service
+        .plan_with_sources(
+            "inst",
+            add(CatalogSelection::Latest),
+            &NetworkFetcher,
+            &FakeSources::default(),
+        )
+        .unwrap();
+    service.apply(&review).unwrap();
+    let first = read_state(&dir).members.remove(0);
+    let before = InstanceContents::read(&ctx, &dir);
+
+    let mut unavail = candidate("unavailable", "2");
+    sha512_of_url(&mut unavail);
+    let mut opt = candidate("optional", "2");
+    sha512_of_url(&mut opt);
+    let sources = PinnedCatalogSources {
+        base: FakeSources {
+            release: "2",
+            ..Default::default()
+        },
+        minecraft: super::mismatch_tests::TARGET_MC,
+        mods: vec![
+            ResolvedMod {
+                id: "unavailable".into(),
+                status: "required".into(),
+                candidate: unavail,
+            },
+            ResolvedMod {
+                id: "optional".into(),
+                status: "optional".into(),
+                candidate: opt,
+            },
+        ],
+    };
+    let operation = PackOperation::UpdateSources(vec![SourceMemberUpdate::Catalog {
+        member_id: first.member_id,
+        release: Some("2".into()),
+    }]);
+    let review = service
+        .plan_with_sources("inst", operation, &NetworkFetcher, &sources)
+        .unwrap();
+    let adapted = service
+        .replan(
+            &review,
+            &ReviewChoices {
+                pin_mismatch: Some(crate::pack_planner::PinMismatchChoice::Adapt),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !adapted.preview().applicable,
+        "an update whose only selected mods dropped during adaptation must not be applicable"
+    );
+    assert!(
+        service.apply(&adapted).is_err(),
+        "applying an adapted update with zero surviving files must not wipe the member"
+    );
+    assert_eq!(InstanceContents::read(&ctx, &dir), before);
+}
+
+#[test]
+fn catalog_stager_must_reject_jar_and_double_disabled_executable_in_non_mod_items() {
+    let (_root, ctx, dir) = fixture();
+    let service = PackService::new(ctx);
+    for (kind, folder, filename) in [
+        ("resourcepack", "resourcepacks", "payload.jar"),
+        ("shader", "shaderpacks", "payload.bat.disabled.disabled"),
+        ("datapack", "datapacks", "payload.ps1.disabled.disabled"),
+    ] {
+        let mut bad = candidate("bad", "1");
+        bad.content_type = kind.into();
+        bad.filename = filename.into();
+        bad.registry_id = Some("bad".into());
+        bad.modrinth_id = None;
+        sha512_of_url(&mut bad);
+        let sources = OverrideCatalogSources {
+            base: FakeSources::default(),
+            mods: vec![ResolvedMod {
+                id: "bad".into(),
+                status: "required".into(),
+                candidate: bad,
+            }],
+        };
+        let result = service.plan_with_sources(
+            "inst",
+            add(CatalogSelection::Latest),
+            &NetworkFetcher,
+            &sources,
+        );
+        assert!(
+            result.is_err(),
+            "catalog stager must reject {kind} named '{filename}'"
+        );
+        assert!(!dir.join(folder).join(filename).exists());
+    }
+}
+
+#[test]
+fn stage_pack_must_refuse_disabled_executables_and_jars_outside_mods_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let payload = b"MZ".to_vec();
+    let (sha1, sha512) = (
+        super::super::sha1_hex(&payload),
+        super::super::sha512_hex(&payload),
+    );
+    let url = "https://cdn.modrinth.com/x/run.bat.disabled";
+    let cases: Vec<(&str, Vec<(&str, &str, &str, &str)>, Vec<(&str, &[u8])>)> = vec![
+        (
+            "indexed disabled batch",
+            vec![(
+                "mods/run.bat.disabled",
+                &sha1,
+                &sha512,
+                r#"["https://cdn.modrinth.com/x/run.bat.disabled"]"#,
+            )],
+            vec![],
+        ),
+        (
+            "override disabled ps1",
+            vec![],
+            vec![("overrides/config/run.ps1.disabled", b"x")],
+        ),
+        (
+            "override jar outside mods",
+            vec![],
+            vec![("overrides/config/evil.jar", b"jar")],
+        ),
+    ];
+    let fetcher = MapFetcher(HashMap::from([(url.to_string(), payload)]));
+    for (label, files, overrides) in cases {
+        let mrpack = super::super::build_mrpack(tmp.path(), label, files, overrides);
+        let staged = tmp
+            .path()
+            .join(format!("staged-{}", label.replace(' ', "-")));
+        let result = stage_pack(&mrpack, &staged, &fetcher);
+        assert!(result.is_err(), "stage_pack must refuse {label}");
+    }
+}
+
+#[test]
+fn planner_must_recognize_uppercase_disabled_player_file_and_ask_before_overwriting() {
+    let (_root, ctx, dir) = fixture();
+    let player_bytes = b"player resourcepack";
+    write(&dir, "resourcepacks/pack.zip.DISABLED", player_bytes);
+
+    let mut artifact = candidate("pack", "1");
+    artifact.content_type = "resourcepack".into();
+    artifact.filename = "pack.zip".into();
+    artifact.registry_id = Some("pack".into());
+    artifact.modrinth_id = None;
+    sha512_of_url(&mut artifact);
+    let sources = OverrideCatalogSources {
+        base: FakeSources::default(),
+        mods: vec![ResolvedMod {
+            id: "pack".into(),
+            status: "required".into(),
+            candidate: artifact,
+        }],
+    };
+    let service = PackService::new(ctx);
+    let review = service
+        .plan_with_sources(
+            "inst",
+            add(CatalogSelection::Latest),
+            &NetworkFetcher,
+            &sources,
+        )
+        .unwrap();
+    let player_hash = sha2_256_hex(player_bytes);
+    assert!(
+        review.preview().decisions.iter().any(|decision| matches!(
+            decision,
+            Decision::PathCollision { path, default: Some(version), .. }
+            if path == "resourcepacks/pack.zip" && version.sha256 == player_hash
+        )),
+        "planner must raise a per-file PathCollision defaulting to the player's .DISABLED file: {:?}",
+        review.preview().decisions
+    );
+}
+
+#[test]
+fn catalog_stager_must_reject_disabled_twin_between_manifest_item_and_overrides() {
+    let (_root, ctx, _dir) = fixture();
+    let override_zip = super::catalog_tests::zip("overrides/resourcepacks/pack.zip.disabled");
+    let mut artifact = candidate("pack", "1");
+    artifact.content_type = "resourcepack".into();
+    artifact.filename = "pack.zip".into();
+    artifact.registry_id = Some("pack".into());
+    artifact.modrinth_id = None;
+    sha512_of_url(&mut artifact);
+    let sources = OverrideCatalogSources {
+        base: FakeSources {
+            override_data: Some((sha2_256_hex(&override_zip), override_zip)),
+            ..Default::default()
+        },
+        mods: vec![ResolvedMod {
+            id: "pack".into(),
+            status: "required".into(),
+            candidate: artifact,
+        }],
+    };
+    let service = PackService::new(ctx);
+    let result = service.plan_with_sources(
+        "inst",
+        add(CatalogSelection::Latest),
+        &NetworkFetcher,
+        &sources,
+    );
+    assert!(
+        result.is_err(),
+        "stager must reject enabled/disabled twins split across pack mods and overrides"
+    );
+}
