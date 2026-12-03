@@ -68,6 +68,11 @@ THIN_ADAPTER_MODULES: set[str] = {
     "launcher_profiles",
     "loader_manifests",
     "modrinth_raw",
+    # The desktop's IPC adapter over `agora-game-minecraft`'s pack merging
+    # (MASTER_SPEC 34.7). It parses the operation, holds the reviewed plan and
+    # maps errors; the planner and the service keep every merge rule, so this
+    # shares a name with `pack_merge.rs` there and duplicates none of it.
+    "pack_merge",
     "paths",
     "registry",
     "registry_sync",

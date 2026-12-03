@@ -24,6 +24,7 @@ pub mod mod_install;
 pub mod mod_updates;
 pub mod modrinth_raw;
 pub mod mojang;
+pub mod pack_merge;
 pub mod providers;
 pub use agora_game_minecraft::override_sanitizer;
 pub mod mcp;
@@ -319,6 +320,7 @@ pub fn run() {
         .manage(mcp::McpServerManager::default())
         .manage(plugins::ManagedPlugins::default())
         .manage(downloads::DownloadsWatcher::default())
+        .manage(pack_merge::PackReviews::default())
         .manage(pending_cli_launch)
         .plugin(tauri_plugin_shell::init())
         // Deliberately no `tauri_plugin_sql` or `tauri_plugin_store`. Every
@@ -452,6 +454,11 @@ pub fn run() {
             mc_worlds::unlink_shared_screenshots,
             mod_updates::preview_pack_update,
             mod_updates::apply_pack_update,
+            pack_merge::pack_list,
+            pack_merge::pack_plan,
+            pack_merge::pack_replan,
+            pack_merge::pack_apply,
+            pack_merge::pack_discard,
             instances::commands::plan_version_migration,
             instances::commands::run_version_migration,
             mod_bisect::get_bisect_session,

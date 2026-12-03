@@ -924,6 +924,21 @@
     "open_instance_folder": {
       "gui": "opens a folder in the file manager"
     },
+    "pack_apply": {
+      "cli": "pack add"
+    },
+    "pack_discard": {
+      "gui": "an open review is desktop process state holding staged downloads; the CLI's review ends with the command that printed it"
+    },
+    "pack_list": {
+      "cli": "pack list"
+    },
+    "pack_plan": {
+      "cli": "pack add"
+    },
+    "pack_replan": {
+      "cli": "pack add"
+    },
     "pick_directory": {
       "gui": "file dialog"
     },

@@ -3002,6 +3002,219 @@ export const applyPackUpdate = (
   resolutions: Record<string, ConflictResolution>,
 ) => invoke<PackUpdateOutcome>('apply_pack_update', { instanceId, mrpackPath, resolutions });
 
+// ---------------------------------------------------------------------------
+// Pack merging into an existing instance (MASTER_SPEC 34.7, M4)
+// ---------------------------------------------------------------------------
+//
+// The reviewed plan itself never leaves the desktop process — it owns the
+// staged downloads it was planned from — so these calls carry an opaque
+// `reviewId` and the answers to the questions the review asked. Every type
+// below mirrors `desktop/src-tauri/src/pack_merge.rs`.
+
+/** Serialized `pack_state::ContentIdentity` (externally tagged, snake_case
+ *  variants: what `agora pack list --json` prints for an identity). */
+export type ContentIdentity =
+  | { project: string }
+  | { sha256: string }
+  | { provider_project: { provider: string; project: string } };
+
+/** Serialized `pack_state::BaselineFile`. The optional fields are absent, not
+ *  null, when they do not apply. */
+export interface PackBaselineFile {
+  path: string;
+  sha256: string;
+  size: number;
+  project?: string;
+  provider?: string;
+  version_id?: string;
+}
+
+/** Serialized `pack_state::PackMember` (snake_case). */
+export interface PackMember {
+  member_id: string;
+  role: 'base' | 'merged';
+  kit: boolean;
+  source: { provider: string; project: string | null; display_name: string };
+  revision: {
+    version_id: string | null;
+    version_number: string | null;
+    archive_sha256: string | null;
+  };
+  pins: { minecraft: string | null; loader: string | null; loader_version: string | null };
+  adapted_to: { minecraft: string | null; loader: string | null; loader_version: string | null } | null;
+  installed_at: string;
+  baseline: PackBaselineFile[];
+}
+
+/** Serialized `pack_merge::PackMembers`. `legacy` says the members were read
+ *  from the instance's own baseline because it has no `agora-packs.json` yet. */
+export interface PackMembers {
+  instance: string;
+  legacy: boolean;
+  members: PackMember[];
+}
+
+/** Serialized `pack_planner::VersionReason`, as `pack_merge::reason_str`. */
+export type PackVersionReason =
+  | 'different_versions'
+  | 'removed_vs_modified'
+  | 'modified_vs_removed'
+  | 'override_unavailable';
+
+/** One candidate for a path two identities want: `pack_merge::PackPathVersion`. */
+export interface PackPathVersion {
+  identity: ContentIdentity;
+  sha256: string;
+}
+
+/** Serialized `pack_merge::PackDecision`, tagged on `kind`.
+ *
+ *  `incomingAvailable` distinguishes "the pack offers no single side" from
+ *  "the pack drops it" (both leave `incoming` null). `options`, `default` and
+ *  `selected` are artifact sha256s; null is the absent version or file. */
+export type PackDecision =
+  | {
+      kind: 'version';
+      identity: ContentIdentity;
+      reason: PackVersionReason;
+      installed: string | null;
+      incoming: string | null;
+      incomingAvailable: boolean;
+      options: (string | null)[];
+      default: string | null;
+      selected: string | null;
+    }
+  | {
+      kind: 'file';
+      path: string;
+      /** `ConflictKind::as_str`. */
+      reason: string;
+      installed: string | null;
+      incoming: string | null;
+      incomingAvailable: boolean;
+      options: (string | null)[];
+      default: string | null;
+      selected: string | null;
+    }
+  | {
+      kind: 'pathCollision';
+      path: string;
+      incoming: PackPathVersion | null;
+      options: (PackPathVersion | null)[];
+      default: PackPathVersion | null;
+      selected: PackPathVersion | null;
+    }
+  | { kind: 'sameMod'; primaryId: string; first: ContentIdentity; second: ContentIdentity }
+  | { kind: 'applyAnyway'; selected: boolean };
+
+/** Serialized `pack_merge::PackIssue`, tagged on `kind`. */
+export type PackIssue =
+  | { kind: 'versionDifference'; identity: ContentIdentity }
+  | {
+      kind: 'packPinNotMet';
+      memberId: string;
+      path: string | null;
+      expected: string;
+      actual: string | null;
+    }
+  | { kind: 'requiredDependency'; path: string; dependency: string; wrongVersion: boolean }
+  | { kind: 'declaredIncompatibility'; path: string; incompatible: string }
+  | { kind: 'cannotVerify'; path: string; dependency: string | null }
+  | { kind: 'retainedDependency'; path: string; requiredBy: string; dependency: string }
+  | { kind: 'providedIdCollision'; id: string; identities: ContentIdentity[] }
+  | { kind: 'missingBytes'; path: string; sha256: string }
+  | { kind: 'missingOverride'; identity: ContentIdentity; versionId: string };
+
+/** Serialized `pack_merge::PackPlanPreview`. `applicable` is the gate: while it
+ *  is false nothing may be applied, and it is the planner's answer, not a rule
+ *  re-derived here. */
+export interface PackPlanPreview {
+  applicable: boolean;
+  broken: boolean;
+  alreadyInstalled: boolean;
+  decisions: PackDecision[];
+  issues: PackIssue[];
+}
+
+/** Serialized `pack_merge::PackReview`. Keep `reviewId` for the replan, apply
+ *  and discard calls; it expires 30 minutes after it was opened. */
+export interface PackReview {
+  reviewId: string;
+  plan: PackPlanPreview;
+  warnings: string[];
+}
+
+/** The player's answers to a review: `pack_merge::PackChoices`. Answers are
+ *  lists because an identity is not a string. `null` keeps a deletion or an
+ *  absent file. */
+export interface PackChoices {
+  versions?: { identity: ContentIdentity; sha256: string | null }[];
+  files?: { path: string; sha256: string | null }[];
+  paths?: { path: string; version: PackPathVersion | null }[];
+  sameMod?: { first: ContentIdentity; second: ContentIdentity; same: boolean }[];
+  /** `--allow-broken`: apply even though a required dependency or one of the
+   *  pack's own pins does not hold. Never implied by another answer. */
+  applyAnyway?: boolean;
+}
+
+/** Every operation the CLI can plan, plus the flags it has for them
+ *  (`pack_merge::PackOperationRequest`). `whileRunning` is on the update
+ *  operations only, as in `agora pack update --while-running`. */
+export type PackOperationRequest =
+  | { kind: 'add'; archive: string }
+  | {
+      kind: 'addProvider';
+      provider: string;
+      project: string;
+      /** Omit to let the provider choose its newest release. */
+      version?: string | null;
+      /** `--allow-unverified`: take files this provider publishes no hash for. */
+      allowUnverified?: boolean;
+    }
+  | { kind: 'updateAll'; allowUnverified?: boolean; whileRunning?: boolean }
+  | {
+      kind: 'updateMembers';
+      members: string[];
+      allowUnverified?: boolean;
+      whileRunning?: boolean;
+    }
+  | { kind: 'updateFromFile'; memberId: string; archive: string; whileRunning?: boolean }
+  | { kind: 'remove'; memberId: string }
+  | { kind: 'detach'; memberId: string };
+
+/** Serialized `pack_merge::PackApplied`. */
+export interface PackApplied {
+  /** The undo point taken before the change, if one was. */
+  snapshotId: string | null;
+  /** Files kept in `.agora-displaced/`, so removing the member can put them back. */
+  keptAside: string[];
+  /** The change was made and its cleanup did not finish; the next start finishes it. */
+  cleanupPending: boolean;
+}
+
+/** The packs merged into an instance, base pack included. Refuses an instance
+ *  that is not there rather than answering "no packs". */
+export const packList = (instanceId: string) =>
+  invoke<PackMembers>('pack_list', { instanceId });
+
+/** Plan one pack operation. Nothing is written to the instance; the answer's
+ *  `reviewId` is what the other three calls take. */
+export const packPlan = (instanceId: string, operation: PackOperationRequest) =>
+  invoke<PackReview>('pack_plan', { instanceId, operation });
+
+/** Answer an open review again. The id survives and the stored plan is
+ *  replaced; a refused answer leaves the review open. */
+export const packReplan = (reviewId: string, choices: PackChoices) =>
+  invoke<PackReview>('pack_replan', { reviewId, choices });
+
+/** Apply an open review. The review is spent whether the apply works or not. */
+export const packApply = (reviewId: string) =>
+  invoke<PackApplied>('pack_apply', { reviewId });
+
+/** Forget an open review without changing the instance. */
+export const packDiscard = (reviewId: string) =>
+  invoke<void>('pack_discard', { reviewId });
+
 /** Serialized `migration_report::TargetBuildInfo`. Snake_case — this type has
  *  no `rename_all`, unlike the version_migration types below. */
 export interface TargetBuildInfo {
