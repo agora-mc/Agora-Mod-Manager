@@ -355,6 +355,11 @@ const NESTED_COMMANDS: &[&[&str]] = &[
     &["pack", "export"],
     &["pack", "review"],
     &["pack", "import"],
+    &["pack", "list"],
+    &["pack", "add"],
+    &["pack", "update"],
+    &["pack", "remove"],
+    &["pack", "detach"],
     &["import", "launchers"],
     &["import", "plan"],
     &["import", "run"],
@@ -611,6 +616,25 @@ fn critical_command_flags_remain_in_help() {
                 "--dry-run",
             ][..],
         ),
+        (
+            &["pack", "add"][..],
+            &[
+                "--dry-run",
+                "--yes",
+                "--keep-installed",
+                "--take-pack",
+                "--keep-mine",
+                "--take-pack-files",
+                "--allow-broken",
+                "--same-mod",
+            ][..],
+        ),
+        (
+            &["pack", "update"][..],
+            &["--file", "--keep-ours", "--take-theirs", "--dry-run"][..],
+        ),
+        (&["pack", "remove"][..], &["--allow-broken", "--yes"][..]),
+        (&["pack", "detach"][..], &["--allow-broken", "--yes"][..]),
         (&["mcp", "serve"][..], &["--stdio"][..]),
     ] {
         let mut args = command.to_vec();
@@ -647,6 +671,12 @@ fn documentation_examples_use_public_command_names() {
         "--skip-health-scan",
         "--file",
         "--stdio",
+        "--take-pack",
+        "--take-pack-files",
+        "--allow-broken",
+        "--same-mod",
+        "--keep-ours",
+        "--take-theirs",
     ] {
         assert!(
             docs.contains(flag),

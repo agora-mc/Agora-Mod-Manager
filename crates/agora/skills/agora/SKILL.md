@@ -206,13 +206,26 @@ agora mod unpin <ID> <FILE>
 agora mod changelog <ID> <FILE>
 agora pack update-preview <ID> <MRPACK>
 agora pack update <ID> <MRPACK> --yes
+agora pack list <ID>
+agora pack add <ID> <MRPACK> --dry-run
+agora pack add <ID> <MRPACK> --yes
+agora pack update <ID> --yes
+agora pack remove <ID> <MEMBER> --yes
+agora pack detach <ID> <MEMBER> --yes
 ```
 
 The graph, orphans, why, disable-plan, changelog and check commands only read. Use `disable-plan`
 before a disable so the person sees what else goes with it. `instance updates --apply` and
-`pack update` print their plan and change nothing until `--yes`. Every conflict in a pack update
-needs `--keep-ours` or `--take-theirs`, and the person should choose. A pin keeps a file out of
+`pack update` print their plan and change nothing until `--yes`. A pin keeps a file out of
 update checks until it is unpinned.
+
+`pack add`, `pack update`, `pack remove` and `pack detach` merge packs into an instance that
+already exists. Their defaults are the safe ones: the installed version of a mod and the person's
+own file win. Run the command with `--dry-run` first, show them the grouped review, and only then
+add `--yes`. `--take-pack`, `--take-pack-files` and `--allow-broken` replace their content or
+accept a broken dependency graph, so ask before using them. Two refusals are not defaults and need
+the person: a look-alike question (`--same-mod <ID>=same|different`) and a pack pinned to another
+Minecraft or loader version, which no flag answers yet.
 
 ## Instance maintenance and templates
 
