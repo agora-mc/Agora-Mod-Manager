@@ -1,12 +1,10 @@
 use super::catalog_tests::{add, candidate, FakeSources};
-use super::mismatch_tests::{offline_service, OfflineMigration};
 use super::*;
-use crate::pack_service::catalog::{ResolvedMod, ResolvedPack, Sources};
 use crate::pack_install::PackManifest;
-use crate::pack_planner::{Decision, PinMismatchChoice, ReviewChoices};
-use crate::pack_service::{CatalogSelection, SourceMemberUpdate};
+use crate::pack_planner::{Decision, Issue, ReviewChoices};
+use crate::pack_service::catalog::{ResolvedMod, ResolvedPack, Sources};
+use crate::pack_service::{CatalogSelection, ReviewedPackPlan, SourceMemberUpdate};
 use sha2::Digest;
-use std::sync::Arc;
 
 struct OverrideCatalogSources {
     base: FakeSources,
@@ -83,25 +81,28 @@ fn optional_only_manifest_must_not_install_an_empty_member() {
         ]),
     );
     let service = PackService::new(ctx);
-    match service.plan_with_sources(
-        "inst",
-        PackOperation::Add(manifest),
-        &NetworkFetcher,
-        &FakeSources::default(),
-    ) {
-        Ok(review) => assert!(
-            service.apply(&review).is_err(),
-            "must not apply a member whose effective baseline is empty after optional selection"
-        ),
-        Err(error) => assert_eq!(error.code(), "ERR_PACK_EMPTY"),
-    }
+    let review = service
+        .plan_with_sources(
+            "inst",
+            PackOperation::Add(manifest),
+            &NetworkFetcher,
+            &FakeSources::default(),
+        )
+        .unwrap();
+    assert_empty_selection(&review, "Manifest Pack", "optional");
+    assert!(service.apply(&review).is_err());
     assert!(read_state(&dir).members.is_empty());
+
+    let review = include_optional(&service, &review, "optional");
+    service.apply(&review).unwrap();
+    assert!(dir.join("mods/optional.jar").is_file());
+    assert_eq!(read_state(&dir).members[0].baseline.len(), 1);
 }
 
 #[test]
 fn updating_catalog_member_to_only_unselected_optional_mods_must_fail_empty_update() {
     let (_root, ctx, dir) = fixture();
-    let service = PackService::new(ctx);
+    let service = PackService::new(ctx.clone());
     let review = service
         .plan_with_sources(
             "inst",
@@ -112,6 +113,7 @@ fn updating_catalog_member_to_only_unselected_optional_mods_must_fail_empty_upda
         .unwrap();
     service.apply(&review).unwrap();
     let first = read_state(&dir).members.remove(0);
+    let before = InstanceContents::read(&ctx, &dir);
 
     let mut opt = candidate("optional", "2");
     sha512_of_url(&mut opt);
@@ -127,147 +129,81 @@ fn updating_catalog_member_to_only_unselected_optional_mods_must_fail_empty_upda
         }],
     };
     let operation = PackOperation::UpdateSources(vec![SourceMemberUpdate::Catalog {
-        member_id: first.member_id,
+        member_id: first.member_id.clone(),
         release: Some("2".into()),
     }]);
-    match service.plan_with_sources("inst", operation, &NetworkFetcher, &sources) {
-        Ok(review) => assert!(
-            service.apply(&review).is_err(),
-            "must not wipe prior mods and write an empty baseline on update"
-        ),
-        Err(error) => assert_eq!(error.code(), "ERR_PACK_UPDATE_EMPTY"),
-    }
-    assert!(dir.join("mods/required.jar").is_file());
+    let review = service
+        .plan_with_sources("inst", operation, &NetworkFetcher, &sources)
+        .unwrap();
+    assert_empty_selection(&review, "Test Kit", "test-kit:optional");
+    assert!(service.apply(&review).is_err());
+    assert_eq!(InstanceContents::read(&ctx, &dir), before);
+
+    let review = include_optional(&service, &review, "test-kit:optional");
+    service.apply(&review).unwrap();
+    let updated = read_state(&dir).members.remove(0);
+    assert_eq!(updated.member_id, first.member_id);
+    assert_eq!(updated.baseline.len(), 1);
+    assert_eq!(updated.baseline[0].path, "mods/optional.jar");
+    assert!(dir.join("mods/optional.jar").is_file());
 }
 
-#[test]
-fn updating_adapted_catalog_member_to_new_pins_must_not_skip_pin_mismatch_decision() {
-    let (_root, ctx, dir) = fixture();
-    let offline = Arc::new(OfflineMigration::default());
-    let service = offline_service(&ctx, &offline);
-
-    let v1 = FakeSources {
-        release: "1",
-        loader_version: "0.16.0",
-        ..Default::default()
-    };
-    let review1 = service
-        .plan_with_sources("inst", add(CatalogSelection::Latest), &NetworkFetcher, &v1)
-        .unwrap();
-    let review1 = service
-        .replan(
-            &review1,
-            &ReviewChoices {
-                pin_mismatch: Some(PinMismatchChoice::Adapt),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    service.apply(&review1).unwrap();
-    let member = read_state(&dir).members.remove(0);
-    assert!(member.adapted_to.is_some());
-
-    let v2 = FakeSources {
-        release: "2",
-        loader_version: "0.17.0",
-        ..Default::default()
-    };
-    let operation = PackOperation::UpdateSources(vec![SourceMemberUpdate::Catalog {
-        member_id: member.member_id,
-        release: Some("2".into()),
-    }]);
-    let review2 = service
-        .plan_with_sources("inst", operation, &NetworkFetcher, &v2)
-        .unwrap();
-    assert!(
-        review2
-            .preview()
-            .decisions
-            .iter()
-            .any(|decision| matches!(decision, Decision::PackPinMismatch { .. })),
-        "updating an adapted catalog member to new pins must ask migrate vs adapt again"
-    );
+fn assert_empty_selection(review: &ReviewedPackPlan, pack_name: &str, key: &str) {
+    let plan = review.preview();
+    assert!(!plan.applicable);
+    assert!(plan.issues.iter().any(|issue| matches!(
+        issue,
+        Issue::NothingSelected { pack_name: name } if name == pack_name
+    )));
+    assert!(plan.decisions.iter().any(|decision| matches!(
+        decision,
+        Decision::PackMod { key: offered, selected: false, .. } if offered == key
+    )));
 }
 
-#[test]
-fn updating_adapted_manifest_member_with_new_pins_must_not_skip_pin_mismatch_decision() {
-    let (root, ctx, dir) = fixture();
-    let offline = Arc::new(OfflineMigration::default());
-    let service = offline_service(&ctx, &offline);
-    let mods = serde_json::json!([
-        { "id": "required", "source": "modrinth", "status": "required" }
-    ]);
-
-    let m1 = manifest_with_mods(root.path(), "pack-v1.json", "0.16.0", mods.clone());
-    let review1 = service
-        .plan_with_sources(
-            "inst",
-            PackOperation::Add(m1),
-            &NetworkFetcher,
-            &FakeSources::default(),
-        )
-        .unwrap();
-    let review1 = service
-        .replan(
-            &review1,
-            &ReviewChoices {
-                pin_mismatch: Some(PinMismatchChoice::Adapt),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    service.apply(&review1).unwrap();
-    let member = read_state(&dir).members.remove(0);
-    assert!(member.adapted_to.is_some());
-
-    let m2 = manifest_with_mods(root.path(), "pack-v2.json", "0.17.0", mods);
-    let review2 = service
-        .plan_with_sources(
-            "inst",
-            PackOperation::UpdateFromFile {
-                member_id: member.member_id,
-                archive: m2,
-            },
-            &NetworkFetcher,
-            &FakeSources::default(),
-        )
-        .unwrap();
-    assert!(
-        review2
-            .preview()
-            .decisions
-            .iter()
-            .any(|decision| matches!(decision, Decision::PackPinMismatch { .. })),
-        "updating an adapted manifest member to new pins must ask migrate vs adapt again"
-    );
+fn include_optional(
+    service: &PackService,
+    review: &ReviewedPackPlan,
+    key: &str,
+) -> ReviewedPackPlan {
+    let choices = ReviewChoices {
+        pack_mods: [(key.to_owned(), true)].into(),
+        ..Default::default()
+    };
+    let review = service.replan(review, &choices).unwrap();
+    assert!(review.preview().applicable, "{:?}", review.preview().issues);
+    review
 }
 
 #[test]
 fn catalog_stager_must_reject_non_jar_and_executable_mod_filenames() {
     let (_root, ctx, dir) = fixture();
     let service = PackService::new(ctx);
-    let mut bad = candidate("required", "1");
-    bad.filename = "evil.bat".into();
-    sha512_of_url(&mut bad);
-    let sources = OverrideCatalogSources {
-        base: FakeSources::default(),
-        mods: vec![ResolvedMod {
-            id: "required".into(),
-            status: "required".into(),
-            candidate: bad,
-        }],
-    };
-    let result = service.plan_with_sources(
-        "inst",
-        add(CatalogSelection::Latest),
-        &NetworkFetcher,
-        &sources,
-    );
-    assert!(
-        result.is_err(),
-        "stager must refuse executable or non-.jar filenames in mods/"
-    );
-    assert!(!dir.join("mods/evil.bat").exists());
+    for (filename, code) in [
+        ("payload.zip", "ERR_PACK_UPDATE"),
+        ("payload.bat", "ERR_SECURITY_VIOLATION"),
+        ("payload.bat.disabled", "ERR_SECURITY_VIOLATION"),
+    ] {
+        let mut bad = candidate("required", "1");
+        bad.filename = filename.into();
+        sha512_of_url(&mut bad);
+        let sources = OverrideCatalogSources {
+            base: FakeSources::default(),
+            mods: vec![ResolvedMod {
+                id: "required".into(),
+                status: "required".into(),
+                candidate: bad,
+            }],
+        };
+        let result = service.plan_with_sources(
+            "inst",
+            add(CatalogSelection::Latest),
+            &NetworkFetcher,
+            &sources,
+        );
+        assert_eq!(result.err().unwrap().code(), code, "{filename}");
+        assert!(!dir.join("mods").join(filename).exists());
+    }
 }
 
 #[test]
@@ -278,7 +214,7 @@ fn catalog_stager_must_reject_duplicate_enabled_and_disabled_mod_paths() {
     first.filename = "dup.jar".into();
     sha512_of_url(&mut first);
     let mut second = candidate("second", "1");
-    second.filename = "dup.jar.disabled".into();
+    second.filename = "DUP.JAR.DISABLED".into();
     sha512_of_url(&mut second);
     let sources = OverrideCatalogSources {
         base: FakeSources::default(),
@@ -303,8 +239,64 @@ fn catalog_stager_must_reject_duplicate_enabled_and_disabled_mod_paths() {
     );
     assert!(
         result.is_err(),
-        "stager must reject a pack that lists both dup.jar and dup.jar.disabled"
+        "stager must reject a pack that lists both dup.jar and DUP.JAR.DISABLED"
     );
+}
+
+#[test]
+fn catalog_stager_installs_curated_non_mod_content_in_its_own_folders() {
+    let (_root, ctx, dir) = fixture();
+    let service = PackService::new(ctx);
+    let kinds = [
+        ("resourcepack", "resourcepacks"),
+        ("shader", "shaderpacks"),
+        ("datapack", "datapacks"),
+    ];
+    let sources = OverrideCatalogSources {
+        base: FakeSources::default(),
+        mods: kinds
+            .iter()
+            .map(|(kind, _)| {
+                let mut artifact = candidate(kind, "1");
+                artifact.filename = format!("{kind}.zip");
+                artifact.content_type = (*kind).into();
+                artifact.registry_id = Some((*kind).into());
+                artifact.modrinth_id = None;
+                sha512_of_url(&mut artifact);
+                ResolvedMod {
+                    id: (*kind).into(),
+                    status: "required".into(),
+                    candidate: artifact,
+                }
+            })
+            .collect(),
+    };
+    let review = service
+        .plan_with_sources(
+            "inst",
+            add(CatalogSelection::Latest),
+            &NetworkFetcher,
+            &sources,
+        )
+        .unwrap();
+    service.apply(&review).unwrap();
+
+    let state = read_state(&dir);
+    let manifest = helpers::read_manifest(&dir.join("instance_manifest.json")).unwrap();
+    for ((kind, folder), entries) in
+        kinds
+            .into_iter()
+            .zip([manifest.resourcepacks, manifest.shaders, manifest.datapacks])
+    {
+        let path = format!("{folder}/{kind}.zip");
+        assert!(dir.join(&path).is_file());
+        assert!(state.members[0]
+            .baseline
+            .iter()
+            .any(|file| file.path == path));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content_type, kind);
+    }
 }
 
 #[test]

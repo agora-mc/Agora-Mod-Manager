@@ -2,8 +2,12 @@
 
 use super::*;
 use crate::agora_pack_import::{verify_catalog_candidate, PackCandidate};
+use crate::content_bridge::subdir_for_content_type;
 use crate::curated_pack::CuratedPackService;
+use crate::import::{split_disabled_suffix, validate_pack_file};
+use crate::override_sanitizer::OverridePolicy;
 use crate::pack_install::{self, OverrideSource, PackManifest};
+use crate::pack_merge::DISABLED_SUFFIX;
 use agora_game_api::HostDownload;
 
 pub(crate) struct ResolvedPack {
@@ -168,20 +172,41 @@ pub(super) fn stage(
         candidate,
     } in pack.mods
     {
-        if candidate.content_type != "mod"
-            || !agora_game_api::path::is_safe_file_name(&candidate.filename)
-        {
+        let content_type = candidate.content_type.as_str();
+        if !matches!(content_type, "mod" | "resourcepack" | "shader" | "datapack") {
             return Err(error(format!(
-                "'{}' is not a usable mod filename.",
+                "The pack lists '{id}' with unsupported content type '{content_type}'."
+            )));
+        }
+        let folder = subdir_for_content_type(content_type);
+        let supplied_path = format!("{folder}/{}", candidate.filename);
+        let disabled = split_disabled_suffix(&supplied_path);
+        let logical = disabled.unwrap_or(&supplied_path);
+        let filename = &logical[folder.len() + 1..];
+        if !agora_game_api::path::is_safe_file_name(filename) {
+            return Err(error(format!(
+                "'{}' is not a usable pack filename.",
                 candidate.filename
             )));
         }
-        let path = format!("mods/{}", candidate.filename);
-        if !paths.insert(fold_path_case(&path)) || !ids.insert(id.clone()) {
+        validate_pack_file(Path::new(logical), OverridePolicy::Standard, true)?;
+        if content_type == "mod"
+            && !Path::new(filename)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        {
+            return Err(error(format!("'{filename}' is not a mod JAR filename.")));
+        }
+        if !paths.insert(fold_path_case(logical)) || !ids.insert(id.clone()) {
             return Err(error(format!(
-                "The pack lists '{id}' or '{path}' more than once."
+                "The pack lists '{id}' or '{logical}' more than once."
             )));
         }
+        let path = if disabled.is_some() {
+            format!("{logical}{DISABLED_SUFFIX}")
+        } else {
+            supplied_path
+        };
         let bytes = sources.fetch_mod(&candidate.download_url)?;
         verify_catalog_candidate(&candidate, &bytes)?;
         write_staged(&target, &path, &bytes).map_err(error)?;
@@ -202,10 +227,11 @@ pub(super) fn stage(
     if let Some(bundle) = pack.overrides {
         stage_overrides(root, &target, &bundle, sources, warnings)?;
     }
-    if !target.is_dir() {
-        return Err(no_installable_archive_files());
-    }
-    let inventory = crate::pack_inventory::collect_pack_inventory(&target).map_err(error)?;
+    let inventory = if target.is_dir() {
+        crate::pack_inventory::collect_pack_inventory(&target).map_err(error)?
+    } else {
+        Vec::new()
+    };
     let mut entries = Vec::new();
     member.baseline.clear();
     for file in inventory {

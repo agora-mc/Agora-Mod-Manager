@@ -840,7 +840,7 @@ struct Prepared {
     archives: BTreeMap<PathBuf, String>,
     members: BTreeMap<String, PathBuf>,
     artifacts: BTreeMap<String, BTreeMap<String, PathBuf>>,
-    adaptation_issues: Vec<pack_planner::Issue>,
+    issues: Vec<pack_planner::Issue>,
     warnings: Vec<String>,
     repeated_archive: bool,
     // Every staged catalog or tier manifest has an entry, including required-only packs.
@@ -933,6 +933,11 @@ impl Prepared {
                     .retain(|file| !excluded.contains(file.path.as_str()));
                 entries
                     .retain(|entry| !excluded.contains(pack_planner::entry_path(entry).as_str()));
+                if member.baseline.is_empty() {
+                    self.issues.push(pack_planner::Issue::NothingSelected {
+                        pack_name: member.source.display_name.clone(),
+                    });
+                }
             }
         }
         Ok(())
@@ -1047,7 +1052,7 @@ impl Prepared {
             archives: BTreeMap::new(),
             members: BTreeMap::new(),
             artifacts: BTreeMap::new(),
-            adaptation_issues: Vec::new(),
+            issues: Vec::new(),
             warnings: Vec::new(),
             repeated_archive: false,
             manifest_options: BTreeMap::new(),
@@ -1235,31 +1240,24 @@ impl Prepared {
             let target = self.stage.0.join(self.members.len().to_string());
             let document = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .map_err(|err| error(err.to_string()))?;
-            let (member, entries) = if document.get("format").is_some()
-                || document.get("instance").is_some()
-            {
-                let (member, entries, warnings) =
-                    local_manifest::stage(instance, &bytes, &target, &hash, prior)?;
-                self.members.insert(member.member_id.clone(), target);
-                self.warnings.extend(warnings);
-                (member, entries)
-            } else {
-                let text = std::str::from_utf8(&bytes).map_err(|err| error(err.to_string()))?;
-                let manifest = crate::pack_install::parse_pack_manifest(text).map_err(error)?;
-                if let Some(entry) = manifest.mods.iter().find(|entry| entry.source == "agora") {
-                    return Err(error(format!(
-                        "Agora registry source is unsupported in tier-1/2 manifests (mod '{}').",
-                        entry.id
-                    )));
-                }
-                let pack = sources.manifest(manifest)?;
-                let mut member = local_member(prior);
-                if prior.is_none() {
-                    member.source.provider = "local_file".into();
-                }
-                member.revision.archive_sha256 = Some(hash.clone());
-                self.stage_manifest(member, pack, sources)?
-            };
+            let (member, entries) =
+                if document.get("format").is_some() || document.get("instance").is_some() {
+                    let (member, entries, warnings) =
+                        local_manifest::stage(instance, &bytes, &target, &hash, prior)?;
+                    self.members.insert(member.member_id.clone(), target);
+                    self.warnings.extend(warnings);
+                    (member, entries)
+                } else {
+                    let text = std::str::from_utf8(&bytes).map_err(|err| error(err.to_string()))?;
+                    let manifest = crate::pack_install::parse_pack_manifest(text).map_err(error)?;
+                    let pack = sources.manifest(manifest)?;
+                    let mut member = local_member(prior);
+                    if prior.is_none() {
+                        member.source.provider = "local_file".into();
+                    }
+                    member.revision.archive_sha256 = Some(hash.clone());
+                    self.stage_manifest(member, pack, sources)?
+                };
             self.archives.insert(archive, hash);
             return Ok((member, entries));
         }
@@ -1760,8 +1758,13 @@ impl Capture {
             choices,
         )
         .map_err(error)?;
-        plan.issues
-            .extend(prepared.adaptation_issues.iter().cloned());
+        if !plan.already_installed {
+            plan.applicable &= !prepared
+                .issues
+                .iter()
+                .any(|issue| matches!(issue, pack_planner::Issue::NothingSelected { .. }));
+            plan.issues.extend(prepared.issues.iter().cloned());
+        }
         if self.sidecar_sha256.is_none()
             && self.state == PackState::default()
             && plan.pack_state.base().is_none()
@@ -2246,7 +2249,7 @@ pub(super) fn apply_legacy_base(
         archives: BTreeMap::new(),
         members: BTreeMap::new(),
         artifacts: BTreeMap::new(),
-        adaptation_issues: Vec::new(),
+        issues: Vec::new(),
         warnings: Vec::new(),
         repeated_archive: false,
         manifest_options: BTreeMap::new(),
