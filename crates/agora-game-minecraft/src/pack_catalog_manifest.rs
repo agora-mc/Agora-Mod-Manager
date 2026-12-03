@@ -4,11 +4,11 @@ use super::*;
 use crate::agora_pack_import::{verify_catalog_candidate, PackCandidate};
 use crate::content_bridge::subdir_for_content_type;
 use crate::curated_pack::CuratedPackService;
-use crate::import::{split_disabled_suffix, validate_pack_file};
-use crate::override_sanitizer::OverridePolicy;
+use crate::import::validate_pack_file;
+use crate::override_sanitizer::{self, NamesPolicy, OverridePolicy};
 use crate::pack_install::{self, OverrideSource, PackManifest};
-use crate::pack_merge::DISABLED_SUFFIX;
-use agora_game_api::HostDownload;
+use crate::pack_merge::{is_disabled, physical_path};
+use agora_game_api::{HostDownload, Select};
 
 pub(crate) struct ResolvedPack {
     pub name: String,
@@ -106,7 +106,7 @@ async fn resolve_manifest(ctx: &Ctx, manifest: PackManifest) -> LauncherResult<R
             return Err(error(reason));
         };
         mods.push(ResolvedMod {
-            candidate: raw_candidate(&entry.id, candidate),
+            candidate: raw_candidate(&entry.id, "mod", candidate),
             id: entry.id,
             status: entry.status,
         });
@@ -128,6 +128,7 @@ async fn resolve_manifest(ctx: &Ctx, manifest: PackManifest) -> LauncherResult<R
 
 pub(crate) fn raw_candidate(
     project: &str,
+    content_type: &str,
     build: crate::resolver::RawModrinthVersionCandidate,
 ) -> PackCandidate {
     PackCandidate {
@@ -138,7 +139,7 @@ pub(crate) fn raw_candidate(
         sha512: build.sha512,
         expected_sha256: None,
         curator_pin: None,
-        content_type: "mod".into(),
+        content_type: content_type.into(),
         registry_id: None,
         modrinth_id: Some(project.into()),
         source: "modrinth_raw".into(),
@@ -180,8 +181,7 @@ pub(super) fn stage(
         }
         let folder = subdir_for_content_type(content_type);
         let supplied_path = format!("{folder}/{}", candidate.filename);
-        let disabled = split_disabled_suffix(&supplied_path);
-        let logical = disabled.unwrap_or(&supplied_path);
+        let logical = logical_path(&supplied_path);
         let filename = &logical[folder.len() + 1..];
         if !agora_game_api::path::is_safe_file_name(filename) {
             return Err(error(format!(
@@ -189,7 +189,7 @@ pub(super) fn stage(
                 candidate.filename
             )));
         }
-        validate_pack_file(Path::new(logical), OverridePolicy::Standard, true)?;
+        validate_pack_file(Path::new(&supplied_path))?;
         if content_type == "mod"
             && !Path::new(filename)
                 .extension()
@@ -197,16 +197,12 @@ pub(super) fn stage(
         {
             return Err(error(format!("'{filename}' is not a mod JAR filename.")));
         }
-        if !paths.insert(fold_path_case(logical)) || !ids.insert(id.clone()) {
+        let path = physical_path(logical, !is_disabled(&supplied_path));
+        if !paths.insert(fold_path_case(&path)) || !ids.insert(id.clone()) {
             return Err(error(format!(
                 "The pack lists '{id}' or '{logical}' more than once."
             )));
         }
-        let path = if disabled.is_some() {
-            format!("{logical}{DISABLED_SUFFIX}")
-        } else {
-            supplied_path
-        };
         let bytes = sources.fetch_mod(&candidate.download_url)?;
         verify_catalog_candidate(&candidate, &bytes)?;
         write_staged(&target, &path, &bytes).map_err(error)?;
@@ -232,6 +228,15 @@ pub(super) fn stage(
     } else {
         Vec::new()
     };
+    paths.clear();
+    for file in &inventory {
+        let logical = logical_path(&file.relative_path);
+        if !paths.insert(fold_path_case(logical)) {
+            return Err(error(format!(
+                "The pack supplies '{logical}' more than once."
+            )));
+        }
+    }
     let mut entries = Vec::new();
     member.baseline.clear();
     for file in inventory {
@@ -290,7 +295,42 @@ fn stage_overrides(
     }
     let archive = "overrides.zip";
     write_staged(root, archive, &data).map_err(error)?;
-    let extracted = crate::override_sanitizer::extract_overrides(&root.join(archive), target)?;
+    let unpacked = root.join("overrides");
+    let extracted = override_sanitizer::extract_selected(
+        &root.join(archive),
+        &unpacked,
+        NamesPolicy::Refuse,
+        &mut |name| {
+            let path = override_destination(name);
+            if let Err(error) = validate_pack_file(Path::new(path)) {
+                return Select::Refuse(error.to_string());
+            }
+            if OverridePolicy::Standard.admits(path) {
+                Select::Write
+            } else {
+                Select::LeaveOut("not a folder a pack's overrides may write".into())
+            }
+        },
+    )?;
+    let mut paths = BTreeSet::new();
+    for name in extracted.extracted {
+        let path = override_destination(&name);
+        let path = if pack_planner::is_content_path(path) {
+            physical_path(logical_path(path), !is_disabled(path))
+        } else {
+            path.to_owned()
+        };
+        if !paths.insert(fold_path_case(&path)) {
+            return Err(error(format!(
+                "The pack overrides supply '{path}' more than once."
+            )));
+        }
+        let dest = safe_join(target, &path).map_err(error)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|err| error(err.to_string()))?;
+        }
+        fs::rename(unpacked.join(name), dest).map_err(|err| error(err.to_string()))?;
+    }
     warnings.extend(
         extracted
             .left_out
@@ -298,4 +338,8 @@ fn stage_overrides(
             .map(|entry| format!("{} left out: {}", entry.path, entry.reason)),
     );
     Ok(())
+}
+
+fn override_destination(name: &str) -> &str {
+    name.strip_prefix("overrides/").unwrap_or(name)
 }

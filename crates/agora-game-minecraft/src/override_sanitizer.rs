@@ -117,24 +117,6 @@ impl OverridePolicy {
             }
         }
     }
-
-    /// Whether a path in a pack's index `files` list is refused outright.
-    ///
-    /// The `files` list is where a pack's mods live, so a `.jar` there is its
-    /// payload and is allowed. What no pack needs is a native executable or
-    /// script (Minecraft never runs one) or a file Agora keeps for itself.
-    /// Shared by the override extractor and the `files` loop so the two cannot
-    /// drift apart, which is how a `.bat` used to get in through `files`.
-    pub fn refuses_pack_file(self, path: &str) -> bool {
-        let path = as_created(path);
-        if is_agora_owned(path) {
-            return true;
-        }
-        let lower = path.to_ascii_lowercase();
-        agora_plugin_api::provider::BANNED_EXTENSIONS
-            .iter()
-            .any(|ext| lower.ends_with(ext))
-    }
 }
 
 /// The name a path gets on disk. Windows drops trailing dots and spaces
@@ -144,7 +126,7 @@ fn as_created(path: &str) -> &str {
     path.trim_end_matches(['.', ' '])
 }
 
-fn is_agora_owned(path: &str) -> bool {
+pub(crate) fn is_agora_owned(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     AGORA_OWNED_FILES.contains(&lower.as_str())
         || lower
@@ -214,6 +196,31 @@ pub fn extract_overrides_with_inputs(
     policy: OverridePolicy,
     names: NamesPolicy,
 ) -> LauncherResult<ExtractionResult> {
+    extract_selected(zip_path, dest_dir, names, &mut |name| {
+        if !policy.admits(name) {
+            return Select::LeaveOut(if is_agora_owned(as_created(name)) {
+                "Agora keeps this file in the instance".to_string()
+            } else {
+                "not a folder a pack's overrides may write".to_string()
+            });
+        }
+        if policy.forbids(name) {
+            return Select::Refuse(format!(
+                "Security Violation: Pack overrides cannot contain executable files or mods. \
+                 Banned file type detected: '{name}'. All mods must be routed through the \
+                 platform manifest."
+            ));
+        }
+        Select::Write
+    })
+}
+
+pub(crate) fn extract_selected(
+    zip_path: &Path,
+    dest_dir: &Path,
+    names: NamesPolicy,
+    select: &mut dyn FnMut(&str) -> Select,
+) -> LauncherResult<ExtractionResult> {
     // Pre-check: compressed file size.
     let zip_size = zip_path
         .metadata()
@@ -238,28 +245,7 @@ pub fn extract_overrides_with_inputs(
     // Staged, never written straight into the instance: a pack that replaces `config/settings.toml`
     // and then fails on a later entry has replaced nothing (MASTER_SPEC §32.3).
     let staged = archive
-        .stage(
-            dest_dir,
-            names,
-            &mut |name| {
-                if !policy.admits(name) {
-                    return Select::LeaveOut(if is_agora_owned(as_created(name)) {
-                        "Agora keeps this file in the instance".to_string()
-                    } else {
-                        "not a folder a pack's overrides may write".to_string()
-                    });
-                }
-                if policy.forbids(name) {
-                    return Select::Refuse(format!(
-                    "Security Violation: Pack overrides cannot contain executable files or mods. \
-                     Banned file type detected: '{name}'. All mods must be routed through the \
-                     platform manifest."
-                ));
-                }
-                Select::Write
-            },
-            &|| false,
-        )
+        .stage(dest_dir, names, select, &|| false)
         .map_err(archive_error)?;
 
     let report = staged.publish_into().map_err(archive_error)?;

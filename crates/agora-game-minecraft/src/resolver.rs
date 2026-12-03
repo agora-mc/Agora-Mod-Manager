@@ -1568,6 +1568,16 @@ impl Resolver {
         })
     }
 
+    pub(crate) async fn modrinth_project_type(&self, project_id: &str) -> LauncherResult<String> {
+        let url = format!(
+            "https://api.modrinth.com/v2/project/{}",
+            urlencoding::encode(project_id)
+        );
+        let project: ModrinthBatchProject =
+            http_client::checked_get_json(self.ctx.http(), ClientCategory::Modrinth, &url).await?;
+        Ok(project.project_type)
+    }
+
     /// List raw Modrinth versions for a project, filtered by MC version and
     /// the loader filter that suits `content_type` (see
     /// [`modrinth_version_loaders`]).

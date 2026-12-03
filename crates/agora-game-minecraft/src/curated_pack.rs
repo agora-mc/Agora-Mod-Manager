@@ -375,12 +375,27 @@ impl CuratedPackService {
                     "The pack lists this as a Modrinth mod without a project id.".into(),
                 ));
             };
+            let content_type =
+                resolver
+                    .modrinth_project_type(project_id)
+                    .await
+                    .map_err(|error| {
+                        PackModLookup::Unavailable(format!("Could not check Modrinth: {error}"))
+                    })?;
+            if !matches!(
+                content_type.as_str(),
+                "mod" | "resourcepack" | "shader" | "datapack"
+            ) {
+                return Err(PackModLookup::Unavailable(format!(
+                    "Unsupported Modrinth pack item type '{content_type}'."
+                )));
+            }
             let candidates = match resolver
                 .list_raw_modrinth_versions_for(
                     project_id,
                     &target.minecraft_version,
                     &target.loader,
-                    "mod",
+                    &content_type,
                 )
                 .await
             {
@@ -410,7 +425,7 @@ impl CuratedPackService {
                         display_version: candidate.version.clone(),
                         pinned,
                     },
-                    artifact: Ok(raw_candidate(project_id, candidate.clone())),
+                    artifact: Ok(raw_candidate(project_id, &content_type, candidate.clone())),
                 }),
                 None => Err(PackModLookup::NoBuild(no_build_reason(pin, locked, target))),
             };
