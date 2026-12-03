@@ -85,6 +85,11 @@ pub struct ApplyReport {
     /// settle (an apply to this instance, or the next start) finishes it; nothing is wrong with the
     /// instance.
     pub cleanup_pending: bool,
+    /// Non-fatal warnings raised while planning or cleaning up (e.g. a kept-aside copy edited
+    /// before rollback).
+    pub(crate) warnings: Vec<String>,
+    /// Finalized parent record published in this commit, including every kept-aside file created.
+    pub snapshot_parent: Option<SnapshotParent>,
 }
 
 /// What a commit that did not make its change left in the instance. Callers decide what to tell the
@@ -281,6 +286,10 @@ enum Pending {
         path: StrictRelPath,
         expect: Expect,
     },
+    RemoveAside {
+        path: StrictRelPath,
+        expected_sha256: String,
+    },
     Rename {
         from: StrictRelPath,
         to: StrictRelPath,
@@ -297,6 +306,7 @@ pub struct Stage<'g> {
     journal: StagedJournal,
     pending: Vec<Pending>,
     reviewed: Vec<(StrictRelPath, Option<String>)>,
+    parent: Option<SnapshotParent>,
     next_name: usize,
     /// Set by a commit that finished, or stopped by the test seam: nothing for `Drop` to do.
     settled: bool,
@@ -398,6 +408,7 @@ impl<'g> Stage<'g> {
             journal,
             pending: Vec::new(),
             reviewed: Vec::new(),
+            parent: None,
             next_name: 0,
             settled: false,
             crash: None,
@@ -545,6 +556,55 @@ impl<'g> Stage<'g> {
             path: path.clone(),
             expect,
         });
+        Ok(())
+    }
+
+    /// Stage the removal of a file inside `.agora/moved-aside/` only while its bytes still match
+    /// `expected_sha256`. Missing files are a no-op; modified files are left in place and named
+    /// in `ApplyReport::warnings`.
+    pub(super) fn remove_kept_aside(
+        &mut self,
+        path: &StrictRelPath,
+        expected_sha256: &str,
+    ) -> LauncherResult<()> {
+        let spelling = path.as_str();
+        let aside_prefix = agora_game_api::fold_path_case(&format!("{ASIDE_DIR}/"));
+        if !agora_game_api::fold_path_case(spelling).starts_with(&aside_prefix) {
+            return Err(refused(format!("{spelling} is not inside {ASIDE_DIR}")));
+        }
+        let taken = self.pending.iter().any(|change| match change {
+            Pending::Write { path, .. }
+            | Pending::Remove { path, .. }
+            | Pending::RemoveAside { path, .. } => {
+                agora_game_api::fold_path_case(path.as_str())
+                    == agora_game_api::fold_path_case(spelling)
+            }
+            Pending::Rename { from, to } => {
+                agora_game_api::fold_path_case(from.as_str())
+                    == agora_game_api::fold_path_case(spelling)
+                    || agora_game_api::fold_path_case(to.as_str())
+                        == agora_game_api::fold_path_case(spelling)
+            }
+        });
+        if taken {
+            return Err(refused(format!(
+                "{spelling} is already part of this change"
+            )));
+        }
+        inspect(&self.root, spelling)?;
+        self.pending.push(Pending::RemoveAside {
+            path: path.clone(),
+            expected_sha256: expected_sha256.to_string(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn attach_parent(&mut self, parent: SnapshotParent) -> LauncherResult<()> {
+        if self.parent.is_some() {
+            return Err(refused("a pack migration record is already staged".into()));
+        }
+        self.claim(&parent::record_path())?;
+        self.parent = Some(parent);
         Ok(())
     }
 
@@ -764,6 +824,7 @@ impl<'g> Stage<'g> {
         let mut ops = Vec::new();
         let mut report = ApplyReport::default();
         let mut aside_taken = Vec::<String>::new();
+        let mut kept_aside_records = Vec::<parent::KeptAsideRecord>::new();
         let pending = std::mem::take(&mut self.pending);
         for change in &pending {
             match change {
@@ -782,9 +843,13 @@ impl<'g> Stage<'g> {
                                 path.as_str()
                             )))
                         }
-                        (Some(()), expect) => {
-                            Some(self.previous_for(path, expect, &mut aside_taken, &mut report)?)
-                        }
+                        (Some(()), expect) => Some(self.previous_for(
+                            path,
+                            expect,
+                            &mut aside_taken,
+                            &mut kept_aside_records,
+                            &mut report,
+                        )?),
                     };
                     let made = stamp(&self.dir.join(staged))?;
                     ops.push(Op::Write {
@@ -798,12 +863,45 @@ impl<'g> Stage<'g> {
                     if inspect(&self.root, path.as_str())?.is_none() {
                         continue;
                     }
-                    let previous =
-                        self.previous_for(path, expect, &mut aside_taken, &mut report)?;
+                    let previous = self.previous_for(
+                        path,
+                        expect,
+                        &mut aside_taken,
+                        &mut kept_aside_records,
+                        &mut report,
+                    )?;
                     ops.push(Op::Remove {
                         path: path.as_str().to_string(),
                         previous,
                     });
+                }
+                Pending::RemoveAside {
+                    path,
+                    expected_sha256,
+                } => {
+                    if inspect(&self.root, path.as_str())?.is_none() {
+                        continue;
+                    }
+                    let live = self.root.join(path.as_str());
+                    let before = stamp(&live)?;
+                    let actual = hash_file(&live)?;
+                    let after = stamp(&live)?;
+                    if before == after && actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+                        ops.push(Op::Remove {
+                            path: path.as_str().to_string(),
+                            previous: Previous::Backup {
+                                name: self.new_name("old"),
+                                stamp: Some(after),
+                            },
+                        });
+                    } else {
+                        let warning = format!(
+                            "Kept-aside file {} changed after migration and was left in place.",
+                            path.as_str()
+                        );
+                        eprintln!("[pack-migration] {warning}");
+                        report.warnings.push(warning);
+                    }
                 }
                 Pending::Rename { from, to } => {
                     if inspect(&self.root, from.as_str())?.is_none() {
@@ -830,6 +928,27 @@ impl<'g> Stage<'g> {
             }
         }
         self.pending = pending;
+        if let Some(mut parent) = self.parent.take() {
+            let record = parent::record_path();
+            if inspect(&self.root, record.as_str())?.is_some() {
+                return Err(refused(format!(
+                    "{} is already in the instance, so it was not added. Nothing was changed.",
+                    record.as_str()
+                )));
+            }
+            parent.set_kept_aside(kept_aside_records);
+            let bytes = serde_json::to_vec(&parent).map_err(|error| refused(error.to_string()))?;
+            let staged = self.new_name("new");
+            write_synced(&self.dir.join(&staged), &bytes)?;
+            let made = stamp(&self.dir.join(&staged))?;
+            ops.push(Op::Write {
+                path: record.as_str().to_string(),
+                staged,
+                previous: None,
+                made: Some(made),
+            });
+            report.snapshot_parent = Some(parent);
+        }
         Ok((ops, report))
     }
 
@@ -840,19 +959,38 @@ impl<'g> Stage<'g> {
         path: &StrictRelPath,
         expect: &Expect,
         aside_taken: &mut Vec<String>,
+        kept_aside_records: &mut Vec<parent::KeptAsideRecord>,
         report: &mut ApplyReport,
     ) -> LauncherResult<Previous> {
         let live = self.root.join(path.as_str());
         // The stamp before and after the hash: only a file that held still while it was read is
         // the file the hash describes. One that changed in between is the user's, and kept aside.
+        let mut aside_sha256: Option<String> = None;
         let judged = match expect {
             Expect::Agora(recorded) => {
                 let before = stamp(&live)?;
                 let actual = hash_file(&live)?;
                 let after = stamp(&live)?;
-                (before == after && actual.eq_ignore_ascii_case(recorded.trim())).then_some(after)
+                if before == after && actual.eq_ignore_ascii_case(recorded.trim()) {
+                    Some(after)
+                } else {
+                    if self.parent.is_some() && before == after {
+                        aside_sha256 = Some(actual);
+                    }
+                    None
+                }
             }
-            Expect::Absent | Expect::Unknown => None,
+            Expect::Absent | Expect::Unknown => {
+                if self.parent.is_some() {
+                    let before = stamp(&live)?;
+                    let actual = hash_file(&live)?;
+                    let after = stamp(&live)?;
+                    if before == after {
+                        aside_sha256 = Some(actual);
+                    }
+                }
+                None
+            }
         };
         if let Some(stamp) = judged {
             // A file changed after this is not the file judged Agora's: it is never moved into
@@ -867,6 +1005,16 @@ impl<'g> Stage<'g> {
             path: path.clone(),
             kept_at: self.root.join(&aside),
         });
+        if self.parent.is_some() {
+            let sha256 = match aside_sha256 {
+                Some(sha256) => sha256,
+                None => hash_file(&live)?,
+            };
+            kept_aside_records.push(parent::KeptAsideRecord {
+                path: aside.clone(),
+                sha256,
+            });
+        }
         aside_taken.push(aside.clone());
         Ok(Previous::Aside { path: aside })
     }
@@ -884,9 +1032,19 @@ impl<'g> Stage<'g> {
                 "{spelling} is inside a folder Agora keeps for itself"
             )));
         }
+        if self.parent.is_some()
+            && agora_game_api::fold_path_case(spelling)
+                == agora_game_api::fold_path_case(parent::record_path().as_str())
+        {
+            return Err(refused(format!(
+                "{spelling} is already part of this change"
+            )));
+        }
         let taken = self.pending.iter().any(|change| {
             let paths: Vec<&StrictRelPath> = match change {
-                Pending::Write { path, .. } | Pending::Remove { path, .. } => vec![path],
+                Pending::Write { path, .. }
+                | Pending::Remove { path, .. }
+                | Pending::RemoveAside { path, .. } => vec![path],
                 Pending::Rename { from, to } => vec![from, to],
             };
             paths
@@ -1134,6 +1292,7 @@ fn settle_through_guard_at_startup(
                     "Restored instance '{id}' to snapshot '{snapshot}' after a pack migration was interrupted."
                 ));
             }
+            warnings.extend(settled.snapshot_parent_warnings.iter().cloned());
             for note in &settled.restore_notes {
                 warnings.push(format!(
                     "Settling an interrupted snapshot restore in instance '{id}': {note}."
@@ -1199,6 +1358,8 @@ pub(crate) struct SettledRecords {
     pub(crate) restore: bool,
     /// The snapshot that reversed a committed migration whose merge did not commit.
     pub(crate) snapshot_parent: Option<String>,
+    /// Warnings emitted while rolling back a pack migration (e.g. a modified kept-aside file).
+    pub(crate) snapshot_parent_warnings: Vec<String>,
     /// What settling the restore left the user to know: roots it left in place as not the
     /// restore's, and where it kept what its journal does not prove is the restore's.
     pub(crate) restore_notes: Vec<String>,
@@ -1355,7 +1516,10 @@ pub(crate) fn settle_under_new_guard(
     // Settle the child receipt first. A committed last child removed the parent record.
     if left.is_empty() && SnapshotParent::pending(&root) {
         match SnapshotParent::recover(guard, &root, conn) {
-            Ok(snapshot) => done.snapshot_parent = Some(snapshot),
+            Ok(recovered) => {
+                done.snapshot_parent = Some(recovered.snapshot_id);
+                done.snapshot_parent_warnings = recovered.warnings;
+            }
             Err(error) => left.push(error.to_string()),
         }
     }
@@ -1901,6 +2065,14 @@ fn finish_cleanup(
             // Deleted only while it is still the file the plan judged Agora's: one changed in the
             // moment between the last check and its move is kept aside, never deleted.
             if stamp.is_some() && !still_made(&backup, stamp)? {
+                let aside_prefix = agora_game_api::fold_path_case(&format!("{ASIDE_DIR}/"));
+                if agora_game_api::fold_path_case(path).starts_with(&aside_prefix)
+                    && inspect(root, path)?.is_none()
+                {
+                    capability.rename_file_below(root, &backup, &root.join(path))?;
+                    eprintln!("[staged-apply] {path} changed during cleanup and was left in place");
+                    continue;
+                }
                 let aside = free_aside(root, path, &aside_taken)?;
                 capability.rename_file_below(root, &backup, &root.join(&aside))?;
                 eprintln!(

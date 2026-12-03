@@ -559,7 +559,13 @@ fn run_backup_retention_with_report(
     // last-known-good snapshot for deletion.
     let lkg = crate::lkg::read_lkg_state(instance_dir)
         .map_err(|error| format!("backup retention skipped: {error}"))?;
-    let to_evict = plan_backup_retention(&snapshots, &lkg, policy);
+    let pending_migration_snapshot =
+        crate::staged_apply::SnapshotParent::pending_snapshot_id(instance_dir)
+            .map_err(|error| format!("backup retention skipped: {error}"))?;
+    let mut to_evict = plan_backup_retention(&snapshots, &lkg, policy);
+    if let Some(pending_id) = &pending_migration_snapshot {
+        to_evict.retain(|id| id != pending_id);
+    }
 
     let mut evicted = Vec::new();
     let mut errors = Vec::new();
@@ -568,6 +574,13 @@ fn run_backup_retention_with_report(
         // concurrently between the initial check and this iteration.
         if crate::snapshot::restore_in_progress(instance_dir)? {
             break;
+        }
+        if crate::staged_apply::SnapshotParent::pending_snapshot_id(instance_dir)
+            .map_err(|error| format!("backup retention skipped: {error}"))?
+            .as_deref()
+            == Some(id.as_str())
+        {
+            continue;
         }
         match crate::snapshot::delete_snapshot_records(instance_dir, &id) {
             Ok(()) => evicted.push(id),
@@ -2777,7 +2790,14 @@ pub fn preview_instance_retention(
     // A preview that cannot read the recovery pointer must say so, not describe
     // the plan an empty pointer would produce.
     let lkg = crate::lkg::read_lkg_state(&instance_dir).map_err(backup_error)?;
-    Ok(plan_backup_retention(&snapshots, &lkg, policy))
+    let pending_migration_snapshot =
+        crate::staged_apply::SnapshotParent::pending_snapshot_id(&instance_dir)
+            .map_err(backup_error)?;
+    let mut to_evict = plan_backup_retention(&snapshots, &lkg, policy);
+    if let Some(pending_id) = &pending_migration_snapshot {
+        to_evict.retain(|id| id != pending_id);
+    }
+    Ok(to_evict)
 }
 
 /// The instance id a backup artifact says it came from (provenance only). The

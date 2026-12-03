@@ -527,21 +527,28 @@ impl PackService {
     ) -> LauncherResult<PackApplyOutcome> {
         let dir = &reviewed.dir;
         migration.check_current(&self.ctx, dir)?;
-        let scope = snapshot::recovery_scope_for_writes(
-            crate::snapshot_scope::tracked_entries(),
+        let migration_writes = migration.planned_writes(dir)?;
+        let scope = Self::migration_recovery_scope(
+            &migration_writes,
             reviewed
                 .preview
                 .fingerprint
                 .paths
                 .keys()
                 .map(String::as_str),
+            reviewed.preview.files.keys().map(String::as_str),
+        )?;
+        let roots = scope.iter().map(String::as_str).collect::<Vec<_>>();
+        let snapshot = snapshot::create_snapshot_scoped_with_origin(
+            dir,
+            Some("pack-migrate-merge"),
+            &roots,
+            snapshot::SnapshotOrigin::Migration,
         )
         .map_err(error)?;
-        let roots = scope.iter().map(String::as_str).collect::<Vec<_>>();
-        let snapshot = snapshot::create_snapshot_scoped(dir, Some("pack-migrate-merge"), &roots)
-            .map_err(error)?;
-        let parent = SnapshotParent::new(snapshot.id.clone());
+        let parent = SnapshotParent::new(reviewed.instance_id.clone(), snapshot.id.clone());
         let migration_report = migration.commit(&self.ctx, guard, conn, dir, &parent)?;
+        let parent = migration_report.snapshot_parent.unwrap_or(parent);
 
         use test_seams::PackMigrationInterruption;
         let interruption = self.ctx.test_seams.take_pack_migration_interruption();
@@ -606,6 +613,34 @@ impl PackService {
                 .map(|file| file.kept_at),
         );
         Ok(outcome)
+    }
+
+    pub(crate) fn migration_recovery_scope<'a>(
+        migration_writes: &'a [String],
+        fingerprint_writes: impl IntoIterator<Item = &'a str>,
+        merge_writes: impl IntoIterator<Item = &'a str>,
+    ) -> LauncherResult<Vec<String>> {
+        let all_writes: Vec<&str> = migration_writes
+            .iter()
+            .map(String::as_str)
+            .chain(fingerprint_writes)
+            .chain(merge_writes)
+            .collect();
+        let scope = snapshot::recovery_scope_for_writes(
+            crate::snapshot_scope::tracked_entries(),
+            all_writes.iter().copied(),
+        )
+        .map_err(error)?;
+        let roots = scope.iter().map(String::as_str).collect::<Vec<_>>();
+        let uncovered =
+            snapshot::uncovered_writes(&roots, all_writes.iter().copied()).map_err(error)?;
+        if !uncovered.is_empty() {
+            return Err(error(format!(
+                "Cannot cover migration writes with a recovery snapshot: {}",
+                uncovered.join(", ")
+            )));
+        }
+        Ok(scope)
     }
 
     fn checked_capture(

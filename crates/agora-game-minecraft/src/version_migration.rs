@@ -91,6 +91,7 @@ use agora_core::{
     ctx::Ctx,
     db,
     error::{LauncherError, LauncherResult},
+    helpers,
     instance_runtime::InstanceGuard,
     models::{InstalledMod, InstanceManifest, PackOwnership},
     snapshot,
@@ -2126,6 +2127,16 @@ impl PackMigration {
                 .await?;
         }
         Ok(())
+    }
+
+    pub(crate) fn planned_writes(&self, dir: &Path) -> LauncherResult<Vec<String>> {
+        let mut writes: Vec<String> = self.paths.keys().cloned().collect();
+        writes.push("instance_manifest.json".to_string());
+        let manifest_path = dir.join("instance_manifest.json");
+        if let Some(backup) = helpers::manifest_backup_filename(&manifest_path, &self.manifest)? {
+            writes.push(backup);
+        }
+        Ok(writes)
     }
 
     pub(crate) fn check_current(&self, ctx: &Ctx, dir: &Path) -> LauncherResult<()> {

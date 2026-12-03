@@ -219,6 +219,20 @@ pub(crate) struct ManifestParts {
     pub(crate) backup: Option<(std::path::PathBuf, Vec<u8>)>,
 }
 
+/// Backup filename that writing `manifest` over `manifest_path` would create when upgrading an
+/// older manifest schema version, or `None` when no backup is needed.
+pub fn manifest_backup_filename(
+    manifest_path: &Path,
+    manifest: &InstanceManifest,
+) -> LauncherResult<Option<String>> {
+    let parts = manifest_write_parts(manifest_path, manifest)?;
+    Ok(parts.backup.and_then(|(path, _)| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+    }))
+}
+
 pub(crate) fn manifest_write_parts(
     manifest_path: &Path,
     manifest: &InstanceManifest,
