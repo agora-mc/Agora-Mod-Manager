@@ -394,7 +394,14 @@ def create_tables(conn: sqlite3.Connection) -> None:
             -- or offline host degrades to a fallback instead of a failed
             -- install. Always non-empty; element 0 mirrors
             -- download_strategy/source_identifier.
-            download_sources_json TEXT NOT NULL DEFAULT '[]'
+            download_sources_json TEXT NOT NULL DEFAULT '[]',
+            -- 'kit' when the pack is a Kit a player adds on top of an existing
+            -- instance (§34.1 item 5), NULL for an ordinary pack and for
+            -- everything that is not a pack. Additive: the catalog schema
+            -- version does not move for it (a bump locks older clients out of
+            -- catalog updates), so a reader treats the column's absence as
+            -- "not a Kit".
+            pack_role TEXT
         )
     """)
     cursor.execute("PRAGMA table_info(registry_items)")
@@ -1285,6 +1292,8 @@ OTHER_GAME_FORBIDDEN_FIELDS = (
     "package_signatures",
     "mod_jar_aliases",
     "modrinth_id",
+    # Packs, and the Kit marker a pack carries, are Minecraft-only for now.
+    "pack_role",
 )
 
 # Mods only for now. Packs and the other kinds stay Minecraft-only until a
@@ -1461,6 +1470,29 @@ def check_game_scope(
     sources = _canonical_other_game_sources(item)
     require_manifest_sha256(str(path), sources, item.get("sha256"))
     _validate_game_compatibility(path, item, decl)
+
+
+def check_pack_role(path: Path, item: dict[str, Any]) -> None:
+    """Validate a pack's ``pack_role`` (MASTER_SPEC §34.1 item 5).
+
+    ``"kit"`` marks a small pack meant to be added on top of an existing
+    instance. The field is a claim Browse filters on, so it is refused when it
+    is on anything that is not a pack, and any value other than ``kit`` stops
+    the compile rather than being rounded to "ordinary pack".
+    """
+    if "pack_role" not in item:
+        return
+    if item.get("content_type") != "pack":
+        raise SystemExit(
+            f'{path}: "pack_role" is only for content_type "pack", '
+            f"not {item.get('content_type', 'mod')!r}"
+        )
+    role = item["pack_role"]
+    if role != "kit":
+        raise SystemExit(
+            f'{path}: "pack_role" is {role!r}; the only allowed value is "kit" '
+            "(omit the field for an ordinary pack)"
+        )
 
 
 def _validate_game_compatibility(path: Path, item: dict[str, Any], decl: GameDeclaration) -> None:
@@ -2855,6 +2887,20 @@ def validate_pack_manifest(item: dict[str, Any]) -> None:
         _validate_pack_mod_entries(where, release.get("mods"), require_version=True)
 
 
+def insert_pack_role(
+    conn: sqlite3.Connection, pack_id: str, role: str | None
+) -> None:
+    """Record a pack's ``pack_role`` on its registry_items row.
+
+    The Kit marker is a pack-only field of a shared table, so it is written here
+    beside the other pack-only writes rather than in the registry_items INSERT.
+    ``None`` is an ordinary pack.
+    """
+    conn.execute(
+        "UPDATE registry_items SET pack_role = ? WHERE id = ?", (role, pack_id)
+    )
+
+
 def insert_pack_mods(conn: sqlite3.Connection, pack_id: str, mods: list[dict[str, Any]]) -> None:
     """Insert pack membership rows into pack_mods (the flexible recipe)."""
     cursor = conn.cursor()
@@ -3877,6 +3923,7 @@ def compile_registry(
     # before download sources are normalized so every error names its file.
     for path, item in all_items:
         check_game_scope(path, item, game_declarations)
+        check_pack_role(path, item)
     for path, item in game_items:
         check_game_scope(path, item, game_declarations)
 
@@ -4012,6 +4059,7 @@ def compile_registry(
             insert_registry_item(conn, pack, path)
             insert_pack_mods(conn, pack["id"], pack.get("mods", []))
             insert_pack_versions(conn, pack["id"], pack.get("versions") or [])
+            insert_pack_role(conn, pack["id"], pack.get("pack_role"))
             pack_count += 1
         else:
             insert_registry_item(conn, data, path)

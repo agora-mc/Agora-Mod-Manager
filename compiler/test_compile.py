@@ -169,6 +169,128 @@ class TestValidatePackManifest(unittest.TestCase):
         )
 
 
+class KitPackTests(unittest.TestCase):
+    """``pack_role: "kit"`` marks a pack as a Kit a player adds to an existing
+    instance (MASTER_SPEC §34.1 item 5).
+
+    Browse filters on the marker, so the rules are strict: a pack may say
+    ``kit``, every other value stops the compile, and the field means nothing on
+    content that is not a pack.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.registry = self.tmp / "registry"
+        self.registry.mkdir()
+        write_empty_known_conflicts(self.registry)
+        patches = [
+            mock.patch.object(_compile, "REGISTRY_DIR", self.registry),
+            mock.patch.object(_compile, "_hydrate_modrinth_metadata", lambda items: None),
+            mock.patch.object(_compile, "_hydrate_modrinth_versions", lambda items: None),
+            mock.patch.object(_compile, "_hydrate_version_changelogs", lambda items: []),
+            mock.patch.object(_compile, "_load_github_token", lambda: None),
+            mock.patch.object(
+                _compile, "manifest_date_added", lambda path: "2026-01-01T00:00:00+00:00"
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        # A pack's recipe names catalog mods, and pack_mods has a foreign key to
+        # them, so the fixture provides the one mod every pack below lists.
+        self.write("mods/sodium.json", self.mod())
+
+    def write(self, rel, data):
+        path = self.registry / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def pack(self, **extra):
+        pack = {
+            "id": "essentials",
+            "content_type": "pack",
+            "name": "Essentials",
+            "minecraft_version": "1.21",
+            "loader": "fabric",
+            "mods": [{"id": "sodium", "status": "required"}],
+        }
+        pack.update(extra)
+        return pack
+
+    def mod(self, **extra):
+        entry = {
+            "id": "sodium",
+            "name": "Sodium",
+            "content_type": "mod",
+            "download_strategy": "github_release",
+            "source_identifier": "CaffeineMC/sodium",
+        }
+        entry.update(extra)
+        return entry
+
+    def compiled_rows(self):
+        out = self.tmp / "out" / "registry.db"
+        _compile.compile_registry(
+            out, skip_sign=True, no_governance_write=True, governance_mode_str="off"
+        )
+        conn = sqlite3.connect(str(out))
+        conn.row_factory = sqlite3.Row
+        try:
+            return {row["id"]: dict(row) for row in conn.execute("SELECT * FROM registry_items")}
+        finally:
+            conn.close()
+
+    def refused(self, *, rel, data):
+        self.write(rel, data)
+        with self.assertRaises(SystemExit) as caught:
+            self.compiled_rows()
+        return str(caught.exception.code)
+
+    def test_a_kit_pack_compiles_and_the_column_holds_kit(self):
+        self.write("packs/essentials.json", self.pack(pack_role="kit"))
+        self.assertEqual(self.compiled_rows()["essentials"]["pack_role"], "kit")
+
+    def test_a_pack_without_the_field_compiles_as_before(self):
+        self.write("packs/essentials.json", self.pack())
+        row = self.compiled_rows()["essentials"]
+        self.assertIsNone(row["pack_role"])
+        self.assertEqual(row["content_type"], "pack")
+
+    def test_an_unknown_role_names_the_file_and_the_allowed_value(self):
+        message = self.refused(
+            rel="packs/essentials.json", data=self.pack(pack_role="add-on")
+        )
+        self.assertIn("essentials.json", message)
+        self.assertIn("pack_role", message)
+        self.assertIn('"kit"', message)
+
+    def test_a_null_role_is_not_a_kit(self):
+        message = self.refused(rel="packs/essentials.json", data=self.pack(pack_role=None))
+        self.assertIn("pack_role", message)
+
+    def test_the_field_on_a_mod_is_refused(self):
+        message = self.refused(rel="mods/sodium.json", data=self.mod(pack_role="kit"))
+        self.assertIn("sodium.json", message)
+        self.assertIn("pack_role", message)
+
+    def test_the_field_on_another_games_entry_is_refused(self):
+        entry = {
+            "id": "crash-logger",
+            "game": "skyrim-se",
+            "name": "Crash Logger",
+            "content_type": "mod",
+            "download_strategy": "github_release",
+            "source_identifier": "example/crash-logger",
+            "game_compatibility": [{"stores": ["steam"]}],
+            "pack_role": "kit",
+        }
+        message = self.refused(rel="games/skyrim-se/mods/crash-logger.json", data=entry)
+        self.assertIn("crash-logger.json", message)
+        self.assertIn("pack_role", message)
+
+
 class TestValidateSha256(unittest.TestCase):
     """Tests for validate_sha256."""
 
