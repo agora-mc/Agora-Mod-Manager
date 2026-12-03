@@ -2499,6 +2499,7 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     mod apply_review_tests;
+    mod rereview_tests;
     mod service_tests;
 
     fn sha(c: char) -> String {
