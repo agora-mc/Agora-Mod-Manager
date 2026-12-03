@@ -95,7 +95,7 @@ impl ModrinthChecker for FakeChecker {
                 message: other.to_string(),
             }),
             None => Err(LauncherError::Generic {
-                code: "ERR_NOT_MOCKED".into(),
+                code: "ERR_NETWORK".into(),
                 message: format!("no mock for {project_id}"),
             }),
         }
