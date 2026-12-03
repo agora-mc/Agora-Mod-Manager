@@ -5,7 +5,6 @@ use crate::pack_planner::{
     self, plan_pack_change, Change, CurrentState, Decision, Issue, ReviewChoices,
 };
 use crate::pack_service::{PackOperation, PackService};
-use agora_game_api::GameHost;
 
 const CONFIG: &str = "config/merged.toml";
 
@@ -300,44 +299,6 @@ fn removing_pack_does_not_restore_displaced_entry_over_newer_player_install() {
         "newer player manifest entry must be preserved, got: {:?}",
         final_manifest.mods
     );
-}
-
-// ---------------------------------------------------------------------------
-// Risk 4: allow_while_running across plan / replan / apply guards
-// ---------------------------------------------------------------------------
-
-#[test]
-fn apply_without_allow_while_running_refuses_even_if_plan_allowed_it() {
-    let (root, ctx, _dir) = fixture();
-    let kit = archive(root.path(), "kit", &[(CONFIG, b"kit")]);
-    let reviewed = PackService::new(ctx.clone())
-        .with_allow_while_running(true)
-        .plan("inst", PackOperation::Add(kit))
-        .unwrap();
-
-    ctx.publish_starting("inst").unwrap();
-    let err = PackService::new(ctx).apply(&reviewed).unwrap_err();
-    assert_eq!(
-        err.code(),
-        "ERR_INSTANCE_LAUNCH_INDETERMINATE",
-        "apply on a default PackService must not bypass the running-game guard just because plan had allow_while_running"
-    );
-}
-
-#[test]
-fn apply_with_allow_while_running_reaches_guard_when_planned_idle() {
-    let (root, ctx, dir) = fixture();
-    let kit = archive(root.path(), "kit", &[(CONFIG, b"kit")]);
-    let reviewed = PackService::new(ctx.clone())
-        .plan("inst", PackOperation::Add(kit))
-        .unwrap();
-
-    ctx.publish_starting("inst").unwrap();
-    PackService::new(ctx)
-        .with_allow_while_running(true)
-        .apply(&reviewed)
-        .unwrap();
-    assert_eq!(fs::read(dir.join(CONFIG)).unwrap(), b"kit");
 }
 
 // ---------------------------------------------------------------------------

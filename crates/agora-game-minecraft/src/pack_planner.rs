@@ -516,18 +516,19 @@ pub fn plan_pack_change(
     } else {
         Cow::Borrowed(current.inventory)
     };
-    let mut spellings = BTreeMap::new();
-    let mut physical = BTreeSet::new();
+    let mut disk_logical = BTreeMap::<String, Vec<String>>::new();
     for path in current.inventory.keys() {
-        if !physical.insert(fold_path_case(path)) {
-            return Err(format!(
-                "Multiple installed files use the same name as {path}"
-            ));
-        }
         let logical = layered_path(path);
-        spellings
-            .entry(fold_path_case(logical))
-            .or_insert_with(|| logical.to_owned());
+        let entry = disk_logical.entry(fold_path_case(logical)).or_default();
+        if !entry.iter().any(|existing| existing == logical) {
+            entry.push(logical.to_owned());
+        }
+    }
+    let mut spellings = BTreeMap::new();
+    for (folded, candidates) in &disk_logical {
+        if candidates.len() == 1 {
+            spellings.insert(folded.clone(), candidates[0].clone());
+        }
     }
     for path in current
         .entries
@@ -544,17 +545,31 @@ pub fn plan_pack_change(
         )
     {
         let logical = layered_path(&path);
-        spellings
-            .entry(fold_path_case(logical))
-            .or_insert_with(|| logical.to_owned());
+        let folded = fold_path_case(logical);
+        if disk_logical.get(&folded).is_none_or(|c| c.len() <= 1) {
+            spellings
+                .entry(folded)
+                .or_insert_with(|| logical.to_owned());
+        }
     }
     let mut state = current.pack_state.clone();
     state.normalize_hashes();
+    let mut layer_fold_counts = BTreeMap::<String, usize>::new();
+    for path in state
+        .layers
+        .keys()
+        .chain(state.displaced_player_entries.keys())
+    {
+        *layer_fold_counts.entry(fold_path_case(path)).or_default() += 1;
+    }
     let canonical = |path: String| {
-        spellings
-            .get(&fold_path_case(&path))
-            .cloned()
-            .unwrap_or(path)
+        let folded = fold_path_case(&path);
+        if layer_fold_counts.get(&folded).copied().unwrap_or(0) > 1
+            || disk_logical.get(&folded).is_some_and(|c| c.len() > 1)
+        {
+            return path;
+        }
+        spellings.get(&folded).cloned().unwrap_or(path)
     };
     state.layers = state
         .layers
@@ -583,17 +598,53 @@ pub fn plan_pack_change(
     let transition = Transition::new(current.pack_state, change)?;
     let pack_state = transition.next_state(current.pack_state);
     for member in current.pack_state.members.iter().chain(&pack_state.members) {
-        let mut paths = BTreeSet::new();
+        let mut exact_paths = BTreeSet::new();
+        let mut folded_paths = BTreeMap::<String, String>::new();
+        let is_incoming = transition.artifacts(&member.member_id).is_some();
         for baseline in &member.baseline {
             let path = agora_game_api::RelPath::strict(baseline.path.as_str())
                 .map_err(|error| error.to_string())?;
             if path.as_str() != baseline.path
-                || !paths.insert(fold_path_case(path.as_str()))
+                || !exact_paths.insert(baseline.path.as_str())
                 || is_state_path(path.as_str())
                 || !safe_hash_component(&baseline.sha256)
             {
                 return Err(format!("Invalid or duplicate pack path {}", baseline.path));
             }
+            if is_incoming {
+                if let Some(other) =
+                    folded_paths.insert(fold_path_case(path.as_str()), baseline.path.clone())
+                {
+                    return Err(format!(
+                        "Duplicate pack path {} (collides by case with {other})",
+                        baseline.path
+                    ));
+                }
+            }
+        }
+    }
+    for raw_path in transition
+        .previous
+        .into_iter()
+        .chain(transition.additional.iter().map(|(prev, _, _)| *prev))
+        .flat_map(|member| member.baseline.iter().map(|file| file.path.as_str()))
+        .chain(
+            transition
+                .incoming
+                .iter()
+                .map(|(member, _)| member)
+                .chain(transition.additional.iter().map(|(_, member, _)| member))
+                .flat_map(|member| member.baseline.iter().map(|file| file.path.as_str())),
+        )
+        .chain(choices.files.keys().map(String::as_str))
+        .chain(choices.paths.keys().map(String::as_str))
+    {
+        let folded = fold_path_case(layered_path(raw_path));
+        if let Some(matches) = disk_logical.get(&folded).filter(|m| m.len() > 1) {
+            return Err(format!(
+                "Multiple installed files match {raw_path} by case: {}",
+                matches.join(", ")
+            ));
         }
     }
     let mut planner = Planner {
