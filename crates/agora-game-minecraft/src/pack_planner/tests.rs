@@ -1,7 +1,7 @@
 use super::*;
 use crate::pack_inventory::pack_state::{BaselineFile, PackRevision, PackSource};
 
-fn entry(project: &str, version: &str) -> InstalledMod {
+pub(super) fn entry(project: &str, version: &str) -> InstalledMod {
     serde_json::from_value(serde_json::json!({
         "filename": format!("{project}-{version}.jar"),
         "registry_id": project,
@@ -14,7 +14,7 @@ fn entry(project: &str, version: &str) -> InstalledMod {
     .unwrap()
 }
 
-fn file(path: &str, hash: &str) -> BaselineFile {
+pub(super) fn file(path: &str, hash: &str) -> BaselineFile {
     serde_json::from_value(serde_json::json!({
         "path": path,
         "sha256": hash,
@@ -23,7 +23,7 @@ fn file(path: &str, hash: &str) -> BaselineFile {
     .unwrap()
 }
 
-fn member(id: &str, entries: &[InstalledMod], files: Vec<BaselineFile>) -> PackMember {
+pub(super) fn member(id: &str, entries: &[InstalledMod], files: Vec<BaselineFile>) -> PackMember {
     PackMember {
         member_id: id.into(),
         role: if id == "base" {
@@ -62,29 +62,29 @@ fn member(id: &str, entries: &[InstalledMod], files: Vec<BaselineFile>) -> PackM
 }
 
 #[derive(Default)]
-struct Fixture {
-    state: PackState,
-    entries: Vec<InstalledMod>,
-    inventory: BTreeMap<String, String>,
-    member_entries: BTreeMap<String, Vec<InstalledMod>>,
-    metadata: BTreeMap<String, JarDeps>,
+pub(super) struct Fixture {
+    pub(super) state: PackState,
+    pub(super) entries: Vec<InstalledMod>,
+    pub(super) inventory: BTreeMap<String, String>,
+    pub(super) member_entries: BTreeMap<String, Vec<InstalledMod>>,
+    pub(super) metadata: BTreeMap<String, JarDeps>,
 }
 
 impl Fixture {
-    fn install(&mut self, mut entry: InstalledMod, managed: bool) {
+    pub(super) fn install(&mut self, mut entry: InstalledMod, managed: bool) {
         entry.pack_managed = managed;
         self.inventory
             .insert(entry_path(&entry), entry.sha256.clone());
         self.entries.push(entry);
     }
 
-    fn add_member(&mut self, member: PackMember, entries: Vec<InstalledMod>) {
+    pub(super) fn add_member(&mut self, member: PackMember, entries: Vec<InstalledMod>) {
         self.member_entries
             .insert(member.member_id.clone(), entries);
         self.state.members.push(member);
     }
 
-    fn plan(&self, change: Change, choices: &ReviewChoices) -> Plan {
+    pub(super) fn plan(&self, change: Change, choices: &ReviewChoices) -> Plan {
         plan_pack_change(
             CurrentState {
                 entries: &self.entries,
@@ -107,7 +107,8 @@ impl Fixture {
         .unwrap()
     }
 
-    fn apply_preview(&mut self, plan: Plan) {
+    #[allow(dead_code)]
+    pub(super) fn apply_preview(&mut self, plan: Plan) {
         self.state = plan.pack_state;
         self.entries = plan.entries;
         self.inventory = plan
@@ -123,15 +124,15 @@ impl Fixture {
     }
 }
 
-fn remove(id: &str) -> Change {
+pub(super) fn remove(id: &str) -> Change {
     Change::Remove(id.into())
 }
 
-fn update(member: PackMember, entries: Vec<InstalledMod>) -> Change {
+pub(super) fn update(member: PackMember, entries: Vec<InstalledMod>) -> Change {
     Change::Update { member, entries }
 }
 
-const CONFIG: &str = "config/example.toml";
+pub(super) const CONFIG: &str = "config/example.toml";
 
 #[test]
 fn shared_mod_stays_until_last_member_in_either_order() {
