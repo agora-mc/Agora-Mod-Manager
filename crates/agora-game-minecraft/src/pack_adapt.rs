@@ -12,9 +12,7 @@ use crate::migration_report::{
     TargetBuildInfo,
 };
 use crate::pack_inventory::pack_state::PackPins;
-use crate::version_migration::{
-    has_verifiable_hash, is_already_at_target_build, loaders_match, validate_filename,
-};
+use crate::version_migration::{has_verifiable_hash, loaders_match, validate_filename};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -101,6 +99,21 @@ fn modrinth_project_id(entry: &InstalledMod) -> Option<String> {
         .map(str::to_string)
 }
 
+fn normalize_pins(pins: &PackPins) -> PackPins {
+    let minecraft = non_empty_trimmed(pins.minecraft.as_deref()).map(str::to_string);
+    let loader = non_empty_trimmed(pins.loader.as_deref()).map(|s| s.to_ascii_lowercase());
+    let loader_version = if loader.as_deref() == Some("vanilla") {
+        None
+    } else {
+        non_empty_trimmed(pins.loader_version.as_deref()).map(str::to_string)
+    };
+    PackPins {
+        minecraft,
+        loader,
+        loader_version,
+    }
+}
+
 fn same_mc_and_loader(pack_pins: &PackPins, instance_pins: &PackPins) -> bool {
     let Some(pack_mc) = non_empty_trimmed(pack_pins.minecraft.as_deref()) else {
         return false;
@@ -118,12 +131,14 @@ fn same_mc_and_loader(pack_pins: &PackPins, instance_pins: &PackPins) -> bool {
 }
 
 fn loader_build_differs_note(pack_pins: &PackPins, instance_pins: &PackPins) -> Option<String> {
-    let pack_lv = non_empty_trimmed(pack_pins.loader_version.as_deref());
-    let inst_lv = non_empty_trimmed(instance_pins.loader_version.as_deref());
+    let pack_norm = normalize_pins(pack_pins);
+    let inst_norm = normalize_pins(instance_pins);
+    let pack_lv = pack_norm.loader_version.as_deref();
+    let inst_lv = inst_norm.loader_version.as_deref();
     if pack_lv == inst_lv {
         return None;
     }
-    let loader = non_empty_trimmed(instance_pins.loader.as_deref()).unwrap_or("loader");
+    let loader = inst_norm.loader.as_deref().unwrap_or("loader");
     let pack_label = pack_lv.unwrap_or("unspecified");
     let inst_label = inst_lv.unwrap_or("unspecified");
     Some(format!(
@@ -159,6 +174,47 @@ fn unchanged_entry(original: InstalledMod, project_id: Option<String>) -> Adapte
     }
 }
 
+fn unknown_for_missing_pin(
+    entries: &[InstalledMod],
+    pack_pins: &PackPins,
+    adapted_to: PackPins,
+    mod_reason: &str,
+    mut warnings: Vec<String>,
+    warning: String,
+) -> AdaptReport {
+    warnings.push(warning);
+    let adapted_entries: Vec<AdaptedEntry> = entries
+        .iter()
+        .cloned()
+        .map(|entry| {
+            let is_mod = is_mod_entry(&entry);
+            let project_id = is_mod.then(|| modrinth_project_id(&entry)).flatten();
+            let reason = if is_mod {
+                mod_reason
+            } else {
+                "Non-mod content can't be checked; passed through unchanged."
+            };
+            AdaptedEntry {
+                original: entry,
+                project_id,
+                outcome: AdaptOutcome::Unknown,
+                target: None,
+                has_verifiable_hash: None,
+                reason: Some(reason.into()),
+                error_code: None,
+            }
+        })
+        .collect();
+    let summary = summarize(&adapted_entries);
+    AdaptReport {
+        pack_pins: pack_pins.clone(),
+        adapted_to,
+        summary,
+        entries: adapted_entries,
+        warnings,
+    }
+}
+
 /// Adapt `entries` (shipped at `pack_pins`) to `instance_pins` using `checker`.
 ///
 /// Pure resolution step: writes nothing to disk and makes no `ModrinthChecker`
@@ -170,11 +226,12 @@ pub async fn adapt_pack(
     instance_pins: &PackPins,
     checker: &dyn ModrinthChecker,
 ) -> AdaptReport {
+    let adapted_to = normalize_pins(instance_pins);
     let mut warnings = Vec::new();
     if entries.is_empty() {
         return AdaptReport {
             pack_pins: pack_pins.clone(),
-            adapted_to: instance_pins.clone(),
+            adapted_to,
             summary: AdaptSummary::default(),
             entries: Vec::new(),
             warnings,
@@ -198,49 +255,34 @@ pub async fn adapt_pack(
         let summary = summarize(&adapted_entries);
         return AdaptReport {
             pack_pins: pack_pins.clone(),
-            adapted_to: instance_pins.clone(),
+            adapted_to,
             summary,
             entries: adapted_entries,
             warnings,
         };
     }
 
-    let Some(target_mc) = non_empty_trimmed(instance_pins.minecraft.as_deref()) else {
-        warnings
-            .push("Instance has no target Minecraft version pin; mods cannot be resolved.".into());
-        let adapted_entries: Vec<AdaptedEntry> = entries
-            .iter()
-            .cloned()
-            .map(|entry| {
-                let is_mod = is_mod_entry(&entry);
-                let project_id = is_mod.then(|| modrinth_project_id(&entry)).flatten();
-                let reason = if is_mod {
-                    "Instance has no target Minecraft version pin."
-                } else {
-                    "Non-mod content can't be checked; passed through unchanged."
-                };
-                AdaptedEntry {
-                    original: entry,
-                    project_id,
-                    outcome: AdaptOutcome::Unknown,
-                    target: None,
-                    has_verifiable_hash: None,
-                    reason: Some(reason.into()),
-                    error_code: None,
-                }
-            })
-            .collect();
-        let summary = summarize(&adapted_entries);
-        return AdaptReport {
-            pack_pins: pack_pins.clone(),
-            adapted_to: instance_pins.clone(),
-            summary,
-            entries: adapted_entries,
+    let Some(target_mc) = adapted_to.minecraft.as_deref() else {
+        return unknown_for_missing_pin(
+            entries,
+            pack_pins,
+            adapted_to,
+            "Instance has no target Minecraft version pin.",
             warnings,
-        };
+            "Instance has no target Minecraft version pin; mods cannot be resolved.".into(),
+        );
     };
 
-    let target_loader = non_empty_trimmed(instance_pins.loader.as_deref()).unwrap_or("vanilla");
+    let Some(target_loader) = adapted_to.loader.as_deref() else {
+        return unknown_for_missing_pin(
+            entries,
+            pack_pins,
+            adapted_to,
+            "Instance has no target loader pin.",
+            warnings,
+            "Instance has no target loader pin; mods cannot be resolved.".into(),
+        );
+    };
     let source_mc = non_empty_trimmed(pack_pins.minecraft.as_deref()).unwrap_or("");
 
     // Only `content_type == "mod"` entries go through ModrinthChecker.
@@ -368,13 +410,6 @@ pub async fn adapt_pack(
                             reason: Some("Target build has no download URL.".into()),
                             error_code: None,
                         }
-                    } else if is_already_at_target_build(
-                        source_mc,
-                        target_mc,
-                        &raw_original,
-                        &target,
-                    ) {
-                        unchanged_entry(raw_original, pid)
                     } else {
                         let verifiable = has_verifiable_hash(&target);
                         let reason = if !verifiable {
@@ -436,7 +471,7 @@ pub async fn adapt_pack(
     let summary = summarize(&adapted_entries);
     AdaptReport {
         pack_pins: pack_pins.clone(),
-        adapted_to: instance_pins.clone(),
+        adapted_to,
         summary,
         entries: adapted_entries,
         warnings,
