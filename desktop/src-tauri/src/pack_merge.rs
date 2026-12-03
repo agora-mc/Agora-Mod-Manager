@@ -125,8 +125,8 @@ impl<T> ReviewStore<T> {
         entries.remove(id).map(|entry| entry.value).ok_or_else(|| {
             generic(
                 ERR_NOT_REVIEWED,
-                "This pack review is no longer open — it was applied or discarded, \
-                     or it expired. Plan the change again.",
+                "This pack review is no longer open: it was applied or discarded, or it \
+                 expired. Plan the change again.",
             )
         })
     }
@@ -1008,5 +1008,62 @@ mod tests {
         let original = store.take(&id).expect("open");
         store.put(&id, original + 1).expect("put back");
         assert_eq!(store.take(&id).expect("still the same id"), 8);
+    }
+
+    /// The wrappers in `desktop/src/lib/tauri.ts` read these names, so a change
+    /// here is a change to the frontend contract, not an internal rename.
+    #[test]
+    fn a_decision_reaches_the_ui_with_the_keys_the_wrappers_declare() {
+        let hash = "a".repeat(64);
+        let decision = PackDecision::Version {
+            identity: ContentIdentity::Project("sodium".into()),
+            reason: reason_str(VersionReason::RemovedVsModified),
+            installed: Some(hash.clone()),
+            incoming: None,
+            incoming_available: false,
+            options: vec![Some(hash.clone()), None],
+            default: Some(hash.clone()),
+            selected: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&decision).expect("serialise"),
+            serde_json::json!({
+                "kind": "version",
+                "identity": { "project": "sodium" },
+                "reason": "removed_vs_modified",
+                "installed": hash,
+                "incoming": null,
+                "incomingAvailable": false,
+                "options": [hash, null],
+                "default": hash,
+                "selected": null,
+            })
+        );
+    }
+
+    /// The operation the frontend sends is parsed by serde, so its tag and its
+    /// flags are part of that same contract.
+    #[test]
+    fn an_operation_request_reads_the_frontend_names() {
+        let request: PackOperationRequest = serde_json::from_value(serde_json::json!({
+            "kind": "updateMembers",
+            "members": ["member-2"],
+            "allowUnverified": true,
+            "whileRunning": true,
+        }))
+        .expect("the frontend's shape");
+        assert!(matches!(
+            request.into_plan_request(),
+            PlanRequest::ProviderUpdate {
+                allow_unverified: true,
+                while_running: true,
+                ..
+            }
+        ));
+        // A kind the CLI has no operation for is refused, not guessed at.
+        assert!(serde_json::from_value::<PackOperationRequest>(
+            serde_json::json!({ "kind": "installEverything" })
+        )
+        .is_err());
     }
 }
