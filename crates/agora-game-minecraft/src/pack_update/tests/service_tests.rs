@@ -2,6 +2,8 @@ use super::*;
 use crate::pack_planner::{Decision, LocalArchiveChoice, ReviewChoices};
 use crate::pack_service::{PackOperation, PackService};
 
+#[path = "catalog_review_tests.rs"]
+mod catalog_review_tests;
 #[path = "catalog_tests.rs"]
 mod catalog_tests;
 #[path = "mismatch_review_tests.rs"]

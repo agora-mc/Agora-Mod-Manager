@@ -5,11 +5,11 @@ use crate::pack_service::catalog::{ResolvedMod, ResolvedPack, Sources};
 use crate::pack_service::{CatalogSelection, SourceMemberUpdate, CATALOG_PROVIDER};
 use sha2::Digest;
 
-struct FakeSources {
-    release: &'static str,
-    loader_version: &'static str,
-    override_data: Option<(String, Vec<u8>)>,
-    wrong_mod_hash: bool,
+pub(super) struct FakeSources {
+    pub(super) release: &'static str,
+    pub(super) loader_version: &'static str,
+    pub(super) override_data: Option<(String, Vec<u8>)>,
+    pub(super) wrong_mod_hash: bool,
 }
 
 impl Default for FakeSources {
@@ -115,7 +115,7 @@ impl Sources for FakeSources {
     }
 }
 
-fn candidate(id: &str, version: &str) -> PackCandidate {
+pub(super) fn candidate(id: &str, version: &str) -> PackCandidate {
     let url = format!("https://cdn.modrinth.com/{id}/{version}.jar");
     PackCandidate {
         version: version.into(),
@@ -132,7 +132,7 @@ fn candidate(id: &str, version: &str) -> PackCandidate {
     }
 }
 
-fn overrides(hash: &str) -> OverrideSource {
+pub(super) fn overrides(hash: &str) -> OverrideSource {
     OverrideSource {
         source_type: "github_release".into(),
         identifier: "owner/repo".into(),
@@ -142,7 +142,7 @@ fn overrides(hash: &str) -> OverrideSource {
     }
 }
 
-fn zip(path: &str) -> Vec<u8> {
+pub(super) fn zip(path: &str) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     writer
         .start_file(path, zip::write::SimpleFileOptions::default())
@@ -151,7 +151,7 @@ fn zip(path: &str) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-fn tier_manifest(root: &Path, overrides: Option<OverrideSource>) -> PathBuf {
+pub(super) fn tier_manifest(root: &Path, overrides: Option<OverrideSource>) -> PathBuf {
     let manifest = serde_json::json!({
         "name": "Manifest Pack", "minecraft_version": "1.21", "loader": "fabric", "loader_version": "0.15.0",
         "mods": [
@@ -165,7 +165,7 @@ fn tier_manifest(root: &Path, overrides: Option<OverrideSource>) -> PathBuf {
     path
 }
 
-fn add(selection: CatalogSelection) -> PackOperation {
+pub(super) fn add(selection: CatalogSelection) -> PackOperation {
     PackOperation::AddCatalog {
         id: "test-kit".into(),
         selection,
