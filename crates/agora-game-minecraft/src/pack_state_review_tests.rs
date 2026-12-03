@@ -23,6 +23,15 @@ fn override_sanitizer_blocks_pack_state_file_in_permissive_mode() {
         !OverridePolicy::Permissive.admits(pack_state::FILE_NAME),
         "Permissive override extraction must not admit agora-packs.json"
     );
+    let displaced_sample = format!("{}/{}", pack_state::DISPLACED_DIR, "a".repeat(64));
+    assert!(
+        OverridePolicy::Permissive.refuses_pack_file(&displaced_sample),
+        ".agora-displaced/ is Agora-owned and must be refused in pack files"
+    );
+    assert!(
+        !OverridePolicy::Permissive.admits(&displaced_sample),
+        "Permissive override extraction must not admit .agora-displaced/"
+    );
 
     let dir = TempDir::new().unwrap();
     let zip_path = dir.path().join("overrides.zip");
@@ -33,6 +42,8 @@ fn override_sanitizer_blocks_pack_state_file_in_permissive_mode() {
         zip.start_file(pack_state::FILE_NAME, opts).unwrap();
         zip.write_all(br#"{"format_version":1,"members":[]}"#)
             .unwrap();
+        zip.start_file(&displaced_sample, opts).unwrap();
+        zip.write_all(b"forged displaced bytes").unwrap();
         zip.start_file("config/ok.toml", opts).unwrap();
         zip.write_all(b"ok = true\n").unwrap();
         zip.finish().unwrap();
@@ -40,9 +51,11 @@ fn override_sanitizer_blocks_pack_state_file_in_permissive_mode() {
 
     let dest = dir.path().join("instance");
     fs::create_dir_all(&dest).unwrap();
-    let original =
-        serde_json::to_vec(&crate::pack_update::tests::pack_state_fixture("mods/a.jar", b"a"))
-            .unwrap();
+    let original = serde_json::to_vec(&crate::pack_update::tests::pack_state_fixture(
+        "mods/a.jar",
+        b"a",
+    ))
+    .unwrap();
     fs::write(dest.join(pack_state::FILE_NAME), &original).unwrap();
 
     let result = extract_overrides_with(&zip_path, &dest, OverridePolicy::Permissive).unwrap();
@@ -52,8 +65,17 @@ fn override_sanitizer_blocks_pack_state_file_in_permissive_mode() {
         "an overrides archive must never overwrite Agora-owned agora-packs.json"
     );
     assert!(
+        !dest.join(pack_state::DISPLACED_DIR).exists(),
+        "an overrides archive must never populate .agora-displaced/"
+    );
+    assert!(
         result.skipped.iter().any(|p| p == pack_state::FILE_NAME),
         "agora-packs.json must be reported in skipped: {:?}",
+        result.skipped
+    );
+    assert!(
+        result.skipped.iter().any(|p| p == &displaced_sample),
+        ".agora-displaced/ entry must be reported in skipped: {:?}",
         result.skipped
     );
 }

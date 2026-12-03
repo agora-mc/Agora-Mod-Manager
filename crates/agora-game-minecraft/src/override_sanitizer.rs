@@ -59,7 +59,7 @@ const BANNED_EXTENSIONS: &[&str] = &[
 ];
 
 /// Instance files Agora owns. A pack never gets to overwrite these, in any mode.
-const AGORA_OWNED_FILES: &[&str] = &["instance_manifest.json"];
+const AGORA_OWNED_FILES: &[&str] = &["instance_manifest.json", agora_core::pack_state::FILE_NAME];
 
 /// How much of an overrides archive is accepted.
 ///
