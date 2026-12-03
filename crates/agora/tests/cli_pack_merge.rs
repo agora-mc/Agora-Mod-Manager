@@ -1023,3 +1023,214 @@ fn pack_update_with_file_needs_exactly_one_member() {
         stderr_of(&output)
     );
 }
+
+// ---------------------------------------------------------------------------
+// update-preview
+// ---------------------------------------------------------------------------
+
+/// MASTER_SPEC 34.7: `pack update-preview` is the older name for the base
+/// pack's update preview. It must print what the merge command prints, because
+/// it is one review, not a second one over the legacy merge engine.
+#[test]
+fn pack_update_preview_prints_exactly_what_the_merge_dry_run_prints() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "prev", &[installed("mods/sodium.jar", "sodium")]);
+    as_legacy_pack(&data_dir, "prev", &["mods/sodium.jar"]);
+    let newer = build_mrpack(
+        &data_dir,
+        "prev-newer",
+        &[pack_file("config/prev.toml", b"new = true", None)],
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "prev"));
+
+    let preview = run_agora(&data_dir, &["pack", "update-preview", "prev", &arg(&newer)]);
+    let dry_run = run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "prev",
+            "base",
+            "--file",
+            &arg(&newer),
+            "--dry-run",
+        ],
+    );
+    assert_success(&preview);
+    assert_success(&dry_run);
+    assert_eq!(
+        stdout_of(&preview),
+        stdout_of(&dry_run),
+        "update-preview must print what `pack update --file --dry-run` prints"
+    );
+    assert_eq!(stderr_of(&preview), stderr_of(&dry_run));
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "prev")),
+        "a preview must write nothing"
+    );
+
+    let preview_json = parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "update-preview", "prev", &arg(&newer)],
+    ));
+    let dry_run_json = parse_json(&run_agora_json(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "prev",
+            "base",
+            "--file",
+            &arg(&newer),
+            "--dry-run",
+        ],
+    ));
+    assert_eq!(preview_json, dry_run_json);
+}
+
+/// An instance with no pack member at all: the preview is the first merge, the
+/// same review the older form of `pack update` prints there, and it writes
+/// nothing.
+#[test]
+fn pack_update_preview_of_an_instance_without_a_pack_previews_the_first_merge() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "prev-empty",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let pack = build_mrpack(
+        &data_dir,
+        "prev-first",
+        &[pack_file("config/first.toml", b"first = true", None)],
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "prev-empty"));
+
+    let output = run_agora(
+        &data_dir,
+        &["pack", "update-preview", "prev-empty", &arg(&pack)],
+    );
+    assert_success(&output);
+    assert_eq!(
+        stdout_of(&output),
+        stdout_of(&run_agora(
+            &data_dir,
+            &["pack", "update", "prev-empty", &arg(&pack), "--dry-run"]
+        )),
+        "with no member to update, the preview is the first merge `pack update` makes"
+    );
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "prev-empty")),
+        "a preview must write nothing"
+    );
+}
+
+/// Pack members exist but the base pack was detached: there is no base pack
+/// whose update to preview, and the refusal names the command to use instead.
+#[test]
+fn pack_update_preview_without_a_base_member_names_the_merge_command() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "prev-detached",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    as_legacy_pack(&data_dir, "prev-detached", &["mods/sodium.jar"]);
+    let kit = build_mrpack(
+        &data_dir,
+        "prev-detached-kit",
+        &[pack_file("config/kit.toml", b"kit = true", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", "prev-detached", &arg(&kit), "--yes"],
+    ));
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "detach", "prev-detached", "base", "--yes"],
+    ));
+    let listed = parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "list", "prev-detached"],
+    ));
+    let members = listed["members"].as_array().expect("members array");
+    assert_eq!(members.len(), 1, "only the merged member is left: {listed}");
+    assert_eq!(members[0]["role"], "merged");
+    let newer = build_mrpack(
+        &data_dir,
+        "prev-detached-newer",
+        &[pack_file("config/kit.toml", b"kit = 2", None)],
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "prev-detached"));
+
+    let output = run_agora(
+        &data_dir,
+        &["pack", "update-preview", "prev-detached", &arg(&newer)],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("pack update"),
+        "the refusal should name the command to use instead:\n{}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "prev-detached")),
+        "a refusal must write nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The kinds `pack install` takes, and which of them the merge can take
+// ---------------------------------------------------------------------------
+
+/// The finding behind the item this run could not finish: `pack install` reads
+/// an Agora pack manifest (Tier 1/2 JSON), and the merge service stages only an
+/// .mrpack archive or a provider pack, so `pack add` refuses that same file.
+/// This test pins both halves so the day the service grows the stager, this
+/// fails and the wrapper can be written.
+#[test]
+fn pack_install_accepts_a_manifest_kind_the_merge_service_cannot_take() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "kinds",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let manifest = data_dir.join("tier1.json");
+    std::fs::write(
+        &manifest,
+        serde_json::json!({
+            "name": "Tier One Pack",
+            "minecraft_version": MINECRAFT,
+            "loader": LOADER,
+            "loader_version": LOADER_VERSION,
+            "mods": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // `pack install` reads the file as a pack manifest and refuses it for what
+    // it says (no mods), not for what it is: the kind is accepted.
+    let install = run_agora(&data_dir, &["pack", "install", &arg(&manifest), "kinds"]);
+    assert!(!install.status.success());
+    assert!(
+        stderr_of(&install).contains("must have at least one mod"),
+        "pack install must read an Agora pack manifest:\n{}",
+        stderr_of(&install)
+    );
+
+    let add = run_agora(
+        &data_dir,
+        &["pack", "add", "kinds", &arg(&manifest), "--dry-run"],
+    );
+    assert!(!add.status.success());
+    assert!(
+        stderr_of(&add).contains("invalid mrpack zip"),
+        "pack add stages only an .mrpack:\n{}",
+        stderr_of(&add)
+    );
+}
