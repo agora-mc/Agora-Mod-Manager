@@ -52,12 +52,14 @@ fn state_with_layers(layers: BTreeMap<String, Vec<FileLayer>>) -> PackState {
             sha256: valid_sha('a'),
             size: 4,
             project: None,
+            provider: None,
             version_id: None,
         }])],
         overrides: BTreeMap::new(),
         user_wanted: BTreeSet::new(),
         same_mod: Vec::new(),
         layers,
+        ..PackState::default()
     }
 }
 
