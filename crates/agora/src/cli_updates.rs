@@ -5,7 +5,7 @@
 //! the registry changelogs and the pack merge are `agora-core` services that the
 //! desktop app calls too, so nothing here decides what counts as an update.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agora_core::ctx::Ctx;
@@ -18,7 +18,7 @@ use agora_game_minecraft::install_pipeline::{
 };
 use agora_game_minecraft::install_service::InstallService;
 use agora_game_minecraft::pack_merge::PlanActionKind;
-use agora_game_minecraft::pack_update::{ConflictResolution, PackUpdateOutcome, PackUpdatePreview};
+use agora_game_minecraft::pack_update::PackUpdatePreview;
 use agora_game_minecraft::update_cache::{ItemErrorPolicy, UpdateCheckOptions, UpdateInfo};
 
 use crate::cli_mods::{
@@ -485,176 +485,6 @@ pub fn pack_update_preview(
         print_pack_preview(instance, &preview);
     }
     Ok(())
-}
-
-/// Turn the `--keep-ours` / `--take-theirs` answers into one resolution per
-/// conflict. Every conflict must be answered, and an answer must name a real
-/// conflict, so a typo cannot silently leave a file for the merge to decide.
-fn pack_resolutions(
-    preview: &PackUpdatePreview,
-    keep_ours: &[String],
-    take_theirs: &[String],
-) -> anyhow::Result<BTreeMap<String, ConflictResolution>> {
-    let answers = keep_ours
-        .iter()
-        .map(|key| (key, ConflictResolution::KeepOurs))
-        .chain(
-            take_theirs
-                .iter()
-                .map(|key| (key, ConflictResolution::TakeTheirs)),
-        );
-    let mut resolutions = BTreeMap::new();
-    for (key, choice) in answers {
-        if key.trim().is_empty() {
-            anyhow::bail!("A conflict key cannot be empty.");
-        }
-        if resolutions.insert(key.clone(), choice).is_some() {
-            anyhow::bail!(
-                "'{key}' was answered more than once. Give each conflict one of --keep-ours or --take-theirs."
-            );
-        }
-    }
-
-    let conflict_keys: BTreeSet<&str> = preview
-        .plan
-        .conflicts
-        .iter()
-        .map(|conflict| conflict.key.as_str())
-        .collect();
-    if let Some(unknown) = resolutions
-        .keys()
-        .find(|key| !conflict_keys.contains(key.as_str()))
-    {
-        anyhow::bail!(
-            "'{unknown}' is not a conflict in this pack update. Check the keys with `agora pack update-preview`."
-        );
-    }
-
-    let unanswered: Vec<&str> = conflict_keys
-        .iter()
-        .copied()
-        .filter(|key| !resolutions.contains_key(*key))
-        .collect();
-    if !unanswered.is_empty() {
-        anyhow::bail!(
-            "{} conflict(s) need an answer before anything is changed: {}. Answer each with --keep-ours <KEY> or --take-theirs <KEY>.",
-            unanswered.len(),
-            unanswered.join(", ")
-        );
-    }
-    Ok(resolutions)
-}
-
-/// Apply a newer .mrpack. Refuses unless every conflict is answered and `yes`
-/// is given.
-#[allow(clippy::too_many_arguments)]
-pub async fn pack_update(
-    ctx: &Ctx,
-    instance: &str,
-    mrpack: &Path,
-    keep_ours: &[String],
-    take_theirs: &[String],
-    yes: bool,
-    while_running: bool,
-    json: bool,
-) -> anyhow::Result<()> {
-    let (instance_dir, preview) = load_pack_preview(ctx, instance, mrpack)?;
-    let resolutions = pack_resolutions(&preview, keep_ours, take_theirs)?;
-
-    if !yes {
-        if json {
-            println!("{}", serde_json::to_string_pretty(&preview)?);
-        } else {
-            print_pack_preview(instance, &preview);
-        }
-        anyhow::bail!(
-            "Nothing was changed. Rerun with --yes to apply this pack update to '{instance}'."
-        );
-    }
-
-    // The merge hashes and downloads jars with blocking HTTP, so it must not run
-    // on the async runtime's thread.
-    let task_ctx = ctx.clone();
-    let instance_id = instance.to_string();
-    let mrpack = mrpack.to_path_buf();
-    let outcome = tokio::task::spawn_blocking(move || {
-        agora_game_minecraft::pack_update::apply_pack_update(
-            &task_ctx,
-            &instance_id,
-            &instance_dir,
-            &mrpack,
-            &resolutions,
-            while_running,
-        )
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("Pack update task failed: {e}"))?
-    .map_err(anyhow::Error::msg)?;
-    report_pack_outcome(instance, outcome, json)
-}
-
-fn report_pack_outcome(
-    instance: &str,
-    outcome: PackUpdateOutcome,
-    json: bool,
-) -> anyhow::Result<()> {
-    match outcome {
-        PackUpdateOutcome::Updated {
-            snapshot_id,
-            changed,
-            kept,
-            health,
-        } => {
-            let blockers = health.as_ref().map_or(0, |report| report.blockers.len());
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "updated",
-                        "instanceId": instance,
-                        "snapshotId": snapshot_id,
-                        "changed": changed,
-                        "kept": kept,
-                        "healthBlockers": blockers,
-                    }))?
-                );
-            } else {
-                println!(
-                    "Updated '{instance}' to the new pack: {changed} file(s) changed, {kept} kept as they were. Snapshot {snapshot_id} can undo this."
-                );
-                if blockers > 0 {
-                    println!("The health check reports {blockers} blocker(s); run `agora health {instance}`.");
-                }
-            }
-            Ok(())
-        }
-        PackUpdateOutcome::HealthBlocked {
-            snapshot_id,
-            health,
-        } => {
-            for blocker in &health.blockers {
-                eprintln!("  [BLOCK] {}", blocker.message);
-            }
-            anyhow::bail!(
-                "Pack update kept with {} health blocker(s); snapshot {} can undo it.",
-                health.blockers.len(),
-                snapshot_id
-            )
-        }
-        PackUpdateOutcome::Failed {
-            phase,
-            error,
-            rolled_back,
-            ..
-        } => {
-            let rolled_back = if rolled_back {
-                " (restored to the snapshot)"
-            } else {
-                ""
-            };
-            anyhow::bail!("Pack update failed during {phase}{rolled_back}: {error}")
-        }
-    }
 }
 
 pub(crate) async fn run_mod_update_command(

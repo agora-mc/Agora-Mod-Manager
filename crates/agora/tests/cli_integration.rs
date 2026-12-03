@@ -355,6 +355,11 @@ const NESTED_COMMANDS: &[&[&str]] = &[
     &["pack", "export"],
     &["pack", "review"],
     &["pack", "import"],
+    &["pack", "list"],
+    &["pack", "add"],
+    &["pack", "update"],
+    &["pack", "remove"],
+    &["pack", "detach"],
     &["import", "launchers"],
     &["import", "plan"],
     &["import", "run"],
@@ -611,6 +616,25 @@ fn critical_command_flags_remain_in_help() {
                 "--dry-run",
             ][..],
         ),
+        (
+            &["pack", "add"][..],
+            &[
+                "--dry-run",
+                "--yes",
+                "--keep-installed",
+                "--take-pack",
+                "--keep-mine",
+                "--take-pack-files",
+                "--allow-broken",
+                "--same-mod",
+            ][..],
+        ),
+        (
+            &["pack", "update"][..],
+            &["--file", "--keep-ours", "--take-theirs", "--dry-run"][..],
+        ),
+        (&["pack", "remove"][..], &["--allow-broken", "--yes"][..]),
+        (&["pack", "detach"][..], &["--allow-broken", "--yes"][..]),
         (&["mcp", "serve"][..], &["--stdio"][..]),
     ] {
         let mut args = command.to_vec();
@@ -647,6 +671,12 @@ fn documentation_examples_use_public_command_names() {
         "--skip-health-scan",
         "--file",
         "--stdio",
+        "--take-pack",
+        "--take-pack-files",
+        "--allow-broken",
+        "--same-mod",
+        "--keep-ours",
+        "--take-theirs",
     ] {
         assert!(
             docs.contains(flag),
@@ -6995,8 +7025,11 @@ fn pack_update_without_yes_changes_nothing() {
         .exists());
 }
 
+/// The pack's file collides with the player's. MASTER_SPEC 34.1 item 2: the
+/// default keeps the player's file, and the review says so, so an answer is only
+/// needed to take the pack's side.
 #[test]
-fn pack_update_refuses_an_unanswered_conflict_and_keeps_the_users_file() {
+fn pack_update_keeps_the_players_file_by_default_on_a_conflict() {
     let (_tmp, data_dir) = temp_data_dir();
     create_loader_instance(&data_dir, "pack-conflict", &["sodium.jar"]);
     let config = data_dir.join("instances/pack-conflict/config");
@@ -7016,12 +7049,20 @@ fn pack_update_refuses_an_unanswered_conflict_and_keeps_the_users_file() {
             "--yes",
         ],
     );
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("need an answer"), "{stderr}");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("config/updates-test.toml"),
+        "the review must name the file it kept: {stdout}"
+    );
     assert_eq!(
         std::fs::read_to_string(config.join("updates-test.toml")).unwrap(),
-        "user edit\n"
+        "user edit\n",
+        "the default keeps the player's file"
     );
 }
 
