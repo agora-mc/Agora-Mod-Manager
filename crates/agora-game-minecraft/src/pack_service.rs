@@ -762,6 +762,11 @@ struct ArtifactDirectory(PathBuf, bool);
 
 fn is_local_member(member: &PackMember) -> bool {
     matches!(member.source.provider.as_str(), "local" | "local_file")
+        || member
+            .source
+            .project
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
 }
 
 fn local_member(prior: Option<&PackMember>) -> PackMember {
@@ -861,16 +866,7 @@ impl Prepared {
             .source
             .display_name
             .clone_from(&member.source.display_name);
-        if member.revision.version_id.is_some() {
-            update
-                .revision
-                .version_id
-                .clone_from(&member.revision.version_id);
-        }
-        update
-            .revision
-            .archive_sha256
-            .clone_from(&member.revision.archive_sha256);
+        update.revision.clone_from(&member.revision);
         update.pins.clone_from(&member.pins);
         update.baseline.clone_from(&member.baseline);
         if let Some(path) = self.members.remove(&member.member_id) {

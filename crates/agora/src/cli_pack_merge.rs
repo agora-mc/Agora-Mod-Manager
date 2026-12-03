@@ -374,6 +374,11 @@ fn local_archive_answer(
     args: &AddArgs,
 ) -> anyhow::Result<Option<LocalArchiveChoice>> {
     if reviewed.preview().already_installed {
+        if args.update_member.is_some() || args.new_member {
+            anyhow::bail!(
+                "This pack is already installed and does not ask --update-member or --new-member."
+            );
+        }
         return Ok(None);
     }
     let candidates = reviewed
@@ -390,6 +395,7 @@ fn local_archive_answer(
         (Some(None), Some(_)) => anyhow::bail!("Several local members have this name. Use --update-member=ID with an ID from `agora pack list`."),
         (Some(_), None) => anyhow::bail!("There is no local member with this pack's name to update."),
         (None, Some(_)) if args.new_member => Ok(Some(LocalArchiveChoice::NewMember)),
+        (None, None) if args.new_member => anyhow::bail!("This pack add has no same-name local member to answer with --new-member."),
         (None, _) => Ok(None),
     }
 }

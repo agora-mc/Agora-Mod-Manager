@@ -154,22 +154,18 @@ pub async fn export_instance_pack_with_options(
         other => return Err(invalid_format_error(other)),
     }
     let tmp_path = tmp_sibling_path(out_path);
-    let mut state = pack_state::read_existing(instance_dir)?;
-    if let Some(state) = &mut state {
-        if !options.include_displaced {
-            // Layer stacks require the displaced store. The baselines still
-            // describe the member files when no displaced objects travel.
-            state.layers.clear();
-            state.displaced_player_entries.clear();
-            state.displaced_player_versions.clear();
-            state
-                .user_wanted
-                .retain(|key| !state.temporary_claims.contains(key));
-            state.temporary_claims.clear();
+    let (state, displaced) = if options.include_displaced {
+        let state = pack_state::read_existing(instance_dir)?;
+        let displaced = displaced_objects(instance_dir)?;
+        if let Some(state) = &state {
+            verify_displaced_objects_present(state, &displaced)?;
         }
-    }
+        (state, displaced)
+    } else {
+        (None, Vec::new())
+    };
     let written = if format == "json" {
-        write_json_pack(instance_dir, manifest, &tmp_path, state.as_ref(), options)
+        write_json_pack(manifest, &tmp_path, state.as_ref(), &displaced, options)
     } else {
         write_mrpack_pack(
             instance_dir,
@@ -177,6 +173,7 @@ pub async fn export_instance_pack_with_options(
             hosted,
             &tmp_path,
             state.as_ref(),
+            &displaced,
             options,
         )
         .await
@@ -312,10 +309,10 @@ pub fn commit_tmp_file(
 }
 
 fn write_json_pack(
-    instance_dir: &Path,
     manifest: &InstanceManifest,
     tmp_path: &Path,
     state: Option<&PackState>,
+    displaced: &[(String, PathBuf)],
     options: PackExportOptions,
 ) -> LauncherResult<()> {
     use base64::Engine;
@@ -345,12 +342,12 @@ fn write_json_pack(
     }
     if options.include_displaced {
         let mut objects = serde_json::Map::new();
-        for (hash, path) in displaced_objects(instance_dir)? {
-            let bytes = std::fs::read(&path)
-                .map_err(|_| unbundleable_mod(&hash, "it could not be read"))?;
-            check_displaced_hash(&hash, &crate::hash::sha256_hex(&bytes))?;
+        for (hash, path) in displaced {
+            let bytes =
+                std::fs::read(path).map_err(|_| unbundleable_mod(hash, "it could not be read"))?;
+            check_displaced_hash(hash, &crate::hash::sha256_hex(&bytes))?;
             objects.insert(
-                hash,
+                hash.clone(),
                 base64::engine::general_purpose::STANDARD
                     .encode(bytes)
                     .into(),
@@ -362,6 +359,14 @@ fn write_json_pack(
     }
     let text =
         serde_json::to_string_pretty(&pack).map_err(|_| LauncherError::InstanceCreateFailed)?;
+    if options.include_displaced
+        && text.len() as u64 > crate::agora_pack_import::MAX_PACK_FILE_BYTES
+    {
+        return Err(LauncherError::Generic {
+            code: "ERR_EXPORT".into(),
+            message: "Including displaced bytes makes this .agora-pack.json larger than 5 MB, which the importer refuses. Export as .mrpack to include displaced bytes.".into(),
+        });
+    }
     std::fs::write(tmp_path, text).map_err(|_| LauncherError::InstanceCreateFailed)
 }
 
@@ -410,6 +415,39 @@ fn displaced_objects(instance_dir: &Path) -> LauncherResult<Vec<(String, PathBuf
     }
     objects.sort();
     Ok(objects)
+}
+
+fn verify_displaced_objects_present(
+    state: &PackState,
+    objects: &[(String, PathBuf)],
+) -> LauncherResult<()> {
+    let present: std::collections::HashSet<&str> =
+        objects.iter().map(|(hash, _)| hash.as_str()).collect();
+    for stack in state.layers.values() {
+        let deployed = stack.last().map(|layer| layer.sha256.as_str());
+        for layer in stack {
+            if Some(layer.sha256.as_str()) != deployed && !present.contains(layer.sha256.as_str()) {
+                return Err(unbundleable_mod(
+                    &format!("{DISPLACED_DIR}/{}", layer.sha256),
+                    "its displaced bytes are missing from the instance",
+                ));
+            }
+        }
+    }
+    for entry in state
+        .displaced_player_versions
+        .values()
+        .flatten()
+        .chain(state.displaced_player_entries.values().flatten())
+    {
+        if !present.contains(entry.sha256.as_str()) {
+            return Err(unbundleable_mod(
+                &format!("{DISPLACED_DIR}/{}", entry.sha256),
+                "its displaced bytes are missing from the instance",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_displaced_hash(expected: &str, actual: &str) -> LauncherResult<()> {
@@ -471,6 +509,7 @@ async fn write_mrpack_pack(
     hosted: &std::collections::HashMap<String, agora_core::source_identify::HostedFile>,
     tmp_path: &Path,
     state: Option<&PackState>,
+    displaced: &[(String, PathBuf)],
     options: PackExportOptions,
 ) -> LauncherResult<()> {
     let mods_dir = instance_dir.join("mods");
@@ -567,11 +606,11 @@ async fn write_mrpack_pack(
         serde_json::to_writer(&mut zip, state).map_err(|_| LauncherError::InstanceCreateFailed)?;
     }
     if options.include_displaced {
-        for (expected, path) in displaced_objects(instance_dir)? {
+        for (expected, path) in displaced {
             let name = format!("{DISPLACED_DIR}/{expected}");
-            let (hash, _) = stream_jar_into_zip(&mut zip, opts, &name, &path)
+            let (hash, _) = stream_jar_into_zip(&mut zip, opts, &name, path)
                 .map_err(|_| unbundleable_mod(&name, "it could not be read"))?;
-            check_displaced_hash(&expected, &hash)?;
+            check_displaced_hash(expected, &hash)?;
         }
     }
 
