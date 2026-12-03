@@ -2,6 +2,7 @@
 mod cli_bisect;
 mod cli_content_parity;
 mod cli_crash;
+mod cli_pack_merge;
 mod cli_packs;
 
 use clap::{Parser, Subcommand};
