@@ -123,6 +123,31 @@ pub async fn export_instance_pack_with_hosted(
     format: &str,
     hosted: &std::collections::HashMap<String, agora_core::source_identify::HostedFile>,
 ) -> LauncherResult<String> {
+    export_instance_pack_with_options(
+        instance_dir,
+        manifest,
+        out_path,
+        format,
+        hosted,
+        PackExportOptions::default(),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PackExportOptions {
+    /// Include the Agora pack sidecar and displaced bytes as extra archive entries.
+    pub include_displaced: bool,
+}
+
+pub async fn export_instance_pack_with_options(
+    instance_dir: &Path,
+    manifest: &InstanceManifest,
+    out_path: &Path,
+    format: &str,
+    hosted: &std::collections::HashMap<String, source_identify::HostedFile>,
+    options: PackExportOptions,
+) -> LauncherResult<String> {
     match format {
         "json" | "mrpack" => {}
         other => return Err(invalid_format_error(other)),
@@ -131,7 +156,7 @@ pub async fn export_instance_pack_with_hosted(
     let written = if format == "json" {
         write_json_pack(manifest, &tmp_path)
     } else {
-        write_mrpack_pack(instance_dir, manifest, hosted, &tmp_path).await
+        write_mrpack_pack(instance_dir, manifest, hosted, &tmp_path, options).await
     };
     commit_tmp_file(&tmp_path, out_path, written)?;
     Ok(out_path.to_string_lossy().to_string())
@@ -345,6 +370,7 @@ async fn write_mrpack_pack(
     manifest: &InstanceManifest,
     hosted: &std::collections::HashMap<String, agora_core::source_identify::HostedFile>,
     tmp_path: &Path,
+    options: PackExportOptions,
 ) -> LauncherResult<()> {
     let mods_dir = instance_dir.join("mods");
     let file = std::fs::File::create(tmp_path).map_err(|_| LauncherError::InstanceCreateFailed)?;
@@ -430,6 +456,61 @@ async fn write_mrpack_pack(
             } else {
                 stream_jar_into_zip(&mut zip, opts, &format!("overrides/{pack_path}"), &path)
                     .map_err(|_| unreadable())?;
+            }
+        }
+    }
+
+    if options.include_displaced {
+        use crate::pack_inventory::pack_state::{DISPLACED_DIR, FILE_NAME};
+        let sidecar = instance_dir.join(FILE_NAME);
+        match std::fs::symlink_metadata(&sidecar) {
+            Ok(metadata)
+                if metadata.is_file() && !agora_game_api::is_a_reparse_point(&metadata) =>
+            {
+                stream_jar_into_zip(&mut zip, opts, FILE_NAME, &sidecar)
+                    .map_err(|_| unbundleable_mod(FILE_NAME, "it could not be read"))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(unbundleable_mod(FILE_NAME, "it is not a readable file")),
+        }
+        let store = instance_dir.join(DISPLACED_DIR);
+        match std::fs::symlink_metadata(&store) {
+            Ok(metadata) if metadata.is_dir() && !agora_game_api::is_a_reparse_point(&metadata) => {
+                let unreadable = || unbundleable_mod(DISPLACED_DIR, "it could not be read");
+                let files = std::fs::read_dir(&store).map_err(|_| unreadable())?;
+                let mut files = files
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .map_err(|_| unreadable())?;
+                files.sort_by_key(std::fs::DirEntry::file_name);
+                for file in files {
+                    let filename = file.file_name();
+                    let Some(expected) = filename.to_str().filter(|name| {
+                        name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }) else {
+                        continue;
+                    };
+                    let name = format!("{DISPLACED_DIR}/{expected}");
+                    let path = file.path();
+                    let metadata = std::fs::symlink_metadata(&path).map_err(|_| unreadable())?;
+                    if !metadata.is_file() || agora_game_api::is_a_reparse_point(&metadata) {
+                        return Err(unbundleable_mod(&name, "it is not a regular file"));
+                    }
+                    let (hash, _) = stream_jar_into_zip(&mut zip, opts, &name, &path)
+                        .map_err(|_| unbundleable_mod(&name, "it could not be read"))?;
+                    if expected != hash {
+                        return Err(unbundleable_mod(
+                            &name,
+                            "its bytes do not match its SHA-256",
+                        ));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(unbundleable_mod(
+                    DISPLACED_DIR,
+                    "it is not a readable folder",
+                ))
             }
         }
     }

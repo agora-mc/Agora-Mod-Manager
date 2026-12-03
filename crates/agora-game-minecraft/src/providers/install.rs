@@ -16,7 +16,9 @@ use agora_core::ctx::Ctx;
 use agora_core::dependency_ops::{DepSource, Requirement};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::models::{InstalledMod, InstanceManifest};
-use agora_core::providers::{authorize_plan, parse_item_id, ProviderRegistry, ResolveRequest};
+pub(crate) use agora_core::providers::{
+    authorize_plan, parse_item_id, ProviderRegistry, ResolveRequest,
+};
 use agora_game_api::GameHost;
 use agora_plugin_api::provider::{DependencyKind, FilePlan, InstallPlan};
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,6 +388,35 @@ async fn install_resolved_pack(
     name_override: Option<&str>,
     allow_unverified: bool,
 ) -> LauncherResult<crate::import::ImportResult> {
+    let pack = authorize_pack_import(
+        ctx,
+        registry,
+        provider_id,
+        project_id,
+        plan,
+        allow_unverified,
+    )?;
+    crate::import_service::ImportService::new(ctx.clone())
+        .run_import_named(
+            crate::import_service::ImportRequest {
+                source: crate::import_service::ImportSource::ProviderPack(pack),
+                symlink_saves: false,
+            },
+            name_override.map(str::to_string),
+            ctx.progress_sink.clone(),
+            agora_core::event_sink::CancellationToken::new(),
+        )
+        .await
+}
+
+pub(crate) fn authorize_pack_import(
+    ctx: &Ctx,
+    registry: &ProviderRegistry,
+    provider_id: &str,
+    project_id: &str,
+    plan: InstallPlan,
+    allow_unverified: bool,
+) -> LauncherResult<crate::import::ProviderPackImport> {
     let descriptor = registry.usable(provider_id)?.descriptor();
     let authorization = authorize_plan(ctx, &plan, &descriptor.download_hosts, allow_unverified)?;
     let InstallPlan::Pack(pack) = plan else {
@@ -397,29 +428,15 @@ async fn install_resolved_pack(
             ),
         });
     };
-    crate::import_service::ImportService::new(ctx.clone())
-        .run_import_named(
-            crate::import_service::ImportRequest {
-                source: crate::import_service::ImportSource::ProviderPack(
-                    crate::import::ProviderPackImport {
-                        provider_id: provider_id.to_string(),
-                        provider_title: descriptor.title,
-                        project_id: project_id.to_string(),
-                        plan: pack,
-                        download_hosts: descriptor.download_hosts,
-                        low_security_accepted: authorization.is_low_security(),
-                        override_policy: crate::override_sanitizer::OverridePolicy::from_settings(
-                            ctx,
-                        ),
-                    },
-                ),
-                symlink_saves: false,
-            },
-            name_override.map(str::to_string),
-            ctx.progress_sink.clone(),
-            agora_core::event_sink::CancellationToken::new(),
-        )
-        .await
+    Ok(crate::import::ProviderPackImport {
+        provider_id: provider_id.to_string(),
+        provider_title: descriptor.title,
+        project_id: project_id.to_string(),
+        plan: pack,
+        download_hosts: descriptor.download_hosts,
+        low_security_accepted: authorization.is_low_security(),
+        override_policy: crate::override_sanitizer::OverridePolicy::from_settings(ctx),
+    })
 }
 
 // ---------------------------------------------------------------------------

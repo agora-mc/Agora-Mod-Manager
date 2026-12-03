@@ -29,6 +29,16 @@ pub struct PackState {
     pub user_wanted: BTreeSet<String>,
     pub same_mod: Vec<SameModAnswer>,
     pub layers: BTreeMap<String, Vec<FileLayer>>,
+    /// Player claims added only to release ownership cleanly when the last
+    /// member wanting the artifact leaves.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub temporary_claims: BTreeSet<String>,
+    /// Preserve manifest provenance when a different identity takes the path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub displaced_player_entries: BTreeMap<String, Vec<crate::models::InstalledMod>>,
+    /// A previously pack-free instance can return to its absent sidecar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_when_empty: bool,
 }
 
 impl Default for PackState {
@@ -40,6 +50,9 @@ impl Default for PackState {
             user_wanted: BTreeSet::new(),
             same_mod: Vec::new(),
             layers: BTreeMap::new(),
+            temporary_claims: BTreeSet::new(),
+            displaced_player_entries: BTreeMap::new(),
+            remove_when_empty: false,
         }
     }
 }

@@ -186,6 +186,7 @@ const REGISTRY: &[SettingDef] = &[
     bool_setting!("notice_mod_downloads", false, false),
     bool_setting!("mod_downloads_toast", true, true),
     bool_setting!("share_content_between_instances", true, false),
+    bool_setting!("snapshot_before_pack_changes", true, true),
     bool_setting!("ambience.enabled", true, true),
     bool_setting!("ambience.sound", false, false),
     bool_setting!("ambience.music-on", false, false),

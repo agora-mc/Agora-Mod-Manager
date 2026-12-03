@@ -12,11 +12,6 @@ impl Planner<'_> {
             .filter(|path| !is_content_path(path))
             .cloned()
             .collect();
-        let outgoing = transition.previous.map(|member| member.member_id.as_str());
-        let incoming = transition
-            .incoming
-            .as_ref()
-            .map(|(member, _)| member.member_id.as_str());
         for path in paths {
             if is_state_path(&path)
                 || agora_game_api::RelPath::strict(path.as_str()).is_err()
@@ -39,8 +34,38 @@ impl Planner<'_> {
             let stored_layers = self.current.pack_state.layers.get(&path);
             let mut layers = layers_before(prior_members, stored_layers, live.as_deref());
             let prior_top = layers.last().cloned();
-            let prior = outgoing.and_then(|id| member_layer(prior_members, id));
-            let next = incoming.and_then(|id| member_layer(next_members, id));
+            let is_changing = |layer: &FileLayer| matches!(&layer.source, LayerSource::Member(id) if transition.updates_member(id) || transition.artifacts(id).is_some());
+            let primary = layers
+                .iter()
+                .rev()
+                .find(|layer| is_changing(layer))
+                .or_else(|| next_members.iter().rev().find(|layer| is_changing(layer)))
+                .map(|layer| layer.source.clone());
+            let member_id = match &primary {
+                Some(LayerSource::Member(id)) => Some(id.as_str()),
+                _ => None,
+            };
+            layers.retain_mut(|layer| {
+                if !is_changing(layer) || Some(&layer.source) == primary.as_ref() {
+                    return true;
+                }
+                if let Some(next) = next_members.iter().find(|next| next.source == layer.source) {
+                    layer.clone_from(next);
+                    true
+                } else {
+                    false
+                }
+            });
+            for next in next_members
+                .iter()
+                .filter(|layer| is_changing(layer) && Some(&layer.source) != primary.as_ref())
+            {
+                if !layers.iter().any(|layer| layer.source == next.source) {
+                    layers.push(next.clone());
+                }
+            }
+            let prior = member_id.and_then(|id| member_layer(prior_members, id));
+            let next = member_id.and_then(|id| member_layer(next_members, id));
             let in_stack = prior
                 .and_then(|prior| layers.iter().position(|layer| layer.source == prior.source));
             let changed_top = in_stack == layers.len().checked_sub(1) && in_stack.is_some();
@@ -204,8 +229,8 @@ impl Planner<'_> {
                         .is_some_and(|hash| same_hash(hash, &layer.sha256))
                     {
                         self.displace_file(&layer.sha256, FileSource::Live(path.clone()));
-                    } else if next.is_some_and(|next| next == layer) {
-                        if let LayerSource::Member(member_id) = &layer.source {
+                    } else if let LayerSource::Member(member_id) = &layer.source {
+                        if transition.artifacts(member_id).is_some() {
                             self.displace_file(
                                 &layer.sha256,
                                 FileSource::Member {

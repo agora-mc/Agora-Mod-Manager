@@ -1116,6 +1116,12 @@ fn open_health_registry(path: &std::path::Path) -> Option<rusqlite::Connection> 
         .map(VerifiedRegistry::into_connection)
 }
 
+pub(crate) fn pack_aliases(path: &Path) -> Vec<(String, String)> {
+    open_health_registry(path)
+        .and_then(|conn| registry::get_all_mod_aliases(&conn).ok())
+        .unwrap_or_default()
+}
+
 pub fn health(
     instance_dir: &Path,
     manifest: &InstanceManifest,

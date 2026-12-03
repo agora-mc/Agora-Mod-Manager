@@ -993,6 +993,12 @@ pub struct LauncherImportService {
     ctx: Ctx,
 }
 
+/// Explicit consent for a launcher refresh that replaces merged pack content.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LauncherRefreshOptions {
+    pub drop_merged_packs: bool,
+}
+
 struct ImportJobGuard {
     staging: PathBuf,
     ctx: Ctx,
@@ -1347,6 +1353,15 @@ impl LauncherImportService {
         &self,
         plan: LauncherImportPlan,
     ) -> LauncherResult<LauncherImportBatchResult> {
+        self.execute_with_options(plan, LauncherRefreshOptions::default())
+            .await
+    }
+
+    pub async fn execute_with_options(
+        &self,
+        plan: LauncherImportPlan,
+        options: LauncherRefreshOptions,
+    ) -> LauncherResult<LauncherImportBatchResult> {
         if !plan.batch_blockers.is_empty() {
             return Err(LauncherError::DiskFull);
         }
@@ -1421,7 +1436,7 @@ impl LauncherImportService {
                 .with_bytes(batch.bytes_before, batch.bytes_total.max(1)),
             );
             let result = self
-                .execute_item(item, &policy, &cancellation, &operation_id, batch)
+                .execute_item(item, &policy, &cancellation, &operation_id, batch, options)
                 .await;
             batch_bytes_done = batch_bytes_done.saturating_add(item.total_bytes);
 
@@ -1459,6 +1474,7 @@ impl LauncherImportService {
         cancellation: &CancellationToken,
         operation_id: &agora_core::event_sink::OperationId,
         batch: BatchProgress,
+        options: LauncherRefreshOptions,
     ) -> LauncherResult<PerItemOutcome> {
         check_cancelled(cancellation)?;
         let source_path = PathBuf::from(&item.source_path);
@@ -1526,13 +1542,20 @@ impl LauncherImportService {
                 .filter(|member| member.role == pack_state::PackRole::Merged)
                 .map(|member| member.source.display_name.as_str())
                 .collect();
-            if !merged.is_empty() {
+            if !merged.is_empty() && !options.drop_merged_packs {
                 return Err(LauncherError::Generic {
                     code: "ERR_IMPORT_REFRESH_MERGED_PACKS".into(),
                     message: format!("ERR_IMPORT_REFRESH_MERGED_PACKS: Launcher refresh would drop these merged packs: {}. Nothing was changed.", merged.join(", ")),
                 });
             }
-            state
+            if merged.is_empty() {
+                state
+            } else {
+                pack_state::PackState {
+                    members: state.base().cloned().into_iter().collect(),
+                    ..Default::default()
+                }
+            }
         } else {
             pack_state::PackState::default()
         };
@@ -4193,7 +4216,7 @@ name=Dup Instance
         std::fs::write(dir.join("agora-packs.json"), &bytes).unwrap();
         std::fs::write(source.path().join("mods/a.jar"), b"new").unwrap();
 
-        let result = svc.execute(plan_of(vec![item])).await.unwrap();
+        let result = svc.execute(plan_of(vec![item.clone()])).await.unwrap();
         match &result.outcomes[0] {
             PerItemOutcome::Failed { error, .. } => assert!(
                 error.contains("ERR_IMPORT_REFRESH_MERGED_PACKS") && error.contains("Test Kit"),
@@ -4203,6 +4226,29 @@ name=Dup Instance
         }
         assert_eq!(std::fs::read(dir.join("mods/a.jar")).unwrap(), b"old");
         assert_eq!(std::fs::read(dir.join("agora-packs.json")).unwrap(), bytes);
+        let result = svc
+            .execute_with_options(
+                plan_of(vec![item]),
+                LauncherRefreshOptions {
+                    drop_merged_packs: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.outcomes[0], PerItemOutcome::Updated { .. }),
+            "{:?}",
+            result.outcomes
+        );
+        assert_eq!(std::fs::read(dir.join("mods/a.jar")).unwrap(), b"new");
+        assert_eq!(
+            pack_state::read_existing(&dir)
+                .unwrap()
+                .unwrap()
+                .members
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
