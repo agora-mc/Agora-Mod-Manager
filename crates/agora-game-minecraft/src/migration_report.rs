@@ -71,8 +71,9 @@
 //! entry whose row *does* carry a `modrinth_id` is still checked.
 
 use agora_core::ctx::Ctx;
-use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::models::InstalledMod;
+pub(crate) use agora_core::error::LauncherError;
+type LauncherResult<T> = Result<T, LauncherError>;
+pub(crate) use agora_core::models::InstalledMod;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

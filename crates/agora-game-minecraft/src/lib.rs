@@ -57,6 +57,7 @@ pub mod modrinth;
 pub mod msa;
 pub mod official_launcher;
 pub mod override_sanitizer;
+pub mod pack_adapt;
 pub mod pack_file_import;
 pub mod pack_install;
 pub mod pack_inventory;
