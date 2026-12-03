@@ -256,6 +256,12 @@ pub struct MigrationPlan {
     /// `instance_state_hash`) so any drift — including files that are not
     /// tracked by the manifest — aborts the migration.
     pub instance_state_hash: String,
+    /// Digest of the signed loader catalog entry selected for `target_loader_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_loader_digest: Option<String>,
+    /// Digest of the manifest's lock flag and content entries at planning time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_content_hash: Option<String>,
     /// The full readiness report the plan was derived from.
     pub report: MigrationReport,
 }
@@ -440,7 +446,7 @@ async fn plan_migration_for_target(
                     None,
                 ));
             }
-            let loader = exact.loader.trim().to_string();
+            let loader = normalize_exact_loader(&exact.loader);
             if loader.is_empty() {
                 return Err(reject(
                     "ERR_MIGRATION_NO_LOADER",
@@ -457,6 +463,7 @@ async fn plan_migration_for_target(
         Ok(pair) => pair,
         Err(error) => return Err(MigrationRejection::infra(error)),
     };
+    let normalized_loader = normalize_manifest_loader(&manifest.loader);
     match target_spec {
         TargetSpec::Latest(_) => {
             if target_version == manifest.minecraft_version {
@@ -471,7 +478,7 @@ async fn plan_migration_for_target(
         }
         TargetSpec::Exact(_) => {
             let target_loader = exact_loader.as_deref().unwrap_or_default();
-            if !loaders_match(&manifest.loader, target_loader) {
+            if !loaders_match(&normalized_loader, target_loader) {
                 return Err(reject(
                     "ERR_MIGRATION_LOADER_CHANGE_UNSUPPORTED",
                     format!(
@@ -485,14 +492,13 @@ async fn plan_migration_for_target(
             if is_exact_noop(&manifest, &target_version, target_lv) {
                 return Err(reject(
                     "ERR_MIGRATION_NOOP",
-                    if is_vanilla(&manifest.loader) {
+                    if is_vanilla(&normalized_loader) {
                         format!(
                             "Instance is already on Minecraft {target_version} (vanilla); nothing to migrate."
                         )
                     } else {
                         format!(
-                            "Instance is already on Minecraft {target_version} with {} {target_lv}; nothing to migrate.",
-                            manifest.loader
+                            "Instance is already on Minecraft {target_version} with {normalized_loader} {target_lv}; nothing to migrate."
                         )
                     },
                     None,
@@ -527,12 +533,17 @@ async fn plan_migration_for_target(
     // catalog build fails immediately without hitting the network.
     let prechecked_exact_loader = match target_spec {
         TargetSpec::Exact(_) => Some(resolve_target_loader_version(
-            &manifest.loader,
+            exact_loader.as_deref().unwrap_or(&normalized_loader),
             &target_version,
             exact_loader_version.as_deref(),
         )?),
         TargetSpec::Latest(_) => None,
     };
+
+    let instance_dir = ctx
+        .paths
+        .instance_dir(&instance_id)
+        .map_err(MigrationRejection::infra)?;
 
     // Worlds are left behind: saves upgrade in place on first launch and are
     // directories (or archive+folder pairs), not single-file content
@@ -555,12 +566,17 @@ async fn plan_migration_for_target(
     // it is reported rather than fatal, so one pinned mod cannot hold the whole
     // instance on an old Minecraft version.
     let mut blockers: Vec<RejectionReason> = Vec::new();
-    let pinned: BTreeSet<String> = migratable
+    let pinned: BTreeSet<(String, String)> = migratable
         .iter()
         .filter(|entry| entry.update_pinned)
-        .map(|entry| entry.filename.clone())
+        .map(|entry| {
+            (
+                normalized_content_type(&entry.content_type).to_string(),
+                entry.filename.clone(),
+            )
+        })
         .collect();
-    for filename in &pinned {
+    for (_bucket, filename) in &pinned {
         blockers.push(RejectionReason {
             code: "ERR_MIGRATION_PINNED".into(),
             message: format!(
@@ -577,7 +593,7 @@ async fn plan_migration_for_target(
         &instance_id,
         &manifest.minecraft_version,
         &target_version,
-        &manifest.loader,
+        &normalized_loader,
         &entries,
         checker,
         successors,
@@ -595,7 +611,8 @@ async fn plan_migration_for_target(
         if entry.status != MigrationStatus::Ready {
             continue;
         }
-        if pinned.contains(&entry.filename) {
+        let entry_bucket = normalized_content_type(&entry.content_type).to_string();
+        if pinned.contains(&(entry_bucket.clone(), entry.filename.clone())) {
             continue;
         }
         let Some(target) = entry.target_build.clone() else {
@@ -626,9 +643,13 @@ async fn plan_migration_for_target(
             });
             continue;
         }
-        let old = entries.iter().find(|m| m.filename == entry.filename);
+        let old = entries.iter().find(|m| {
+            m.filename == entry.filename && normalized_content_type(&m.content_type) == entry_bucket
+        });
         let Some(old) = old else { continue };
-        if is_already_at_target_build(&manifest.minecraft_version, &target_version, old, &target) {
+        if is_already_at_target_build(&manifest.minecraft_version, &target_version, old, &target)
+            && live_file_matches_target_build(&instance_dir, old, &target)
+        {
             continue;
         }
         let old_enabled = old.enabled;
@@ -637,7 +658,7 @@ async fn plan_migration_for_target(
         } else {
             format!("{}.disabled", target.filename)
         };
-        let bucket = normalized_content_type(&old.content_type).to_string();
+        let bucket = entry_bucket;
         if !seen_targets.insert((bucket.clone(), new_filename.clone())) {
             rejection.push(RejectionReason {
                 code: "ERR_MIGRATION_DUPLICATE_TARGET".into(),
@@ -663,6 +684,31 @@ async fn plan_migration_for_target(
             target,
         });
     }
+    let swapped_sources: BTreeSet<(String, String)> = swaps
+        .iter()
+        .map(|s| (s.content_type.clone(), s.old_filename.clone()))
+        .collect();
+    let unswapped_targets: BTreeSet<(String, String)> = entries
+        .iter()
+        .filter_map(|m| {
+            let bucket = normalized_content_type(&m.content_type).to_string();
+            let key = (bucket.clone(), m.filename.clone());
+            (!swapped_sources.contains(&key)).then_some(key)
+        })
+        .collect();
+    for swap in &swaps {
+        let target_base = base_filename(&swap.new_filename).to_string();
+        if unswapped_targets.contains(&(swap.content_type.clone(), target_base.clone())) {
+            rejection.push(RejectionReason {
+                code: "ERR_MIGRATION_DUPLICATE_TARGET".into(),
+                message: format!(
+                    "{} resolves to {}, which collides with an unswapped entry.",
+                    swap.old_filename, swap.new_filename
+                ),
+                filename: Some(swap.old_filename.clone()),
+            });
+        }
+    }
     swaps.sort_by(|a, b| {
         (&a.content_type, &a.old_filename).cmp(&(&b.content_type, &b.old_filename))
     });
@@ -677,7 +723,16 @@ async fn plan_migration_for_target(
     // Loader target from the signed catalog (never from the network).
     let target_loader_version = match prechecked_exact_loader {
         Some(resolved) => resolved,
-        None => resolve_target_loader_version(&manifest.loader, &target_version, None)?,
+        None => resolve_target_loader_version(&normalized_loader, &target_version, None)?,
+    };
+    let target_loader_digest = if is_vanilla(&normalized_loader) {
+        None
+    } else if let Some(lv) = target_loader_version.as_deref() {
+        crate::loader_manifests::active_catalog()
+            .find_entry(&normalized_loader, &target_version, lv)
+            .map(hash_serializable)
+    } else {
+        None
     };
     let same_mc_exact =
         matches!(target_spec, TargetSpec::Exact(_)) && target_version == manifest.minecraft_version;
@@ -692,10 +747,11 @@ async fn plan_migration_for_target(
         },
         TargetSpec::Exact(_) => MigrationTarget::Exact {
             minecraft: target_version.clone(),
-            loader: exact_loader.unwrap_or_else(|| manifest.loader.clone()),
+            loader: exact_loader.unwrap_or_else(|| normalized_loader.clone()),
             loader_version: exact_loader_version.unwrap_or_default(),
         },
     };
+    let manifest_content_hash = Some(manifest_content_digest(&manifest));
 
     let mut plan = MigrationPlan {
         instance_id,
@@ -710,6 +766,8 @@ async fn plan_migration_for_target(
         warnings,
         fingerprint: String::new(),
         instance_state_hash: String::new(),
+        target_loader_digest,
+        manifest_content_hash,
         report,
     };
     let noop_report_warning = format!(
@@ -723,10 +781,6 @@ async fn plan_migration_for_target(
             .filter(|w| !(same_mc_exact && **w == noop_report_warning))
             .cloned(),
     );
-    let instance_dir = ctx
-        .paths
-        .instance_dir(&plan.instance_id)
-        .map_err(MigrationRejection::infra)?;
     let live_index = agora_core::snapshot::live_file_index(
         &instance_dir,
         crate::snapshot_scope::tracked_entries(),
@@ -892,8 +946,9 @@ pub async fn execute_migration(
     // 1. Loader material first: shared cache, harmless residue, zero instance
     //    risk (same ordering rule the install pipeline uses).
     if let Some(loader_version) = &plan.target_loader_version {
+        let normalized_loader = normalize_manifest_loader(&plan.loader);
         if let Err(error) = provisioner
-            .ensure_loader(&plan.loader, &plan.target_version, loader_version)
+            .ensure_loader(&normalized_loader, &plan.target_version, loader_version)
             .await
         {
             return failed("loader-provision", error.to_string());
@@ -1474,6 +1529,22 @@ fn is_vanilla(loader: &str) -> bool {
     matches!(loader.trim().to_ascii_lowercase().as_str(), "" | "vanilla")
 }
 
+/// Normalize a manifest loader name once at the input boundary.
+/// Legacy manifests use `""` for vanilla (`models.rs`, `health.rs`, etc.).
+fn normalize_manifest_loader(loader: &str) -> String {
+    if is_vanilla(loader) {
+        "vanilla".to_string()
+    } else {
+        loader.trim().to_ascii_lowercase()
+    }
+}
+
+/// Normalize an explicit caller-supplied exact-target loader.
+/// An empty string stays empty so the caller is forced to name `"vanilla"` explicitly.
+fn normalize_exact_loader(loader: &str) -> String {
+    loader.trim().to_ascii_lowercase()
+}
+
 pub(crate) fn loaders_match(a: &str, b: &str) -> bool {
     if is_vanilla(a) && is_vanilla(b) {
         return true;
@@ -1489,13 +1560,18 @@ fn is_exact_noop(
     target_mc: &str,
     target_loader_version: &str,
 ) -> bool {
-    if manifest.minecraft_version != target_mc {
+    let current_mc = manifest.minecraft_version.trim();
+    let target_mc = target_mc.trim();
+    if current_mc.is_empty() || target_mc.is_empty() || current_mc != target_mc {
         return false;
     }
     if is_vanilla(&manifest.loader) {
-        return target_loader_version.is_empty();
+        return target_loader_version.trim().is_empty()
+            && manifest.loader_version.trim().is_empty();
     }
-    manifest.loader_version.trim() == target_loader_version
+    let current_lv = manifest.loader_version.trim();
+    let target_lv = target_loader_version.trim();
+    !current_lv.is_empty() && !target_lv.is_empty() && current_lv == target_lv
 }
 
 pub(crate) fn is_already_at_target_build(
@@ -1504,9 +1580,47 @@ pub(crate) fn is_already_at_target_build(
     old: &InstalledMod,
     target: &TargetBuildInfo,
 ) -> bool {
+    let source_mc = source_mc.trim();
+    let target_mc = target_mc.trim();
+    let Some(old_ver) = old
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let target_ver = target.version_number.trim();
+    if source_mc.is_empty()
+        || target_mc.is_empty()
+        || target_ver.is_empty()
+        || target.filename.trim().is_empty()
+    {
+        return false;
+    }
     source_mc == target_mc
         && base_filename(&old.filename) == target.filename
-        && old.version.as_deref() == Some(target.version_number.as_str())
+        && old_ver == target_ver
+        && old.hash_verified
+        && has_verifiable_hash(target)
+}
+
+fn live_file_matches_target_build(
+    instance_dir: &Path,
+    old: &InstalledMod,
+    target: &TargetBuildInfo,
+) -> bool {
+    let live = instance_dir
+        .join(content_subdir(&old.content_type))
+        .join(effective_installed_filename(old));
+    let Ok(bytes) = std::fs::read(&live) else {
+        return false;
+    };
+    if verify_artifact_bytes(&bytes, target).is_err() {
+        return false;
+    }
+    let recorded = old.sha256.trim();
+    !recorded.is_empty() && crate::hash::sha256_hex(&bytes).eq_ignore_ascii_case(recorded)
 }
 
 #[allow(clippy::result_large_err)]
@@ -1515,9 +1629,17 @@ fn resolve_target_loader_version(
     target_version: &str,
     exact_loader_version: Option<&str>,
 ) -> Result<Option<String>, MigrationRejection> {
-    if is_vanilla(loader) {
+    if exact_loader_version.is_some() && loader.trim().is_empty() {
+        return Err(reject(
+            "ERR_MIGRATION_NO_LOADER",
+            "Target loader must not be empty.",
+            None,
+        ));
+    }
+    let normalized_loader = normalize_manifest_loader(loader);
+    if is_vanilla(&normalized_loader) {
         if let Some(requested) = exact_loader_version {
-            if !requested.is_empty() {
+            if !requested.trim().is_empty() {
                 return Err(reject(
                     "ERR_MIGRATION_LOADER_VERSION_MISSING",
                     format!("Vanilla does not use a loader version (got '{requested}')."),
@@ -1528,7 +1650,7 @@ fn resolve_target_loader_version(
         return Ok(None);
     }
     let catalog = crate::loader_manifests::active_catalog();
-    let candidates = catalog.list_versions(loader, target_version);
+    let candidates = catalog.list_versions(&normalized_loader, target_version);
     match exact_loader_version {
         None => {
             let best = candidates
@@ -1540,18 +1662,19 @@ fn resolve_target_loader_version(
                 None => Err(reject(
                     "ERR_MIGRATION_NO_LOADER",
                     format!(
-                        "The signed loader catalog has no {loader} build for Minecraft {target_version}; the loader cannot be reinstalled."
+                        "The signed loader catalog has no {normalized_loader} build for Minecraft {target_version}; the loader cannot be reinstalled."
                     ),
                     None,
                 )),
             }
         }
         Some(requested) => {
+            let requested = requested.trim();
             if requested.is_empty() {
                 return Err(reject(
                     "ERR_MIGRATION_LOADER_VERSION_MISSING",
                     format!(
-                        "Exact migration target for {loader} on Minecraft {target_version} requires a non-empty loader version."
+                        "Exact migration target for {normalized_loader} on Minecraft {target_version} requires a non-empty loader version."
                     ),
                     None,
                 ));
@@ -1565,7 +1688,7 @@ fn resolve_target_loader_version(
                 Err(reject(
                     "ERR_MIGRATION_LOADER_VERSION_MISSING",
                     format!(
-                        "The signed loader catalog has no {loader} build '{requested}' for Minecraft {target_version}."
+                        "The signed loader catalog has no {normalized_loader} build '{requested}' for Minecraft {target_version}."
                     ),
                     None,
                 ))
@@ -1574,8 +1697,62 @@ fn resolve_target_loader_version(
     }
 }
 
+fn manifest_content_digest(manifest: &InstanceManifest) -> String {
+    #[derive(Serialize)]
+    struct EntryDigest<'a> {
+        bucket: &'a str,
+        filename: &'a str,
+        enabled: bool,
+        update_pinned: bool,
+        sha256: &'a str,
+        object_sha256: Option<&'a str>,
+        version: Option<&'a str>,
+        modrinth_id: Option<&'a str>,
+        registry_id: Option<&'a str>,
+        hash_verified: bool,
+    }
+    #[derive(Serialize)]
+    struct ManifestDigest<'a> {
+        is_locked: bool,
+        entries: Vec<EntryDigest<'a>>,
+        worlds: Vec<&'a str>,
+    }
+    let entries: Vec<EntryDigest<'_>> = manifest
+        .mods
+        .iter()
+        .chain(manifest.resourcepacks.iter())
+        .chain(manifest.shaders.iter())
+        .chain(manifest.datapacks.iter())
+        .map(|entry| EntryDigest {
+            bucket: normalized_content_type(&entry.content_type),
+            filename: &entry.filename,
+            enabled: entry.enabled,
+            update_pinned: entry.update_pinned,
+            sha256: &entry.sha256,
+            object_sha256: entry.object_sha256.as_deref(),
+            version: entry.version.as_deref(),
+            modrinth_id: entry.modrinth_id.as_deref(),
+            registry_id: entry.registry_id.as_deref(),
+            hash_verified: entry.hash_verified,
+        })
+        .collect();
+    let worlds: Vec<&str> = manifest
+        .worlds
+        .iter()
+        .map(|w| w.filename.as_str())
+        .collect();
+    hash_serializable(&ManifestDigest {
+        is_locked: manifest.is_locked,
+        entries,
+        worlds,
+    })
+}
+
 /// Whether the plan still describes the instance on disk and its planned target.
 fn plan_is_stale(plan: &MigrationPlan, manifest: &InstanceManifest) -> Option<String> {
+    if manifest.is_locked {
+        return Some("The instance became locked after planning. Re-plan the migration.".into());
+    }
     if manifest.minecraft_version != plan.source_version
         || manifest.loader != plan.loader
         || manifest.loader_version != plan.source_loader_version
@@ -1585,9 +1762,13 @@ fn plan_is_stale(plan: &MigrationPlan, manifest: &InstanceManifest) -> Option<St
                 .into(),
         );
     }
+    let normalized_loader = normalize_manifest_loader(&plan.loader);
     match &plan.target {
         MigrationTarget::Latest { minecraft } => {
-            if minecraft.trim() != plan.target_version {
+            if minecraft.trim().is_empty()
+                || plan.target_version.trim().is_empty()
+                || minecraft.trim() != plan.target_version
+            {
                 return Some(
                     "The migration plan's target no longer matches. Re-plan the migration.".into(),
                 );
@@ -1604,15 +1785,17 @@ fn plan_is_stale(plan: &MigrationPlan, manifest: &InstanceManifest) -> Option<St
             loader,
             loader_version,
         } => {
-            let expected_lv = if is_vanilla(&plan.loader) {
+            let expected_lv = if is_vanilla(&normalized_loader) {
                 None
             } else {
                 Some(loader_version.trim())
             };
-            if minecraft.trim() != plan.target_version
-                || !loaders_match(&plan.loader, loader)
+            if minecraft.trim().is_empty()
+                || loader.trim().is_empty()
+                || minecraft.trim() != plan.target_version
+                || !loaders_match(&normalized_loader, loader)
                 || plan.target_loader_version.as_deref() != expected_lv
-                || (is_vanilla(&plan.loader) && !loader_version.trim().is_empty())
+                || (is_vanilla(&normalized_loader) && !loader_version.trim().is_empty())
             {
                 return Some(
                     "The migration plan's target no longer matches. Re-plan the migration.".into(),
@@ -1632,26 +1815,52 @@ fn plan_is_stale(plan: &MigrationPlan, manifest: &InstanceManifest) -> Option<St
             }
         }
     }
-    if let Some(target_loader_version) = &plan.target_loader_version {
-        if !is_vanilla(&plan.loader) {
-            let catalog = crate::loader_manifests::active_catalog();
-            let still_in_catalog = catalog
-                .list_versions(&plan.loader, &plan.target_version)
-                .iter()
-                .any(|entry| entry.loader_version == *target_loader_version);
-            if !still_in_catalog {
+    if is_vanilla(&normalized_loader) {
+        if plan.target_loader_version.is_some() {
+            return Some(
+                "A vanilla migration plan must not carry a loader version. Re-plan the migration."
+                    .into(),
+            );
+        }
+    } else if let Some(target_loader_version) = &plan.target_loader_version {
+        let catalog = crate::loader_manifests::active_catalog();
+        let Some(entry) = catalog.find_entry(
+            &normalized_loader,
+            &plan.target_version,
+            target_loader_version,
+        ) else {
+            return Some(format!(
+                "The planned {normalized_loader} loader build '{target_loader_version}' for Minecraft {} is no longer in the signed catalog. Re-plan the migration.",
+                plan.target_version
+            ));
+        };
+        if let Some(expected_digest) = &plan.target_loader_digest {
+            if hash_serializable(entry) != *expected_digest {
                 return Some(format!(
-                    "The planned {} loader build '{target_loader_version}' for Minecraft {} is no longer in the signed catalog. Re-plan the migration.",
-                    plan.loader, plan.target_version
+                    "The planned {normalized_loader} loader build '{target_loader_version}' for Minecraft {} changed in the signed catalog. Re-plan the migration.",
+                    plan.target_version
                 ));
             }
         }
+    } else {
+        return Some(
+            "A non-vanilla migration plan is missing its target loader build. Re-plan the migration."
+                .into(),
+        );
     }
     if plan_fingerprint(plan) != plan.fingerprint {
         return Some(
             "The migration plan's target no longer matches its fingerprint. Re-plan the migration."
                 .into(),
         );
+    }
+    if let Some(expected_manifest_hash) = &plan.manifest_content_hash {
+        if manifest_content_digest(manifest) != *expected_manifest_hash {
+            return Some(
+                "The instance's installed content changed after planning. Re-plan the migration."
+                    .into(),
+            );
+        }
     }
     let current: BTreeSet<(String, String)> = manifest
         .mods
@@ -1687,9 +1896,13 @@ fn plan_is_stale(plan: &MigrationPlan, manifest: &InstanceManifest) -> Option<St
 }
 
 fn new_loader_version(plan: &MigrationPlan) -> String {
-    plan.target_loader_version
-        .clone()
-        .unwrap_or_else(|| plan.source_loader_version.clone())
+    if is_vanilla(&plan.loader) {
+        String::new()
+    } else {
+        plan.target_loader_version
+            .clone()
+            .unwrap_or_else(|| plan.source_loader_version.clone())
+    }
 }
 
 fn staging_artifact_name(swap: &PlannedSwap) -> String {
@@ -1777,15 +1990,12 @@ pub(crate) fn validate_filename(filename: &str) -> Result<(), String> {
 }
 
 pub(crate) fn has_verifiable_hash(target: &TargetBuildInfo) -> bool {
-    let sha512_ok = target
-        .sha512
-        .as_deref()
-        .is_some_and(|hash| hash.trim().len() == 128);
-    let sha1_ok = target
-        .sha1
-        .as_deref()
-        .is_some_and(|hash| hash.trim().len() == 40);
-    sha512_ok || sha1_ok
+    let is_hex_of_len = |value: Option<&str>, len: usize| {
+        value
+            .map(str::trim)
+            .is_some_and(|hash| hash.len() == len && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    is_hex_of_len(target.sha512.as_deref(), 128) || is_hex_of_len(target.sha1.as_deref(), 40)
 }
 
 fn verify_artifact_bytes(bytes: &[u8], target: &TargetBuildInfo) -> Result<(), String> {
@@ -1859,15 +2069,16 @@ fn build_future_manifest(
             .map_err(|e| format!("failed to read staged {}: {e}", swap.new_filename))?;
         verify_artifact_bytes(&contents, &swap.target)
             .map_err(|e| format!("staged {} failed re-verification: {e}", swap.new_filename))?;
-        let old = content_entries_mut(&mut future, &swap.content_type)
+        let bucket = content_entries_mut(&mut future, &swap.content_type);
+        let old_pos = bucket
             .iter()
-            .find(|entry| entry.filename == swap.old_filename)
-            .cloned()
+            .position(|entry| entry.filename == swap.old_filename)
             .ok_or_else(|| format!("{} vanished during planning", swap.old_filename))?;
+        let old = bucket.remove(old_pos);
         let jar = if normalized_content_type(&swap.content_type) == "mod" {
             crate::jar_metadata::parse_jar_metadata_for_loader_at_mc(
                 &staged,
-                &future.loader,
+                &normalize_manifest_loader(&future.loader),
                 &future.minecraft_version,
             )
         } else {
@@ -1908,29 +2119,14 @@ fn build_future_manifest(
             content_item_id: stored_file.map(|file| file.item_id.clone()),
             object_sha256: stored_file.map(|file| file.sha256.clone()),
         };
-        // Drop every stale record of this identity across all buckets (the
-        // pipeline applies the same rule at `prepare_manifest`).
-        let identity = installed_identity(&installed);
-        for entries in [
-            &mut future.mods,
-            &mut future.resourcepacks,
-            &mut future.shaders,
-            &mut future.datapacks,
-            &mut future.worlds,
-        ] {
-            entries.retain(|entry| {
-                entry.filename != installed.filename
-                    && identity
-                        .as_ref()
-                        .zip(installed_identity(entry).as_ref())
-                        .map(|(a, b)| !a.eq_ignore_ascii_case(b))
-                        .unwrap_or(true)
-            });
-        }
+        // Only replace the exact entry named by `swap.old_filename` in `swap.content_type`;
+        // never delete other entries (such as pinned player mods) even if they share an id.
         content_entries_mut(&mut future, &installed.content_type).push(installed);
     }
     future.minecraft_version = plan.target_version.clone();
-    if let Some(loader_version) = &plan.target_loader_version {
+    if is_vanilla(&future.loader) {
+        future.loader_version.clear();
+    } else if let Some(loader_version) = &plan.target_loader_version {
         future.loader_version = loader_version.clone();
     }
     let bytes = serde_json::to_vec_pretty(&future.to_disk_value().map_err(|e| e.to_string())?)
@@ -2142,8 +2338,11 @@ fn plan_fingerprint(plan: &MigrationPlan) -> String {
         loader: &'a str,
         source_loader_version: &'a str,
         target_loader_version: &'a Option<String>,
+        target_loader_digest: &'a Option<String>,
         swaps: &'a [PlannedSwap],
+        blockers: &'a [RejectionReason],
         instance_state_hash: &'a str,
+        manifest_content_hash: &'a Option<String>,
     }
     let material = Fingerprint {
         schema_version: 2,
@@ -2154,8 +2353,11 @@ fn plan_fingerprint(plan: &MigrationPlan) -> String {
         loader: &plan.loader,
         source_loader_version: &plan.source_loader_version,
         target_loader_version: &plan.target_loader_version,
+        target_loader_digest: &plan.target_loader_digest,
         swaps: &plan.swaps,
+        blockers: &plan.blockers,
         instance_state_hash: &plan.instance_state_hash,
+        manifest_content_hash: &plan.manifest_content_hash,
     };
     let bytes = serde_json::to_vec(&material).unwrap_or_default();
     let mut hasher = sha2::Sha256::new();

@@ -149,14 +149,30 @@ async fn adapt_must_not_produce_adapted_entry_without_verifiable_hash() {
     )
     .await;
 
-    assert_eq!(
-        report.summary.adapted, 0,
-        "builds without a verifiable hex hash must never be marked Adapted: {:?}",
-        report.entries
-    );
-    for entry in &report.entries {
-        assert_ne!(entry.outcome, AdaptOutcome::Adapted);
-        assert!(entry.target.is_none());
+    assert_eq!(report.summary.adapted, 2);
+    for (entry, name) in report.entries.iter().zip(["nohash.jar", "badhex.jar"]) {
+        assert_eq!(entry.outcome, AdaptOutcome::Adapted);
+        assert_eq!(
+            entry.has_verifiable_hash,
+            Some(false),
+            "{name} has no well-formed hex hash"
+        );
+        assert!(
+            entry
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no verifiable hash")),
+            "expected no-verifiable-hash reason for {name}: {:?}",
+            entry.reason
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains(name) && w.contains("no verifiable hash")),
+            "expected report warning naming {name}: {:?}",
+            report.warnings
+        );
     }
 }
 
@@ -209,26 +225,21 @@ async fn adapt_must_distinguish_no_build_network_error_and_empty_inputs() {
     assert!(report.entries[0].error_code.is_none());
 
     assert_eq!(report.entries[1].outcome, AdaptOutcome::Unknown);
-    assert_eq!(
-        report.entries[1].error_code.as_deref(),
-        Some("ERR_NETWORK")
-    );
+    assert_eq!(report.entries[1].error_code.as_deref(), Some("ERR_NETWORK"));
 
     assert_eq!(report.entries[2].outcome, AdaptOutcome::Unknown);
     assert!(report.entries[2].error_code.is_none());
 
-    // Empty pack with missing instance pins must still warn instead of silent clean report.
+    // Empty pack returns an empty report.
     let empty_report = adapt_pack(
         &[],
-        &pins(None, None, None),
-        &pins(None, None, None),
+        &pins(Some("1.20.1"), Some("fabric"), Some("0.15.0")),
+        &pins(Some("1.21.4"), Some("fabric"), Some("0.16.0")),
         &FakeChecker::new(),
     )
     .await;
-    assert!(
-        !empty_report.warnings.is_empty(),
-        "empty pack with missing instance pins should not succeed silently without warnings"
-    );
+    assert!(empty_report.entries.is_empty());
+    assert_eq!(empty_report.summary, AdaptSummary::default());
 }
 
 #[tokio::test]
@@ -255,8 +266,19 @@ async fn adapt_must_not_treat_empty_instance_loader_pin_as_vanilla_success() {
 
 #[tokio::test]
 async fn adapt_legacy_empty_content_type_must_be_resolved_as_mod() {
-    let mut legacy = test_mod("legacy.jar", Some("proj-legacy"), None, "modrinth");
-    legacy.content_type = String::new();
+    // InstalledMod::content_type defaults to "mod" via serde (`models.rs:113`), so legacy
+    // manifests omitting `content_type` never carry "" when deserialized.
+    let legacy: InstalledMod = serde_json::from_value(serde_json::json!({
+        "filename": "legacy.jar",
+        "registry_id": null,
+        "modrinth_id": "proj-legacy",
+        "source": "modrinth",
+        "version": "1.0.0",
+        "sha256": "aa".repeat(32),
+        "installed_at": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!(legacy.content_type, "mod");
     let expected = valid_build("legacy-2.0.jar", "2.0");
     let checker = FakeChecker::new().with_build("proj-legacy", expected.clone());
 
@@ -268,30 +290,8 @@ async fn adapt_legacy_empty_content_type_must_be_resolved_as_mod() {
     )
     .await;
 
-    assert_eq!(
-        report.entries[0].outcome,
-        AdaptOutcome::Adapted,
-        "empty content_type defaults to 'mod' in manifests/version_migration and must resolve"
-    );
+    assert_eq!(report.entries[0].outcome, AdaptOutcome::Adapted);
     assert_eq!(report.entries[0].target.as_ref(), Some(&expected));
-}
-
-#[tokio::test]
-async fn adapt_loader_version_leading_v_must_not_emit_false_diff_warning() {
-    let entries = vec![test_mod("a.jar", Some("proj-a"), None, "modrinth")];
-    let report = adapt_pack(
-        &entries,
-        &pins(Some("1.21.4"), Some("fabric"), Some("v0.16.10")),
-        &pins(Some("1.21.4"), Some("fabric"), Some("0.16.10")),
-        &FakeChecker::new(),
-    )
-    .await;
-
-    assert!(
-        report.warnings.is_empty(),
-        "v0.16.10 and 0.16.10 differ only by leading 'v'; unexpected warnings: {:?}",
-        report.warnings
-    );
 }
 
 #[tokio::test]

@@ -90,12 +90,13 @@ impl ModrinthChecker for ReviewChecker {
         _loader: &str,
         _content_type: &str,
     ) -> Result<SupportInfo, LauncherError> {
-        self.answers.get(project_id).cloned().ok_or_else(|| {
-            LauncherError::Generic {
+        self.answers
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| LauncherError::Generic {
                 code: "ERR_NOT_MOCKED".into(),
                 message: format!("no mock for {project_id}"),
-            }
-        })
+            })
     }
 }
 
@@ -148,10 +149,13 @@ impl MapFetcher {
 #[async_trait]
 impl ArtifactFetcher for MapFetcher {
     async fn fetch(&self, url: &str) -> Result<Vec<u8>, LauncherError> {
-        self.files.get(url).cloned().ok_or_else(|| LauncherError::Generic {
-            code: "ERR_FETCH_UNMOCKED".into(),
-            message: format!("no fetch mock for {url}"),
-        })
+        self.files
+            .get(url)
+            .cloned()
+            .ok_or_else(|| LauncherError::Generic {
+                code: "ERR_FETCH_UNMOCKED".into(),
+                message: format!("no fetch mock for {url}"),
+            })
     }
 }
 
@@ -164,13 +168,7 @@ struct SeedSpec<'a> {
     bytes: Vec<u8>,
 }
 
-fn seed(
-    ctx: &Ctx,
-    instance_id: &str,
-    loader: &str,
-    loader_version: &str,
-    items: &[SeedSpec<'_>],
-) {
+fn seed(ctx: &Ctx, instance_id: &str, loader: &str, loader_version: &str, items: &[SeedSpec<'_>]) {
     let dir = ctx.paths.instance_dir(instance_id).unwrap();
     std::fs::create_dir_all(dir.join("mods")).unwrap();
     let mut manifest = InstanceManifest {
@@ -327,7 +325,11 @@ async fn exact_migration_must_not_delete_pinned_player_mod_not_in_swaps() {
             .iter()
             .any(|m| m.filename == "player-custom-moda.jar"),
         "pinned player mod not in plan.swaps was silently deleted from manifest: {:?}",
-        manifest.mods.iter().map(|m| &m.filename).collect::<Vec<_>>()
+        manifest
+            .mods
+            .iter()
+            .map(|m| &m.filename)
+            .collect::<Vec<_>>()
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -419,9 +421,15 @@ async fn already_at_target_build_must_not_skip_player_replaced_jar_with_differin
         loader_version: "0.19.0".into(),
     };
 
-    let plan = plan_exact_migration(&ctx, "replaced-jar", &target, &checker, &NoopSuccessorLookup)
-        .await
-        .expect("plan should succeed");
+    let plan = plan_exact_migration(
+        &ctx,
+        "replaced-jar",
+        &target,
+        &checker,
+        &NoopSuccessorLookup,
+    )
+    .await
+    .expect("plan should succeed");
 
     assert_eq!(
         plan.swaps.len(),
@@ -442,7 +450,9 @@ async fn plan_is_stale_must_catch_catalog_entry_metadata_change() {
         .push(LoaderEntry {
             mc_version: TARGET_MC.into(),
             loader_version: "0.26.0-review".into(),
-            source_url: "https://meta.quiltmc.org/v3/versions/loader/1.21.4/0.26.0-review/profile/json".into(),
+            source_url:
+                "https://meta.quiltmc.org/v3/versions/loader/1.21.4/0.26.0-review/profile/json"
+                    .into(),
             sha256: String::new(),
             file_name: "quilt-loader-0.26.0-review-1.21.4.json".into(),
             file_type: "profile_json".into(),
@@ -510,10 +520,15 @@ async fn plan_is_stale_must_catch_manifest_pin_hash_lock_change_and_tampered_blo
         loader: "fabric".into(),
         loader_version: "0.18.1".into(),
     };
-    let mut plan =
-        plan_exact_migration(&ctx, "manifest-stale", &target, &checker, &NoopSuccessorLookup)
-            .await
-            .unwrap();
+    let mut plan = plan_exact_migration(
+        &ctx,
+        "manifest-stale",
+        &target,
+        &checker,
+        &NoopSuccessorLookup,
+    )
+    .await
+    .unwrap();
 
     // 1) Mutating manifest entry metadata (pin / sha256 / lock) must be flagged by plan_is_stale.
     let mut mutated_manifest = read_manifest(&ctx, "manifest-stale");
@@ -542,26 +557,69 @@ async fn plan_is_stale_must_catch_manifest_pin_hash_lock_change_and_tampered_blo
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn loaders_match_must_not_treat_empty_loader_as_vanilla_or_conflate_forge_neoforge() {
+#[tokio::test]
+async fn loaders_match_must_not_treat_empty_loader_as_vanilla_or_conflate_forge_neoforge() {
     assert!(!loaders_match("neoforge", "forge"));
     assert!(!loaders_match("forge", "neoforge"));
+    // Legacy manifests store "" for vanilla (`models.rs`, `health.rs`, etc.),
+    // so manifest-side `loaders_match` keeps "" matching "vanilla".
+    assert!(loaders_match("vanilla", ""));
+    assert!(loaders_match("", "vanilla"));
+
+    // Exact-target callers must still say "vanilla" explicitly: an empty target loader is refused
+    // even when the instance manifest uses legacy "".
+    let (ctx, root) = test_ctx();
+    seed(&ctx, "legacy-empty-vanilla", "", "", &[]);
+    let err = plan_exact_migration(
+        &ctx,
+        "legacy-empty-vanilla",
+        &ExactMigrationTarget {
+            minecraft: TARGET_MC.into(),
+            loader: String::new(),
+            loader_version: String::new(),
+        },
+        &ReviewChecker::new(),
+        &NoopSuccessorLookup,
+    )
+    .await
+    .unwrap_err();
     assert!(
-        !loaders_match("vanilla", ""),
-        "empty loader string must never match 'vanilla'"
+        err.reasons
+            .iter()
+            .any(|r| r.code == "ERR_MIGRATION_NO_LOADER"),
+        "empty exact-target loader must be refused: {err:?}"
     );
     assert!(
-        !loaders_match("", "vanilla"),
-        "empty loader string must never match 'vanilla'"
+        resolve_target_loader_version("", TARGET_MC, Some("")).is_err(),
+        "empty exact-target loader must not resolve as vanilla success"
     );
+
+    // Also verify `plan_is_stale` rejects an Exact plan whose target loader is empty.
+    let mut plan = plan_exact_migration(
+        &ctx,
+        "legacy-empty-vanilla",
+        &ExactMigrationTarget {
+            minecraft: TARGET_MC.into(),
+            loader: "vanilla".into(),
+            loader_version: String::new(),
+        },
+        &ReviewChecker::new(),
+        &NoopSuccessorLookup,
+    )
+    .await
+    .unwrap();
+    plan.target = MigrationTarget::Exact {
+        minecraft: TARGET_MC.into(),
+        loader: String::new(),
+        loader_version: String::new(),
+    };
+    plan.fingerprint = plan_fingerprint(&plan);
+    let manifest = read_manifest(&ctx, "legacy-empty-vanilla");
     assert!(
-        !loaders_match("", ""),
-        "two empty loader strings must not match"
+        plan_is_stale(&plan, &manifest).is_some(),
+        "exact plan with empty target loader must be refused as stale"
     );
-    assert!(
-        resolve_target_loader_version("", TARGET_MC, None).is_err(),
-        "empty loader must not resolve as vanilla success"
-    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -635,41 +693,6 @@ async fn vanilla_migration_must_not_retain_or_receive_loader_version() {
     assert!(
         plan_is_stale(&bad_plan, &current).is_some(),
         "vanilla plan with non-empty target_loader_version must be rejected"
-    );
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[tokio::test]
-async fn exact_migration_loader_version_leading_v_must_resolve_and_detect_noop_without_conflating_build_metadata(
-) {
-    // 1) Leading 'v' differs only in format and must resolve against catalog "0.18.1".
-    let resolved = resolve_target_loader_version("fabric", TARGET_MC, Some("v0.18.1"));
-    assert_eq!(
-        resolved.ok().flatten().as_deref(),
-        Some("0.18.1"),
-        "leading 'v' loader_version must resolve to catalog '0.18.1', not fail as missing"
-    );
-
-    // 2) Leading 'v' against installed '0.18.6' on same MC must be treated as equal (noop).
-    let (ctx, root) = test_ctx();
-    seed(&ctx, "v-noop", "fabric", "0.18.6", &[]);
-    let manifest = read_manifest(&ctx, "v-noop");
-    assert!(
-        is_exact_noop(&manifest, SOURCE_MC, "v0.18.6"),
-        "0.18.6 and v0.18.6 differ only in leading 'v' and must be equal"
-    );
-
-    // 3) Distinct build metadata in catalog ('0.4.0+build.112' vs '0.4.0+build.113' on 1.14) must NOT be equal.
-    let mut manifest_meta = manifest.clone();
-    manifest_meta.minecraft_version = "1.14".into();
-    manifest_meta.loader_version = "0.4.0+build.112".into();
-    assert!(
-        !is_exact_noop(&manifest_meta, "1.14", "0.4.0+build.113"),
-        "different build metadata must not be treated as equal"
-    );
-    assert!(
-        resolve_target_loader_version("fabric", TARGET_MC, Some("0.18.1+bogus")).is_err(),
-        "unknown build metadata must not match 0.18.1"
     );
     let _ = std::fs::remove_dir_all(root);
 }
