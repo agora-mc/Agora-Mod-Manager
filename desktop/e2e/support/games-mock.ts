@@ -85,8 +85,6 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
                 path: 'config/sodium-options.json',
                 sha256: 'e'.repeat(64),
                 size: 512,
-                project: null,
-                version_id: null,
               },
             ],
           },
@@ -96,6 +94,7 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
       // decision, and one unanswered look-alike — which is what keeps `applicable` false.
       const packReview = {
         reviewId: 'review-1',
+        revision: 0,
         plan: {
           applicable: false,
           broken: false,
@@ -158,6 +157,12 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
           issues: [],
         },
         warnings: [],
+      };
+      let nextReviewId = 1;
+      const openPackReviews = new Map<string, { instanceId: string; revision: number }>();
+      const packNotReviewed = {
+        code: 'ERR_PACK_NOT_REVIEWED',
+        message: 'This pack review is unavailable or does not match the displayed instance and revision.',
       };
       // The shell asks which games are turned off on every start. A null answer is a failed list,
       // which hides nothing (specs that need rows pass their own). The game switcher asks for each
@@ -226,14 +231,8 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
         downloads_scan: 0,
         downloads_default_folder: null,
         downloads_ignore: null,
-        // The instance page's Packs section reads an instance's merged members and holds one open
-        // review of a change to them (MASTER_SPEC 34.7). A spec that drives the section answers
-        // these itself.
+        // The instance page's Packs section reads an instance's merged members (MASTER_SPEC 34.7).
         pack_list: packMembers,
-        pack_plan: packReview,
-        pack_replan: packReview,
-        pack_apply: { snapshotId: 'snapshot-1', keptAside: [], cleanupPending: false },
-        pack_discard: null,
         ...table.replies,
       };
       const sequences: Record<string, unknown[]> = {};
@@ -304,6 +303,30 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
             // scripts one of them (a refusal, a list with entries) answers it itself.
             const scriptedHere = Object.prototype.hasOwnProperty.call(replies, command)
               || Object.prototype.hasOwnProperty.call(sequences, command);
+            if (!scriptedHere && command === 'pack_plan') {
+              const reviewId = `review-${nextReviewId++}`;
+              const revision = packReview.revision;
+              openPackReviews.set(reviewId, { instanceId: String(args.instanceId), revision });
+              return Promise.resolve({ ...packReview, reviewId, revision });
+            }
+            if (!scriptedHere && (command === 'pack_replan' || command === 'pack_apply' || command === 'pack_discard')) {
+              const reviewId = String(args.reviewId);
+              const review = openPackReviews.get(reviewId);
+              if (!review) return Promise.reject(packNotReviewed);
+              if (command === 'pack_replan') {
+                review.revision += 1;
+                return Promise.resolve({ ...packReview, reviewId, revision: review.revision });
+              }
+              if (command === 'pack_discard') {
+                openPackReviews.delete(reviewId);
+                return Promise.resolve(null);
+              }
+              if (args.instanceId !== review.instanceId || args.revision !== review.revision) {
+                return Promise.reject(packNotReviewed);
+              }
+              openPackReviews.delete(reviewId);
+              return Promise.resolve({ snapshotId: 'snapshot-1', keptAside: [], cleanupPending: false });
+            }
             if (!scriptedHere && command === 'games_instance_rename') {
               return Promise.resolve({ instanceId: args.instanceId, name: args.name });
             }

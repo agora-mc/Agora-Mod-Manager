@@ -14,9 +14,8 @@
 //! player has not seen must never be the one that gets applied.
 
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -58,8 +57,18 @@ fn generic(code: &str, message: impl Into<String>) -> LauncherError {
 // ---------------------------------------------------------------------------
 
 struct Entry<T> {
-    value: T,
+    instance_id: String,
+    revision: u32,
+    // The entry remains visible to discard and expiry while the worker owns the plan.
+    plan: Option<T>,
     created: Instant,
+}
+
+fn not_reviewed() -> LauncherError {
+    generic(
+        ERR_NOT_REVIEWED,
+        "This pack review is unavailable or does not match the displayed instance and revision.",
+    )
 }
 
 /// The reviewed plans this process holds, by id.
@@ -89,68 +98,111 @@ impl<T> ReviewStore<T> {
         }
     }
 
-    fn lock(&self) -> LauncherResult<MutexGuard<'_, HashMap<String, Entry<T>>>> {
-        self.entries
+    /// Expiry and the requested action use the same clock reading and lock.
+    /// Destroying a staged plan can do I/O, so expired plans outlive the lock.
+    fn access<R>(
+        &self,
+        work: impl FnOnce(&mut HashMap<String, Entry<T>>, Instant) -> LauncherResult<R>,
+    ) -> LauncherResult<R> {
+        let mut expired = Vec::new();
+        let mut entries = self
+            .entries
             .lock()
-            .map_err(|_| generic(ERR_LOCAL_STATE_FAILED, "The pack review store is unusable."))
-    }
-
-    /// Drop every entry older than [`REVIEW_TTL`]. Called on every access, which
-    /// is the only thing that has to run for a review nobody came back for to
-    /// release its staged downloads.
-    fn drop_expired(&self, entries: &mut HashMap<String, Entry<T>>) {
+            .map_err(|_| generic(ERR_LOCAL_STATE_FAILED, "The pack review store is unusable."))?;
         let now = (self.now)();
-        entries.retain(|_, entry| now.saturating_duration_since(entry.created) < REVIEW_TTL);
+        entries.retain(|_, entry| {
+            if now.saturating_duration_since(entry.created) < REVIEW_TTL {
+                return true;
+            }
+            expired.extend(entry.plan.take());
+            false
+        });
+        let result = work(&mut entries, now);
+        drop(entries);
+        drop(expired);
+        result
     }
 
-    /// Keep a plan the caller has just shown the player, and answer the id it is
-    /// reachable under. Random, so an id cannot be guessed into existence.
-    fn open(&self, value: T) -> LauncherResult<String> {
-        let id = format!("{:032x}", rand::random::<u128>());
-        let mut entries = self.lock()?;
-        self.drop_expired(&mut entries);
-        entries.insert(
-            id.clone(),
-            Entry {
-                value,
-                created: (self.now)(),
-            },
-        );
-        Ok(id)
-    }
-
-    /// Take a plan out for good. Absent and expired are the same answer: there
-    /// is no review here any more, so the caller must not act as if there were.
-    fn take(&self, id: &str) -> LauncherResult<T> {
-        let mut entries = self.lock()?;
-        self.drop_expired(&mut entries);
-        entries.remove(id).map(|entry| entry.value).ok_or_else(|| {
-            generic(
-                ERR_NOT_REVIEWED,
-                "This pack review is no longer open: it was applied or discarded, or it \
-                 expired. Plan the change again.",
-            )
+    /// Keep the preview under a fresh, opaque id and return its initial revision.
+    fn open(&self, instance_id: String, plan: T) -> LauncherResult<(String, u32)> {
+        self.access(|entries, now| {
+            let id = loop {
+                let id = format!("{:032x}", rand::random::<u128>());
+                if !entries.contains_key(&id) {
+                    break id;
+                }
+            };
+            let revision = 0;
+            entries.insert(
+                id.clone(),
+                Entry {
+                    instance_id,
+                    revision,
+                    plan: Some(plan),
+                    created: now,
+                },
+            );
+            Ok((id, revision))
         })
     }
 
-    /// Put a plan back under an id the caller still holds (a re-answered review).
-    /// The expiry clock starts again, because the plan was just replanned.
-    fn put(&self, id: &str, value: T) -> LauncherResult<()> {
-        let mut entries = self.lock()?;
-        self.drop_expired(&mut entries);
-        entries.insert(
-            id.to_owned(),
-            Entry {
-                value,
-                created: (self.now)(),
-            },
-        );
+    fn begin_replan(&self, id: &str) -> LauncherResult<T> {
+        self.access(|entries, _| {
+            entries
+                .get_mut(id)
+                .and_then(|entry| entry.plan.take())
+                .ok_or_else(not_reviewed)
+        })
+    }
+
+    fn finish_replan(&self, id: &str, plan: T, changed: bool) -> LauncherResult<u32> {
+        let mut plan = Some(plan);
+        self.access(|entries, now| {
+            let entry = entries
+                .get_mut(id)
+                .filter(|entry| entry.plan.is_none())
+                .ok_or_else(not_reviewed)?;
+            if changed {
+                let Some(revision) = entry.revision.checked_add(1) else {
+                    entries.remove(id);
+                    return Err(not_reviewed());
+                };
+                entry.revision = revision;
+                entry.created = now;
+            }
+            entry.plan = plan.take();
+            Ok(entry.revision)
+        })
+    }
+
+    /// A mismatch leaves the review open. A matching apply consumes it before
+    /// doing any service work, so failed and concurrent applies cannot reuse it.
+    fn take_for_apply(&self, id: &str, instance_id: &str, revision: u32) -> LauncherResult<T> {
+        self.access(|entries, _| {
+            let matches = entries.get(id).is_some_and(|entry| {
+                entry.instance_id == instance_id
+                    && entry.revision == revision
+                    && entry.plan.is_some()
+            });
+            if !matches {
+                return Err(not_reviewed());
+            }
+            entries
+                .remove(id)
+                .and_then(|entry| entry.plan)
+                .ok_or_else(not_reviewed)
+        })
+    }
+
+    fn discard(&self, id: &str) -> LauncherResult<()> {
+        let entry = self.access(|entries, _| entries.remove(id).ok_or_else(not_reviewed))?;
+        drop(entry);
         Ok(())
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.lock().expect("review store").len()
+        self.entries.lock().expect("review store").len()
     }
 }
 
@@ -161,18 +213,7 @@ impl<T> Default for ReviewStore<T> {
 }
 
 /// The reviews this process has open. Tauri manages one of these.
-pub type PackReviews = ReviewStore<ReviewedPackPlan>;
-
-/// Take a review and let it be spent: it leaves the store before `work` runs, so
-/// an apply that fails (or a task that panics) cannot leave a review behind that
-/// a second call would apply twice.
-async fn spent<T, R, F, Fut>(reviews: &ReviewStore<T>, id: &str, work: F) -> LauncherResult<R>
-where
-    F: FnOnce(T) -> Fut,
-    Fut: Future<Output = LauncherResult<R>>,
-{
-    work(reviews.take(id)?).await
-}
+pub type PackReviews = Arc<ReviewStore<ReviewedPackPlan>>;
 
 // ---------------------------------------------------------------------------
 // What the frontend asks for
@@ -222,6 +263,7 @@ pub enum PackOperationRequest {
     /// service refuses it for any other member, so it is not offered on
     /// `updateAll`.
     UpdateMembers {
+        #[serde(deserialize_with = "nonempty_members")]
         members: Vec<String>,
         #[serde(default)]
         allow_unverified: bool,
@@ -241,6 +283,18 @@ pub enum PackOperationRequest {
     Remove { member_id: String },
     /// Stop tracking a member and keep what it installed.
     Detach { member_id: String },
+}
+
+fn nonempty_members<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let members = Vec::deserialize(deserializer)?;
+    if members.is_empty() {
+        return Err(serde::de::Error::custom(
+            "updateMembers requires at least one member; use updateAll for every member",
+        ));
+    }
+    Ok(members)
 }
 
 /// The request after it is routed: the two provider operations go through the
@@ -429,6 +483,7 @@ impl From<LocalArchiveAnswer> for LocalArchiveChoice {
 #[serde(rename_all = "camelCase")]
 pub struct VersionAnswer {
     pub identity: ContentIdentity,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub sha256: Option<String>,
 }
 
@@ -436,6 +491,7 @@ pub struct VersionAnswer {
 #[serde(rename_all = "camelCase")]
 pub struct FileAnswer {
     pub path: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub sha256: Option<String>,
 }
 
@@ -444,6 +500,7 @@ pub struct FileAnswer {
 pub struct PathAnswer {
     pub path: String,
     /// `null` is the absent candidate: leave the path out of the instance.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub version: Option<PathAnswerCandidate>,
 }
 
@@ -509,6 +566,8 @@ pub struct PackMembers {
 pub struct PackReview {
     /// Opaque handle to this review and the staged downloads it owns.
     pub review_id: String,
+    /// The exact preview the player can confirm with this handle.
+    pub revision: u32,
     pub plan: PackPlanPreview,
     /// What the player was warned about while the review was prepared, such as
     /// a provider file with no published hash.
@@ -974,6 +1033,20 @@ fn plan_failed(message: impl std::fmt::Display) -> LauncherError {
     )
 }
 
+fn review_task_failed(error: tokio::task::JoinError) -> LauncherError {
+    generic(ERR_PACK_UPDATE, format!("Pack review task failed: {error}"))
+}
+
+// Store actions can release staged files. They use the blocking pool directly
+// so discard and busy checks can run even when the scheduler's lanes are full.
+async fn review_store_task<T: Send + 'static>(
+    work: impl FnOnce() -> LauncherResult<T> + Send + 'static,
+) -> LauncherResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(review_task_failed)?
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -983,6 +1056,16 @@ fn plan_failed(message: impl std::fmt::Display) -> LauncherError {
 pub async fn pack_list(app: tauri::AppHandle, instance_id: String) -> LauncherResult<PackMembers> {
     let ctx = crate::core_context(&app)?;
     let instance = crate::paths::sanitize_id(&instance_id);
+    let list_ctx = ctx.clone();
+    ctx.task_scheduler
+        .run_blocking(BlockingPriority::UserInitiated, move || {
+            list_members(&list_ctx, instance)
+        })
+        .await
+        .map_err(review_task_failed)?
+}
+
+fn list_members(ctx: &Ctx, instance: String) -> LauncherResult<PackMembers> {
     let dir = ctx.paths.instance_dir(&instance)?;
     // `read_instance` answers a missing folder with an empty state, which would
     // read here as "this instance merges no packs": ask first, and refuse when
@@ -1033,11 +1116,12 @@ pub async fn pack_plan(
     operation: PackOperationRequest,
 ) -> LauncherResult<PackReview> {
     let ctx = crate::core_context(&app)?;
+    let instance_id = crate::paths::sanitize_id(&instance_id);
     let reviewed = match operation.into_plan_request() {
         PlanRequest::Operation {
             operation,
             while_running,
-        } => plan_operation(&ctx, instance_id, operation, while_running).await?,
+        } => plan_operation(&ctx, instance_id.clone(), operation, while_running).await?,
         PlanRequest::ProviderAdd(release) => {
             let registry = crate::providers::registry(&app)?;
             PackService::new(ctx.clone())
@@ -1057,17 +1141,22 @@ pub async fn pack_plan(
                 .await?
         }
     };
-    let plan = plan_view(reviewed.preview());
-    let warnings = reviewed.warnings().to_vec();
-    let review_id = reviews.open(reviewed)?;
-    Ok(PackReview {
-        review_id,
-        plan,
-        warnings,
+    let reviews = Arc::clone(reviews.inner());
+    review_store_task(move || {
+        let plan = plan_view(reviewed.preview());
+        let warnings = reviewed.warnings().to_vec();
+        let (review_id, revision) = reviews.open(instance_id, reviewed)?;
+        Ok(PackReview {
+            review_id,
+            revision,
+            plan,
+            warnings,
+        })
     })
+    .await
 }
 
-/// Answer an open review again. The id survives, the stored plan is replaced.
+/// Answer an open review again. Only a successful replan advances its revision.
 #[tauri::command]
 pub async fn pack_replan(
     app: tauri::AppHandle,
@@ -1077,56 +1166,77 @@ pub async fn pack_replan(
 ) -> LauncherResult<PackReview> {
     let ctx = crate::core_context(&app)?;
     let choices = choices.into_review_choices();
-    let reviewed = reviews.take(&review_id)?;
-    let replan_ctx = ctx.clone();
-    // The original plan comes back with the outcome: a refused answer puts it
-    // back rather than closing a review the player is still looking at.
-    let (original, outcome) = ctx
-        .task_scheduler
-        .run_blocking(BlockingPriority::UserInitiated, move || {
-            let outcome = PackService::new(replan_ctx).replan(&reviewed, &choices);
-            (reviewed, outcome)
-        })
-        .await
-        .map_err(plan_failed)?;
-    match outcome {
-        Ok(next) => {
-            let plan = plan_view(next.preview());
-            let warnings = next.warnings().to_vec();
-            reviews.put(&review_id, next)?;
-            Ok(PackReview {
-                review_id,
-                plan,
-                warnings,
+    let reviews = Arc::clone(reviews.inner());
+    // Finish the store transition even if the command's response is abandoned.
+    tokio::spawn(async move {
+        let start = Arc::clone(&reviews);
+        let id = review_id.clone();
+        let reviewed = review_store_task(move || start.begin_replan(&id)).await?;
+        let scheduler = ctx.task_scheduler.clone();
+        let pending = Arc::clone(&reviews);
+        let id = review_id.clone();
+        let outcome = scheduler
+            .run_blocking(BlockingPriority::UserInitiated, move || {
+                let service = PackService::new(ctx);
+                match service.replan(&reviewed, &choices) {
+                    Ok(next) => {
+                        let plan = plan_view(next.preview());
+                        let warnings = next.warnings().to_vec();
+                        let revision = pending.finish_replan(&id, next, true)?;
+                        Ok(PackReview {
+                            review_id: id,
+                            revision,
+                            plan,
+                            warnings,
+                        })
+                    }
+                    Err(error) => {
+                        pending.finish_replan(&id, reviewed, false)?;
+                        Err(error)
+                    }
+                }
             })
+            .await;
+        match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                // The worker lost the plan, so close its busy entry.
+                let _ = review_store_task(move || reviews.discard(&review_id)).await;
+                Err(review_task_failed(error))
+            }
         }
-        Err(error) => {
-            reviews.put(&review_id, original)?;
-            Err(error)
-        }
-    }
+    })
+    .await
+    .map_err(review_task_failed)?
 }
 
-/// Apply an open review. The review is spent either way: applied, or refused
-/// with the reason, it is not reopened by a second call.
+/// Apply the displayed revision of an open review for this instance.
+/// After the confirmation matches, it is spent even if service apply fails.
 #[tauri::command]
 pub async fn pack_apply(
     app: tauri::AppHandle,
     reviews: tauri::State<'_, PackReviews>,
     review_id: String,
+    revision: u32,
+    instance_id: String,
 ) -> LauncherResult<PackApplied> {
     let ctx = crate::core_context(&app)?;
-    spent(&reviews, &review_id, |reviewed| async move {
-        let apply_ctx = ctx.clone();
-        ctx.task_scheduler
+    let reviews = Arc::clone(reviews.inner());
+    tokio::spawn(async move {
+        let reviewed =
+            review_store_task(move || reviews.take_for_apply(&review_id, &instance_id, revision))
+                .await?;
+        let scheduler = ctx.task_scheduler.clone();
+        scheduler
             .run_blocking(BlockingPriority::UserInitiated, move || {
-                PackService::new(apply_ctx).apply(&reviewed)
+                PackService::new(ctx).apply(&reviewed)
             })
             .await
             .map_err(|error| generic(ERR_PACK_UPDATE, format!("Pack apply task failed: {error}")))?
             .map(outcome_view)
     })
     .await
+    .map_err(review_task_failed)?
 }
 
 /// Forget an open review without changing the instance.
@@ -1136,7 +1246,8 @@ pub async fn pack_discard(
     reviews: tauri::State<'_, PackReviews>,
     review_id: String,
 ) -> LauncherResult<()> {
-    reviews.take(&review_id).map(|_| ())
+    let reviews = Arc::clone(reviews.inner());
+    review_store_task(move || reviews.discard(&review_id)).await
 }
 
 /// Plan a local archive or a member change on a worker: planning hashes and
@@ -1162,7 +1273,12 @@ async fn plan_operation(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+
+    const INSTANCE: &str = "instance-1";
+
+    fn open<T>(store: &ReviewStore<T>, plan: T) -> (String, u32) {
+        store.open(INSTANCE.into(), plan).expect("open")
+    }
 
     /// A clock the test moves by hand. The store's TTL is half an hour; a test
     /// that waited for it would not be a unit test.
@@ -1183,7 +1299,7 @@ mod tests {
             self.offset.fetch_add(seconds, Ordering::SeqCst);
         }
 
-        fn store(&self) -> ReviewStore<u32> {
+        fn store<T>(&self) -> ReviewStore<T> {
             let base = self.base;
             let offset = self.offset.clone();
             ReviewStore::with_clock(Box::new(move || {
@@ -1200,54 +1316,75 @@ mod tests {
     fn a_review_is_usable_until_thirty_minutes_have_passed() {
         let clock = TestClock::new();
         let store = clock.store();
-        let id = store.open(7).expect("open");
+        let (id, revision) = open(&store, 7);
 
         clock.advance_seconds(30 * 60 - 1);
-        assert_eq!(store.take(&id).expect("still open"), 7);
+        assert_eq!(
+            store
+                .take_for_apply(&id, INSTANCE, revision)
+                .expect("still open"),
+            7
+        );
     }
 
     #[test]
     fn a_review_older_than_thirty_minutes_is_gone_on_the_next_access() {
         let clock = TestClock::new();
         let store = clock.store();
-        let id = store.open(7).expect("open");
+        let (id, revision) = open(&store, 7);
         assert_eq!(store.len(), 1);
 
         clock.advance_seconds(30 * 60 + 1);
         // Opening another review is what drops the expired one; the expired id
         // is refused, not reopened.
-        let next = store.open(8).expect("open");
+        let (next, next_revision) = open(&store, 8);
         assert_eq!(store.len(), 1);
         assert_eq!(
-            error_code(store.take(&id).expect_err("expired")),
+            error_code(
+                store
+                    .take_for_apply(&id, INSTANCE, revision)
+                    .expect_err("expired")
+            ),
             ERR_NOT_REVIEWED
         );
-        assert_eq!(store.take(&next).expect("the new review"), 8);
+        assert_eq!(
+            store
+                .take_for_apply(&next, INSTANCE, next_revision)
+                .expect("the new review"),
+            8
+        );
     }
 
     #[test]
     fn an_id_nothing_was_stored_under_is_an_error() {
-        let store = TestClock::new().store();
+        let store = TestClock::new().store::<u32>();
         assert_eq!(
-            error_code(store.take(&"0".repeat(32)).expect_err("unknown id")),
+            error_code(
+                store
+                    .take_for_apply(&"0".repeat(32), INSTANCE, 0)
+                    .expect_err("unknown id")
+            ),
             ERR_NOT_REVIEWED
         );
     }
 
-    #[tokio::test]
-    async fn a_failed_apply_still_spends_the_review() {
+    #[test]
+    fn a_failed_apply_still_spends_the_review() {
         let store = TestClock::new().store();
-        let id = store.open(7).expect("open");
-        let error = spent(&store, &id, |_reviewed| async {
-            Err::<(), _>(generic(ERR_PACK_UPDATE, "apply refused"))
-        })
-        .await
-        .expect_err("the work failed");
+        let (id, revision) = open(&store, 7);
+        let error = store
+            .take_for_apply(&id, INSTANCE, revision)
+            .and_then(|_reviewed| Err::<(), _>(generic(ERR_PACK_UPDATE, "apply refused")))
+            .expect_err("the work failed");
         assert_eq!(error_code(error), ERR_PACK_UPDATE);
         // The review left before the work ran, so the second call cannot apply
         // the same change twice.
         assert_eq!(
-            error_code(store.take(&id).expect_err("spent")),
+            error_code(
+                store
+                    .take_for_apply(&id, INSTANCE, revision)
+                    .expect_err("spent")
+            ),
             ERR_NOT_REVIEWED
         );
     }
@@ -1255,11 +1392,246 @@ mod tests {
     #[test]
     fn replanning_keeps_the_id_and_replaces_the_stored_plan() {
         let store = TestClock::new().store();
-        let id = store.open(7).expect("open");
-        // The same three steps `pack_replan` takes: take, replan, put back.
-        let original = store.take(&id).expect("open");
-        store.put(&id, original + 1).expect("put back");
-        assert_eq!(store.take(&id).expect("still the same id"), 8);
+        let (id, revision) = open(&store, 7);
+        let original = store.begin_replan(&id).expect("open");
+        let next_revision = store
+            .finish_replan(&id, original + 1, true)
+            .expect("put back");
+        assert_eq!(next_revision, revision + 1);
+        assert_eq!(
+            store
+                .take_for_apply(&id, INSTANCE, next_revision)
+                .expect("still the same id"),
+            8
+        );
+    }
+
+    #[test]
+    fn an_older_preview_cannot_apply_the_replanned_selection() {
+        let store = TestClock::new().store();
+        let (id, older_revision) = open(&store, 7);
+        let original = store.begin_replan(&id).expect("begin replan");
+        let next_revision = store
+            .finish_replan(&id, original + 1, true)
+            .expect("finish replan");
+
+        let result = store.take_for_apply(&id, INSTANCE, older_revision);
+        assert_eq!(
+            error_code(result.expect_err("the older confirmation cannot apply")),
+            ERR_NOT_REVIEWED
+        );
+        assert_eq!(
+            error_code(
+                store
+                    .take_for_apply(&id, "another-instance", next_revision)
+                    .expect_err("the confirmation is for the wrong instance")
+            ),
+            ERR_NOT_REVIEWED
+        );
+        assert_eq!(
+            store
+                .take_for_apply(&id, INSTANCE, next_revision)
+                .expect("mismatches did not consume the review"),
+            8
+        );
+    }
+
+    #[test]
+    fn discard_during_replan_prevents_the_review_from_reappearing() {
+        let store = TestClock::new().store();
+        let (id, revision) = open(&store, 7);
+        let original = store.begin_replan(&id).expect("begin replan");
+        assert_eq!(
+            error_code(
+                store
+                    .begin_replan(&id)
+                    .expect_err("replan already in progress")
+            ),
+            ERR_NOT_REVIEWED
+        );
+        assert_eq!(
+            error_code(
+                store
+                    .take_for_apply(&id, INSTANCE, revision)
+                    .expect_err("replan in progress")
+            ),
+            ERR_NOT_REVIEWED
+        );
+
+        // Interleave the discard's store access with the worker's replan.
+        let discard = store.discard(&id);
+        let completion = store.finish_replan(&id, original + 1, true);
+
+        assert_eq!(
+            error_code(
+                store
+                    .take_for_apply(&id, INSTANCE, revision + 1)
+                    .expect_err("discarded review stayed closed")
+            ),
+            ERR_NOT_REVIEWED
+        );
+        assert_eq!(discard.map_err(error_code), Ok(()));
+        assert_eq!(
+            error_code(completion.expect_err("discard won")),
+            ERR_NOT_REVIEWED
+        );
+    }
+
+    #[test]
+    fn replan_completion_cannot_reopen_an_expired_review() {
+        let clock = TestClock::new();
+        let store = clock.store();
+        let (id, revision) = open(&store, 7);
+        clock.advance_seconds(30 * 60 - 1);
+        let original = store.begin_replan(&id).expect("begin replan before expiry");
+
+        clock.advance_seconds(1);
+        let completion = store.finish_replan(&id, original + 1, true);
+
+        assert_eq!(
+            error_code(
+                store
+                    .take_for_apply(&id, INSTANCE, revision + 1)
+                    .expect_err("expired review stayed closed")
+            ),
+            ERR_NOT_REVIEWED
+        );
+        assert_eq!(
+            error_code(completion.expect_err("expired before completion")),
+            ERR_NOT_REVIEWED
+        );
+    }
+
+    #[test]
+    fn a_refused_replan_does_not_renew_the_original_preview_expiry() {
+        let clock = TestClock::new();
+        let store = clock.store();
+        let (id, revision) = open(&store, 7);
+        clock.advance_seconds(30 * 60 - 1);
+        let original = store.begin_replan(&id).expect("begin replan before expiry");
+
+        // A refused answer restores the original preview while it is still valid.
+        assert_eq!(
+            store
+                .finish_replan(&id, original, false)
+                .expect("restore original"),
+            revision
+        );
+        clock.advance_seconds(1);
+
+        assert_eq!(
+            error_code(
+                store
+                    .take_for_apply(&id, INSTANCE, revision)
+                    .expect_err("original preview expired")
+            ),
+            ERR_NOT_REVIEWED
+        );
+    }
+
+    #[test]
+    fn expired_staging_cleanup_does_not_hold_the_review_store_lock() {
+        struct ObserveCleanup {
+            store: std::sync::Weak<ReviewStore<ObserveCleanup>>,
+            lock_was_free: std::sync::mpsc::Sender<bool>,
+        }
+
+        impl Drop for ObserveCleanup {
+            fn drop(&mut self) {
+                let store = self.store.upgrade().expect("store is still open");
+                let lock_was_free = store.entries.try_lock().is_ok();
+                self.lock_was_free
+                    .send(lock_was_free)
+                    .expect("record cleanup");
+            }
+        }
+
+        let clock = TestClock::new();
+        let store = Arc::new(clock.store());
+        let (send, receive) = std::sync::mpsc::channel();
+        let (id, revision) = open(
+            &store,
+            ObserveCleanup {
+                store: Arc::downgrade(&store),
+                lock_was_free: send,
+            },
+        );
+        clock.advance_seconds(30 * 60);
+
+        assert!(
+            store.take_for_apply(&id, INSTANCE, revision).is_err(),
+            "review expired"
+        );
+        assert!(receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expired staging was cleaned up"));
+    }
+
+    #[test]
+    fn omitted_choice_values_are_not_treated_as_explicit_deletions() {
+        let explicit_deletions: PackChoices = serde_json::from_value(serde_json::json!({
+            "versions": [{ "identity": { "project": "sodium" }, "sha256": null }],
+            "files": [{ "path": "config/sodium.json", "sha256": null }],
+            "paths": [{ "path": "mods/sodium.jar", "version": null }],
+        }))
+        .expect("explicit deletion choices are valid");
+        let choices = explicit_deletions.into_review_choices();
+        assert_eq!(
+            choices
+                .versions
+                .get(&ContentIdentity::Project("sodium".into())),
+            Some(&None)
+        );
+        assert_eq!(choices.files.get("config/sodium.json"), Some(&None));
+        assert_eq!(choices.paths.get("mods/sodium.jar"), Some(&None));
+
+        let omissions = [
+            (
+                "versions",
+                serde_json::json!({
+                    "versions": [{ "identity": { "project": "sodium" } }],
+                }),
+            ),
+            (
+                "files",
+                serde_json::json!({
+                    "files": [{ "path": "config/sodium.json" }],
+                }),
+            ),
+            (
+                "paths",
+                serde_json::json!({
+                    "paths": [{ "path": "mods/sodium.jar" }],
+                }),
+            ),
+        ];
+        let accepted: Vec<_> = omissions
+            .into_iter()
+            .filter_map(|(field, json)| {
+                serde_json::from_value::<PackChoices>(json)
+                    .ok()
+                    .map(|_| field)
+            })
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "accepted incomplete choices: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_member_selection_does_not_route_to_update_all() {
+        let request = serde_json::from_value::<PackOperationRequest>(serde_json::json!({
+            "kind": "updateMembers",
+            "members": [],
+        }));
+        if let Ok(request) = request {
+            assert!(
+                !matches!(request.into_plan_request(),
+                    PlanRequest::SourceUpdate { members, .. } if members.is_empty()),
+                "the service treats an empty source-update list as every member"
+            );
+        }
     }
 
     /// The wrappers in `desktop/src/lib/tauri.ts` read these names, so a change

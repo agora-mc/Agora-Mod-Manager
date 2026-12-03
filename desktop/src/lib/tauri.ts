@@ -3206,10 +3206,11 @@ export interface PackPlanPreview {
   issues: PackIssue[];
 }
 
-/** Serialized `pack_merge::PackReview`. Keep `reviewId` for the replan, apply
- *  and discard calls; it expires 30 minutes after it was opened. */
+/** Serialized `pack_merge::PackReview`. An open preview expires 30 minutes after
+ *  planning or the last successful replan. */
 export interface PackReview {
   reviewId: string;
+  revision: number;
   plan: PackPlanPreview;
   warnings: string[];
 }
@@ -3259,6 +3260,7 @@ export type PackOperationRequest =
    *  (`pack update <member> --release`), so it goes with exactly one member. */
   | {
       kind: 'updateMembers';
+      /** Select at least one member. Use `updateAll` to update every member. */
       members: string[];
       allowUnverified?: boolean;
       whileRunning?: boolean;
@@ -3288,14 +3290,15 @@ export const packList = (instanceId: string) =>
 export const packPlan = (instanceId: string, operation: PackOperationRequest) =>
   invoke<PackReview>('pack_plan', { instanceId, operation });
 
-/** Answer an open review again. The id survives and the stored plan is
- *  replaced; a refused answer leaves the review open. */
+/** Answer an open review again. A successful replan keeps the id and advances
+ *  the revision. A refused answer keeps the original preview and deadline. */
 export const packReplan = (reviewId: string, choices: PackChoices) =>
   invoke<PackReview>('pack_replan', { reviewId, choices });
 
-/** Apply an open review. The review is spent whether the apply works or not. */
-export const packApply = (reviewId: string) =>
-  invoke<PackApplied>('pack_apply', { reviewId });
+/** Confirm the revision displayed for this instance. A matching confirmation
+ *  spends the review before applying. */
+export const packApply = (reviewId: string, revision: number, instanceId: string) =>
+  invoke<PackApplied>('pack_apply', { reviewId, revision, instanceId });
 
 /** Forget an open review without changing the instance. */
 export const packDiscard = (reviewId: string) =>
