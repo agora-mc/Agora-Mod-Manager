@@ -6073,8 +6073,10 @@ required dependency missing or wrong, declared incompatibility, or can't verify.
 required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`). The
 review holds the resolved artifacts, the answers used to plan them, and a fingerprint of the manifest,
 pack state, and relevant files. Resolve, download, and verify the artifacts before taking the instance
-lock. Apply re-checks the fingerprint under the lock and refuses a stale review. Changed answers need
-a new preview before they can be applied. Comparisons fold path case and preserve the installed spelling.
+lock. Apply re-checks the fingerprint and the instance epoch under the lock. A successful apply
+consumes the review, and a snapshot restore or restore from Recently Deleted expires older reviews
+even if the files match. Changed answers need a new preview before they can be applied. Comparisons
+fold path case and preserve the installed spelling.
 
 Operations differ only in the change they feed the planner:
 - **Add:** a new member, with the base role if the instance has no members. A source identity the

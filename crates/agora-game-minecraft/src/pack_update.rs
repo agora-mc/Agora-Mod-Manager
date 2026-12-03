@@ -375,6 +375,11 @@ pub struct MrpackTheirs {
 /// Index-listed files that are not embedded (the mod jars) become unverified
 /// provisional entries.
 pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
+    read_mrpack_contents(mrpack_path).map(|(theirs, _)| theirs)
+}
+
+/// Return the installable inventory and whether the archive also supplied excluded files.
+fn read_mrpack_contents(mrpack_path: &Path) -> Result<(MrpackTheirs, bool), String> {
     let file = fs::File::open(mrpack_path)
         .map_err(|e| format!("cannot open mrpack {}: {e}", mrpack_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("invalid mrpack zip: {e}"))?;
@@ -401,11 +406,13 @@ pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
     let mut files_needing_download = 0usize;
     let mut download_bytes = 0u64;
     let mut size_unknown_count = 0usize;
+    let mut excluded_from_scope = false;
 
     // Index-listed files (mods and other downloadable content).
     for file_entry in index_files {
         let rel = file_entry.path.replace('\\', "/");
         if !in_pack_scope(&rel) {
+            excluded_from_scope = true;
             continue;
         }
         let logical = logical_path(&rel).to_string();
@@ -478,21 +485,21 @@ pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
         let Ok(entry_name) = entry.name().map(|name| name.replace('\\', "/")) else {
             continue;
         };
-        let Some(rel) = mrpack_override_relative(&entry_name, &index.overrides) else {
+        let Some(rel) = mrpack_override_relative(&entry_name, &index.overrides)
+            .filter(|rel| in_pack_scope(rel))
+        else {
+            excluded_from_scope |= entry_name != "modrinth.index.json";
             continue;
         };
-        if !in_pack_scope(&rel) {
-            continue;
-        }
         let mut bytes = Vec::new();
         entry
             .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read override {entry_name}: {e}"))?;
         let sha256 = sha2_256_hex(&bytes);
         files.insert(
-            rel.clone(),
+            rel.to_owned(),
             InstancePackFile {
-                relative_path: rel.clone(),
+                relative_path: rel.to_owned(),
                 sha256,
                 size: bytes.len() as u64,
             },
@@ -502,7 +509,7 @@ pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
     let mut files: Vec<InstancePackFile> = files.into_values().collect();
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
-    Ok(MrpackTheirs {
+    let theirs = MrpackTheirs {
         files,
         unverified,
         converged: BTreeSet::new(),
@@ -515,13 +522,13 @@ pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
         pack_name: index.name,
         pack_version_id: index.version_id,
         runtime_requirement,
-    })
+    };
+    Ok((theirs, excluded_from_scope))
 }
 
-/// Resolve an archive entry name to an in-scope override path, mirroring
-/// `import::mrpack_override_path` (standard override prefixes + custom prefix,
-/// restricted to the allowed override prefixes).
-fn mrpack_override_relative(entry_name: &str, custom_prefix: &str) -> Option<String> {
+/// Strip a standard or custom client override prefix. Callers classify the
+/// resulting path against the pack install scope.
+fn mrpack_override_relative<'a>(entry_name: &'a str, custom_prefix: &str) -> Option<&'a str> {
     let standard = ["overrides/", "client-overrides/", "client_overrides/"];
     let relative = standard
         .iter()
@@ -532,15 +539,7 @@ fn mrpack_override_relative(entry_name: &str, custom_prefix: &str) -> Option<Str
                 .then(|| entry_name.strip_prefix(&format!("{prefix}/")))
                 .flatten()
         })?;
-    if relative.is_empty() {
-        return None;
-    }
-    let relative = relative.to_string();
-    if in_pack_scope(&relative) {
-        Some(relative)
-    } else {
-        None
-    }
+    (!relative.is_empty()).then_some(relative)
 }
 
 fn sha2_256_hex(data: &[u8]) -> String {
@@ -2439,14 +2438,16 @@ pub fn stage_pack<F: PackFileFetcher>(
         let Ok(entry_name) = entry.name().map(|name| name.replace('\\', "/")) else {
             continue;
         };
-        let Some(rel) = mrpack_override_relative(&entry_name, &index.overrides) else {
+        let Some(rel) = mrpack_override_relative(&entry_name, &index.overrides)
+            .filter(|rel| in_pack_scope(rel))
+        else {
             continue;
         };
         let mut bytes = Vec::new();
         entry
             .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read override {entry_name}: {e}"))?;
-        write_staged(staged_dir, &rel, &bytes)?;
+        write_staged(staged_dir, rel, &bytes)?;
     }
 
     // Index-listed files (mods and other content).
