@@ -5,8 +5,6 @@ use crate::cli_instances::wait_for_initial_snapshot;
 use crate::{print_table, OutputFormat};
 use agora_core::ctx::Ctx;
 use agora_game_minecraft::agora_pack_import::{PackImportPlan, PlannedSource};
-use agora_game_minecraft::install_service::InstallService;
-use agora_game_minecraft::instance_service::InstanceService;
 use agora_game_minecraft::launcher_import::{CandidateStatus, ImportCandidate, LauncherKind};
 use agora_game_minecraft::launcher_import_service::{
     ImportSelection, LauncherImportPlan, LauncherImportService, PerItemOutcome,
@@ -23,7 +21,7 @@ pub(crate) enum PackCmd {
     Review(PackReviewArgs),
     /// Import a pack file that `pack review` staged.
     Import(PackImportArgs),
-    /// Install a pack manifest JSON file into an existing instance, or a
+    /// Review a pack manifest JSON file for merging into an existing instance, or install a
     /// content provider's modpack as a new instance (with --provider).
     Install {
         /// Path to the pack manifest JSON file (omit with --provider).
@@ -47,19 +45,17 @@ pub(crate) enum PackCmd {
         /// Install provider files that publish no integrity information, for this command only. Agora cannot tell whether they were changed on the way; the Allow low security downloads setting answers this for every install.
         #[arg(long, requires = "provider")]
         allow_unverified: bool,
+        #[command(flatten)]
+        local: crate::cli_pack_merge::LocalArchiveFlags,
+        #[command(flatten)]
+        change: crate::cli_pack_merge::ChangeFlags,
     },
     /// List a curated registry pack's locked releases, newest first.
     Versions {
         /// Curated pack ID.
         pack: String,
     },
-    /// Install a curated registry pack into an existing instance.
-    ///
-    /// With --release, installs that locked release (the instance must be on
-    /// its Minecraft version and loader). Without it, installs the flexible
-    /// recipe against the instance's own version: each mod gets its newest
-    /// build that fits, recommended/optional mods with no build are left out,
-    /// and a missing required mod stops the install.
+    /// Review a curated registry pack for merging into an existing instance.
     Curated {
         /// Curated pack ID.
         pack: String,
@@ -67,10 +63,14 @@ pub(crate) enum PackCmd {
         instance: String,
         #[arg(long, help = "Locked release to install (default: flexible recipe)")]
         release: Option<String>,
-        #[arg(long, help = "Print the plan without installing")]
-        dry_run: bool,
+        #[command(flatten)]
+        change: crate::cli_pack_merge::ChangeFlags,
     },
     /// Preview what a newer .mrpack would change in an instance. Changes nothing.
+    ///
+    /// This is the older name for `agora pack update <INSTANCE> <MEMBER> --file
+    /// <MRPACK> --dry-run`, which prints the same review: it updates the base
+    /// pack, and no other member.
     UpdatePreview {
         /// Target instance ID.
         instance: String,
@@ -913,6 +913,64 @@ pub async fn run_backup(
     Ok(())
 }
 
+/// `agora pack update-preview <INSTANCE> <MRPACK>`: the older name for
+/// `agora pack update <INSTANCE> <MEMBER> --file <MRPACK> --dry-run`, whose own
+/// review it prints, because it is that command (MASTER_SPEC 34.7).
+///
+/// The base member is the one the legacy three-way merge compared against: the
+/// instance's own pack baseline (§34.3). An instance with no member at all
+/// previews the first merge, which is what the older form of `pack update` does
+/// there; an instance whose base pack was detached has none to update, so the
+/// refusal names the command that does take a member.
+async fn pack_update_preview(
+    ctx: &Ctx,
+    instance: &str,
+    mrpack: PathBuf,
+    output_fmt: OutputFormat,
+) -> anyhow::Result<()> {
+    let dir = ctx.paths.instance_dir(instance)?;
+    if !dir.is_dir() {
+        anyhow::bail!("Instance '{instance}' not found");
+    }
+    let members = {
+        let conn = ctx.db_read_only()?;
+        agora_core::pack_state::read_instance(&dir, &conn, instance)?.members
+    };
+    let mut update = crate::cli_pack_merge::UpdateArgs {
+        release: None,
+        instance: instance.to_string(),
+        members: Vec::new(),
+        file: None,
+        allow_unverified: false,
+        while_running: false,
+        change: crate::cli_pack_merge::ChangeFlags {
+            dry_run: true,
+            ..Default::default()
+        },
+    };
+    match members
+        .iter()
+        .find(|member| member.role == agora_core::pack_state::PackRole::Base)
+    {
+        Some(base) => {
+            update.members = vec![base.member_id.clone()];
+            update.file = Some(mrpack);
+        }
+        None if members.is_empty() => update.members = vec![mrpack.display().to_string()],
+        None => anyhow::bail!(
+            "'{instance}' has no base pack whose update this could preview. Name the member: \
+             `agora pack update {instance} <MEMBER> --file {} --dry-run` (see `agora pack list {instance}`).",
+            mrpack.display()
+        ),
+    }
+    Box::pin(crate::cli_pack_merge::run(
+        crate::cli_pack_merge::PackMergeCmd::Update(update),
+        ctx,
+        output_fmt,
+    ))
+    .await
+}
+
 pub(crate) async fn run_pack_command(
     action: PackCmd,
     data_dir: &Path,
@@ -933,8 +991,13 @@ pub(crate) async fn run_pack_command(
             version,
             name,
             allow_unverified,
+            local,
+            change,
             ..
         } => {
+            if local != Default::default() || change != Default::default() {
+                anyhow::bail!("Merge flags require a manifest path and an existing instance.");
+            }
             crate::cli_govniche::install_provider_pack(
                 ctx,
                 &provider,
@@ -949,28 +1012,12 @@ pub(crate) async fn run_pack_command(
         PackCmd::Install {
             path: Some(path),
             instance: Some(instance),
+            local,
+            change,
             ..
         } => {
-            let json_text = std::fs::read_to_string(&path).map_err(|e| {
-                anyhow::anyhow!("Cannot read pack manifest '{}': {}", path.display(), e)
-            })?;
-            let svc = agora_game_minecraft::import_service::ImportService::new(ctx.clone());
-            let request = agora_game_minecraft::import_service::ImportRequest {
-                source: agora_game_minecraft::import_service::ImportSource::PackManifest {
-                    manifest_json: json_text,
-                    target_instance_id: instance.clone(),
-                },
-                symlink_saves: false,
-            };
-            let result = svc.install_pack(request).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                println!(
-                    "Installed pack '{}' ({} mods)",
-                    result.name, result.mods_installed
-                );
-            }
+            crate::cli_pack_merge::add_local(ctx, &instance, path, true, &local, &change, json)
+                .await?;
         }
         PackCmd::Install { .. } => {
             anyhow::bail!(
@@ -1002,116 +1049,15 @@ pub(crate) async fn run_pack_command(
             pack,
             instance,
             release,
-            dry_run,
+            change,
         } => {
-            use agora_game_minecraft::curated_pack::{CuratedPackSelection, CuratedPackService};
-            let detail = InstanceService::new(ctx.clone())
-                .get(&instance)?
-                .ok_or_else(|| anyhow::anyhow!("Instance '{}' not found", instance))?;
-            let selection = match release {
-                Some(pack_version) => CuratedPackSelection::Locked { pack_version },
-                None => CuratedPackSelection::Flexible {
-                    minecraft_version: detail.row.minecraft_version.clone(),
-                    loader: detail.row.loader.clone(),
-                },
-            };
-            let plan = CuratedPackService::new(ctx.clone())
-                .plan(&pack, &selection)
+            use agora_game_minecraft::pack_service::CatalogSelection;
+            let selection = release.map_or(CatalogSelection::Recipe, CatalogSelection::Release);
+            crate::cli_pack_merge::add_catalog(ctx, &instance, pack, selection, &change, json)
                 .await?;
-            if plan.target.minecraft_version != detail.row.minecraft_version
-                || plan.target.loader != detail.row.loader
-            {
-                anyhow::bail!(
-                    "Release {} targets Minecraft {} with {}, but '{}' is on {} with {}.",
-                    plan.pack_version.as_deref().unwrap_or("?"),
-                    plan.target.minecraft_version,
-                    plan.target.loader,
-                    instance,
-                    detail.row.minecraft_version,
-                    detail.row.loader
-                );
-            }
-
-            if json {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            } else {
-                println!(
-                    "{} mod(s) resolved for Minecraft {} with {}.",
-                    plan.mods.len(),
-                    plan.target.minecraft_version,
-                    plan.target.loader
-                );
-                for dropped in &plan.dropped {
-                    println!(
-                        "  [LEFT OUT] {} ({}): {}",
-                        dropped.mod_id, dropped.status, dropped.reason
-                    );
-                }
-                for blocking in &plan.blocking {
-                    eprintln!(
-                        "  [BLOCK] {} (required): {}",
-                        blocking.mod_id, blocking.reason
-                    );
-                }
-            }
-            if !plan.can_install() {
-                anyhow::bail!("Pack '{}' cannot be installed on this instance.", pack);
-            }
-            if dry_run {
-                return Ok(());
-            }
-
-            let svc = InstallService::new(ctx.clone());
-            let intent = agora_game_minecraft::install_pipeline::InstallIntent {
-                action: agora_game_minecraft::install_pipeline::InstallAction::BatchInstall {
-                    items: plan.batch_items(),
-                },
-                target_instance: instance.clone(),
-                // The pack names its mods explicitly; a CLI run cannot answer a
-                // prompt for extra optional dependencies, so it takes none.
-                optional_deps:
-                    agora_game_minecraft::install_pipeline::OptionalDepsPolicy::ExcludeAll,
-                requested_by: agora_game_minecraft::install_pipeline::RequestSource::CLI,
-                overrides: agora_game_minecraft::install_pipeline::PlanOverrides::default(),
-            };
-            let reporter = crate::cli_mods::SilentReporter;
-            let cancel = agora_game_minecraft::install_pipeline::CancellationToken::new();
-            let resolved = svc.resolve(intent, &reporter).await?;
-            if !resolved.is_fully_resolved() {
-                crate::cli_mods::report_unresolved_plan(&resolved, json);
-                anyhow::bail!("Install blocked: unresolved errors, conflicts, or pending choices");
-            }
-            match svc.execute(&resolved, &reporter, &cancel).await {
-                agora_game_minecraft::install_pipeline::InstallOutcome::Success { .. } => {
-                    if !json {
-                        println!("Installed pack '{}' into '{}'.", pack, instance);
-                    }
-                }
-                agora_game_minecraft::install_pipeline::InstallOutcome::HealthRollback {
-                    health_report,
-                    snapshot_id,
-                    ..
-                } => {
-                    anyhow::bail!(
-                        "Install has {} health blocker(s) (install kept; snapshot {} available for rollback)",
-                        health_report.blockers.len(),
-                        snapshot_id
-                    );
-                }
-                agora_game_minecraft::install_pipeline::InstallOutcome::Cancelled {
-                    phase, ..
-                } => {
-                    anyhow::bail!("Install was cancelled during {}.", phase);
-                }
-                agora_game_minecraft::install_pipeline::InstallOutcome::Failed {
-                    error, ..
-                } => {
-                    anyhow::bail!("Install failed and rolled back: {}", error);
-                }
-            }
         }
         PackCmd::UpdatePreview { instance, mrpack } => {
-            crate::cli_updates::pack_update_preview(ctx, &instance, &mrpack, json)?
+            pack_update_preview(ctx, &instance, mrpack, output_fmt).await?
         }
         PackCmd::Merge(action) => {
             Box::pin(crate::cli_pack_merge::run(action, ctx, output_fmt)).await?
@@ -1453,13 +1399,12 @@ mod tests {
         .expect("should parse");
         match cli.command {
             Commands::Pack {
-                action:
-                    PackCmd::Curated {
-                        release, dry_run, ..
-                    },
+                action: PackCmd::Curated {
+                    release, change, ..
+                },
             } => {
                 assert_eq!(release.as_deref(), Some("1.0.0"));
-                assert!(!dry_run);
+                assert!(!change.dry_run);
             }
             _ => panic!("expected pack curated"),
         }
@@ -1478,7 +1423,7 @@ mod tests {
             Commands::Pack {
                 action: PackCmd::Curated {
                     release: None,
-                    dry_run: true,
+                    change: crate::cli_pack_merge::ChangeFlags { dry_run: true, .. },
                     ..
                 }
             }

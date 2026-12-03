@@ -334,6 +334,16 @@ fn fabric_jar(id: &str, version: &str) -> Vec<u8> {
 /// A real .mrpack whose listed files are embedded in the archive, so staging
 /// never needs the network. Pins match [`create_instance`]'s runtime exactly.
 fn build_mrpack(dir: &Path, name: &str, files: &[PackFile]) -> PathBuf {
+    build_pinned_mrpack(dir, name, files, MINECRAFT, "fabric-loader")
+}
+
+fn build_pinned_mrpack(
+    dir: &Path,
+    name: &str,
+    files: &[PackFile],
+    minecraft: &str,
+    loader_key: &str,
+) -> PathBuf {
     use zip::write::SimpleFileOptions;
     let path = dir.join(format!("{name}.mrpack"));
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
@@ -363,7 +373,7 @@ fn build_mrpack(dir: &Path, name: &str, files: &[PackFile]) -> PathBuf {
         "game": "minecraft",
         "versionId": "2.0.0",
         "name": name,
-        "dependencies": { "minecraft": MINECRAFT, "fabric-loader": LOADER_VERSION },
+        "dependencies": { "minecraft": minecraft, (loader_key): LOADER_VERSION },
         "files": index_files,
     });
     zip.start_file("modrinth.index.json", options).unwrap();
@@ -499,14 +509,23 @@ fn pack_add_dry_run_changes_nothing() {
 
 #[test]
 fn pack_add_then_remove_restores_the_instance() {
+    assert_pack_round_trip(None);
+}
+
+#[test]
+fn pack_add_then_remove_keeps_an_edit_after_the_merge() {
+    assert_pack_round_trip(Some(b"edit after merge"));
+}
+
+fn assert_pack_round_trip(edit: Option<&[u8]>) {
+    const ID: &str = "round";
+    const JAR: &str = "mods/sodium.jar";
+    const CONFIG: &str = "config/mine.toml";
     let (_tmp, data_dir) = temp_data_dir();
     create_instance(
         &data_dir,
-        "round",
-        &[
-            installed("mods/sodium.jar", "sodium"),
-            installed("config/mine.toml", "mine = true"),
-        ],
+        ID,
+        &[installed(JAR, "sodium"), installed(CONFIG, "mine = true")],
     );
     let base = build_mrpack(
         &data_dir,
@@ -515,82 +534,77 @@ fn pack_add_then_remove_restores_the_instance() {
     );
     assert_success(&run_agora(
         &data_dir,
-        &["pack", "add", "round", &arg(&base), "--yes"],
+        &["pack", "add", ID, &arg(&base), "--yes"],
     ));
-    let state_before = std::fs::read(sidecar_path(&data_dir, "round")).unwrap();
-    let before = folder_snapshot(&instance_dir(&data_dir, "round"));
+    let dir = instance_dir(&data_dir, ID);
+    let live_files = || {
+        let mut files = folder_snapshot(&dir);
+        files.retain(|path, _| {
+            path != "instance_manifest.json" && !path.starts_with(".agora_snapshots/")
+        });
+        files
+    };
+    let manifest = || {
+        let path = dir.join("instance_manifest.json");
+        serde_json::to_value(agora_core::helpers::read_manifest(&path).unwrap()).unwrap()
+    };
+    let row = || {
+        let conn = rusqlite::Connection::open(data_dir.join("local_state.db")).unwrap();
+        let row = agora_core::db::get_instance(&conn, ID).unwrap().unwrap();
+        serde_json::to_value(row).unwrap()
+    };
+    let mut expected_files = live_files();
+    let expected_manifest = manifest();
+    let expected_row = row();
+    assert_eq!(
+        manifest_entry(&data_dir, ID, "sodium.jar")["pack_managed"],
+        false
+    );
     let kit = build_mrpack(
         &data_dir,
         "round-kit",
         &[
-            pack_file("config/mine.toml", b"theirs = true", None),
+            pack_file(JAR, b"sodium", None),
+            pack_file(CONFIG, b"theirs = true", None),
             pack_file("config/extra.toml", b"extra = true", None),
         ],
     );
 
     let added = run_agora(
         &data_dir,
-        &[
-            "pack",
-            "add",
-            "round",
-            &arg(&kit),
-            "--yes",
-            "--take-pack-files",
-        ],
+        &["pack", "add", ID, &arg(&kit), "--yes", "--take-pack-files"],
     );
     assert_success(&added);
+    assert_eq!(std::fs::read(dir.join(CONFIG)).unwrap(), b"theirs = true");
     assert_eq!(
-        std::fs::read_to_string(instance_dir(&data_dir, "round").join("config/mine.toml")).unwrap(),
-        "theirs = true",
-        "the pack's file was taken"
+        manifest_entry(&data_dir, ID, "sodium.jar")["pack_managed"],
+        true
     );
-
-    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "round"]));
+    let original_hash = agora_game_minecraft::hash::sha256_hex(b"mine = true");
+    assert_eq!(
+        std::fs::read(dir.join(".agora-displaced").join(original_hash)).unwrap(),
+        b"mine = true"
+    );
+    if let Some(edit) = edit {
+        std::fs::write(dir.join(CONFIG), edit).unwrap();
+        expected_files.insert(CONFIG.into(), agora_game_minecraft::hash::sha256_hex(edit));
+    }
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", ID]));
+    let members = listed["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1]["role"], "merged");
+    assert!(members[1]["baseline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["path"] == JAR));
     let member = last_member(&listed);
 
-    let removed = run_agora(&data_dir, &["pack", "remove", "round", &member, "--yes"]);
+    let removed = run_agora(&data_dir, &["pack", "remove", ID, &member, "--yes"]);
     assert_success(&removed);
-    assert!(
-        !instance_dir(&data_dir, "round")
-            .join("config/extra.toml")
-            .exists(),
-        "the pack's own file is gone"
-    );
-    assert_eq!(
-        std::fs::read_to_string(instance_dir(&data_dir, "round").join("config/mine.toml")).unwrap(),
-        "mine = true",
-        "the player's displaced file is back"
-    );
-    // The base state remains after the merged add-on is removed.
-    let mut after = folder_snapshot(&instance_dir(&data_dir, "round"));
-    after.retain(|path, _| {
-        !path.starts_with(".agora_snapshots/")
-            && !path.ends_with(".bak")
-            && path != "instance_manifest.json"
-            && path != "agora-packs.json"
-    });
-    let mut content = before.clone();
-    content.retain(|path, _| {
-        !path.starts_with(".agora_snapshots/")
-            && !path.ends_with(".bak")
-            && path != "instance_manifest.json"
-            && path != "agora-packs.json"
-    });
-    assert_eq!(
-        content, after,
-        "removing the only merged member returns the instance's files to where they started"
-    );
-    assert_eq!(
-        std::fs::read(sidecar_path(&data_dir, "round")).unwrap(),
-        state_before
-    );
-    assert!(
-        !manifest_entry(&data_dir, "round", "sodium.jar")["pack_managed"]
-            .as_bool()
-            .unwrap_or(false),
-        "the player's own mod is not left marked as pack-managed"
-    );
+    assert_eq!(live_files(), expected_files);
+    assert_eq!(manifest(), expected_manifest);
+    assert_eq!(row(), expected_row);
 }
 
 /// One manifest entry, as the instance records it.
@@ -751,6 +765,102 @@ fn pack_add_without_an_answer_to_a_look_alike_question_refuses_and_names_the_fla
     assert!(instance_dir(&data_dir, "look-alike")
         .join("mods/demo-pack.jar")
         .exists());
+}
+
+#[test]
+fn pack_pin_mismatch_requires_an_answer_and_explains_both_flags() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "mismatch", &[]);
+    let pack = build_pinned_mrpack(
+        &data_dir,
+        "newer-kit",
+        &[pack_file("config/demo.toml", b"demo = true", None)],
+        "1.21.1",
+        "fabric-loader",
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "mismatch"));
+    let output = run_agora_json(
+        &data_dir,
+        &["pack", "add", "mismatch", &arg(&pack), "--yes"],
+    );
+    assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--migrate") && stderr.contains("pack's pins"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--adapt") && stderr.contains("instance's pins"),
+        "{stderr}"
+    );
+    let review = parse_json(&output);
+    assert_eq!(review["applicable"], false);
+    assert!(review["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|decision| {
+            decision["kind"] == "pack_pin_mismatch" && decision["selected"].is_null()
+        }));
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "mismatch"))
+    );
+}
+
+#[test]
+fn pack_pin_mismatch_adapts_config_and_persists_target_pins() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "mismatch", &[]);
+    let pack = build_pinned_mrpack(
+        &data_dir,
+        "newer-kit",
+        &[pack_file("config/demo.toml", b"demo = true", None)],
+        "1.21.1",
+        "fabric-loader",
+    );
+    let output = run_agora_json(
+        &data_dir,
+        &["pack", "add", "mismatch", &arg(&pack), "--adapt", "--yes"],
+    );
+    assert_success(&output);
+    let review = parse_json(&output);
+    assert!(review["issues"].as_array().unwrap().iter().any(|issue| {
+        issue["kind"] == "adaptation_unknown" && issue["path"] == "config/demo.toml"
+    }));
+    let listed = run_agora_json(&data_dir, &["pack", "list", "mismatch"]);
+    assert_success(&listed);
+    let member = &parse_json(&listed)["members"][0];
+    assert_eq!(member["pins"]["minecraft"], "1.21.1");
+    assert_eq!(member["adapted_to"]["minecraft"], MINECRAFT);
+    assert_eq!(
+        std::fs::read(instance_dir(&data_dir, "mismatch").join("config/demo.toml")).unwrap(),
+        b"demo = true"
+    );
+}
+
+#[test]
+fn pack_pin_mismatch_across_loader_families_offers_only_adapt() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "mismatch", &[]);
+    let pack = build_pinned_mrpack(
+        &data_dir,
+        "different-loader-kit",
+        &[pack_file("config/demo.toml", b"demo = true", None)],
+        MINECRAFT,
+        "quilt-loader",
+    );
+    let output = run_agora(
+        &data_dir,
+        &["pack", "add", "mismatch", &arg(&pack), "--yes"],
+    );
+    assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--adapt") && stderr.contains("loader family"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--migrate"), "{stderr}");
 }
 
 #[test]
@@ -957,6 +1067,92 @@ fn pack_update_from_an_archive_updates_the_named_member() {
     assert_eq!(last_member(&after), member, "the same member was updated");
 }
 
+#[test]
+fn pack_add_asks_whether_a_same_name_local_archive_updates_a_member() {
+    let (_tmp, data_dir) = temp_data_dir();
+    let id = "local-update";
+    let config = "config/local.toml";
+    create_instance(&data_dir, id, &[]);
+    let first = build_mrpack(
+        &data_dir,
+        "Example Kit",
+        &[pack_file(config, b"first", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", id, &arg(&first), "--yes"],
+    ));
+    let member = last_member(&parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "list", id],
+    )));
+    let before = folder_snapshot(&instance_dir(&data_dir, id));
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", id, &arg(&first), "--yes"],
+    ));
+    assert_eq!(folder_snapshot(&instance_dir(&data_dir, id)), before);
+
+    let second = build_mrpack(
+        &data_dir,
+        " example KIT ",
+        &[pack_file(config, b"second", None)],
+    );
+    let download = data_dir.join("download.mrpack");
+    std::fs::rename(second, &download).unwrap();
+    let archive = arg(&download);
+    let refused = run_agora_json(&data_dir, &["pack", "add", id, &archive, "--yes"]);
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("--update-member"));
+    assert!(stderr_of(&refused).contains("--new-member"));
+    let review = parse_json(&refused);
+    let decision = review["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|decision| decision["kind"] == "local_archive")
+        .unwrap();
+    assert_eq!(decision["members"][0]["memberId"], member);
+    assert!(decision["default"].is_null());
+    assert!(decision["selected"].is_null());
+    assert_eq!(folder_snapshot(&instance_dir(&data_dir, id)), before);
+
+    let updated = run_agora_json(
+        &data_dir,
+        &["pack", "add", id, &archive, "--update-member", "--yes"],
+    );
+    assert_success(&updated);
+    let review = parse_json(&updated);
+    assert!(review["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|decision| {
+            decision["kind"] == "local_archive" && decision["selected"]["update_member"] == member
+        }));
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", id]));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 1);
+    assert_eq!(last_member(&listed), member);
+    assert_eq!(
+        std::fs::read(instance_dir(&data_dir, id).join(config)).unwrap(),
+        b"second"
+    );
+
+    let fork = build_mrpack(
+        &data_dir,
+        "Example Kit",
+        &[pack_file(config, b"fork", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", id, &arg(&fork), "--new-member", "--yes"],
+    ));
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", id]));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["members"][0]["member_id"], member);
+    assert_ne!(last_member(&listed), member);
+}
+
 /// The form the CLI documented before pack merging existed still updates the
 /// base pack from an .mrpack.
 #[test]
@@ -1022,4 +1218,372 @@ fn pack_update_with_file_needs_exactly_one_member() {
         "{}",
         stderr_of(&output)
     );
+}
+
+// ---------------------------------------------------------------------------
+// update-preview
+// ---------------------------------------------------------------------------
+
+/// MASTER_SPEC 34.7: `pack update-preview` is the older name for the base
+/// pack's update preview. It must print what the merge command prints, because
+/// it is one review, not a second one over the legacy merge engine.
+#[test]
+fn pack_update_preview_prints_exactly_what_the_merge_dry_run_prints() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "prev", &[installed("mods/sodium.jar", "sodium")]);
+    as_legacy_pack(&data_dir, "prev", &["mods/sodium.jar"]);
+    let newer = build_mrpack(
+        &data_dir,
+        "prev-newer",
+        &[pack_file("config/prev.toml", b"new = true", None)],
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "prev"));
+
+    let preview = run_agora(&data_dir, &["pack", "update-preview", "prev", &arg(&newer)]);
+    let dry_run = run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "prev",
+            "base",
+            "--file",
+            &arg(&newer),
+            "--dry-run",
+        ],
+    );
+    assert_success(&preview);
+    assert_success(&dry_run);
+    assert_eq!(
+        stdout_of(&preview),
+        stdout_of(&dry_run),
+        "update-preview must print what `pack update --file --dry-run` prints"
+    );
+    assert_eq!(stderr_of(&preview), stderr_of(&dry_run));
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "prev")),
+        "a preview must write nothing"
+    );
+
+    let preview_json = parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "update-preview", "prev", &arg(&newer)],
+    ));
+    let dry_run_json = parse_json(&run_agora_json(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "prev",
+            "base",
+            "--file",
+            &arg(&newer),
+            "--dry-run",
+        ],
+    ));
+    assert_eq!(preview_json, dry_run_json);
+}
+
+/// An instance that has an `agora-packs.json` names its base member with a
+/// uuid, not the legacy `base`: the preview follows whichever id the state has,
+/// and the review is the one a merge prints.
+#[test]
+fn pack_update_preview_follows_a_base_member_that_is_not_legacy() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "prev-uuid",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let first = build_mrpack(
+        &data_dir,
+        "prev-uuid-first",
+        &[pack_file("config/a.toml", b"one = 1", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", "prev-uuid", &arg(&first), "--yes"],
+    ));
+    assert!(sidecar_path(&data_dir, "prev-uuid").exists());
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "prev-uuid"]));
+    let base = listed["members"].as_array().expect("members array")[0]["member_id"]
+        .as_str()
+        .expect("a member id")
+        .to_string();
+    assert_ne!(base, "base", "the sidecar names its member: {listed}");
+    // The player edits the config the pack installed: the pack's newer bytes are
+    // then a question the review asks, with the player's file as the default.
+    std::fs::write(
+        instance_dir(&data_dir, "prev-uuid").join("config/a.toml"),
+        "mine = true",
+    )
+    .unwrap();
+    let newer = build_mrpack(
+        &data_dir,
+        "prev-uuid-newer",
+        &[pack_file("config/a.toml", b"one = 2", None)],
+    );
+
+    let preview = run_agora(
+        &data_dir,
+        &["pack", "update-preview", "prev-uuid", &arg(&newer)],
+    );
+    let dry_run = run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "prev-uuid",
+            &base,
+            "--file",
+            &arg(&newer),
+            "--dry-run",
+        ],
+    );
+    assert_success(&preview);
+    assert_success(&dry_run);
+    assert_eq!(stdout_of(&preview), stdout_of(&dry_run));
+    assert!(
+        stdout_of(&preview).contains("config/a.toml"),
+        "the review names the file the pack changes:\n{}",
+        stdout_of(&preview)
+    );
+}
+
+/// An instance with no pack member at all: the preview is the first merge, the
+/// same review the older form of `pack update` prints there, and it writes
+/// nothing.
+#[test]
+fn pack_update_preview_of_an_instance_without_a_pack_previews_the_first_merge() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "prev-empty",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let pack = build_mrpack(
+        &data_dir,
+        "prev-first",
+        &[pack_file("config/first.toml", b"first = true", None)],
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "prev-empty"));
+
+    let output = run_agora(
+        &data_dir,
+        &["pack", "update-preview", "prev-empty", &arg(&pack)],
+    );
+    assert_success(&output);
+    assert_eq!(
+        stdout_of(&output),
+        stdout_of(&run_agora(
+            &data_dir,
+            &["pack", "update", "prev-empty", &arg(&pack), "--dry-run"]
+        )),
+        "with no member to update, the preview is the first merge `pack update` makes"
+    );
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "prev-empty")),
+        "a preview must write nothing"
+    );
+}
+
+/// Pack members exist but the base pack was detached: there is no base pack
+/// whose update to preview, and the refusal names the command to use instead.
+#[test]
+fn pack_update_preview_without_a_base_member_names_the_merge_command() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "prev-detached",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    as_legacy_pack(&data_dir, "prev-detached", &["mods/sodium.jar"]);
+    let kit = build_mrpack(
+        &data_dir,
+        "prev-detached-kit",
+        &[pack_file("config/kit.toml", b"kit = true", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", "prev-detached", &arg(&kit), "--yes"],
+    ));
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "detach", "prev-detached", "base", "--yes"],
+    ));
+    let listed = parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "list", "prev-detached"],
+    ));
+    let members = listed["members"].as_array().expect("members array");
+    assert_eq!(members.len(), 1, "only the merged member is left: {listed}");
+    assert_eq!(members[0]["role"], "merged");
+    let newer = build_mrpack(
+        &data_dir,
+        "prev-detached-newer",
+        &[pack_file("config/kit.toml", b"kit = 2", None)],
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "prev-detached"));
+
+    let output = run_agora(
+        &data_dir,
+        &["pack", "update-preview", "prev-detached", &arg(&newer)],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("pack update"),
+        "the refusal should name the command to use instead:\n{}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "prev-detached")),
+        "a refusal must write nothing"
+    );
+}
+
+#[test]
+fn pack_install_and_add_share_tier_manifest_validation() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "kinds",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let manifest = data_dir.join("tier1.json");
+    std::fs::write(
+        &manifest,
+        serde_json::json!({
+            "name": "Tier One Pack",
+            "minecraft_version": MINECRAFT,
+            "loader": LOADER,
+            "loader_version": LOADER_VERSION,
+            "mods": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let install = run_agora(&data_dir, &["pack", "install", &arg(&manifest), "kinds"]);
+    assert!(!install.status.success());
+    assert!(
+        stderr_of(&install).contains("must have at least one mod"),
+        "pack install must read an Agora pack manifest:\n{}",
+        stderr_of(&install)
+    );
+
+    let add = run_agora(
+        &data_dir,
+        &["pack", "add", "kinds", &arg(&manifest), "--dry-run"],
+    );
+    assert!(!add.status.success());
+    assert!(
+        stderr_of(&add).contains("must have at least one mod"),
+        "pack add must read the same manifest:\n{}",
+        stderr_of(&add)
+    );
+}
+
+#[test]
+fn pack_add_refuses_unasked_local_archive_flags() {
+    let (_tmp, data_dir) = temp_data_dir();
+    let id = "unasked-local-flags";
+    create_instance(&data_dir, id, &[]);
+    let first = build_mrpack(
+        &data_dir,
+        "First Pack",
+        &[pack_file("config/first.toml", b"first", None)],
+    );
+
+    for flag in ["--update-member", "--new-member"] {
+        let refused = run_agora(&data_dir, &["pack", "add", id, &arg(&first), flag, "--yes"]);
+        assert!(
+            !refused.status.success(),
+            "{flag} must be refused when no local-archive question is asked"
+        );
+    }
+
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", id, &arg(&first), "--yes"],
+    ));
+    let before = folder_snapshot(&instance_dir(&data_dir, id));
+
+    for flag in ["--update-member", "--new-member"] {
+        let refused = run_agora(&data_dir, &["pack", "add", id, &arg(&first), flag, "--yes"]);
+        assert!(
+            !refused.status.success(),
+            "{flag} must be refused when the archive is already installed"
+        );
+        assert_eq!(folder_snapshot(&instance_dir(&data_dir, id)), before);
+    }
+}
+
+#[test]
+fn pack_install_reviews_and_applies_through_pack_add() {
+    let (_tmp, data_dir) = temp_data_dir();
+    for id in ["wrapper", "add"] {
+        create_instance(&data_dir, id, &[installed("mods/personal.jar", "personal")]);
+    }
+    let path = data_dir.join("kit.agora-pack.json");
+    std::fs::write(&path, serde_json::json!({
+        "format": "agora-pack/v1",
+        "instance": {"id": "kit", "name": "Kit", "minecraft_version": MINECRAFT,
+                     "loader": LOADER, "loader_version": LOADER_VERSION},
+        "mods": [{"filename": "personal.jar", "sha256": agora_game_minecraft::hash::sha256_hex(b"personal")}]
+    }).to_string()).unwrap();
+    let before = folder_snapshot(&instance_dir(&data_dir, "wrapper"));
+    let dry_run = run_agora_json(
+        &data_dir,
+        &["pack", "install", &arg(&path), "wrapper", "--dry-run"],
+    );
+    assert_success(&dry_run);
+    let review = parse_json(&dry_run);
+    assert_eq!(review["operation"], "add");
+    assert_eq!(folder_snapshot(&instance_dir(&data_dir, "wrapper")), before);
+    let without_yes = run_agora_json(&data_dir, &["pack", "install", &arg(&path), "wrapper"]);
+    assert!(!without_yes.status.success());
+    assert_eq!(parse_json(&without_yes), review);
+    assert_eq!(folder_snapshot(&instance_dir(&data_dir, "wrapper")), before);
+
+    for (id, command) in [
+        (
+            "wrapper",
+            vec![
+                "pack",
+                "install",
+                path.to_str().unwrap(),
+                "wrapper",
+                "--yes",
+            ],
+        ),
+        (
+            "add",
+            vec!["pack", "add", "add", path.to_str().unwrap(), "--yes"],
+        ),
+    ] {
+        assert_success(&run_agora(&data_dir, &command));
+        assert_eq!(
+            std::fs::read(instance_dir(&data_dir, id).join("mods/personal.jar")).unwrap(),
+            b"personal"
+        );
+    }
+    let member = |id| {
+        let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", id]));
+        let mut member = listed["members"][0].clone();
+        let fields = member.as_object_mut().unwrap();
+        fields.remove("member_id");
+        fields.remove("installed_at");
+        member
+    };
+    assert_eq!(member("wrapper"), member("add"));
+    let mods = |id| {
+        let path = instance_dir(&data_dir, id).join("instance_manifest.json");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        manifest["mods"].clone()
+    };
+    assert_eq!(mods("wrapper"), mods("add"));
 }

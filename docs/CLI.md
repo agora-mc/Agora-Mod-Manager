@@ -663,10 +663,10 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 | --- | --- |
 | `agora import <PATH>` | Import a supported local pack |
 | `agora import --url <MRPACK_URL>` | Download and import a Modrinth pack URL |
-| `agora pack install <PATH> <INSTANCE>` | Install an Agora pack manifest into an existing instance |
+| `agora pack install <PATH> <INSTANCE> [flags]` | Review and merge a JSON pack manifest into an existing instance with the `pack add` flags |
 | `agora pack versions <PACK>` | List a curated registry pack's locked releases, newest first |
-| `agora pack curated <PACK> <INSTANCE> --release <VERSION>` | Install a locked release (the instance must be on its Minecraft version and loader) |
-| `agora pack curated <PACK> <INSTANCE>` | Install the pack's flexible recipe against the instance's own Minecraft version |
+| `agora pack curated <PACK> <INSTANCE> --release <VERSION> [flags]` | Review and merge a locked release |
+| `agora pack curated <PACK> <INSTANCE> [flags]` | Review and merge the flexible recipe for the instance's runtime |
 | `agora pack export <INSTANCE> --format mrpack\|agora\|lockfile --out <FILE>` | Export an instance as a Modrinth pack, an Agora pack, or a lockfile |
 | `agora pack review <FILE>` | Show what importing a `.mrpack` or `.agora-pack.json` would do and stage the reviewed copy; prints a review id |
 | `agora pack import <REVIEW_ID> [--name <NAME>] [--import-anyway] [--install-anyway]` | Import exactly the copy `pack review` staged |
@@ -682,11 +682,13 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 | `agora backup import <FILE> [--instance <INSTANCE>] [--fetch-missing]` | Read a backup zip into an instance as a restorable snapshot. Every hash is checked before anything is written; a game backup without its mod bytes is refused, naming every missing item, unless those objects already exist. `--fetch-missing` fetches them first through the same hash-checked catalog path an install uses, after printing the item count and total size; no raw HTTP request is made, and the network settings and Lockdown Mode apply. If any item cannot be fetched the whole import refuses before anything is applied, and fetched objects stay in the store for a retry. A game backup imported into an empty data folder creates the instance's row and manifest through the normal core registration path |
 | `agora backup prune <INSTANCE> [--keep <N>] [--yes]` | Delete snapshots beyond the newest N (default 10) |
 | `agora export <INSTANCE> <DEST> [--world <FOLDER>] [--allow-unverified-loader]` | Export a standalone, ready-to-run server folder |
-| `agora pack update-preview <INSTANCE> <MRPACK>` | Show what a newer .mrpack would change. Changes nothing |
+| `agora pack update-preview <INSTANCE> <MRPACK>` | The older name for `pack update <INSTANCE> <MEMBER> --file <MRPACK> --dry-run`: prints that review. Changes nothing |
 | `agora pack list <INSTANCE> [--json]` | List an instance's pack members: role, kit, source, revision, pins and `adapted_to` |
-| `agora pack add <INSTANCE> <MRPACK> [flags]` | Merge a pack into an existing instance from an .mrpack |
+| `agora pack add <INSTANCE> <ARCHIVE> [flags]` | Merge an `.mrpack`, `.agora-pack.json`, or tier 1/2 manifest into an existing instance |
+| `agora pack add <INSTANCE> --catalog <ID> [--release <R>] [flags]` | Merge a curated catalog pack into an existing instance |
 | `agora pack add <INSTANCE> --provider <P> --project <ID> [--version <V>] [--allow-unverified] [flags]` | Merge a provider's pack into an existing instance |
-| `agora pack update <INSTANCE> [<MEMBER>...] [flags]` | Update one member, or every member, from its provider |
+| `agora pack update <INSTANCE> [<MEMBER>...] [flags]` | Update one member, or every member, from its source |
+| `agora pack update <INSTANCE> <MEMBER> --release <R> [flags]` | Move a catalog member to the chosen locked release |
 | `agora pack update <INSTANCE> <MEMBER> --file <ARCHIVE> [flags]` | Update one member from a local archive |
 | `agora pack remove <INSTANCE> <MEMBER> [flags]` | Remove a merged member, putting back the files it displaced |
 | `agora pack detach <INSTANCE> <MEMBER> [flags]` | Stop tracking a merged member but keep everything it installed |
@@ -698,13 +700,15 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 
 `pack retry` reads the mods from the `.agora-pack.json` file again, so keep the file. `--allow-modrinth-once` lets just these mods come from Modrinth without turning the Modrinth setting on, and `--install-anyway` installs mods that differ from the hash the pack lists, after you have checked them. `pack install-catalog` refuses when the provider's pack no longer matches what the catalog pinned; `--accept-changed` installs it as it is now. `--allow-unverified` works as it does for `pack install --provider`.
 
+`pack install <MANIFEST> <INSTANCE>` uses the `pack add` review and accepts the same merge flags. A tier 1/2 manifest lists Modrinth mods, and a tier 2 manifest can pin an overrides archive by SHA-256. Agora verifies the downloads in staging and records a local pack member on apply. `pack install --provider` and `pack install-catalog` create new instances.
+
 `agora export` writes a folder the player can start with `start.bat` (Windows) or `./start.sh` (Linux/macOS). It copies the mods whose own metadata does not declare them client-only, `config/`, and one world. A mod's side is read from its own declaration: Fabric's `fabric.mod.json` `environment`, Quilt's `quilt.mod.json` environment, and the mod's own `side` in Forge's `mods.toml` or NeoForge's `neoforge.mods.toml`; a dependency's `side` never speaks for the mod. A mod whose side cannot be read is kept and named. The world defaults to the most recently played; `--world` names one, and an unknown name is an error. The loader for the instance's exact Minecraft and loader version comes from the pinned loader catalog and is checked against its hash. Forge and NeoForge installers are verified and run with `--installServer` on first start. Fabric and Quilt download their official installer from the loader's Maven repository (latest `<release>` in its `maven-metadata.xml`), checked against the `.sha512` that repository publishes beside it, and the start script runs that installer in server mode on first start, then starts the launcher jar it wrote. `--allow-unverified-loader` is only for the case where no hash file is published at all; it never overrides a mismatch. The scripts use the instance's memory setting and name the required Java version, and `eula.txt` is written with `eula=false` — Agora never accepts the Minecraft EULA for the player.
 
 The installer commands are the installers' own documented CLI. Fabric: `server -dir . -mcversion <MC> -loader <LOADER> -downloadMinecraft` (`https://github.com/FabricMC/fabric-installer`, `ServerHandler.java` lines 69-94; the handler name is matched in `Main.java` lines 86-89; it writes `fabric-server-launch.jar`, `ServerInstaller.java` line 61). Quilt: `install server <MC> <LOADER> --install-dir=. --download-server` (`https://github.com/QuiltMC/quilt-installer`, `CliInstaller.java` lines 193-275; it writes `quilt-server-launch.jar`, `InstallServer.java` lines 67-70, 109 and 126-129).
 
 `migrate-data` is a dry-run unless `--yes` is supplied. Read every reported conflict before executing it.
 
-`pack curated` plans first and installs nothing if a mod marked `required` has no build for the target; recommended and optional mods without one are listed as left out. Add `--dry-run` to print the plan without installing. Optional dependencies of the pack's mods are not added, because a CLI run cannot answer that prompt.
+`pack curated` uses the same review and apply as `pack add --catalog`. With no `--release`, it resolves the flexible recipe for the instance. A missing required mod blocks the review. The review lists recommended and optional mods that have no build for the target.
 
 `--symlink-saves` makes imported saves depend on the original path. It is not a copy or backup.
 
@@ -972,7 +976,7 @@ agora pack update <INSTANCE> <MRPACK> --yes
 
 `mod pin` keeps one installed file out of update checks, and `mod unpin` lets it be offered again. Pins are stored in the instance manifest. `mod changelog` prints what changed between the installed file and its pending update, from the signed registry. It reports when there is no newer version or when the source published no changelog.
 
-`pack update-preview` compares an .mrpack against the instance and lists the changes, the downloads, and every conflict, without changing anything. `pack update <INSTANCE> <MRPACK>` applies that comparison to the instance's base pack: nothing changes without `--yes`, and `--keep-ours <KEY>` / `--take-theirs <KEY>` answer one path each. To merge a pack, update a member, or remove one, see the next section.
+`pack update-preview` is the older name for `pack update <INSTANCE> <MEMBER> --file <MRPACK> --dry-run`: it prints that command's own review for the instance's base pack and changes nothing. An instance with no pack at all previews the first merge, which is what `pack update <INSTANCE> <MRPACK>` makes there; one whose base pack was detached has no base to preview, and the refusal names `pack update` and the member to give it. The review, its answers and the apply are the next section's.
 
 ### Merging packs into an instance
 
@@ -980,6 +984,7 @@ agora pack update <INSTANCE> <MRPACK> --yes
 agora pack list <INSTANCE>
 agora pack add <INSTANCE> <MRPACK> --dry-run
 agora pack add <INSTANCE> <MRPACK> --yes
+agora pack add <INSTANCE> --catalog <ID> --dry-run
 agora pack add <INSTANCE> --provider modrinth --project <PROJECT_ID> --yes
 agora pack update <INSTANCE> --yes
 agora pack update <INSTANCE> <MEMBER> --file <MRPACK> --yes
@@ -989,7 +994,7 @@ agora pack detach <INSTANCE> <MEMBER> --yes
 
 `pack list` prints every member of an instance: its id, role (`base` for the pack the instance was made from, `merged` for one added later), whether it is a kit, its provider, project and display name, its revision, its Minecraft and loader pins, the pins an adaptation moved it to, and how many files it ships. `--json` prints `{"instance", "legacy", "members"}`, each member with its whole record including its file baseline. An instance that predates pack merging has no `agora-packs.json`; `pack list` then reads the pack it was made from as one `base` member, and writes nothing.
 
-`pack add` merges an .mrpack, or a content provider's pack, into an instance that already exists. What the merge does is MASTER_SPEC 34.4; the CLI asks the questions it produces. Every changing command takes `--dry-run` (plan and print, change nothing), `--json`, and these answers:
+`pack add` merges a local file, a curated catalog pack, or a provider pack into an existing instance. `--catalog` chooses the newest locked release by default and falls back to the flexible recipe when the pack has no locked releases. Give `--release` to choose a locked release. Every changing command takes `--dry-run` to print the review without changing the instance, `--json` for machine-readable output, and the flags below.
 
 | Flag | Meaning |
 | --- | --- |
@@ -998,12 +1003,17 @@ agora pack detach <INSTANCE> <MEMBER> --yes
 | `--keep-mine` | Keep your own file wherever the pack ships a different one (the default) |
 | `--take-pack-files` | Take the pack's file wherever it ships a different one |
 | `--allow-broken` | Apply even though a required dependency or one of the pack's own pins does not hold. Never implied by the other flags |
+| `--migrate` | Move the instance to the incoming pack's exact Minecraft version and loader build, then merge. Takes an undo snapshot even when pack snapshots are disabled |
+| `--adapt` | Resolve the incoming pack's mods for the instance's runtime. The review lists unavailable mods and content whose compatibility could not be checked |
 | `--same-mod <ID>=same\|different` | Answer one look-alike question (repeatable) |
-| `--keep-ours <KEY>` / `--take-theirs <KEY>` | Answer one conflicting path (repeatable), with the keys `pack update-preview` lists |
+| `--keep-ours <KEY>` / `--take-theirs <KEY>` | Answer one conflicting path (repeatable), with the keys the review lists (`pack update-preview` prints the same ones) |
+| `--include-mod <KEY>` / `--exclude-mod <KEY>` | Choose a recommended or optional manifest mod by its review key (repeatable). Recommended mods default to included and optional mods default to excluded |
 
-Without `--yes` a changing command prints the review and writes nothing. Two things refuse outright and name the flag that answers them: a look-alike question (two mods claiming one jar id with no shared project or hash, §34.1 item 6, which has no default), and a broken plan (§34.4: a required dependency missing or at the wrong version, a declared incompatibility, or a file that does not meet the pack's pins) unless `--allow-broken`. A mismatch between the pack's own Minecraft or loader pin and the instance cannot be answered by any flag yet: migrating the instance to the pack's pins, or adapting the pack's mods to the instance, is MASTER_SPEC 34.6 and is not built. The refusal says exactly that.
+When a local file has the same declared pack name as an installed local member, `pack add` asks whether it is a newer version. Agora manifests can declare their name or fall back to their ID. Matching ignores case and surrounding whitespace. Use `--update-member` to update the sole match, `--update-member=ID` to select a match by ID from `pack list`, or `--new-member` to install a separate pack. The JSON review reports the candidates and answer as a `local_archive` decision. Re-adding the same archive bytes reports that the revision is already installed.
 
-`pack update` replaces one member's baseline and runs the same merge for it, from that member's provider or, with `--file`, from a local archive. With no member named it updates every member, and a member that came from a local archive then needs `--file`. `pack update <INSTANCE> <MRPACK>` is the form that predates merging: it updates the instance's base pack, or takes the archive as the instance's first pack when there is none.
+Without `--yes` a changing command prints the review and writes nothing. Look-alike questions need `--same-mod`, and broken plans need `--allow-broken`. When an add or update changes the runtime pins, choose `--migrate` or `--adapt` to get an applicable review. A loader-family change offers only `--adapt`. A migration review includes pins and dependencies that could break other members or personal mods. Unavailable mods are omitted from an adapted member, and its later updates use the recorded target runtime.
+
+`pack update` replaces one member's baseline and runs the same merge for it. A catalog release member updates to the newest locked release, and a recipe member resolves the recipe again. Use `--release <R>` with one catalog member to choose a release, including when moving a recipe member to a release. Local members need `--file`. With no member named, `pack update` updates every member from its source. The older form `pack update <INSTANCE> <MRPACK>` updates the instance's base pack or adds it as the first pack. `pack update-preview <INSTANCE> <MRPACK>` prints that review for the base pack and changes nothing.
 
 `pack remove` drops a merged member: content no other member wants goes, and a path that two sources wrote gets its next layer back, from the bytes kept in the instance's `.agora-displaced/` folder. The base pack cannot be removed; `pack detach` is how its content stays as the player's own — the member is dropped and everything it installed is kept.
 

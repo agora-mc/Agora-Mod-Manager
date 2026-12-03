@@ -3029,6 +3029,14 @@ export interface PackBaselineFile {
   version_id?: string;
 }
 
+/** Serialized `pack_state::PackPins` (snake_case). `null` is "the pack does not
+ *  say", not "any". */
+export interface PackPins {
+  minecraft: string | null;
+  loader: string | null;
+  loader_version: string | null;
+}
+
 /** Serialized `pack_state::PackMember` (snake_case). */
 export interface PackMember {
   member_id: string;
@@ -3040,8 +3048,8 @@ export interface PackMember {
     version_number: string | null;
     archive_sha256: string | null;
   };
-  pins: { minecraft: string | null; loader: string | null; loader_version: string | null };
-  adapted_to: { minecraft: string | null; loader: string | null; loader_version: string | null } | null;
+  pins: PackPins;
+  adapted_to: PackPins | null;
   installed_at: string;
   baseline: PackBaselineFile[];
 }
@@ -3067,11 +3075,40 @@ export interface PackPathVersion {
   sha256: string;
 }
 
+/** How a pack pinned to another Minecraft or loader version is taken
+ *  (MASTER_SPEC §34.6): `pack_merge::PinMismatch`. `migrate` moves the instance
+ *  to the pack's exact pins; `adapt` re-resolves the pack's mods for the
+ *  instance's. The same string is what `packReplan` answers with. */
+export type PinMismatch = 'migrate' | 'adapt';
+
+/** A member whose pins are not the instance's: `pack_merge::MismatchMember`. */
+export interface MismatchMember {
+  memberId: string;
+  name: string;
+  pins: PackPins;
+}
+
+/** A local member an added archive could be a newer version of:
+ *  `pack_merge::LocalArchiveCandidate`. */
+export interface LocalArchiveCandidate {
+  memberId: string;
+  name: string;
+}
+
+/** Answer to "is this a newer version of a member already here?": the same
+ *  value the `localArchive` decision carries as `selected`
+ *  (`pack_merge::LocalArchiveAnswer`). */
+export type LocalArchiveAnswer = 'new_member' | { update_member: string };
+
 /** Serialized `pack_merge::PackDecision`, tagged on `kind`.
  *
  *  `incomingAvailable` distinguishes "the pack offers no single side" from
  *  "the pack drops it" (both leave `incoming` null). `options`, `default` and
- *  `selected` are artifact sha256s; null is the absent version or file. */
+ *  `selected` are artifact sha256s; null is the absent version or file.
+ *
+ *  `localArchive`, `packMod` and `packPinMismatch` are the questions the
+ *  service asks for an archive that may be an update, a catalog pack's
+ *  recommended or optional mods, and a pack pinned to another version. */
 export type PackDecision =
   | {
       kind: 'version';
@@ -3105,6 +3142,31 @@ export type PackDecision =
       selected: PackPathVersion | null;
     }
   | { kind: 'sameMod'; primaryId: string; first: ContentIdentity; second: ContentIdentity }
+  /** No default: the pack can be a member of its own just as easily. */
+  | {
+      kind: 'localArchive';
+      members: LocalArchiveCandidate[];
+      selected: LocalArchiveAnswer | null;
+    }
+  /** `default` is true for a recommended mod and false for an optional one. */
+  | {
+      kind: 'packMod';
+      /** The review's own key: what `choices.packMods` is keyed by. */
+      key: string;
+      modId: string;
+      default: boolean;
+      selected: boolean;
+    }
+  /** No default. `options` is what may be chosen; `migrateUnavailable` says why
+   *  `migrate` is not among them (a loader family that differs can only adapt). */
+  | {
+      kind: 'packPinMismatch';
+      members: MismatchMember[];
+      instance: PackPins;
+      options: PinMismatch[];
+      migrateUnavailable: string | null;
+      selected: PinMismatch | null;
+    }
   | { kind: 'applyAnyway'; selected: boolean };
 
 /** Serialized `pack_merge::PackIssue`, tagged on `kind`. */
@@ -3117,6 +3179,14 @@ export type PackIssue =
       expected: string;
       actual: string | null;
     }
+  /** Adapting would leave this pack mod out: it has no build for the pins. */
+  | { kind: 'adaptationUnavailable'; memberId: string; path: string; reason: string }
+  /** A config, script or datapack: adapting cannot check it, so it ships as-is. */
+  | { kind: 'adaptationUnknown'; memberId: string; path: string; reason: string }
+  /** The migration this change needs is blocked; a null path means the instance. */
+  | { kind: 'migrationBlocker'; path: string | null; reason: string }
+  /** Migrating is not possible at all; the pack-pin question says so too. */
+  | { kind: 'migrationUnavailable'; reason: string }
   | { kind: 'requiredDependency'; path: string; dependency: string; wrongVersion: boolean }
   | { kind: 'declaredIncompatibility'; path: string; incompatible: string }
   | { kind: 'cannotVerify'; path: string; dependency: string | null }
@@ -3146,7 +3216,8 @@ export interface PackReview {
 
 /** The player's answers to a review: `pack_merge::PackChoices`. Answers are
  *  lists because an identity is not a string. `null` keeps a deletion or an
- *  absent file. */
+ *  absent file. Send the whole set each time: an answer can change which
+ *  artifacts — and so which questions — the new plan has. */
 export interface PackChoices {
   versions?: { identity: ContentIdentity; sha256: string | null }[];
   files?: { path: string; sha256: string | null }[];
@@ -3155,6 +3226,13 @@ export interface PackChoices {
   /** `--allow-broken`: apply even though a required dependency or one of the
    *  pack's own pins does not hold. Never implied by another answer. */
   applyAnyway?: boolean;
+  /** `--migrate` / `--adapt` for a pack pinned to another version. No default. */
+  pinMismatch?: PinMismatch;
+  /** `--update-member` / `--new-member` for a local archive. No default. */
+  localArchive?: LocalArchiveAnswer;
+  /** `--include-mod` / `--exclude-mod`, keyed by the review's own `key`: a
+   *  catalog pack's recommended or optional mod. */
+  packMods?: Record<string, boolean>;
 }
 
 /** Every operation the CLI can plan, plus the flags it has for them
@@ -3171,12 +3249,20 @@ export type PackOperationRequest =
       /** `--allow-unverified`: take files this provider publishes no hash for. */
       allowUnverified?: boolean;
     }
+  /** `pack add --catalog <id>`: a curated catalog pack. `release` takes that
+   *  locked release; without it the newest is chosen. */
+  | { kind: 'addCatalog'; catalog: string; release?: string | null }
+  /** `pack add <manifest.json>`: a pack manifest, not an .mrpack. */
+  | { kind: 'addManifest'; manifest: string }
   | { kind: 'updateAll'; allowUnverified?: boolean; whileRunning?: boolean }
+  /** A `release` names one locked release of one catalog member
+   *  (`pack update <member> --release`), so it goes with exactly one member. */
   | {
       kind: 'updateMembers';
       members: string[];
       allowUnverified?: boolean;
       whileRunning?: boolean;
+      release?: string | null;
     }
   | { kind: 'updateFromFile'; memberId: string; archive: string; whileRunning?: boolean }
   | { kind: 'remove'; memberId: string }
@@ -3594,16 +3680,6 @@ export interface OverrideSource {
   asset_name: string;
   sha256?: string;
 }
-
-export interface PackInstallResult {
-  instance_id: string;
-  name: string;
-  mods_installed: number;
-  overrides_extracted: boolean;
-}
-
-export const installPack = (manifestJson: string, instanceId: string) =>
-  invoke<PackInstallResult>('install_pack', { manifestJson, instanceId });
 
 // --- Browse cache (Rust-backed, paginated) ---
 

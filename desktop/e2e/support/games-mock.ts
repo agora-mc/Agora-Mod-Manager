@@ -129,6 +129,31 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
               first: { project: 'iris' },
               second: { provider_project: { provider: 'modrinth', project: 'iris-shaders' } },
             },
+            // The pack is pinned to another loader family, so migrating is not offered: the
+            // one answer left is adapting it to the instance's pins (MASTER_SPEC §34.6).
+            {
+              kind: 'packPinMismatch',
+              members: [
+                {
+                  memberId: 'member-2',
+                  name: 'Optimization Kit',
+                  pins: { minecraft: '1.20.1', loader: 'forge', loader_version: null },
+                },
+              ],
+              instance: { minecraft: '1.21', loader: 'fabric', loader_version: '0.19.5' },
+              options: ['adapt'],
+              migrateUnavailable: 'The pack is a forge pack, so the instance cannot migrate to it.',
+              selected: null,
+            },
+            // A catalog pack's optional mod (`default: false` means optional, not recommended).
+            // It has a default, so it does not block the change on its own.
+            {
+              kind: 'packMod',
+              key: 'sodium-extra',
+              modId: 'sodium-extra',
+              default: false,
+              selected: false,
+            },
           ],
           issues: [],
         },

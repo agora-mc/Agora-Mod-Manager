@@ -2421,5 +2421,65 @@ class AuditLogTests(unittest.TestCase):
         self.assertEqual(_compile._governance_event_audit_rows(None), [])
 
 
+class KitsReviewTests(unittest.TestCase):
+    """Adversarial review tests for pack_role: "kit" manifest validation."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.registry = self.tmp / "registry"
+        self.registry.mkdir()
+        write_empty_known_conflicts(self.registry)
+        patches = [
+            mock.patch.object(_compile, "REGISTRY_DIR", self.registry),
+            mock.patch.object(_compile, "_hydrate_modrinth_metadata", lambda items: None),
+            mock.patch.object(_compile, "_hydrate_modrinth_versions", lambda items: None),
+            mock.patch.object(_compile, "_hydrate_version_changelogs", lambda items: []),
+            mock.patch.object(_compile, "_load_github_token", lambda: None),
+            mock.patch.object(
+                _compile, "manifest_date_added", lambda path: "2026-01-01T00:00:00+00:00"
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        sodium = {
+            "id": "sodium",
+            "name": "Sodium",
+            "content_type": "mod",
+            "download_strategy": "github_release",
+            "source_identifier": "CaffeineMC/sodium",
+        }
+        mod_path = self.registry / "mods" / "sodium.json"
+        mod_path.parent.mkdir(parents=True, exist_ok=True)
+        mod_path.write_text(json.dumps(sodium), encoding="utf-8")
+
+    def compile_manifest(self, rel, data):
+        path = self.registry / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        out = self.tmp / "out" / "registry.db"
+        _compile.compile_registry(
+            out, skip_sign=True, no_governance_write=True, governance_mode_str="off"
+        )
+
+    def test_technic_pack_cannot_carry_kit_role(self):
+        manifest = {
+            "id": "technic-kit",
+            "name": "Technic Kit",
+            "content_type": "pack",
+            "pack_role": "kit",
+            "download_strategy": "technic_pack",
+            "source_identifier": "https://example.com/packs/technic-kit-1.0.zip",
+            "sha256": "b" * 64,
+            "compatible_versions": [
+                {"mc_version": "1.20.1", "loader": "forge", "mod_version": "1.0"}
+            ],
+            "mods": [{"id": "sodium", "status": "required"}],
+        }
+        with self.assertRaises(SystemExit):
+            self.compile_manifest("packs/technic-kit.json", manifest)
+
+
 if __name__ == "__main__":
     unittest.main()

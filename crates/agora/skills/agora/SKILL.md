@@ -209,6 +209,8 @@ agora pack update <ID> <MRPACK> --yes
 agora pack list <ID>
 agora pack add <ID> <MRPACK> --dry-run
 agora pack add <ID> <MRPACK> --yes
+agora pack add <ID> --catalog <PACK> --dry-run
+agora pack add <ID> <MANIFEST.json> --dry-run
 agora pack update <ID> --yes
 agora pack remove <ID> <MEMBER> --yes
 agora pack detach <ID> <MEMBER> --yes
@@ -223,9 +225,18 @@ update checks until it is unpinned.
 already exists. Their defaults are the safe ones: the installed version of a mod and the person's
 own file win. Run the command with `--dry-run` first, show them the grouped review, and only then
 add `--yes`. `--take-pack`, `--take-pack-files` and `--allow-broken` replace their content or
-accept a broken dependency graph, so ask before using them. Two refusals are not defaults and need
-the person: a look-alike question (`--same-mod <ID>=same|different`) and a pack pinned to another
-Minecraft or loader version, which no flag answers yet.
+accept a broken dependency graph, so ask before using them. Ask the person to answer a look-alike
+question with `--same-mod <ID>=same|different` and to choose `--migrate` or `--adapt` when the
+pack's runtime pins differ. The review lists the choices it can apply.
+
+`agora pack update-preview <ID> <MRPACK>` prints the same review as `agora pack update <ID> <MEMBER>
+--file <MRPACK> --dry-run`. `pack install <MANIFEST> <INSTANCE>` and `pack curated <PACK> <INSTANCE>`
+use the same merge review and need `--yes` to apply. `pack add --catalog` picks the newest locked
+release or the recipe when there are no releases. `pack curated` picks the flexible recipe by default.
+Both accept `--release <R>`. `pack update <ID> <MEMBER> --release <R>` chooses a release for a
+catalog member. Without it, release members advance to the newest locked release and recipe members
+resolve the recipe again. Choose with `--include-mod <KEY>` or `--exclude-mod <KEY>` when the person
+wants to change a review's defaults of including recommended mods and leaving out optional mods.
 
 ## Instance maintenance and templates
 

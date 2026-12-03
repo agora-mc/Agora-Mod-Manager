@@ -1,12 +1,8 @@
-//! `agora instance updates`, `agora mod pin|unpin|changelog`, and
-//! `agora pack update-preview|update`.
+//! `agora instance updates` and `agora mod pin|unpin|changelog`.
 //!
 //! Each handler is an adapter. The update check and its cache, the batch plan,
 //! the registry changelogs and the pack merge are `agora-core` services that the
 //! desktop app calls too, so nothing here decides what counts as an update.
-
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use agora_core::ctx::Ctx;
 use agora_core::models::{InstalledMod, InstanceManifest};
@@ -17,8 +13,6 @@ use agora_game_minecraft::install_pipeline::{
     PlanOverrides, RequestSource,
 };
 use agora_game_minecraft::install_service::InstallService;
-use agora_game_minecraft::pack_merge::PlanActionKind;
-use agora_game_minecraft::pack_update::PackUpdatePreview;
 use agora_game_minecraft::update_cache::{ItemErrorPolicy, UpdateCheckOptions, UpdateInfo};
 
 use crate::cli_mods::{
@@ -390,99 +384,6 @@ pub async fn mod_changelog(
             None => println!("== {} ==", entry.version),
         }
         println!("{}\n", entry.changelog.trim_end());
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// agora pack update-preview | update
-// ---------------------------------------------------------------------------
-
-/// Load the instance and build the offline preview of an .mrpack update.
-fn load_pack_preview(
-    ctx: &Ctx,
-    instance: &str,
-    mrpack: &Path,
-) -> anyhow::Result<(PathBuf, PackUpdatePreview)> {
-    let sanitized = agora_core::paths::sanitize_id(instance);
-    let instance_dir = ctx.paths.instance_dir(&sanitized)?;
-    let preview = agora_game_minecraft::pack_update::preview_pack_update_for_instance(
-        ctx,
-        &sanitized,
-        &instance_dir,
-        mrpack,
-    )?;
-    Ok((instance_dir, preview))
-}
-
-fn print_pack_preview(instance: &str, preview: &PackUpdatePreview) {
-    match &preview.pack_version_id {
-        Some(version) => println!(
-            "Pack update for '{instance}': {} ({version})",
-            preview.pack_name
-        ),
-        None => println!("Pack update for '{instance}': {}", preview.pack_name),
-    }
-    if preview.plan.baseline_missing {
-        println!(
-            "Warning: this instance has no record of what its pack installed, so every edited file shows as a conflict."
-        );
-    }
-
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for action in &preview.plan.actions {
-        if !matches!(action.kind, PlanActionKind::Keep) {
-            *counts.entry(action.kind.as_str()).or_default() += 1;
-        }
-    }
-    if counts.is_empty() {
-        println!("No file changes.");
-    } else {
-        println!("Changes:");
-        for (kind, count) in &counts {
-            println!("  {kind}: {count}");
-        }
-    }
-
-    println!(
-        "Downloads: {} file(s), {} bytes{}",
-        preview.files_needing_download,
-        preview.download_bytes,
-        if preview.size_unknown_count > 0 {
-            " (some sizes unknown)"
-        } else {
-            ""
-        }
-    );
-    if preview.content_uncertain() > 0 {
-        println!(
-            "Estimated: {} mod jar(s) are not fetched yet, so their content is checked when you apply.",
-            preview.content_uncertain()
-        );
-    }
-
-    if preview.plan.conflicts.is_empty() {
-        println!("Conflicts: none.");
-    } else {
-        println!("Conflicts (answer each with --keep-ours <KEY> or --take-theirs <KEY>):");
-        for conflict in &preview.plan.conflicts {
-            println!("  {}: {}", conflict.key, conflict.message);
-        }
-    }
-}
-
-/// Preview what a newer .mrpack would change. Changes nothing.
-pub fn pack_update_preview(
-    ctx: &Ctx,
-    instance: &str,
-    mrpack: &Path,
-    json: bool,
-) -> anyhow::Result<()> {
-    let (_, preview) = load_pack_preview(ctx, instance, mrpack)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&preview)?);
-    } else {
-        print_pack_preview(instance, &preview);
     }
     Ok(())
 }

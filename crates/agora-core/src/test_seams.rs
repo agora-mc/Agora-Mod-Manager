@@ -87,12 +87,41 @@ struct Seams {
     /// Between a user-files catch-up's check of a session and the lock its restore takes: the
     /// window where another restore can finish that session and another one start.
     user_files_recovery_checked: Mutex<Option<ObjectCollectionHook>>,
+    pack_migration_interruption: Mutex<Option<PackMigrationInterruption>>,
+    pack_migration_interruptions: AtomicUsize,
     #[cfg(test)]
     snapshot_migration_stop_after_place: Mutex<Option<usize>>,
     #[cfg(test)]
     snapshot_migration_stops: AtomicUsize,
     #[cfg(test)]
     snapshot_migration_before_unlink: Mutex<Option<SnapshotMigrationUnlinkHook>>,
+}
+
+/// Simulate an error or process loss after migration commits and before the pack merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackMigrationInterruption {
+    FailMerge,
+    Crash,
+}
+
+impl TestSeams {
+    pub fn set_pack_migration_interruption(&self, interruption: PackMigrationInterruption) {
+        *slot(&self.0.pack_migration_interruption) = Some(interruption);
+    }
+
+    pub fn take_pack_migration_interruption(&self) -> Option<PackMigrationInterruption> {
+        let interruption = slot(&self.0.pack_migration_interruption).take();
+        if interruption.is_some() {
+            self.0
+                .pack_migration_interruptions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        interruption
+    }
+
+    pub fn pack_migration_interruptions(&self) -> usize {
+        self.0.pack_migration_interruptions.load(Ordering::Relaxed)
+    }
 }
 
 type ObjectCollectionHook = Arc<dyn Fn() + Send + Sync>;

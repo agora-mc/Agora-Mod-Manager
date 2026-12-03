@@ -13,7 +13,7 @@
 //! [`REVIEW_TTL`] — is refused, never answered with a fresh plan: a plan the
 //! player has not seen must never be the one that gets applied.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -23,14 +23,16 @@ use serde::{Deserialize, Serialize};
 
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
-use agora_core::pack_state::{self, ContentIdentity, PackMember, SameModAnswer};
+use agora_core::pack_state::{self, ContentIdentity, PackMember, PackPins, SameModAnswer};
 use agora_core::task_scheduler::BlockingPriority;
 use agora_game_api::{PresentKind, Probe};
 use agora_game_minecraft::pack_planner::{
-    Decision, Issue, PathVersion, Plan, ReviewChoices, VersionReason,
+    Decision, Issue, LocalArchiveChoice, PathVersion, PinMismatchChoice, Plan, ReviewChoices,
+    VersionReason,
 };
 use agora_game_minecraft::pack_service::{
-    PackApplyOutcome, PackOperation, PackService, ProviderRelease, ReviewedPackPlan,
+    CatalogSelection, PackApplyOutcome, PackOperation, PackService, ProviderRelease,
+    ReviewedPackPlan,
 };
 
 /// How long an open review stays usable. It holds staged downloads in the data
@@ -199,22 +201,36 @@ pub enum PackOperationRequest {
         #[serde(default)]
         allow_unverified: bool,
     },
-    /// Update every member from the provider it came from.
+    /// Merge a catalog pack (`pack add --catalog`, §34.1 item 5). A `release`
+    /// takes that locked release; without one the newest is chosen.
+    AddCatalog {
+        catalog: String,
+        #[serde(default)]
+        release: Option<String>,
+    },
+    /// Merge a pack manifest (`pack add <manifest.json>`), not an .mrpack.
+    AddManifest { manifest: PathBuf },
+    /// Update every member from the source it came from.
     UpdateAll {
         #[serde(default)]
         allow_unverified: bool,
         #[serde(default)]
         while_running: bool,
     },
-    /// Update these members from their providers.
+    /// Update these members from their sources. A `release` names one locked
+    /// release of one catalog member (`pack update <member> --release`); the
+    /// service refuses it for any other member, so it is not offered on
+    /// `updateAll`.
     UpdateMembers {
         members: Vec<String>,
         #[serde(default)]
         allow_unverified: bool,
         #[serde(default)]
         while_running: bool,
+        #[serde(default)]
+        release: Option<String>,
     },
-    /// Update one member from a local archive instead of its provider.
+    /// Update one member from a local archive instead of its source.
     UpdateFromFile {
         member_id: String,
         archive: PathBuf,
@@ -235,10 +251,13 @@ enum PlanRequest {
         while_running: bool,
     },
     ProviderAdd(ProviderRelease),
-    ProviderUpdate {
+    /// `plan_source_update`: one member per source — a content provider, or a
+    /// catalog pack, which is the only source a named release means anything for.
+    SourceUpdate {
         members: Vec<String>,
         allow_unverified: bool,
         while_running: bool,
+        release: Option<String>,
     },
 }
 
@@ -260,22 +279,36 @@ impl PackOperationRequest {
                 version,
                 allow_unverified,
             }),
+            Self::AddCatalog { catalog, release } => PlanRequest::Operation {
+                operation: PackOperation::AddCatalog {
+                    id: catalog,
+                    selection: release.map_or(CatalogSelection::Latest, CatalogSelection::Release),
+                },
+                while_running: false,
+            },
+            Self::AddManifest { manifest } => PlanRequest::Operation {
+                operation: PackOperation::AddManifest(manifest),
+                while_running: false,
+            },
             Self::UpdateAll {
                 allow_unverified,
                 while_running,
-            } => PlanRequest::ProviderUpdate {
+            } => PlanRequest::SourceUpdate {
                 members: Vec::new(),
                 allow_unverified,
                 while_running,
+                release: None,
             },
             Self::UpdateMembers {
                 members,
                 allow_unverified,
                 while_running,
-            } => PlanRequest::ProviderUpdate {
+                release,
+            } => PlanRequest::SourceUpdate {
                 members,
                 allow_unverified,
                 while_running,
+                release,
             },
             Self::UpdateFromFile {
                 member_id,
@@ -300,9 +333,13 @@ impl PackOperationRequest {
 /// The player's answers to a review, as `pack_replan` takes them.
 ///
 /// The planner keys its answers by content identity, which is not a string, so
-/// these are lists rather than JSON objects. Everything here comes from a
+/// those are lists rather than JSON objects. Everything here comes from a
 /// decision the review showed: an id or hash invented by the caller is refused
-/// by the planner, not resolved here.
+/// by the planner, not resolved here. The one-value answers ([`PinMismatch`],
+/// [`LocalArchiveAnswer`]) serialize exactly as they deserialize, so the
+/// `selected` field of the decision is what goes back in. Replanning with the
+/// full set each time is expected: an answer can change which artifacts and
+/// therefore which questions the plan has.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PackChoices {
@@ -317,6 +354,75 @@ pub struct PackChoices {
     /// `--allow-broken`: apply even though a required dependency or the pack's
     /// own pin does not hold. Never implied by another answer.
     pub apply_anyway: bool,
+    /// `--migrate` / `--adapt`: how a pack pinned to another version is taken
+    /// (§34.6). No default; adapt is the only answer a loader mismatch allows.
+    pub pin_mismatch: Option<PinMismatch>,
+    /// `--update-member` / `--new-member`: is a local archive a newer version of
+    /// a member already here, or a member of its own? No default.
+    pub local_archive: Option<LocalArchiveAnswer>,
+    /// `--include-mod` / `--exclude-mod`, keyed by the review's own key: a
+    /// catalog pack's recommended or optional mod.
+    pub pack_mods: BTreeMap<String, bool>,
+}
+
+/// How a pack whose pins differ from the instance is resolved (MASTER_SPEC
+/// §34.6). Serialized as `migrate` / `adapt`, the same strings the decision's
+/// `selected` and `options` carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMismatch {
+    /// Move the instance to the pack's exact pins.
+    Migrate,
+    /// Re-resolve the pack's mods for the instance's pins.
+    Adapt,
+}
+
+impl From<PinMismatchChoice> for PinMismatch {
+    fn from(choice: PinMismatchChoice) -> Self {
+        match choice {
+            PinMismatchChoice::Migrate => Self::Migrate,
+            PinMismatchChoice::Adapt => Self::Adapt,
+        }
+    }
+}
+
+impl From<PinMismatch> for PinMismatchChoice {
+    fn from(answer: PinMismatch) -> Self {
+        match answer {
+            PinMismatch::Migrate => Self::Migrate,
+            PinMismatch::Adapt => Self::Adapt,
+        }
+    }
+}
+
+/// Whether a local archive updates a member already here or becomes a new one.
+/// Serialized the way the decision's `selected` reports it: `"new_member"`, or
+/// `{"update_member": "<member id>"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalArchiveAnswer {
+    /// It is a newer version of this member.
+    UpdateMember(String),
+    /// It is a member of its own.
+    NewMember,
+}
+
+impl From<LocalArchiveChoice> for LocalArchiveAnswer {
+    fn from(choice: LocalArchiveChoice) -> Self {
+        match choice {
+            LocalArchiveChoice::UpdateMember(member_id) => Self::UpdateMember(member_id),
+            LocalArchiveChoice::NewMember => Self::NewMember,
+        }
+    }
+}
+
+impl From<LocalArchiveAnswer> for LocalArchiveChoice {
+    fn from(answer: LocalArchiveAnswer) -> Self {
+        match answer {
+            LocalArchiveAnswer::UpdateMember(member_id) => Self::UpdateMember(member_id),
+            LocalArchiveAnswer::NewMember => Self::NewMember,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,6 +482,9 @@ impl PackChoices {
                 .collect(),
             same_mod: self.same_mod,
             apply_anyway: self.apply_anyway,
+            pin_mismatch: self.pin_mismatch.map(PinMismatchChoice::from),
+            local_archive: self.local_archive.map(LocalArchiveChoice::from),
+            pack_mods: self.pack_mods,
         }
     }
 }
@@ -471,8 +580,52 @@ pub enum PackDecision {
         first: ContentIdentity,
         second: ContentIdentity,
     },
+    /// Is this archive a newer version of a local member already here? No
+    /// default: the pack can be a member of its own just as easily.
+    LocalArchive {
+        /// The same-name local members the archive could update.
+        members: Vec<LocalArchiveCandidate>,
+        selected: Option<LocalArchiveAnswer>,
+    },
+    /// A catalog pack's recommended (`default: true`) or optional mod. Inclusion
+    /// has a default, so the change can apply without an answer.
+    PackMod {
+        /// The review's own key: what `pack_mods` answers.
+        key: String,
+        mod_id: String,
+        default: bool,
+        selected: bool,
+    },
+    /// The pack is pinned to another Minecraft or loader version, so it cannot
+    /// be merged as it stands (§34.6). No default; `options` is what may be
+    /// chosen, and `migrate_unavailable` says why migrate is not one of them.
+    PackPinMismatch {
+        members: Vec<MismatchMember>,
+        instance: PackPins,
+        options: Vec<PinMismatch>,
+        migrate_unavailable: Option<String>,
+        selected: Option<PinMismatch>,
+    },
     /// Present when something the planner found could be accepted unasked.
     ApplyAnyway { selected: bool },
+}
+
+/// One member whose pins are not the instance's, as the pin-mismatch question
+/// names it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MismatchMember {
+    pub member_id: String,
+    pub name: String,
+    pub pins: PackPins,
+}
+
+/// One local member an added archive could be a newer version of.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalArchiveCandidate {
+    pub member_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -500,6 +653,31 @@ pub enum PackIssue {
         path: Option<String>,
         expected: String,
         actual: Option<String>,
+    },
+    /// A pack mod could not be re-resolved for the instance's pins, so adapting
+    /// would leave it out.
+    AdaptationUnavailable {
+        member_id: String,
+        path: String,
+        reason: String,
+    },
+    /// A pack file that cannot be checked for the instance's pins (a config, a
+    /// script, a datapack): adapting leaves it as the pack ships it.
+    AdaptationUnknown {
+        member_id: String,
+        path: String,
+        reason: String,
+    },
+    /// A migration this change would need is blocked; with no path it is the
+    /// instance, not one file.
+    MigrationBlocker {
+        path: Option<String>,
+        reason: String,
+    },
+    /// Migrating to the pack's pins is not possible at all, which is what
+    /// `migrate_unavailable` on the pack-pin question reports.
+    MigrationUnavailable {
+        reason: String,
     },
     RequiredDependency {
         path: String,
@@ -626,6 +804,54 @@ fn decision_view(decision: &Decision) -> PackDecision {
             first: first.clone(),
             second: second.clone(),
         },
+        Decision::LocalArchive {
+            candidates,
+            selected,
+        } => PackDecision::LocalArchive {
+            members: candidates
+                .iter()
+                .map(|member| LocalArchiveCandidate {
+                    member_id: member.member_id.clone(),
+                    name: member.name.clone(),
+                })
+                .collect(),
+            selected: selected.clone().map(LocalArchiveAnswer::from),
+        },
+        Decision::PackMod {
+            key,
+            mod_id,
+            default,
+            selected,
+        } => PackDecision::PackMod {
+            key: key.clone(),
+            mod_id: mod_id.clone(),
+            default: *default,
+            selected: *selected,
+        },
+        Decision::PackPinMismatch {
+            members,
+            instance,
+            migrate_unavailable,
+            selected,
+        } => PackDecision::PackPinMismatch {
+            members: members
+                .iter()
+                .map(|member| MismatchMember {
+                    member_id: member.member_id.clone(),
+                    name: member.name.clone(),
+                    pins: member.pins.clone(),
+                })
+                .collect(),
+            instance: instance.clone(),
+            // The same options the CLI reports: adapt is always offered,
+            // migrating only when the target can be worked out.
+            options: match migrate_unavailable {
+                Some(_) => vec![PinMismatch::Adapt],
+                None => vec![PinMismatch::Migrate, PinMismatch::Adapt],
+            },
+            migrate_unavailable: migrate_unavailable.clone(),
+            selected: selected.map(PinMismatch::from),
+        },
         Decision::ApplyAnyway { selected } => PackDecision::ApplyAnyway {
             selected: *selected,
         },
@@ -647,6 +873,31 @@ fn issue_view(issue: &Issue) -> PackIssue {
             path: path.clone(),
             expected: expected.clone(),
             actual: actual.clone(),
+        },
+        Issue::AdaptationUnavailable {
+            member_id,
+            path,
+            reason,
+        } => PackIssue::AdaptationUnavailable {
+            member_id: member_id.clone(),
+            path: path.clone(),
+            reason: reason.clone(),
+        },
+        Issue::AdaptationUnknown {
+            member_id,
+            path,
+            reason,
+        } => PackIssue::AdaptationUnknown {
+            member_id: member_id.clone(),
+            path: path.clone(),
+            reason: reason.clone(),
+        },
+        Issue::MigrationBlocker { path, reason } => PackIssue::MigrationBlocker {
+            path: path.clone(),
+            reason: reason.clone(),
+        },
+        Issue::MigrationUnavailable { reason } => PackIssue::MigrationUnavailable {
+            reason: reason.clone(),
         },
         Issue::RequiredDependency {
             path,
@@ -793,15 +1044,16 @@ pub async fn pack_plan(
                 .plan_provider_add(&instance_id, &registry, release)
                 .await?
         }
-        PlanRequest::ProviderUpdate {
+        PlanRequest::SourceUpdate {
             members,
             allow_unverified,
             while_running,
+            release,
         } => {
             let registry = crate::providers::registry(&app)?;
             PackService::new(ctx.clone())
                 .with_allow_while_running(while_running)
-                .plan_provider_update(&instance_id, &registry, &members, allow_unverified)
+                .plan_source_update(&instance_id, &registry, &members, allow_unverified, release)
                 .await?
         }
     };
@@ -1050,20 +1302,167 @@ mod tests {
             "members": ["member-2"],
             "allowUnverified": true,
             "whileRunning": true,
+            "release": "release-2",
         }))
         .expect("the frontend's shape");
         assert!(matches!(
             request.into_plan_request(),
-            PlanRequest::ProviderUpdate {
+            PlanRequest::SourceUpdate {
                 allow_unverified: true,
                 while_running: true,
+                release: Some(release),
                 ..
-            }
+            } if release == "release-2"
         ));
         // A kind the CLI has no operation for is refused, not guessed at.
         assert!(serde_json::from_value::<PackOperationRequest>(
             serde_json::json!({ "kind": "installEverything" })
         )
         .is_err());
+    }
+
+    /// The three questions the service added for catalog packs, manifests and
+    /// version mismatch (§34.4/§34.6): the tags, the "no default" and the
+    /// adapt-only case all reach the UI as the wrappers declare them.
+    #[test]
+    fn the_new_questions_reach_the_ui_with_the_keys_the_wrappers_declare() {
+        let mismatch = PackDecision::PackPinMismatch {
+            members: vec![MismatchMember {
+                member_id: "member-2".into(),
+                name: "Optimization Kit".into(),
+                pins: PackPins {
+                    minecraft: Some("1.20.1".into()),
+                    loader: Some("forge".into()),
+                    loader_version: None,
+                },
+            }],
+            instance: PackPins {
+                minecraft: Some("1.21".into()),
+                loader: Some("fabric".into()),
+                loader_version: Some("0.19.5".into()),
+            },
+            // The loader family differs, so migrating is not offered.
+            options: vec![PinMismatch::Adapt],
+            migrate_unavailable: Some("The pack is a forge pack.".into()),
+            selected: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&mismatch).expect("serialise"),
+            serde_json::json!({
+                "kind": "packPinMismatch",
+                "members": [{
+                    "memberId": "member-2",
+                    "name": "Optimization Kit",
+                    "pins": { "minecraft": "1.20.1", "loader": "forge", "loader_version": null },
+                }],
+                "instance": { "minecraft": "1.21", "loader": "fabric", "loader_version": "0.19.5" },
+                "options": ["adapt"],
+                "migrateUnavailable": "The pack is a forge pack.",
+                "selected": null,
+            })
+        );
+
+        let local = PackDecision::LocalArchive {
+            members: vec![LocalArchiveCandidate {
+                member_id: "member-2".into(),
+                name: "Optimization Kit".into(),
+            }],
+            selected: Some(LocalArchiveAnswer::UpdateMember("member-2".into())),
+        };
+        assert_eq!(
+            serde_json::to_value(&local).expect("serialise"),
+            serde_json::json!({
+                "kind": "localArchive",
+                "members": [{ "memberId": "member-2", "name": "Optimization Kit" }],
+                "selected": { "update_member": "member-2" },
+            })
+        );
+
+        let optional = PackDecision::PackMod {
+            key: "sodium-extra".into(),
+            mod_id: "sodium-extra".into(),
+            default: false,
+            selected: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&optional).expect("serialise"),
+            serde_json::json!({
+                "kind": "packMod",
+                "key": "sodium-extra",
+                "modId": "sodium-extra",
+                "default": false,
+                "selected": false,
+            })
+        );
+    }
+
+    /// The four findings the service added, and that the answers the review's
+    /// `selected` fields carry go back in unchanged.
+    #[test]
+    fn the_new_findings_and_answers_keep_their_names() {
+        let issues = [
+            PackIssue::AdaptationUnavailable {
+                member_id: "member-2".into(),
+                path: "mods/sodium.jar".into(),
+                reason: "No build for 1.21.".into(),
+            },
+            PackIssue::AdaptationUnknown {
+                member_id: "member-2".into(),
+                path: "config/sodium-options.json".into(),
+                reason: "A config cannot be checked.".into(),
+            },
+            PackIssue::MigrationBlocker {
+                path: Some("mods/x.jar".into()),
+                reason: "Needs Java 21.".into(),
+            },
+            PackIssue::MigrationUnavailable {
+                reason: "No build for 1.20.1.".into(),
+            },
+        ];
+        let json: Vec<serde_json::Value> = issues
+            .iter()
+            .map(|issue| serde_json::to_value(issue).expect("serialise"))
+            .collect();
+        assert_eq!(
+            json,
+            vec![
+                serde_json::json!({
+                    "kind": "adaptationUnavailable",
+                    "memberId": "member-2",
+                    "path": "mods/sodium.jar",
+                    "reason": "No build for 1.21.",
+                }),
+                serde_json::json!({
+                    "kind": "adaptationUnknown",
+                    "memberId": "member-2",
+                    "path": "config/sodium-options.json",
+                    "reason": "A config cannot be checked.",
+                }),
+                serde_json::json!({
+                    "kind": "migrationBlocker",
+                    "path": "mods/x.jar",
+                    "reason": "Needs Java 21.",
+                }),
+                serde_json::json!({
+                    "kind": "migrationUnavailable",
+                    "reason": "No build for 1.20.1.",
+                }),
+            ]
+        );
+
+        // `selected` is what goes back, so the parser must read it.
+        let choices: PackChoices = serde_json::from_value(serde_json::json!({
+            "pinMismatch": "adapt",
+            "localArchive": { "update_member": "member-2" },
+            "packMods": { "sodium-extra": true },
+        }))
+        .expect("the frontend's answers");
+        let choices = choices.into_review_choices();
+        assert_eq!(choices.pin_mismatch, Some(PinMismatchChoice::Adapt));
+        assert_eq!(
+            choices.local_archive,
+            Some(LocalArchiveChoice::UpdateMember("member-2".into()))
+        );
+        assert_eq!(choices.pack_mods.get("sodium-extra"), Some(&true));
     }
 }

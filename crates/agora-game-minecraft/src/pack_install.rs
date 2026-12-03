@@ -1,7 +1,4 @@
-use crate::override_sanitizer;
-use agora_core::ctx::Ctx;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackManifest {
@@ -31,19 +28,11 @@ pub struct OverrideSource {
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackInstallResult {
-    pub instance_id: String,
-    pub name: String,
-    pub mods_installed: usize,
-    pub overrides_extracted: bool,
-}
-
 fn is_valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn validate_override_source(source: &OverrideSource) -> Result<&str, String> {
+pub(crate) fn validate_override_source(source: &OverrideSource) -> Result<&str, String> {
     if source.source_type != "github_release" {
         return Err(format!(
             "Unsupported override source type: {}",
@@ -85,61 +74,6 @@ fn validate_override_source(source: &OverrideSource) -> Result<&str, String> {
     Ok(sha256)
 }
 
-async fn modrinth_version_download_url(
-    clients: &dyn agora_game_api::GameHttp,
-    project_id: &str,
-    version: Option<&str>,
-) -> Result<(String, String, String), String> {
-    let url = format!(
-        "https://api.modrinth.com/v2/project/{}/version",
-        urlencoding::encode(project_id)
-    );
-
-    let versions: Vec<serde_json::Value> = crate::host_http::checked_get_json(
-        clients,
-        crate::host_http::ClientCategory::Modrinth,
-        &url,
-    )
-    .await
-    .map_err(|e| format!("Modrinth API request failed: {e}"))?;
-
-    let selected = if let Some(ver) = version {
-        versions
-            .iter()
-            .find(|v| v["version_number"].as_str() == Some(ver))
-            .ok_or_else(|| format!("Version '{}' not found for project '{}'", ver, project_id))?
-    } else {
-        versions
-            .first()
-            .ok_or_else(|| format!("No versions found for project '{}'", project_id))?
-    };
-
-    let files = selected["files"]
-        .as_array()
-        .ok_or_else(|| "Modrinth response missing 'files' array".to_string())?;
-
-    let primary = files
-        .iter()
-        .find(|f| f["primary"].as_bool() == Some(true))
-        .or_else(|| files.first())
-        .ok_or_else(|| "No files found in version".to_string())?;
-
-    let download_url = primary["url"]
-        .as_str()
-        .ok_or_else(|| "Missing download URL".to_string())?
-        .to_string();
-    let filename = primary["filename"]
-        .as_str()
-        .ok_or_else(|| "Missing filename".to_string())?
-        .to_string();
-    let sha1 = primary["hashes"]["sha1"]
-        .as_str()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
-    Ok((download_url, filename, sha1))
-}
-
 /// Parse a pack manifest from JSON string.
 pub fn parse_pack_manifest(json: &str) -> Result<PackManifest, String> {
     let manifest: PackManifest =
@@ -173,200 +107,13 @@ pub fn parse_pack_manifest(json: &str) -> Result<PackManifest, String> {
     Ok(manifest)
 }
 
-/// Download the override bundle from GitHub release and extract to target_dir.
-async fn download_and_extract_overrides(
-    _client: &reqwest::Client,
-    source: &OverrideSource,
-    target_dir: &Path,
-) -> Result<bool, String> {
-    let expected_sha256 = validate_override_source(source)?;
-
-    let url = format!(
+pub(crate) fn override_url(source: &OverrideSource) -> String {
+    format!(
         "https://github.com/{}/releases/download/{}/{}",
         source.identifier,
         urlencoding::encode(&source.release_tag),
         urlencoding::encode(&source.asset_name)
-    );
-
-    // Override archives go through the checked API with the GitHub category.
-    // The checked helper handles initial URL validation, per-hop redirect
-    // re-validation against the category allowlist, and response size limits.
-    let clients = agora_core::game_host::standalone_http()
-        .map_err(|e| format!("Failed to create download client: {}", e.message))?;
-    let data = crate::host_http::checked_get_bytes(
-        &clients,
-        crate::host_http::ClientCategory::GitHub,
-        &url,
     )
-    .await
-    .map_err(|e| format!("Failed to download override bundle: {e}"))?;
-
-    extract_verified_overrides(&data, expected_sha256, target_dir)
-}
-
-/// Check a downloaded override bundle against its expected SHA-256 and
-/// extract it to `target_dir`. Split from the download so it can be tested
-/// against real bytes without the network.
-fn extract_verified_overrides(
-    data: &[u8],
-    expected_sha256: &str,
-    target_dir: &Path,
-) -> Result<bool, String> {
-    if data.len() > override_sanitizer::MAX_ZIP_SIZE as usize {
-        return Err(format!(
-            "Override bundle exceeds the {}MB compressed size limit.",
-            override_sanitizer::MAX_ZIP_SIZE / (1024 * 1024)
-        ));
-    }
-
-    let actual_sha256 = crate::hash::sha256_hex(data);
-    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "SHA-256 mismatch for override bundle: expected {expected_sha256} got {actual_sha256}"
-        ));
-    }
-
-    std::fs::create_dir_all(target_dir)
-        .map_err(|e| format!("Failed to create override destination: {e}"))?;
-    let temporary_zip = target_dir.join(format!(".agora-overrides-{}.zip", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary_zip, data)
-        .map_err(|e| format!("Failed to stage override bundle: {e}"))?;
-
-    let extraction = override_sanitizer::extract_overrides(&temporary_zip, target_dir)
-        .map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&temporary_zip);
-    extraction?;
-
-    Ok(true)
-}
-
-/// Place one verified download as a tracked mod: the bytes go into the shared content store
-/// and the store links or copies the object into `mods/`, by the user's sharing choice. The
-/// old `<instance>/.cache` copy is gone; the store is the only cache now.
-fn place_downloaded_mod(
-    ctx: &Ctx,
-    instance_dir: &Path,
-    filename: &str,
-    bytes: &[u8],
-    version: Option<&str>,
-    page_url: Option<&str>,
-) -> Result<(), String> {
-    let key = format!("mods/{filename}");
-    let stored = crate::content_bridge::store_and_place_bytes(
-        ctx,
-        instance_dir,
-        &key,
-        bytes,
-        version,
-        page_url,
-    )
-    .map_err(|error| error.to_string())?;
-    if stored.is_none() {
-        let dest = instance_dir.join("mods").join(filename);
-        std::fs::write(&dest, bytes).map_err(|e| format!("cannot write {filename:?}: {e}"))?;
-    }
-    Ok(())
-}
-
-/// Install a simple pack (Tier 1) — just the mod list.
-///
-/// Internal compatibility helper. Prefer [`crate::import_service::ImportService::install_pack`].
-#[doc(hidden)]
-pub async fn install_simple_pack(
-    ctx: &Ctx,
-    _client: &reqwest::Client,
-    manifest: &PackManifest,
-    target_dir: &Path,
-) -> Result<PackInstallResult, String> {
-    let mods_dir = target_dir.join("mods");
-    std::fs::create_dir_all(&mods_dir)
-        .map_err(|e| format!("Failed to create mods directory: {}", e))?;
-
-    let mut mods_installed = 0;
-    let clients = agora_core::game_host::standalone_http()
-        .map_err(|e| format!("Failed to initialize HTTP clients: {}", e.message))?;
-
-    for entry in &manifest.mods {
-        if entry.status == "optional" {
-            continue;
-        }
-
-        match entry.source.as_str() {
-            "modrinth" => {
-                let (download_url, filename, sha1) =
-                    modrinth_version_download_url(&clients, &entry.id, entry.version.as_deref())
-                        .await?;
-
-                let data = crate::host_http::checked_get_bytes(
-                    &clients,
-                    crate::host_http::ClientCategory::Modrinth,
-                    &download_url,
-                )
-                .await
-                .map_err(|e| format!("Failed to download mod {}: {e}", entry.id))?;
-
-                if !sha1.is_empty() {
-                    let actual_sha1 = crate::hash::sha1_hex(&data);
-                    if actual_sha1 != sha1.to_lowercase() {
-                        return Err(format!(
-                            "SHA-1 mismatch for mod '{}': expected {} got {}",
-                            entry.id, sha1, actual_sha1
-                        ));
-                    }
-                }
-
-                place_downloaded_mod(
-                    ctx,
-                    target_dir,
-                    &filename,
-                    &data,
-                    entry.version.as_deref(),
-                    Some(download_url.as_str()),
-                )
-                .map_err(|e| format!("Failed to install mod {}: {e}", entry.id))?;
-
-                mods_installed += 1;
-            }
-            "agora" => {
-                return Err(format!(
-                    "Agora registry source not yet supported for pack install (mod '{}')",
-                    entry.id
-                ));
-            }
-            _ => {
-                return Err(format!("Unsupported mod source '{}'", entry.source));
-            }
-        }
-    }
-
-    let instance_id = agora_game_api::path::sanitize_id(&manifest.name);
-
-    Ok(PackInstallResult {
-        instance_id,
-        name: manifest.name.clone(),
-        mods_installed,
-        overrides_extracted: false,
-    })
-}
-
-/// Install a complex pack (Tier 2) — mod list + override bundle.
-///
-/// Internal compatibility helper. Prefer [`crate::import_service::ImportService::install_pack`].
-#[doc(hidden)]
-pub async fn install_complex_pack(
-    ctx: &Ctx,
-    client: &reqwest::Client,
-    manifest: &PackManifest,
-    target_dir: &Path,
-) -> Result<PackInstallResult, String> {
-    let mut result = install_simple_pack(ctx, client, manifest, target_dir).await?;
-
-    if let Some(ref overrides) = manifest.override_source {
-        let extracted = download_and_extract_overrides(client, overrides, target_dir).await?;
-        result.overrides_extracted = extracted;
-    }
-
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -508,78 +255,5 @@ mod tests {
         }"#;
         let err = parse_pack_manifest(json).unwrap_err();
         assert!(err.contains("SHA-256"));
-    }
-
-    #[test]
-    fn test_extract_verified_overrides_with_test_zip() {
-        use std::io::Write;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let target_dir = tmp.path().join("instance");
-        std::fs::create_dir_all(&target_dir).unwrap();
-
-        let zip_path = tmp.path().join("overrides.zip");
-        let file = std::fs::File::create(&zip_path).unwrap();
-        let mut zip_writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-
-        zip_writer.start_file("config/test.cfg", options).unwrap();
-        zip_writer.write_all(b"test config").unwrap();
-        zip_writer.finish().unwrap();
-
-        let zip_data = std::fs::read(&zip_path).unwrap();
-        let sha256 = crate::hash::sha256_hex(&zip_data);
-
-        let mismatch = extract_verified_overrides(&zip_data, &"0".repeat(64), &target_dir);
-        assert!(mismatch.unwrap_err().contains("SHA-256 mismatch"));
-        assert!(!target_dir.join("config").exists(), "nothing extracted");
-
-        assert_eq!(
-            extract_verified_overrides(&zip_data, &sha256, &target_dir),
-            Ok(true)
-        );
-        assert_eq!(
-            std::fs::read_to_string(target_dir.join("config/test.cfg")).unwrap(),
-            "test config"
-        );
-    }
-}
-
-#[cfg(test)]
-mod store_tests {
-    use super::*;
-
-    #[test]
-    fn the_legacy_pack_no_longer_writes_a_cache_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = crate::testing_context(tmp.path().join("data"));
-        ctx.paths.create_required_dirs().unwrap();
-        crate::content_bridge::init_local_state(&ctx);
-        let instance_dir = tmp.path().join("instance");
-        std::fs::create_dir_all(instance_dir.join("mods")).unwrap();
-
-        place_downloaded_mod(&ctx, &instance_dir, "legacy.jar", b"legacy jar", None, None).unwrap();
-
-        assert!(
-            !instance_dir.join(".cache").exists(),
-            "the old per-instance cache copy is gone"
-        );
-        assert_eq!(
-            std::fs::read(instance_dir.join("mods/legacy.jar")).unwrap(),
-            b"legacy jar"
-        );
-        assert_eq!(crate::content_bridge::store_item_count(&ctx), 1);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            assert!(
-                std::fs::metadata(instance_dir.join("mods/legacy.jar"))
-                    .unwrap()
-                    .nlink()
-                    >= 2,
-                "the legacy pack links the stored object"
-            );
-        }
     }
 }

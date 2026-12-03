@@ -572,6 +572,9 @@ fn run_retention_round(
     }
 
     let lkg = read_lkg_state(instance_dir)?;
+    let pending_migration_snapshot =
+        crate::staged_apply::SnapshotParent::pending_snapshot_id(instance_dir)
+            .map_err(|error| format!("snapshot retention skipped: {error}"))?;
     let mut report = RetentionRoundReport::default();
     let entries: Vec<RetentionEntry> = snapshots
         .iter()
@@ -608,6 +611,7 @@ fn run_retention_round(
                 // remove the only copy of something a person may still want.
                 is_preserved: snapshot.is_preserved() || snapshot.is_unreadable(),
                 is_protected: unmeasured
+                    || pending_migration_snapshot.as_deref() == Some(snapshot.id.as_str())
                     || snapshot
                         .label
                         .as_deref()

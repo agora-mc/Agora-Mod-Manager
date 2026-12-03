@@ -100,6 +100,10 @@ pub struct ReviewChoices {
     pub paths: BTreeMap<String, Option<PathVersion>>,
     pub same_mod: Vec<SameModAnswer>,
     pub apply_anyway: bool,
+    pub pin_mismatch: Option<PinMismatchChoice>,
+    pub local_archive: Option<LocalArchiveChoice>,
+    /// Whether to include a recommended or optional pack mod, keyed by the review.
+    pub pack_mods: BTreeMap<String, bool>,
 }
 
 impl ReviewChoices {
@@ -145,6 +149,9 @@ impl ReviewChoices {
                 })
                 .collect(),
             apply_anyway: self.apply_anyway,
+            pin_mismatch: self.pin_mismatch,
+            local_archive: self.local_archive.clone(),
+            pack_mods: self.pack_mods.clone(),
         }
     }
 }
@@ -155,6 +162,34 @@ pub enum VersionReason {
     RemovedVsModified,
     ModifiedVsRemoved,
     OverrideUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMismatchChoice {
+    Migrate,
+    Adapt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PackPinMismatch {
+    pub member_id: String,
+    pub name: String,
+    pub pins: PackPins,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalArchiveChoice {
+    UpdateMember(String),
+    NewMember,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalArchiveMember {
+    pub member_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +226,23 @@ pub enum Decision {
         first: ContentIdentity,
         second: ContentIdentity,
     },
+    LocalArchive {
+        candidates: Vec<LocalArchiveMember>,
+        selected: Option<LocalArchiveChoice>,
+    },
+    PackMod {
+        key: String,
+        mod_id: String,
+        default: bool,
+        selected: bool,
+    },
+    PackPinMismatch {
+        members: Vec<PackPinMismatch>,
+        instance: PackPins,
+        /// When present, only Adapt is selectable.
+        migrate_unavailable: Option<String>,
+        selected: Option<PinMismatchChoice>,
+    },
     ApplyAnyway {
         /// The review defaults to declining application.
         selected: bool,
@@ -207,6 +259,23 @@ pub enum Issue {
         path: Option<String>,
         expected: String,
         actual: Option<String>,
+    },
+    AdaptationUnavailable {
+        member_id: String,
+        path: String,
+        reason: String,
+    },
+    AdaptationUnknown {
+        member_id: String,
+        path: String,
+        reason: String,
+    },
+    MigrationBlocker {
+        path: Option<String>,
+        reason: String,
+    },
+    MigrationUnavailable {
+        reason: String,
     },
     RequiredDependency {
         path: String,
@@ -275,7 +344,7 @@ impl Fingerprint {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Plan {
     pub entries: Vec<InstalledMod>,
     pub pack_state: PackState,
@@ -440,7 +509,9 @@ fn preserve_member(existing: &PackMember, incoming: &mut PackMember) {
     incoming.role = existing.role;
     incoming.kit = existing.kit;
     incoming.installed_at.clone_from(&existing.installed_at);
-    incoming.adapted_to.clone_from(&existing.adapted_to);
+    if incoming.adapted_to.is_none() {
+        incoming.adapted_to.clone_from(&existing.adapted_to);
+    }
 }
 
 struct Planner<'a> {
@@ -474,18 +545,19 @@ pub fn plan_pack_change(
     } else {
         Cow::Borrowed(current.inventory)
     };
-    let mut spellings = BTreeMap::new();
-    let mut physical = BTreeSet::new();
+    let mut disk_logical = BTreeMap::<String, Vec<String>>::new();
     for path in current.inventory.keys() {
-        if !physical.insert(fold_path_case(path)) {
-            return Err(format!(
-                "Multiple installed files use the same name as {path}"
-            ));
-        }
         let logical = layered_path(path);
-        spellings
-            .entry(fold_path_case(logical))
-            .or_insert_with(|| logical.to_owned());
+        let entry = disk_logical.entry(fold_path_case(logical)).or_default();
+        if !entry.iter().any(|existing| existing == logical) {
+            entry.push(logical.to_owned());
+        }
+    }
+    let mut spellings = BTreeMap::new();
+    for (folded, candidates) in &disk_logical {
+        if candidates.len() == 1 {
+            spellings.insert(folded.clone(), candidates[0].clone());
+        }
     }
     for path in current
         .entries
@@ -502,17 +574,31 @@ pub fn plan_pack_change(
         )
     {
         let logical = layered_path(&path);
-        spellings
-            .entry(fold_path_case(logical))
-            .or_insert_with(|| logical.to_owned());
+        let folded = fold_path_case(logical);
+        if disk_logical.get(&folded).is_none_or(|c| c.len() <= 1) {
+            spellings
+                .entry(folded)
+                .or_insert_with(|| logical.to_owned());
+        }
     }
     let mut state = current.pack_state.clone();
     state.normalize_hashes();
+    let mut layer_fold_counts = BTreeMap::<String, usize>::new();
+    for path in state
+        .layers
+        .keys()
+        .chain(state.displaced_player_entries.keys())
+    {
+        *layer_fold_counts.entry(fold_path_case(path)).or_default() += 1;
+    }
     let canonical = |path: String| {
-        spellings
-            .get(&fold_path_case(&path))
-            .cloned()
-            .unwrap_or(path)
+        let folded = fold_path_case(&path);
+        if layer_fold_counts.get(&folded).copied().unwrap_or(0) > 1
+            || disk_logical.get(&folded).is_some_and(|c| c.len() > 1)
+        {
+            return path;
+        }
+        spellings.get(&folded).cloned().unwrap_or(path)
     };
     state.layers = state
         .layers
@@ -541,17 +627,53 @@ pub fn plan_pack_change(
     let transition = Transition::new(current.pack_state, change)?;
     let pack_state = transition.next_state(current.pack_state);
     for member in current.pack_state.members.iter().chain(&pack_state.members) {
-        let mut paths = BTreeSet::new();
+        let mut exact_paths = BTreeSet::new();
+        let mut folded_paths = BTreeMap::<String, String>::new();
+        let is_incoming = transition.artifacts(&member.member_id).is_some();
         for baseline in &member.baseline {
             let path = agora_game_api::RelPath::strict(baseline.path.as_str())
                 .map_err(|error| error.to_string())?;
             if path.as_str() != baseline.path
-                || !paths.insert(fold_path_case(path.as_str()))
+                || !exact_paths.insert(baseline.path.as_str())
                 || is_state_path(path.as_str())
                 || !safe_hash_component(&baseline.sha256)
             {
                 return Err(format!("Invalid or duplicate pack path {}", baseline.path));
             }
+            if is_incoming {
+                if let Some(other) =
+                    folded_paths.insert(fold_path_case(path.as_str()), baseline.path.clone())
+                {
+                    return Err(format!(
+                        "Duplicate pack path {} (collides by case with {other})",
+                        baseline.path
+                    ));
+                }
+            }
+        }
+    }
+    for raw_path in transition
+        .previous
+        .into_iter()
+        .chain(transition.additional.iter().map(|(prev, _, _)| *prev))
+        .flat_map(|member| member.baseline.iter().map(|file| file.path.as_str()))
+        .chain(
+            transition
+                .incoming
+                .iter()
+                .map(|(member, _)| member)
+                .chain(transition.additional.iter().map(|(_, member, _)| member))
+                .flat_map(|member| member.baseline.iter().map(|file| file.path.as_str())),
+        )
+        .chain(choices.files.keys().map(String::as_str))
+        .chain(choices.paths.keys().map(String::as_str))
+    {
+        let folded = fold_path_case(layered_path(raw_path));
+        if let Some(matches) = disk_logical.get(&folded).filter(|m| m.len() > 1) {
+            return Err(format!(
+                "Multiple installed files match {raw_path} by case: {}",
+                matches.join(", ")
+            ));
         }
     }
     let mut planner = Planner {
@@ -595,6 +717,10 @@ pub fn plan_pack_change(
     planner.plan_content(&transition)?;
     planner.plan_files(&transition)?;
     planner.check_runtime_pins();
+    let incoming_pin = |issue: &Issue| {
+        matches!(issue, Issue::PackPinNotMet { member_id, path: None, .. }
+            if transition.artifacts(member_id).is_some())
+    };
     planner.plan.broken = planner.plan.issues.iter().any(|issue| {
         matches!(
             issue,
@@ -602,10 +728,11 @@ pub fn plan_pack_change(
         )
     });
     if planner.plan.issues.iter().any(|issue| {
-        matches!(
-            issue,
-            Issue::RequiredDependency { .. } | Issue::PackPinNotMet { path: Some(_), .. }
-        )
+        !incoming_pin(issue)
+            && matches!(
+                issue,
+                Issue::RequiredDependency { .. } | Issue::PackPinNotMet { .. }
+            )
     }) {
         planner.plan.decisions.push(Decision::ApplyAnyway {
             selected: choices.apply_anyway,
@@ -618,12 +745,11 @@ pub fn plan_pack_change(
             .iter()
             .any(|decision| matches!(decision, Decision::SameMod { .. }))
         && !planner.plan.issues.iter().any(|issue| {
-            matches!(
-                issue,
-                Issue::MissingBytes { .. }
-                    | Issue::MissingOverride { .. }
-                    | Issue::PackPinNotMet { path: None, .. }
-            )
+            incoming_pin(issue)
+                || matches!(
+                    issue,
+                    Issue::MissingBytes { .. } | Issue::MissingOverride { .. }
+                )
         });
     Ok(planner.plan)
 }
@@ -649,23 +775,45 @@ impl Planner<'_> {
     fn check_runtime_pins(&mut self) {
         for member in &self.plan.pack_state.members {
             let pins = member.adapted_to.as_ref().unwrap_or(&member.pins);
-            let have = self.current.runtime;
-            for (name, want, have) in [
-                ("minecraft", &pins.minecraft, &have.minecraft),
-                ("loader", &pins.loader, &have.loader),
-                ("loader_version", &pins.loader_version, &have.loader_version),
-            ] {
-                if let Some(want) = want.as_ref().filter(|_| want != have) {
-                    self.plan.issues.push(Issue::PackPinNotMet {
-                        member_id: member.member_id.clone(),
-                        path: None,
-                        expected: format!("{name}={want}"),
-                        actual: have.as_ref().map(|have| format!("{name}={have}")),
-                    });
-                }
+            for (name, want, have) in unmet_pins(pins, self.current.runtime) {
+                self.plan.issues.push(Issue::PackPinNotMet {
+                    member_id: member.member_id.clone(),
+                    path: None,
+                    expected: format!("{name}={want}"),
+                    actual: have.map(|have| format!("{name}={have}")),
+                });
             }
         }
     }
+}
+
+pub(crate) fn unmet_pins<'a>(
+    pins: &'a PackPins,
+    runtime: &'a PackPins,
+) -> impl Iterator<Item = (&'static str, &'a str, Option<&'a str>)> {
+    [
+        (
+            "minecraft",
+            pins.minecraft.as_deref(),
+            runtime.minecraft.as_deref(),
+        ),
+        ("loader", pins.loader.as_deref(), runtime.loader.as_deref()),
+        (
+            "loader_version",
+            pins.loader_version.as_deref(),
+            runtime.loader_version.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, want, have)| {
+        let want = want?;
+        let matches = if name == "loader" {
+            have.is_some_and(|have| crate::version_migration::loaders_match(want, have))
+        } else {
+            have == Some(want)
+        };
+        (!matches).then_some((name, want, have))
+    })
 }
 
 fn layered_path(path: &str) -> &str {

@@ -1477,7 +1477,8 @@ def check_pack_role(path: Path, item: dict[str, Any]) -> None:
 
     ``"kit"`` marks a small pack meant to be added on top of an existing
     instance. The field is a claim Browse filters on, so it is refused when it
-    is on anything that is not a pack, and any value other than ``kit`` stops
+    is on anything that is not a pack, on ``technic_pack`` entries (which
+    cannot be merged into an instance), and any value other than ``kit`` stops
     the compile rather than being rounded to "ordinary pack".
     """
     if "pack_role" not in item:
@@ -1492,6 +1493,19 @@ def check_pack_role(path: Path, item: dict[str, Any]) -> None:
         raise SystemExit(
             f'{path}: "pack_role" is {role!r}; the only allowed value is "kit" '
             "(omit the field for an ordinary pack)"
+        )
+    raw_sources = item.get("download_sources")
+    uses_technic_pack = item.get("download_strategy") == "technic_pack" or (
+        isinstance(raw_sources, list)
+        and any(
+            isinstance(source, dict) and source.get("strategy") == "technic_pack"
+            for source in raw_sources
+        )
+    )
+    if uses_technic_pack:
+        raise SystemExit(
+            f'{path}: "pack_role" "kit" is not allowed with download_strategy "technic_pack" '
+            "(Technic packs cannot be merged into an existing instance)"
         )
 
 

@@ -22,6 +22,11 @@ fn long_s_and_s_stay_different_names_as_ntfs_keeps_them() {
 }
 
 #[test]
+fn sharp_s_and_capital_sharp_s_stay_different_names_as_ntfs_keeps_them() {
+    assert_ne!(fold_path_case("ß.txt"), fold_path_case("ẞ.txt"));
+}
+
+#[test]
 #[ignore = "measures this machine's NTFS upcase table; run with --ignored --nocapture"]
 fn measure_ntfs_upcase_exceptions() {
     use std::path::{Path, PathBuf};

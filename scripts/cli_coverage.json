@@ -711,9 +711,6 @@
     "install_official_plugin": {
       "cli": "plugin official install"
     },
-    "install_pack": {
-      "cli": "pack install"
-    },
     "install_plugin_package": {
       "cli": "plugin install package"
     },

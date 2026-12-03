@@ -6047,8 +6047,7 @@ launcher refresh lists the merged packs it would drop and requires an explicit o
 - **Layers** for each path more than one source has written: an ordered stack of `{ source: member |
   player, sha256 }`, top deployed. Displaced bytes are kept content-addressed in `.agora-displaced/` in
   the instance folder (only contested files), so removing a pack can put the previous file back, with
-  no snapshot and no network. Sharing exports (.mrpack, Agora pack) leave that folder out unless
-  asked; backups keep it.
+  no snapshot and no network. Sharing exports (.mrpack, Agora pack) carry no `agora-packs.json` by default: a sharing export is one flattened pack and no importer reads member state. The opt-in that includes the displaced bytes carries the full `agora-packs.json` plus every displaced object it names. Native backups keep everything, unchanged.
 - `pack_managed` on a manifest entry is derived from the members' baselines by one function when the
   manifest is written; nothing sets it by hand.
 
@@ -6073,15 +6072,28 @@ required dependency missing or wrong, declared incompatibility, or can't verify.
 required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`). The
 review holds the resolved artifacts, the answers used to plan them, and a fingerprint of the manifest,
 pack state, and relevant files. Resolve, download, and verify the artifacts before taking the instance
-lock. Apply re-checks the fingerprint under the lock and refuses a stale review. Changed answers need
-a new preview before they can be applied. Comparisons fold path case and preserve the installed spelling.
+lock. Apply re-checks the fingerprint and the instance epoch under the lock. A successful apply
+consumes the review, and a snapshot restore or restore from Recently Deleted expires older reviews
+even if the files match. Changed answers need a new preview before they can be applied. Comparisons
+fold path case and preserve the installed spelling.
 
 Operations differ only in the change they feed the planner:
-- **Add:** a new member, with the base role if the instance has no members. A source identity the
+- **Add:** a new member, with the base role if the instance has no members. Catalog packs and tier
+  1/2 manifest files added to an existing instance get the merged role, including the first member.
+  Catalog packs use the `agora-catalog` provider and the catalog ID as the project. A source identity the
   instance already has is an update of that member, or "already installed" for the same revision.
+  For local packs, a declared name (the ID if an Agora manifest has no name) matches local members
+  after trimming and case-insensitive comparison. A match with different archive bytes asks whether
+  to update that member or add a separate one, with no default. A matching archive hash is already installed.
+  Manifest reviews include recommended mods by default and leave optional mods out by default.
+  The player can change either choice before applying.
 - **Update** (one member, or all): replace its baseline and run the three-way merge for it. Player
   overrides come back as choices with the same default. An adapted member re-resolves for
   `adapted_to`, never back to its original pins.
+  A catalog member on a locked release updates to the newest locked release unless the player chooses one.
+  A recipe member records `version_number` as `recipe`, the resolution time in its revision ID,
+  and the resolved file set in its baseline. Updating it re-resolves the recipe. Choosing a locked
+  release moves the member to that release.
 - **Update from file:** for archives with no provider, the player picks which member it updates.
   An empty update baseline is refused. The player can remove or detach a member explicitly.
 - **Remove:** drop the member. Mods no one wants go, unless a remaining mod requires them. Contested
@@ -6094,16 +6106,24 @@ Removing the base pack is not offered; detach covers it.
 ### 34.5 Transactions
 Each operation is one journaled operation (§32.11) on staged apply with receipts: files, manifest,
 `agora-packs.json` and displaced bytes commit together, and recovery needs no snapshot. A snapshot is
-also taken by default as the player's undo point, controlled by `snapshot_before_pack_changes`. Migration plus merge
-(§34.6) is one parent operation: the snapshot is mandatory there, and a failed merge returns the
-instance to it.
+also taken by default as the player's undo point, controlled by `snapshot_before_pack_changes`.
+Migration plus merge (§34.6) is one parent operation with a mandatory undo snapshot. Both child
+commits hold the same instance lock. The migration publishes the rollback record with its receipt,
+and the merge removes the record with its receipt. After settling any interrupted child apply,
+recovery restores the snapshot and the runtime row if the record remains. A failed merge follows
+the same recovery path.
 
 ### 34.6 Version and loader mismatch (built last)
-(a) Migrate to the pack's exact pins: an exact-target migration mode (today's picks its own loader build
-and refuses a same-version target; a loader-only mismatch goes through the loader change path), planned
-against every member so breaking the other packs is visible. (b) Adapt: re-resolve each of the pack's
-mods by project id for the instance's version and loader; configs, scripts and datapacks can't be
-checked and the review counts them as unknown. The member records `adapted_to`.
+Adding or updating a member with different runtime pins requires an explicit choice in the review.
+
+- **Migrate** to the pack's exact Minecraft version and loader build, including a loader-build-only
+  change. Review the migration and merge together against the deployed content and every member's
+  pins. Breakage reported by that review requires `--allow-broken`. A loader-family change or
+  incompatible incoming runtime pins limit the decision to Adapt.
+- **Adapt** resolves mods by project id for the instance's Minecraft version and loader. The review
+  names unavailable mods, which the adapted baseline omits. It marks unchecked mods, configs,
+  scripts, and datapacks as unknown. The member records `adapted_to`, which remains the target for
+  resolving mods on later updates.
 
 ### 34.7 Adapters
 CLI: `agora pack add|update|remove|detach|list <instance> [pack]`, each with `--dry-run` and `--json`;
@@ -6125,7 +6145,7 @@ player's mod claimed then released; player deletions and disables survive update
 differing files from two packs removed in either order; a player config overwritten then restored;
 edits kept on update and remove; dependencies kept for player mods; a legacy single-pack instance
 behaves exactly as today; a base update keeps a merged member's baseline; remove, restore, preview
-again gives the same preview; clone and export keep members; a change between review and apply
+again gives the same preview; clone, backups and the opt-in export keep members; a change between review and apply
 re-plans; a crash at each persistence boundary; a merge failing after migration; a local archive
 re-added as an update. End to end first: a personal mod and an edited config, add a pack that claims
 the mod and replaces the config, restart, remove the pack, and the instance equals the start; again

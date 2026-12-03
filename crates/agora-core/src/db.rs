@@ -3348,14 +3348,36 @@ pub fn update_instance_loader_version(
     expected_loader_version: &str,
     new_loader_version: &str,
 ) -> anyhow::Result<u64> {
+    update_instance_versions(
+        conn,
+        instance_id,
+        expected_loader,
+        expected_minecraft_version,
+        expected_loader_version,
+        expected_minecraft_version,
+        new_loader_version,
+    )
+}
+
+/// Change the Minecraft and loader builds together if the reviewed runtime still matches.
+pub fn update_instance_versions(
+    conn: &Connection,
+    instance_id: &str,
+    expected_loader: &str,
+    expected_minecraft_version: &str,
+    expected_loader_version: &str,
+    new_minecraft_version: &str,
+    new_loader_version: &str,
+) -> anyhow::Result<u64> {
     let affected = conn.execute(
         "UPDATE minecraft_instances
-         SET loader_version = ?1
-         WHERE instance_id = ?2
-           AND loader = ?3
-           AND minecraft_version = ?4
-           AND loader_version = ?5",
+         SET minecraft_version = ?1, loader_version = ?2
+         WHERE instance_id = ?3
+           AND loader = ?4
+           AND minecraft_version = ?5
+           AND loader_version = ?6",
         rusqlite::params![
+            new_minecraft_version,
             new_loader_version,
             instance_id,
             expected_loader,
