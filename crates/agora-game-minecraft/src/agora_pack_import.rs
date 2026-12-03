@@ -1064,32 +1064,37 @@ impl CoreBackend {
                     BackendError::Failed(format!("Could not list versions: {error}"))
                 }
             })?;
-        let content_type = if item.content_type.is_empty() {
-            "mod".to_string()
-        } else {
-            item.content_type.clone()
-        };
         candidates
             .iter()
             .map(|candidate| {
-                let expected_sha256 = expected_sha256_for_candidate(&item, candidate)
-                    .map_err(|error| BackendError::Failed(error.to_string()))?;
-                Ok(PackCandidate {
-                    version: candidate.version.clone(),
-                    filename: candidate.filename.clone(),
-                    download_url: candidate.download_url.clone(),
-                    sha1: candidate.sha1.clone(),
-                    sha512: candidate.sha512.clone(),
-                    expected_sha256,
-                    curator_pin: curator_pin_for_pack(&item, candidate),
-                    content_type: content_type.clone(),
-                    registry_id: Some(item.id.clone()),
-                    modrinth_id: item.modrinth_id.clone(),
-                    source: "registry".into(),
-                })
+                curated_pack_candidate(&item, candidate)
+                    .map_err(|error| BackendError::Failed(error.to_string()))
             })
             .collect()
     }
+}
+
+pub(crate) fn curated_pack_candidate(
+    item: &RegistryItem,
+    candidate: &ModVersionCandidate,
+) -> LauncherResult<PackCandidate> {
+    Ok(PackCandidate {
+        version: candidate.version.clone(),
+        filename: candidate.filename.clone(),
+        download_url: candidate.download_url.clone(),
+        sha1: candidate.sha1.clone(),
+        sha512: candidate.sha512.clone(),
+        expected_sha256: expected_sha256_for_candidate(item, candidate)?,
+        curator_pin: curator_pin_for_pack(item, candidate),
+        content_type: if item.content_type.is_empty() {
+            "mod".into()
+        } else {
+            item.content_type.clone()
+        },
+        registry_id: Some(item.id.clone()),
+        modrinth_id: item.modrinth_id.clone(),
+        source: "registry".into(),
+    })
 }
 
 fn modrinth_pack_candidate(
@@ -1116,6 +1121,28 @@ pub(crate) fn verify_merge_candidate(
     pin: Option<String>,
     bytes: &[u8],
 ) -> LauncherResult<bool> {
+    verify_pack_candidate(candidate, pin, bytes, true)
+}
+
+pub(crate) fn verify_catalog_candidate(
+    candidate: &PackCandidate,
+    bytes: &[u8],
+) -> LauncherResult<()> {
+    if !verify_pack_candidate(candidate, None, bytes, false)? {
+        return Err(parse_error(&format!(
+            "The source did not publish a hash for {}.",
+            candidate.filename
+        )));
+    }
+    Ok(())
+}
+
+fn verify_pack_candidate(
+    candidate: &PackCandidate,
+    pin: Option<String>,
+    bytes: &[u8],
+    require_modrinth_sha1: bool,
+) -> LauncherResult<bool> {
     let expectations: Vec<_> = [
         (HashOrigin::PackPin, pin),
         (HashOrigin::CuratorPin, candidate.curator_pin.clone()),
@@ -1130,7 +1157,8 @@ pub(crate) fn verify_merge_candidate(
         candidate.expected_sha256.as_deref(),
         candidate.sha512.as_deref(),
     )?;
-    if candidate.modrinth_id.is_some()
+    if require_modrinth_sha1
+        && candidate.modrinth_id.is_some()
         && candidate.registry_id.is_none()
         && hashes.published_sha1.is_none()
     {

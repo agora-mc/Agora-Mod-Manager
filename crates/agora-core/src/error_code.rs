@@ -207,12 +207,14 @@ error_codes! {
     PackChanged = "ERR_PACK_CHANGED", Install, 1;
     PackEmpty = "ERR_PACK_EMPTY", Install, 1;
     PackEntrySource = "ERR_PACK_ENTRY_SOURCE", Install, 1;
+    PackNotFound = "ERR_PACK_NOT_FOUND", Install, 1;
     PackNotReviewed = "ERR_PACK_NOT_REVIEWED", Install, 1;
     PackParse = "ERR_PACK_PARSE", Install, 1;
     PackRead = "ERR_PACK_READ", Install, 1;
     PackStateInvalid = "ERR_PACK_STATE_INVALID", Instance, 1;
     PackStateUnsupported = "ERR_PACK_STATE_UNSUPPORTED", Instance, 1;
     PackStateWrite = "ERR_PACK_STATE_WRITE", Instance, 1;
+    PackUnresolved = "ERR_PACK_UNRESOLVED", Install, 1;
     PackUpdate = "ERR_PACK_UPDATE", Install, 1;
     PackReviewStale = "ERR_PACK_REVIEW_STALE", Install, 1;
     PackUpdateEmpty = "ERR_PACK_UPDATE_EMPTY", Install, 1;

@@ -18,7 +18,8 @@ use agora_game_minecraft::pack_planner::{
     VersionReason,
 };
 use agora_game_minecraft::pack_service::{
-    PackApplyOutcome, PackOperation, PackService, ProviderRelease, ReviewedPackPlan,
+    CatalogSelection, PackApplyOutcome, PackOperation, PackService, ProviderRelease,
+    ReviewedPackPlan,
 };
 use clap::{Args, Subcommand};
 
@@ -31,7 +32,7 @@ pub enum PackMergeCmd {
         /// Instance ID.
         instance: String,
     },
-    /// Merge a local pack file or a content provider's pack into an instance.
+    /// Merge a local, catalog or provider pack into an instance.
     Add(AddArgs),
     /// Update one member (or every member) from its provider or a local archive.
     Update(UpdateArgs),
@@ -59,14 +60,20 @@ pub enum PackMergeCmd {
 pub struct AddArgs {
     /// Instance ID.
     pub instance: String,
-    /// The .mrpack or .agora-pack.json file to merge in.
-    #[arg(required_unless_present = "provider", conflicts_with = "provider")]
+    /// A .mrpack or JSON pack manifest to merge in.
+    #[arg(required_unless_present_any = ["provider", "catalog"], conflicts_with_all = ["provider", "catalog"])]
     pub archive: Option<PathBuf>,
+    /// Curated catalog pack ID.
+    #[arg(long, conflicts_with = "provider")]
+    pub catalog: Option<String>,
+    /// Locked catalog release. Defaults to the newest release, or the recipe if there are none.
+    #[arg(long, requires = "catalog")]
+    pub release: Option<String>,
     /// Content provider to take the pack from, e.g. `modrinth` (with --project).
     #[arg(long, requires = "project")]
     pub provider: Option<String>,
     /// Project ID on that provider (with --provider).
-    #[arg(long)]
+    #[arg(long, requires = "provider")]
     pub project: Option<String>,
     /// Version ID on that provider (with --provider; omit to let the provider choose).
     #[arg(long, requires = "provider")]
@@ -74,14 +81,25 @@ pub struct AddArgs {
     /// Merge provider files that publish no integrity information, for this command only.
     #[arg(long, requires = "provider")]
     pub allow_unverified: bool,
-    /// Update the matching local member, or pick one with --update-member=ID.
-    #[arg(long, require_equals = true, value_name = "ID", conflicts_with_all = ["new_member", "provider"])]
-    pub update_member: Option<Option<String>>,
-    /// Add a separate member even though a local member has the same name.
-    #[arg(long, conflicts_with = "provider")]
-    pub new_member: bool,
+    #[command(flatten)]
+    pub local: LocalArchiveFlags,
     #[command(flatten)]
     pub change: ChangeFlags,
+}
+
+#[derive(Args, Clone, Default, PartialEq, Eq)]
+pub struct LocalArchiveFlags {
+    /// Update the matching local member, or pick one with --update-member=ID.
+    #[arg(
+        long,
+        require_equals = true,
+        value_name = "ID",
+        conflicts_with = "new_member"
+    )]
+    pub update_member: Option<Option<String>>,
+    /// Add a separate member even though a local member has the same name.
+    #[arg(long)]
+    pub new_member: bool,
 }
 
 #[derive(Args)]
@@ -92,8 +110,11 @@ pub struct UpdateArgs {
     /// .mrpack here updates the base pack from that archive, as the older form did.
     pub members: Vec<String>,
     /// Update this member from a local archive instead of its provider.
-    #[arg(long, value_name = "ARCHIVE")]
+    #[arg(long, value_name = "ARCHIVE", conflicts_with = "release")]
     pub file: Option<PathBuf>,
+    /// Choose a locked release for one catalog member, including a recipe member.
+    #[arg(long)]
+    pub release: Option<String>,
     /// Re-read files from a provider that publish no integrity information, for this command only.
     #[arg(long)]
     pub allow_unverified: bool,
@@ -105,7 +126,7 @@ pub struct UpdateArgs {
 }
 
 /// The flags every changing pack command takes (§34.7).
-#[derive(Args, Clone, Default)]
+#[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct ChangeFlags {
     /// Print what would change and change nothing.
     #[arg(long)]
@@ -144,6 +165,12 @@ pub struct ChangeFlags {
     /// Take the pack's file for one conflicting path (repeatable; the keys `pack update-preview` lists).
     #[arg(long = "take-theirs", value_name = "KEY")]
     pub take_theirs: Vec<String>,
+    /// Include a mod using the key printed in the review (repeatable).
+    #[arg(long, value_name = "KEY")]
+    pub include_mod: Vec<String>,
+    /// Exclude a mod using the key printed in the review (repeatable).
+    #[arg(long, value_name = "KEY")]
+    pub exclude_mod: Vec<String>,
 }
 
 pub(crate) async fn run(
@@ -315,18 +342,29 @@ impl Change {
 }
 
 async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
-    let (target, reviewed) = match (&args.archive, &args.provider) {
-        (Some(archive), None) => (
-            archive.display().to_string(),
-            plan_operation(
-                ctx,
-                &args.instance,
-                PackOperation::Add(archive.clone()),
-                false,
-            )
-            .await?,
-        ),
-        (None, Some(provider)) => {
+    if let Some(archive) = args.archive {
+        return add_local(
+            ctx,
+            &args.instance,
+            archive,
+            false,
+            &args.local,
+            &args.change,
+            json,
+        )
+        .await;
+    }
+    if args.local != LocalArchiveFlags::default() {
+        anyhow::bail!("--update-member and --new-member require a local pack file.");
+    }
+    if let Some(id) = args.catalog {
+        let selection = args
+            .release
+            .map_or(CatalogSelection::Latest, CatalogSelection::Release);
+        return add_catalog(ctx, &args.instance, id, selection, &args.change, json).await;
+    }
+    let (target, reviewed) = match &args.provider {
+        Some(provider) => {
             let registry = provider_registry(ctx)?;
             let project = args
                 .project
@@ -345,17 +383,7 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
                     .await?,
             )
         }
-        _ => anyhow::bail!("Give a local pack file, or --provider with --project."),
-    };
-    let answer = local_archive_answer(&reviewed, &args)?;
-    let reviewed = if let Some(answer) = answer {
-        let choices = ReviewChoices {
-            local_archive: Some(answer),
-            ..Default::default()
-        };
-        replan(ctx, &args.instance, reviewed, choices).await?
-    } else {
-        reviewed
+        None => anyhow::bail!("Give a local pack file, --catalog, or --provider with --project."),
     };
     finish_reviewed(
         ctx,
@@ -369,9 +397,58 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
     .await
 }
 
+pub(crate) async fn add_catalog(
+    ctx: &Ctx,
+    instance: &str,
+    id: String,
+    selection: CatalogSelection,
+    flags: &ChangeFlags,
+    json: bool,
+) -> anyhow::Result<()> {
+    finish(
+        ctx,
+        instance,
+        Change::Add,
+        format!("catalog pack {id}"),
+        PackOperation::AddCatalog { id, selection },
+        flags,
+        json,
+    )
+    .await
+}
+
+pub(crate) async fn add_local(
+    ctx: &Ctx,
+    instance: &str,
+    path: PathBuf,
+    manifest_only: bool,
+    local: &LocalArchiveFlags,
+    flags: &ChangeFlags,
+    json: bool,
+) -> anyhow::Result<()> {
+    let target = path.display().to_string();
+    let operation = if manifest_only {
+        PackOperation::AddManifest(path)
+    } else {
+        PackOperation::Add(path)
+    };
+    let reviewed = plan_operation(ctx, instance, operation, false).await?;
+    let answer = local_archive_answer(&reviewed, local)?;
+    let reviewed = if let Some(answer) = answer {
+        let choices = ReviewChoices {
+            local_archive: Some(answer),
+            ..Default::default()
+        };
+        replan(ctx, instance, reviewed, choices).await?
+    } else {
+        reviewed
+    };
+    finish_reviewed(ctx, instance, Change::Add, target, reviewed, flags, json).await
+}
+
 fn local_archive_answer(
     reviewed: &ReviewedPackPlan,
-    args: &AddArgs,
+    args: &LocalArchiveFlags,
 ) -> anyhow::Result<Option<LocalArchiveChoice>> {
     if reviewed.preview().already_installed {
         if args.update_member.is_some() || args.new_member {
@@ -423,6 +500,9 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
         .await;
     }
     if args.members.len() == 1 && Path::new(&args.members[0]).is_file() {
+        if args.release.is_some() {
+            anyhow::bail!("--release requires a catalog member ID.");
+        }
         // The form `agora pack update <INSTANCE> <MRPACK>` that the CLI
         // documented before merging existed: the archive is the instance's
         // pack, next release. An instance with no member at all takes the
@@ -456,11 +536,12 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
     let registry = provider_registry(ctx)?;
     let reviewed = PackService::new(ctx.clone())
         .with_allow_while_running(args.while_running)
-        .plan_provider_update(
+        .plan_source_update(
             &args.instance,
             &registry,
             &args.members,
             args.allow_unverified,
+            args.release,
         )
         .await?;
     finish_reviewed(
@@ -562,9 +643,11 @@ async fn finish_reviewed(
         None
     };
     // The answer changes the artifacts and can expose different version and path choices.
+    let pack_mods = pack_mod_answers(reviewed.preview(), flags)?;
     let runtime_choices =
         ReviewChoices {
             pin_mismatch,
+            pack_mods,
             local_archive: reviewed.preview().decisions.iter().find_map(
                 |decision| match decision {
                     Decision::LocalArchive { selected, .. } => selected.clone(),
@@ -573,7 +656,7 @@ async fn finish_reviewed(
             ),
             ..Default::default()
         };
-    let reviewed = if pin_mismatch.is_some() {
+    let reviewed = if pin_mismatch.is_some() || !runtime_choices.pack_mods.is_empty() {
         replan(ctx, instance, reviewed, runtime_choices.clone()).await?
     } else {
         reviewed
@@ -581,12 +664,16 @@ async fn finish_reviewed(
     let mut choices = choices_from(reviewed.preview(), flags)?;
     choices.pin_mismatch = pin_mismatch;
     choices.local_archive = runtime_choices.local_archive.clone();
+    choices.pack_mods.clone_from(&runtime_choices.pack_mods);
     let reviewed = if choices == runtime_choices {
         reviewed
     } else {
         replan(ctx, instance, reviewed, choices).await?
     };
     let mut review = review_json(instance, change, &target, reviewed.preview());
+    if !reviewed.warnings().is_empty() {
+        review["warnings"] = serde_json::json!(reviewed.warnings());
+    }
 
     if !json {
         print_review(instance, change, &target, &reviewed);
@@ -680,6 +767,27 @@ fn provider_registry(ctx: &Ctx) -> anyhow::Result<agora_core::providers::Provide
 // ---------------------------------------------------------------------------
 // Flags to answers
 // ---------------------------------------------------------------------------
+
+fn pack_mod_answers(
+    plan: &Plan,
+    flags: &ChangeFlags,
+) -> anyhow::Result<std::collections::BTreeMap<String, bool>> {
+    let mut answers = std::collections::BTreeMap::new();
+    for (keys, include) in [(&flags.include_mod, true), (&flags.exclude_mod, false)] {
+        for key in keys {
+            if !plan.decisions.iter().any(|decision| matches!(decision, Decision::PackMod { key: offered, .. } if offered == key)) {
+                anyhow::bail!("The review offers no optional or recommended mod with key '{key}'.");
+            }
+            if answers
+                .insert(key.clone(), include)
+                .is_some_and(|old| old != include)
+            {
+                anyhow::bail!("Choose either --include-mod or --exclude-mod for '{key}'.");
+            }
+        }
+    }
+    Ok(answers)
+}
 
 /// Turn the flags into the planner's own answers. Every value comes from the
 /// review: an option a decision already offers, never a hash computed here.
@@ -907,6 +1015,17 @@ fn print_review(instance: &str, change: Change, target: &str, reviewed: &Reviewe
     print_files(plan);
     print_same_mod(plan);
     for decision in &plan.decisions {
+        if let Decision::PackMod {
+            key,
+            default,
+            selected,
+            ..
+        } = decision
+        {
+            let status = if *default { "recommended" } else { "optional" };
+            let action = if *selected { "include" } else { "exclude" };
+            println!("  {key} ({status}) — {action}. Choose with --include-mod or --exclude-mod.");
+        }
         if let Decision::LocalArchive {
             candidates,
             selected,
@@ -1406,6 +1525,18 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
             "kind": "local_archive",
             "members": candidates,
             "default": null,
+            "selected": selected,
+        }),
+        Decision::PackMod {
+            key,
+            mod_id,
+            default,
+            selected,
+        } => serde_json::json!({
+            "kind": "pack_mod",
+            "key": key,
+            "modId": mod_id,
+            "default": default,
             "selected": selected,
         }),
         Decision::PackPinMismatch {

@@ -1,7 +1,6 @@
 use crate::health::{self, HealthScore};
 use crate::import::{DetectedLauncher, ImportResult};
 use crate::loader_service::LoaderService;
-use crate::pack_install::PackInstallResult;
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink::{
@@ -36,13 +35,6 @@ pub enum ImportSource {
     PrismZip(PathBuf),
     /// An existing instance directory to copy.
     Directory(PathBuf),
-    /// A pack manifest (Tier 1 or Tier 2 JSON) installed into an existing instance.
-    PackManifest {
-        /// Raw JSON string of the pack manifest.
-        manifest_json: String,
-        /// Target instance ID to install into.
-        target_instance_id: String,
-    },
     /// A resolved Technic Solder pack (Tier S). Downloads each mod with MD5
     /// verification (when reported) through the consented-content policy.
     TechnicSolder(crate::import::TechnicSolderPack),
@@ -498,7 +490,6 @@ impl ImportService {
             ImportSource::Mrpack { path, .. } => format!("Extracting mrpack: {}", path.display()),
             ImportSource::PrismZip(p) => format!("Extracting Prism zip: {}", p.display()),
             ImportSource::Directory(d) => format!("Copying directory: {}", d.display()),
-            ImportSource::PackManifest { .. } => "Preparing pack manifest…".into(),
             ImportSource::TechnicSolder(pack) => {
                 format!(
                     "Installing Technic pack '{}', downloading {} mods…",
@@ -566,11 +557,6 @@ impl ImportService {
                 blocking_symlink,
                 name_override.as_deref(),
             ),
-            ImportSource::PackManifest { .. } => Err(LauncherError::Generic {
-                code: "ERR_IMPORT_SOURCE".into(),
-                message: "PackManifest imports must use ImportService::install_pack (async)."
-                    .into(),
-            }),
             ImportSource::TechnicSolder(pack) => crate::import::import_technic_solder_pack(
                 &pack,
                 &blocking_instances_root,
@@ -926,85 +912,6 @@ impl ImportService {
     /// Detect installed launchers and their instance directories.
     pub fn auto_detect_launchers(&self) -> Vec<DetectedLauncher> {
         crate::import::auto_detect_launchers()
-    }
-
-    /// Install a pack manifest (Tier 1 simple or Tier 2 complex) into an existing
-    /// instance.
-    ///
-    /// The manifest is validated, hashes are verified, and override-bundle SHA-256
-    /// pins are enforced — the same protections that `pack_install` always applied.
-    pub async fn install_pack(&self, request: ImportRequest) -> LauncherResult<PackInstallResult> {
-        let (manifest_json, target_instance_id) = match request.source {
-            ImportSource::PackManifest {
-                manifest_json,
-                target_instance_id,
-            } => (manifest_json, target_instance_id),
-            _ => {
-                return Err(LauncherError::Generic {
-                    code: "ERR_IMPORT_SOURCE".into(),
-                    message: "Expected PackManifest import source.".into(),
-                })
-            }
-        };
-
-        let op = self
-            .ctx
-            .operation_manager
-            .register_for_instance("Install pack", &target_instance_id);
-
-        let manifest = match crate::pack_install::parse_pack_manifest(&manifest_json) {
-            Ok(m) => m,
-            Err(e) => {
-                op.fail(e.clone());
-                return Err(LauncherError::Generic {
-                    code: "ERR_PACK_PARSE".into(),
-                    message: e,
-                });
-            }
-        };
-
-        let sanitized = agora_game_api::path::sanitize_id(&target_instance_id);
-        let instance_dir = match self.ctx.paths.instance_dir(&sanitized) {
-            Ok(d) => d,
-            Err(e) => {
-                op.fail(e.to_string());
-                return Err(e);
-            }
-        };
-        if !instance_dir.exists() {
-            op.fail(format!("Instance '{target_instance_id}' not found."));
-            return Err(LauncherError::Generic {
-                code: "ERR_INSTANCE_NOT_FOUND".into(),
-                message: format!("Instance '{target_instance_id}' not found."),
-            });
-        }
-
-        let client = agora_core::http_client::apply_proxy(reqwest::Client::builder())?
-            .build()
-            .map_err(|e| LauncherError::Generic {
-                code: "ERR_HTTP_CLIENT_BUILD".into(),
-                message: format!("Failed to build pack HTTP client: {e}"),
-            })?;
-        let result = if manifest.override_source.is_some() {
-            crate::pack_install::install_complex_pack(&self.ctx, &client, &manifest, &instance_dir)
-                .await
-        } else {
-            crate::pack_install::install_simple_pack(&self.ctx, &client, &manifest, &instance_dir)
-                .await
-        };
-        match result {
-            Ok(r) => {
-                op.complete();
-                Ok(r)
-            }
-            Err(e) => {
-                op.fail(e.clone());
-                Err(LauncherError::Generic {
-                    code: "ERR_PACK".into(),
-                    message: e,
-                })
-            }
-        }
     }
 }
 

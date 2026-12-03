@@ -3116,6 +3116,7 @@ fn mod_enable_disable_missing_file_json_exit_code() {
 #[test]
 fn pack_install_nonexistent_manifest_fails() {
     let (_tmp, data_dir) = temp_data_dir();
+    create_loader_instance(&data_dir, "my-inst", &[]);
     let output = run_agora(
         &data_dir,
         &["pack", "install", "Z:\\no-such-pack.json", "my-inst"],

@@ -102,6 +102,8 @@ pub struct ReviewChoices {
     pub apply_anyway: bool,
     pub pin_mismatch: Option<PinMismatchChoice>,
     pub local_archive: Option<LocalArchiveChoice>,
+    /// Whether to include a recommended or optional pack mod, keyed by the review.
+    pub pack_mods: BTreeMap<String, bool>,
 }
 
 impl ReviewChoices {
@@ -149,6 +151,7 @@ impl ReviewChoices {
             apply_anyway: self.apply_anyway,
             pin_mismatch: self.pin_mismatch,
             local_archive: self.local_archive.clone(),
+            pack_mods: self.pack_mods.clone(),
         }
     }
 }
@@ -226,6 +229,12 @@ pub enum Decision {
     LocalArchive {
         candidates: Vec<LocalArchiveMember>,
         selected: Option<LocalArchiveChoice>,
+    },
+    PackMod {
+        key: String,
+        mod_id: String,
+        default: bool,
+        selected: bool,
     },
     PackPinMismatch {
         members: Vec<PackPinMismatch>,

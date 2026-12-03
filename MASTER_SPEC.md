@@ -6078,14 +6078,22 @@ even if the files match. Changed answers need a new preview before they can be a
 fold path case and preserve the installed spelling.
 
 Operations differ only in the change they feed the planner:
-- **Add:** a new member, with the base role if the instance has no members. A source identity the
+- **Add:** a new member, with the base role if the instance has no members. Catalog packs and tier
+  1/2 manifest files added to an existing instance get the merged role, including the first member.
+  Catalog packs use the `agora-catalog` provider and the catalog ID as the project. A source identity the
   instance already has is an update of that member, or "already installed" for the same revision.
   For local packs, a declared name (the ID if an Agora manifest has no name) matches local members
   after trimming and case-insensitive comparison. A match with different archive bytes asks whether
   to update that member or add a separate one, with no default. A matching archive hash is already installed.
+  Manifest reviews include recommended mods by default and leave optional mods out by default.
+  The player can change either choice before applying.
 - **Update** (one member, or all): replace its baseline and run the three-way merge for it. Player
   overrides come back as choices with the same default. An adapted member re-resolves for
   `adapted_to`, never back to its original pins.
+  A catalog member on a locked release updates to the newest locked release unless the player chooses one.
+  A recipe member records `version_number` as `recipe`, the resolution time in its revision ID,
+  and the resolved file set in its baseline. Updating it re-resolves the recipe. Choosing a locked
+  release moves the member to that release.
 - **Update from file:** for archives with no provider, the player picks which member it updates.
   An empty update baseline is refused. The player can remove or detach a member explicitly.
 - **Remove:** drop the member. Mods no one wants go, unless a remaining mod requires them. Contested
