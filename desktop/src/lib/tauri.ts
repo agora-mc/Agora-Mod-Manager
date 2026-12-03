@@ -3187,6 +3187,7 @@ export type PackIssue =
   | { kind: 'migrationBlocker'; path: string | null; reason: string }
   /** Migrating is not possible at all; the pack-pin question says so too. */
   | { kind: 'migrationUnavailable'; reason: string }
+  | { kind: 'nothingSelected'; packName: string }
   | { kind: 'requiredDependency'; path: string; dependency: string; wrongVersion: boolean }
   | { kind: 'declaredIncompatibility'; path: string; incompatible: string }
   | { kind: 'cannotVerify'; path: string; dependency: string | null }
