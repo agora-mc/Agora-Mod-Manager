@@ -97,7 +97,7 @@ impl ModrinthChecker for ReviewChecker {
             .get(project_id)
             .cloned()
             .ok_or_else(|| LauncherError::Generic {
-                code: "ERR_NOT_MOCKED".into(),
+                code: "ERR_NETWORK".into(),
                 message: format!("no mock for {project_id}"),
             })
     }
@@ -156,7 +156,7 @@ impl ArtifactFetcher for MapFetcher {
             .get(url)
             .cloned()
             .ok_or_else(|| LauncherError::Generic {
-                code: "ERR_FETCH_UNMOCKED".into(),
+                code: "ERR_NETWORK".into(),
                 message: format!("no fetch mock for {url}"),
             })
     }
