@@ -118,9 +118,6 @@ pub struct UpdateArgs {
     /// Re-read files from a provider that publish no integrity information, for this command only.
     #[arg(long)]
     pub allow_unverified: bool,
-    /// Allow this update while the game is running.
-    #[arg(long)]
-    pub while_running: bool,
     #[command(flatten)]
     pub change: ChangeFlags,
 }
@@ -150,6 +147,9 @@ pub struct ChangeFlags {
     /// Never implied by the other flags.
     #[arg(long = "allow-broken")]
     pub allow_broken: bool,
+    /// Allow this change while the game is running.
+    #[arg(long)]
+    pub while_running: bool,
     /// Move the instance to the incoming pack's exact runtime pins, then merge.
     #[arg(long, conflicts_with = "adapt")]
     pub migrate: bool,
@@ -316,7 +316,7 @@ fn pins_text(pins: &PackPins) -> String {
 #[derive(Clone, Copy)]
 enum Change {
     Add,
-    Update { allow_while_running: bool },
+    Update,
     Remove,
     Detach,
 }
@@ -325,7 +325,7 @@ impl Change {
     fn verb(self) -> &'static str {
         match self {
             Self::Add => "Added",
-            Self::Update { .. } => "Updated",
+            Self::Update => "Updated",
             Self::Remove => "Removed",
             Self::Detach => "Detached",
         }
@@ -334,7 +334,7 @@ impl Change {
     fn name(self) -> &'static str {
         match self {
             Self::Add => "add",
-            Self::Update { .. } => "update",
+            Self::Update => "update",
             Self::Remove => "remove",
             Self::Detach => "detach",
         }
@@ -379,6 +379,7 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
             (
                 format!("{provider}:{project}"),
                 PackService::new(ctx.clone())
+                    .with_allow_while_running(args.change.while_running)
                     .plan_provider_add(&args.instance, &registry, release)
                     .await?,
             )
@@ -432,7 +433,7 @@ pub(crate) async fn add_local(
     } else {
         PackOperation::Add(path)
     };
-    let reviewed = plan_operation(ctx, instance, operation, false).await?;
+    let reviewed = plan_operation(ctx, instance, operation, flags.while_running).await?;
     let answer = local_archive_answer(&reviewed, local)?;
     let reviewed = if let Some(answer) = answer {
         let choices = ReviewChoices {
@@ -478,9 +479,7 @@ fn local_archive_answer(
 }
 
 async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
-    let change = Change::Update {
-        allow_while_running: args.while_running,
-    };
+    let change = Change::Update;
     if let Some(archive) = &args.file {
         let member = single_member(&args.members, "--file")?;
         let target = format!("member {member} from {}", archive.display());
@@ -535,7 +534,7 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
     };
     let registry = provider_registry(ctx)?;
     let reviewed = PackService::new(ctx.clone())
-        .with_allow_while_running(args.while_running)
+        .with_allow_while_running(args.change.while_running)
         .plan_source_update(
             &args.instance,
             &registry,
@@ -608,18 +607,7 @@ async fn finish(
     flags: &ChangeFlags,
     json: bool,
 ) -> anyhow::Result<()> {
-    let reviewed = plan_operation(
-        ctx,
-        instance,
-        operation,
-        matches!(
-            change,
-            Change::Update {
-                allow_while_running: true
-            }
-        ),
-    )
-    .await?;
+    let reviewed = plan_operation(ctx, instance, operation, flags.while_running).await?;
     finish_reviewed(ctx, instance, change, target, reviewed, flags, json).await
 }
 

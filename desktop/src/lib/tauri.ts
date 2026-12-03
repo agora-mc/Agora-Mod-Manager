@@ -3171,6 +3171,8 @@ export type PackDecision =
 
 /** Serialized `pack_merge::PackIssue`, tagged on `kind`. */
 export type PackIssue =
+  /** The selection left the pack with nothing to install. */
+  | { kind: 'nothingSelected'; packName: string }
   | { kind: 'versionDifference'; identity: ContentIdentity }
   | {
       kind: 'packPinNotMet';
@@ -3187,7 +3189,6 @@ export type PackIssue =
   | { kind: 'migrationBlocker'; path: string | null; reason: string }
   /** Migrating is not possible at all; the pack-pin question says so too. */
   | { kind: 'migrationUnavailable'; reason: string }
-  | { kind: 'nothingSelected'; packName: string }
   | { kind: 'requiredDependency'; path: string; dependency: string; wrongVersion: boolean }
   | { kind: 'declaredIncompatibility'; path: string; incompatible: string }
   | { kind: 'cannotVerify'; path: string; dependency: string | null }
@@ -3237,9 +3238,17 @@ export interface PackChoices {
   packMods?: Record<string, boolean>;
 }
 
+/** What `packPlan` sends (`pack_merge::PackPlanRequest`): the operation, plus
+ *  the one answer that is not part of any operation. */
+export interface PackPlanRequest {
+  operation: PackOperationRequest;
+  /** `--while-running`: allow this change while the game is running. Off
+   *  unless the player asks, for every operation. */
+  allowWhileRunning?: boolean;
+}
+
 /** Every operation the CLI can plan, plus the flags it has for them
- *  (`pack_merge::PackOperationRequest`). `whileRunning` is on the update
- *  operations only, as in `agora pack update --while-running`. */
+ *  (`pack_merge::PackOperationRequest`). */
 export type PackOperationRequest =
   | { kind: 'add'; archive: string }
   | {
@@ -3256,7 +3265,7 @@ export type PackOperationRequest =
   | { kind: 'addCatalog'; catalog: string; release?: string | null }
   /** `pack add <manifest.json>`: a pack manifest, not an .mrpack. */
   | { kind: 'addManifest'; manifest: string }
-  | { kind: 'updateAll'; allowUnverified?: boolean; whileRunning?: boolean }
+  | { kind: 'updateAll'; allowUnverified?: boolean }
   /** A `release` names one locked release of one catalog member
    *  (`pack update <member> --release`), so it goes with exactly one member. */
   | {
@@ -3264,10 +3273,9 @@ export type PackOperationRequest =
       /** Select at least one member. Use `updateAll` to update every member. */
       members: string[];
       allowUnverified?: boolean;
-      whileRunning?: boolean;
       release?: string | null;
     }
-  | { kind: 'updateFromFile'; memberId: string; archive: string; whileRunning?: boolean }
+  | { kind: 'updateFromFile'; memberId: string; archive: string }
   | { kind: 'remove'; memberId: string }
   | { kind: 'detach'; memberId: string };
 
@@ -3288,8 +3296,8 @@ export const packList = (instanceId: string) =>
 
 /** Plan one pack operation. Nothing is written to the instance; the answer's
  *  `reviewId` is what the other three calls take. */
-export const packPlan = (instanceId: string, operation: PackOperationRequest) =>
-  invoke<PackReview>('pack_plan', { instanceId, operation });
+export const packPlan = (instanceId: string, request: PackPlanRequest) =>
+  invoke<PackReview>('pack_plan', { instanceId, request });
 
 /** Answer an open review again. A successful replan keeps the id and advances
  *  the revision. A refused answer keeps the original preview and deadline. */
