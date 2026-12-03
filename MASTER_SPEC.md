@@ -6047,10 +6047,7 @@ launcher refresh lists the merged packs it would drop and requires an explicit o
 - **Layers** for each path more than one source has written: an ordered stack of `{ source: member |
   player, sha256 }`, top deployed. Displaced bytes are kept content-addressed in `.agora-displaced/` in
   the instance folder (only contested files), so removing a pack can put the previous file back, with
-  no snapshot and no network. Sharing exports (.mrpack, Agora pack) include the members, baselines,
-  overrides, durable `user_wanted` and `same_mod` records by default. Layer stacks and displaced-player
-  records, including temporary claims, travel with the displaced store only when requested. Backups
-  keep the full state and store.
+  no snapshot and no network. Sharing exports (.mrpack, Agora pack) carry no `agora-packs.json` by default: a sharing export is one flattened pack and no importer reads member state. The opt-in that includes the displaced bytes carries the full `agora-packs.json` plus every displaced object it names. Native backups keep everything, unchanged.
 - `pack_managed` on a manifest entry is derived from the members' baselines by one function when the
   manifest is written; nothing sets it by hand.
 
@@ -6140,7 +6137,7 @@ player's mod claimed then released; player deletions and disables survive update
 differing files from two packs removed in either order; a player config overwritten then restored;
 edits kept on update and remove; dependencies kept for player mods; a legacy single-pack instance
 behaves exactly as today; a base update keeps a merged member's baseline; remove, restore, preview
-again gives the same preview; clone and export keep members; a change between review and apply
+again gives the same preview; clone, backups and the opt-in export keep members; a change between review and apply
 re-plans; a crash at each persistence boundary; a merge failing after migration; a local archive
 re-added as an update. End to end first: a personal mod and an edited config, add a pack that claims
 the mod and replaces the config, restart, remove the pack, and the instance equals the start; again

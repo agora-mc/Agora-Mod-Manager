@@ -1078,7 +1078,7 @@ fn snapshot_setting_skips_the_undo_point() {
 }
 
 #[tokio::test]
-async fn sharing_exports_keep_members_and_only_include_personal_layers_with_bytes() {
+async fn sharing_exports_omit_pack_state_by_default_and_keep_full_state_with_displaced() {
     use crate::export_service::{export_instance_pack_with_options, PackExportOptions};
     use base64::Engine;
     use std::io::Read;
@@ -1149,11 +1149,14 @@ async fn sharing_exports_keep_members_and_only_include_personal_layers_with_byte
             )
             .await
             .unwrap();
-            let (exported, object): (pack_state::PackState, Option<Vec<u8>>) = if format == "mrpack"
+            let (exported, object): (Option<pack_state::PackState>, Option<Vec<u8>>) = if format
+                == "mrpack"
             {
                 let mut zip = zip::ZipArchive::new(fs::File::open(output).unwrap()).unwrap();
-                let exported =
-                    serde_json::from_reader(zip.by_name(pack_state::FILE_NAME).unwrap()).unwrap();
+                let exported = zip
+                    .by_name(pack_state::FILE_NAME)
+                    .ok()
+                    .map(|file| serde_json::from_reader(file).unwrap());
                 let object = zip.by_name(&entry).ok().map(|mut file| {
                     let mut bytes = Vec::new();
                     file.read_to_end(&mut bytes).unwrap();
@@ -1170,24 +1173,18 @@ async fn sharing_exports_keep_members_and_only_include_personal_layers_with_byte
                             .decode(encoded)
                             .unwrap()
                     });
-                (
-                    serde_json::from_value(document[pack_state::FILE_NAME].clone()).unwrap(),
-                    object,
-                )
+                let exported = document
+                    .get(pack_state::FILE_NAME)
+                    .cloned()
+                    .map(|value| serde_json::from_value(value).unwrap());
+                (exported, object)
             };
-            assert_eq!(exported.members, state.members);
-            assert_eq!(exported.overrides, state.overrides);
-            assert_eq!(exported.same_mod, state.same_mod);
             if include_displaced {
-                assert_eq!(exported, state);
+                assert_eq!(exported.as_ref(), Some(&state));
                 assert_eq!(object.as_deref(), Some(b"player bytes".as_slice()));
             } else {
+                assert!(exported.is_none());
                 assert!(object.is_none());
-                assert!(exported.layers.is_empty());
-                assert!(exported.displaced_player_entries.is_empty());
-                assert!(exported.displaced_player_versions.is_empty());
-                assert!(exported.temporary_claims.is_empty());
-                assert_eq!(exported.user_wanted, BTreeSet::from(["wanted".into()]));
             }
         }
     }

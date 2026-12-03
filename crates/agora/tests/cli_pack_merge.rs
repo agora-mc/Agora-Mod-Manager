@@ -1496,3 +1496,38 @@ fn pack_install_accepts_a_manifest_kind_the_merge_service_cannot_take() {
         stderr_of(&add)
     );
 }
+
+#[test]
+fn pack_add_refuses_unasked_local_archive_flags() {
+    let (_tmp, data_dir) = temp_data_dir();
+    let id = "unasked-local-flags";
+    create_instance(&data_dir, id, &[]);
+    let first = build_mrpack(
+        &data_dir,
+        "First Pack",
+        &[pack_file("config/first.toml", b"first", None)],
+    );
+
+    for flag in ["--update-member", "--new-member"] {
+        let refused = run_agora(&data_dir, &["pack", "add", id, &arg(&first), flag, "--yes"]);
+        assert!(
+            !refused.status.success(),
+            "{flag} must be refused when no local-archive question is asked"
+        );
+    }
+
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", id, &arg(&first), "--yes"],
+    ));
+    let before = folder_snapshot(&instance_dir(&data_dir, id));
+
+    for flag in ["--update-member", "--new-member"] {
+        let refused = run_agora(&data_dir, &["pack", "add", id, &arg(&first), flag, "--yes"]);
+        assert!(
+            !refused.status.success(),
+            "{flag} must be refused when the archive is already installed"
+        );
+        assert_eq!(folder_snapshot(&instance_dir(&data_dir, id)), before);
+    }
+}

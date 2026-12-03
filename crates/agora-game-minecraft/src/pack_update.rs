@@ -2504,6 +2504,7 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     mod apply_review_tests;
+    mod export_review_tests;
     mod rereview_tests;
     mod service_tests;
 
