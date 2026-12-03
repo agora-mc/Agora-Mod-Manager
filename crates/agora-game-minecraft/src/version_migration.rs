@@ -1474,7 +1474,7 @@ fn is_vanilla(loader: &str) -> bool {
     matches!(loader.trim().to_ascii_lowercase().as_str(), "" | "vanilla")
 }
 
-fn loaders_match(a: &str, b: &str) -> bool {
+pub(crate) fn loaders_match(a: &str, b: &str) -> bool {
     if is_vanilla(a) && is_vanilla(b) {
         return true;
     }
@@ -1498,7 +1498,7 @@ fn is_exact_noop(
     manifest.loader_version.trim() == target_loader_version
 }
 
-fn is_already_at_target_build(
+pub(crate) fn is_already_at_target_build(
     source_mc: &str,
     target_mc: &str,
     old: &InstalledMod,
@@ -1759,7 +1759,7 @@ fn content_entries_mut<'a>(
     }
 }
 
-fn validate_filename(filename: &str) -> Result<(), String> {
+pub(crate) fn validate_filename(filename: &str) -> Result<(), String> {
     if filename.is_empty()
         || filename == "."
         || filename == ".."
@@ -1776,7 +1776,7 @@ fn validate_filename(filename: &str) -> Result<(), String> {
     }
 }
 
-fn has_verifiable_hash(target: &TargetBuildInfo) -> bool {
+pub(crate) fn has_verifiable_hash(target: &TargetBuildInfo) -> bool {
     let sha512_ok = target
         .sha512
         .as_deref()
