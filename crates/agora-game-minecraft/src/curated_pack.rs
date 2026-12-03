@@ -13,10 +13,15 @@
 //! whole install — a Create pack without Create is not a pack — while
 //! `recommended` and `optional` mods that cannot be resolved are dropped and
 //! reported. Planning writes nothing: the result is a list of batch-install
-//! items for the normal install pipeline, which still reviews, snapshots and
-//! hash-verifies every file.
+//! resolved mods. PackService stages and verifies the files for an existing-instance merge.
 
-use crate::install_pipeline::{BatchInstallItem, SourceType};
+use crate::agora_pack_import::{curated_pack_candidate, PackCandidate};
+use crate::install_pipeline::SourceType;
+use crate::pack_inventory::pack_state::PackPins;
+use crate::pack_service::{
+    catalog::{raw_candidate, ResolvedMod, ResolvedPack},
+    CatalogSelection,
+};
 use crate::resolver::Resolver;
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
@@ -57,7 +62,7 @@ pub struct PlannedPackMod {
     pub source_type: SourceType,
     /// Registry id for curated entries, Modrinth project id otherwise.
     pub item_id: String,
-    /// The version handed to the install pipeline (a Modrinth version id for
+    /// The resolved version (a Modrinth version id for
     /// raw Modrinth entries, so the choice is unambiguous).
     pub version: String,
     /// Human-readable version for the review.
@@ -92,22 +97,9 @@ pub struct CuratedPackPlan {
 }
 
 impl CuratedPackPlan {
-    /// Whether this plan may go on to the install pipeline.
+    /// Whether the preview has resolved mods and no blocking entries.
     pub fn can_install(&self) -> bool {
         self.blocking.is_empty() && !self.mods.is_empty()
-    }
-
-    /// The items to hand to a `batch-install` intent.
-    pub fn batch_items(&self) -> Vec<BatchInstallItem> {
-        self.mods
-            .iter()
-            .map(|planned| BatchInstallItem {
-                source_type: planned.source_type.clone(),
-                item_id: planned.item_id.clone(),
-                candidate_version: Some(planned.version.clone()),
-                content_type: None,
-            })
-            .collect()
     }
 }
 
@@ -125,6 +117,17 @@ pub enum PackModLookup {
     NoBuild(String),
     /// Could not be checked (network, missing catalog entry, bad manifest).
     Unavailable(String),
+}
+
+struct ResolvedLookup {
+    review: PackModLookup,
+    artifact: LauncherResult<PackCandidate>,
+}
+
+struct ResolvedRows {
+    release: Option<String>,
+    target: CuratedPackTarget,
+    mods: Vec<(PackModRow, Result<ResolvedLookup, PackModLookup>)>,
 }
 
 /// Whether an unresolved mod with this status stops the install.
@@ -207,6 +210,103 @@ impl CuratedPackService {
         pack_id: &str,
         selection: &CuratedPackSelection,
     ) -> LauncherResult<CuratedPackPlan> {
+        let resolved = self.resolve_rows(pack_id, selection).await?;
+        Ok(assemble_plan(
+            pack_id,
+            resolved.release,
+            resolved.target,
+            resolved
+                .mods
+                .into_iter()
+                .map(|(row, lookup)| {
+                    (
+                        row,
+                        lookup.map_or_else(|unresolved| unresolved, |resolved| resolved.review),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    pub(crate) async fn resolve_for_merge(
+        &self,
+        pack_id: &str,
+        selection: &CatalogSelection,
+        instance: &PackPins,
+    ) -> LauncherResult<ResolvedPack> {
+        let registry = RegistryService::new(self.ctx.clone());
+        let pack = registry
+            .get_item_by_id(pack_id)?
+            .filter(|item| item.content_type == "pack")
+            .ok_or_else(|| {
+                pack_error(
+                    "ERR_PACK_NOT_FOUND",
+                    format!("Pack '{pack_id}' is not in the catalog."),
+                )
+            })?;
+        let release = match selection {
+            CatalogSelection::Latest | CatalogSelection::LatestRelease => self
+                .versions(pack_id)?
+                .into_iter()
+                .next()
+                .map(|row| row.version),
+            CatalogSelection::Recipe => None,
+            CatalogSelection::Release(release) => Some(release.clone()),
+        };
+        if release.is_none() && matches!(selection, CatalogSelection::LatestRelease) {
+            return Err(pack_error(
+                "ERR_PACK_VERSION_NOT_FOUND",
+                format!("Pack '{pack_id}' has no locked releases."),
+            ));
+        }
+        let selection = match release {
+            Some(pack_version) => CuratedPackSelection::Locked { pack_version },
+            None => CuratedPackSelection::Flexible {
+                minecraft_version: instance.minecraft.clone().unwrap_or_default(),
+                loader: instance.loader.clone().unwrap_or_default(),
+            },
+        };
+        let resolved = self.resolve_rows(pack_id, &selection).await?;
+        let mut mods = Vec::new();
+        let mut warnings = Vec::new();
+        for (row, lookup) in resolved.mods {
+            match lookup {
+                Ok(resolved) => mods.push(ResolvedMod {
+                    id: row.mod_id,
+                    status: row.status,
+                    candidate: resolved.artifact?,
+                }),
+                Err(PackModLookup::NoBuild(reason) | PackModLookup::Unavailable(reason)) => {
+                    let detail = format!("{} ({}): {reason}", row.mod_id, row.status);
+                    if blocks_install(&row.status) {
+                        return Err(pack_error("ERR_PACK_UNRESOLVED", detail));
+                    }
+                    warnings.push(format!("Left out {detail}"));
+                }
+                Err(PackModLookup::Found { .. }) => unreachable!("found builds have an artifact"),
+            }
+        }
+        let kit = pack.is_kit();
+        Ok(ResolvedPack {
+            name: pack.name,
+            pins: PackPins {
+                minecraft: Some(resolved.target.minecraft_version),
+                loader: Some(resolved.target.loader),
+                loader_version: resolved.target.loader_version,
+            },
+            release: resolved.release,
+            kit,
+            mods,
+            overrides: None,
+            warnings,
+        })
+    }
+
+    async fn resolve_rows(
+        &self,
+        pack_id: &str,
+        selection: &CuratedPackSelection,
+    ) -> LauncherResult<ResolvedRows> {
         let registry = RegistryService::new(self.ctx.clone());
         let (pack_version, target, rows, locked) = match selection {
             CuratedPackSelection::Locked { pack_version } => {
@@ -253,7 +353,11 @@ impl CuratedPackService {
                 .await;
             lookups.push((row, lookup));
         }
-        Ok(assemble_plan(pack_id, pack_version, target, lookups))
+        Ok(ResolvedRows {
+            release: pack_version,
+            target,
+            mods: lookups,
+        })
     }
 
     async fn lookup(
@@ -263,13 +367,13 @@ impl CuratedPackService {
         row: &PackModRow,
         target: &CuratedPackTarget,
         locked: bool,
-    ) -> PackModLookup {
+    ) -> Result<ResolvedLookup, PackModLookup> {
         let pin = crate::resolver::normalize_requested_version(row.version.as_deref());
         if row.source == "modrinth_id" {
             let Some(project_id) = row.modrinth_id.as_deref() else {
-                return PackModLookup::Unavailable(
+                return Err(PackModLookup::Unavailable(
                     "The pack lists this as a Modrinth mod without a project id.".into(),
-                );
+                ));
             };
             let candidates = match resolver
                 .list_raw_modrinth_versions_for(
@@ -282,7 +386,9 @@ impl CuratedPackService {
             {
                 Ok(candidates) => candidates,
                 Err(error) => {
-                    return PackModLookup::Unavailable(format!("Could not check Modrinth: {error}"))
+                    return Err(PackModLookup::Unavailable(format!(
+                        "Could not check Modrinth: {error}"
+                    )))
                 }
             };
             let pinned = pin.and_then(|pin| {
@@ -296,23 +402,28 @@ impl CuratedPackService {
                 (None, false) => candidates.first().map(|candidate| (candidate, false)),
             };
             return match chosen {
-                Some((candidate, pinned)) => PackModLookup::Found {
-                    source_type: SourceType::Modrinth,
-                    item_id: project_id.to_string(),
-                    version: candidate.version_id.clone(),
-                    display_version: candidate.version.clone(),
-                    pinned,
-                },
-                None => PackModLookup::NoBuild(no_build_reason(pin, locked, target)),
+                Some((candidate, pinned)) => Ok(ResolvedLookup {
+                    review: PackModLookup::Found {
+                        source_type: SourceType::Modrinth,
+                        item_id: project_id.to_string(),
+                        version: candidate.version_id.clone(),
+                        display_version: candidate.version.clone(),
+                        pinned,
+                    },
+                    artifact: Ok(raw_candidate(project_id, candidate.clone())),
+                }),
+                None => Err(PackModLookup::NoBuild(no_build_reason(pin, locked, target))),
             };
         }
 
         let item = match registry.get_item_by_id(&row.mod_id) {
             Ok(Some(item)) => item,
             Ok(None) => {
-                return PackModLookup::Unavailable("Not in the Agora catalog.".into());
+                return Err(PackModLookup::Unavailable(
+                    "Not in the Agora catalog.".into(),
+                ));
             }
-            Err(error) => return PackModLookup::Unavailable(error.to_string()),
+            Err(error) => return Err(PackModLookup::Unavailable(error.to_string())),
         };
         let candidates = match resolver
             .list_curated_versions(&item, &target.minecraft_version, &target.loader)
@@ -320,7 +431,9 @@ impl CuratedPackService {
         {
             Ok(candidates) => candidates,
             Err(error) => {
-                return PackModLookup::Unavailable(format!("Could not list versions: {error}"))
+                return Err(PackModLookup::Unavailable(format!(
+                    "Could not list versions: {error}"
+                )))
             }
         };
         // A locked release trusts the curator's pin outright: it is the build
@@ -340,15 +453,25 @@ impl CuratedPackService {
                 .map(|candidate| (candidate, false)),
         };
         match chosen {
-            Some((candidate, pinned)) => PackModLookup::Found {
-                source_type: SourceType::Curated,
-                item_id: item.id.clone(),
-                version: candidate.version.clone(),
-                display_version: candidate.version.clone(),
-                pinned,
-            },
-            None => PackModLookup::NoBuild(no_build_reason(pin, locked, target)),
+            Some((candidate, pinned)) => Ok(ResolvedLookup {
+                review: PackModLookup::Found {
+                    source_type: SourceType::Curated,
+                    item_id: item.id.clone(),
+                    version: candidate.version.clone(),
+                    display_version: candidate.version.clone(),
+                    pinned,
+                },
+                artifact: curated_pack_candidate(&item, candidate),
+            }),
+            None => Err(PackModLookup::NoBuild(no_build_reason(pin, locked, target))),
         }
+    }
+}
+
+fn pack_error(code: &str, message: String) -> LauncherError {
+    LauncherError::Generic {
+        code: code.into(),
+        message,
     }
 }
 
@@ -436,7 +559,7 @@ mod tests {
         assert!(plan.blocking.is_empty());
         assert_eq!(plan.dropped.len(), 2);
         assert!(plan.can_install());
-        assert_eq!(plan.batch_items().len(), 1);
+        assert_eq!(plan.mods.len(), 1);
     }
 
     #[test]
@@ -476,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_items_carry_the_resolved_version() {
+    fn preview_carries_the_resolved_version() {
         let plan = assemble_plan(
             "p",
             Some("1.0.0".into()),
@@ -492,10 +615,9 @@ mod tests {
                 },
             )],
         );
-        let items = plan.batch_items();
-        assert_eq!(items[0].source_type, SourceType::Modrinth);
-        assert_eq!(items[0].item_id, "1bokaNcj");
-        assert_eq!(items[0].candidate_version.as_deref(), Some("abc123"));
+        assert_eq!(plan.mods[0].source_type, SourceType::Modrinth);
+        assert_eq!(plan.mods[0].item_id, "1bokaNcj");
+        assert_eq!(plan.mods[0].version, "abc123");
     }
 
     #[test]

@@ -257,11 +257,33 @@ fn read_mutation_journal(instance_dir: &Path) -> Option<MutationJournal> {
     (journal.schema_version == MUTATION_JOURNAL_SCHEMA_VERSION).then_some(journal)
 }
 
+/// A live instance manifest's identity and its launcher mutation generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InstanceEpoch {
+    manifest: crate::recovery::FileStamp,
+    generation: u64,
+}
+
+/// Read the epoch under the instance lock. A review can compare it even when a
+/// restore puts back exactly the same content hashes.
+pub fn instance_epoch(instance_dir: &Path) -> std::io::Result<InstanceEpoch> {
+    let manifest = crate::recovery::file_stamp(&instance_dir.join("instance_manifest.json"))?
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "instance manifest missing")
+        })?;
+    Ok(InstanceEpoch {
+        manifest,
+        generation: read_mutation_journal(instance_dir).map_or(0, |journal| journal.generation),
+    })
+}
+
 /// Bump the instance's mutation generation.  Called after any launcher-driven
 /// change to tracked content so the next launch does not reuse a stale
-/// recovery snapshot.  Missing journals are created; the operation is
-/// best-effort and never blocks the mutation it accompanies.
+/// recovery snapshot. Missing journals are created. Callers can treat the bump
+/// as best effort for snapshot reuse or require it before an instance lifecycle change.
 pub fn mark_instance_mutated(instance_dir: &Path) -> Result<(), String> {
+    crate::staged_apply::plain_or_absent(&snapshots_dir(instance_dir))
+        .map_err(|e| e.to_string())?;
     let generation = ensure_mutation_journal(instance_dir)?.saturating_add(1);
     let journal = MutationJournal {
         schema_version: MUTATION_JOURNAL_SCHEMA_VERSION,
@@ -2309,10 +2331,6 @@ fn restore_snapshot_impl(
     };
     let _ = fs::remove_dir_all(&extract_dir);
 
-    // A restore rewrites covered content; the next pre-launch snapshot must
-    // not be reused from before the restore.
-    let _ = mark_instance_mutated(instance_dir);
-
     // Tracked roots that still exist but were outside this snapshot's
     // authority. `saves` lands here for every pre-launch snapshot, which is
     // exactly the fact the caller needs to surface.
@@ -2375,6 +2393,8 @@ fn finish_committed_restore(
         clear_pre_restore_folder(&pre_dir, &recorded, &journal.backups, &mut kept)
             .map_err(|e| format!("restore applied, but backup cleanup failed: {e}"))?;
     }
+    // Invalidate old snapshot receipts and reviews before retiring the restore record.
+    let _ = mark_instance_mutated(instance_dir);
     remove_record(&restore_journal_path(instance_dir))
         .map_err(|e| format!("restore applied, but journal cleanup failed: {e}"))?;
     remove_record(&instance_dir.join(RESTORE_MARKER))

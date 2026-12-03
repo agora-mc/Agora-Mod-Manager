@@ -822,4 +822,158 @@ mod tests {
             ProviderSort::Relevance
         );
     }
+
+    mod kits_review_tests {
+        use super::*;
+        use agora_plugin_api::provider::ProjectSummary;
+        use async_trait::async_trait;
+        use rusqlite::Connection;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct PackOfferingProvider {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ContentProvider for PackOfferingProvider {
+            fn descriptor(&self) -> ProviderDescriptor {
+                ProviderDescriptor {
+                    id: "acme.packs/source".into(),
+                    title: "Acme Packs".into(),
+                    description: None,
+                    origin: ProviderOrigin::Plugin {
+                        plugin_id: "acme.packs".into(),
+                    },
+                    content_types: vec!["mod".into(), "pack".into()],
+                    filters: vec![],
+                    sorts: vec![ProviderSort::Relevance],
+                    paginates: false,
+                    ranking: Default::default(),
+                    download_hosts: vec![],
+                    enabled: true,
+                    unavailable_reason: None,
+                }
+            }
+            async fn search(&self, _request: SearchRequest) -> LauncherResult<ProviderPage> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ProviderPage {
+                    hits: vec![ProviderHit {
+                        summary: ProjectSummary {
+                            id: "provider-pack-1".into(),
+                            title: "Provider Pack".into(),
+                            content_type: "pack".into(),
+                            downloads: Some(50_000),
+                            ..Default::default()
+                        },
+                        native: None,
+                    }],
+                    total: Some(1),
+                    has_more: false,
+                })
+            }
+            async fn project(&self, _: &str) -> LauncherResult<ProjectDetail> {
+                unimplemented!()
+            }
+            async fn versions(&self, _: VersionsRequest) -> LauncherResult<VersionsResponse> {
+                unimplemented!()
+            }
+            async fn resolve(&self, _: ResolveRequest) -> LauncherResult<InstallPlan> {
+                unimplemented!()
+            }
+        }
+
+        fn write_kit_catalog(ctx: &Ctx) {
+            let db_path = ctx.paths.registry_db();
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version VALUES (10);
+                 CREATE TABLE registry_items (
+                     id TEXT PRIMARY KEY, name TEXT, content_type TEXT, download_strategy TEXT,
+                     source_identifier TEXT, sha256 TEXT, upvotes INTEGER, downvotes INTEGER,
+                     net_score INTEGER, velocity REAL, status TEXT, is_immune INTEGER,
+                     immunity_reason TEXT, allow_comments INTEGER, icon_url TEXT,
+                     gallery_urls_json TEXT, date_added TEXT, compatible_versions_json TEXT,
+                     description TEXT, body_markdown TEXT, page_url TEXT, license_id TEXT,
+                     source_updated_at TEXT, modrinth_id TEXT, download_sources_json TEXT,
+                     pack_role TEXT
+                 );
+                 CREATE TABLE categories (id TEXT PRIMARY KEY, display_name TEXT, is_community INTEGER);
+                 CREATE TABLE item_categories (item_id TEXT, category_id TEXT);
+                 INSERT INTO registry_items VALUES (
+                     'essentials-kit', 'Essentials Kit', 'pack', 'curated_pack',
+                     'essentials-kit', NULL, 8, 0, 8, 1.0, 'active',
+                     0, NULL, 1, NULL, NULL,
+                     '2026-01-01T00:00:00Z', '[]',
+                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'kit'
+                 );
+                 INSERT INTO registry_items VALUES (
+                     'provider-kit', 'Provider Kit', 'pack', 'provider_pack',
+                     'modrinth:some-kit@1.0.0', NULL, 5, 0, 5, 1.0, 'active',
+                     0, NULL, 1, NULL, NULL,
+                     '2026-01-01T00:00:00Z', '[]',
+                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'kit'
+                 );
+                 INSERT INTO registry_items VALUES (
+                     'ordinary-pack', 'Ordinary Pack', 'pack', 'curated_pack',
+                     'ordinary-pack', NULL, 10, 0, 10, 1.0, 'active',
+                     0, NULL, 1, NULL, NULL,
+                     '2026-01-01T00:00:00Z', '[]',
+                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                 );
+                 INSERT INTO registry_items VALUES (
+                     'forged-mod-kit', 'Forged Mod Kit', 'mod', 'github_release',
+                     'owner/repo', NULL, 10, 0, 10, 1.0, 'active',
+                     0, NULL, 1, NULL, NULL,
+                     '2026-01-01T00:00:00Z', '[]',
+                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'kit'
+                 );",
+            )
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn kits_only_search_excludes_non_pack_with_kit_role_and_provider_packs() {
+            let (ctx, root) = super::ctx();
+            ctx.paths.create_required_dirs().unwrap();
+            write_kit_catalog(&ctx);
+
+            let provider = Arc::new(PackOfferingProvider {
+                calls: AtomicUsize::new(0),
+            });
+            let registry = ProviderRegistry::from_providers(vec![provider.clone()]);
+            let cache = browse_cache::new_cache();
+
+            let result = search(
+                &ctx,
+                &registry,
+                &cache,
+                BrowseRequest {
+                    query_key: "kits".into(),
+                    kits_only: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            let mut ids: Vec<&str> = result
+                .page
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect();
+            ids.sort();
+            assert_eq!(
+                ids,
+                vec!["essentials-kit", "provider-kit"],
+                "kits_only must return catalog packs marked as Kits (including catalog provider_pack Kits), never non-packs or live provider results"
+            );
+
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
 }

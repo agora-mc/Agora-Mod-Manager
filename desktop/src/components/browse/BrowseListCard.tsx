@@ -62,7 +62,7 @@ export function BrowseListCard({ item, context, onSelectMod, selected = false, o
           <div className="browse-card-title-row">
             <h3 className="browse-card-title">{item.name}</h3>
             {item.source === 'curated' && <CuratedBadge />}
-            {item.registryItem?.pack_role === 'kit' && <KitBadge />}
+            {item.contentType === 'pack' && item.registryItem?.pack_role === 'kit' && <KitBadge />}
           </div>
           <p className="browse-card-source">{sourceSummary(item)}</p>
           {item.description && <p className="browse-list-card__description">{item.description}</p>}

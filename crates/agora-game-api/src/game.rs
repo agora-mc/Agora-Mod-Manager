@@ -2215,29 +2215,42 @@ fn simple_lower(ch: char) -> char {
     }
 }
 
+/// NTFS simple-uppercase equivalence for one character, following [`NTFS_UNFOLDED`].
+fn ntfs_upper(ch: char) -> char {
+    if NTFS_UNFOLDED
+        .binary_search_by_key(&ch, |&(character, _)| character)
+        .is_ok()
+    {
+        ch
+    } else {
+        simple_upper(ch)
+    }
+}
+
 /// A game path with the case Windows' NTFS uses to compare names: per character, the simple
-/// uppercase mapping then its simple lowercase, so the result is a lowercase key.
+/// uppercase mapping, canonicalised to simple lowercase only when that lowercase maps back to the
+/// same NTFS uppercase character.
 ///
 /// NTFS keeps a per-volume upcase table and compares names through it. That is Unicode's *simple*
-/// uppercase mapping, so `ß` stays `ß` (it is not full case folding to `SS`) and names are not
-/// normalised (`é` precomposed and `e` plus a combining accent are different names). The table is
-/// volume-specific: [`NTFS_UNFOLDED`] records the characters this machine's NTFS did not fold, and
-/// the mapping here follows them. Characters whose mapping is more than one code point have no
-/// simple mapping and are left as they are.
+/// uppercase mapping, so `ß` stays `ß` (it is not full case folding to `SS`), `ẞ` stays distinct
+/// from `ß` (`simple_upper('ẞ') == 'ẞ' != 'ß'`), and names are not normalised (`é` precomposed and
+/// `e` plus a combining accent are different names). The table is volume-specific:
+/// [`NTFS_UNFOLDED`] records the characters this machine's NTFS did not fold, and the mapping here
+/// follows them. Characters whose uppercase is more than one code point have no simple mapping and
+/// are left as they are.
 ///
 /// ASCII paths are lowercased exactly as before, so comparisons, records and stored keys keep
 /// matching.
 pub fn fold_path_case(path: &str) -> String {
     let mut folded = String::with_capacity(path.len());
     for ch in path.chars() {
-        if NTFS_UNFOLDED
-            .binary_search_by_key(&ch, |&(character, _)| character)
-            .is_ok()
-        {
-            folded.push(ch);
+        let upper = ntfs_upper(ch);
+        let lower = simple_lower(upper);
+        folded.push(if ntfs_upper(lower) == upper {
+            lower
         } else {
-            folded.push(simple_lower(simple_upper(ch)));
-        }
+            upper
+        });
     }
     folded
 }
@@ -3614,7 +3627,8 @@ mod tests {
         // uppercase mapping, so it stays itself.
         assert_eq!(fold_path_case("ß"), "ß");
         assert_ne!(fold_path_case("ß"), fold_path_case("SS"));
-        assert_eq!(fold_path_case("ẞ"), "ß");
+        assert_eq!(fold_path_case("ẞ"), "ẞ");
+        assert_ne!(fold_path_case("ẞ"), fold_path_case("ß"));
 
         // No normalisation: precomposed and decomposed accents are different names.
         assert_ne!(fold_path_case("é"), fold_path_case("e\u{301}"));

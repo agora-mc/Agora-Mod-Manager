@@ -2319,8 +2319,8 @@ fn read_manifest(path: &std::path::Path) -> LauncherResult<Option<InstanceManife
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agora_core::db::local_state_connection;
     use agora_core::operation_manager::OpStatus;
+    use agora_core::{db::local_state_connection, snapshot};
     use std::path::PathBuf;
 
     fn context() -> (Ctx, PathBuf) {
@@ -3827,6 +3827,7 @@ $#
             seed(&ctx, "pack");
             let dir = ctx.paths.instance_dir("pack").unwrap();
             let files_before = files_of(&dir);
+            let epoch_before = snapshot::instance_epoch(&dir).unwrap();
             let db_before = db_state(&ctx, "pack");
             assert!(db_before.contains("curseforge") && db_before.contains("mods/a.jar"));
             let service = InstanceService::new(ctx.clone());
@@ -3846,7 +3847,13 @@ $#
             let outcome = service.restore_deleted(&entries[0].entry_id).unwrap();
             assert_eq!(outcome.instance_id, "pack");
             assert!(!outcome.renamed);
-            assert_eq!(files_of(&dir), files_before);
+            let mut restored_files = files_of(&dir);
+            // The journal advances at deletion while the instance files and rows round-trip.
+            restored_files.retain(|(path, _)| {
+                Path::new(path) != Path::new(".agora_snapshots/mutation-journal.json")
+            });
+            assert_eq!(restored_files, files_before);
+            assert!(snapshot::instance_epoch(&dir).unwrap() != epoch_before);
             assert_eq!(db_state(&ctx, "pack"), db_before);
             assert!(service.list_recently_deleted(DAYS).unwrap().is_empty());
             assert_eq!(service.list().unwrap()[0].name, "Name pack");

@@ -654,7 +654,6 @@ pub fn run() {
             providers::install_catalog_provider_pack,
             mod_install::commands::export_server_environment,
             mc_launch::kill_process,
-            mod_install::commands::install_pack,
             mod_install::commands::import_modrinth_pack_by_url,
             registry::commands::get_curated_annotation,
             app_settings::get_windows_accent_color,

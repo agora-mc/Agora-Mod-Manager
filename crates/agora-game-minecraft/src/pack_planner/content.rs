@@ -292,16 +292,12 @@ impl Planner<'_> {
                 {
                     continue;
                 }
-                let stored = displaced_path(&layer.sha256);
-                if self
-                    .observe(&stored)
-                    .is_some_and(|hash| same_hash(hash, &layer.sha256))
-                {
+                if self.check_displaced_object(path, &layer.sha256, items.is_empty()) {
                     items.push(Selected {
                         entry: entry
                             .cloned()
                             .unwrap_or_else(|| bare_entry(path, &layer.sha256)),
-                        source: FileSource::Displaced(stored),
+                        source: FileSource::Displaced(displaced_path(&layer.sha256)),
                     });
                 }
             }
@@ -325,7 +321,7 @@ impl Planner<'_> {
             .filter(|first| supplied.all(|candidate| &candidate == first));
         let default = items.iter().find(|item| {
             matches!(&item.source, FileSource::Live(current) if self.logical_spelling(current) == path)
-        }).map(&version);
+        }).map(version);
         let path_key = fold_path_case(path);
         let selected = if let Some(choice) = self.choices.paths.get(&path_key) {
             choice.clone()
@@ -336,7 +332,7 @@ impl Planner<'_> {
                     items
                         .iter()
                         .find(|item| same_hash(&item.entry.sha256, hash))
-                        .map(&version)
+                        .map(version)
                         .ok_or_else(|| format!("Unavailable path choice for {path}"))
                 })
                 .transpose()?
@@ -591,6 +587,15 @@ impl Planner<'_> {
                     .as_ref()
                     .is_some_and(|record| override_matches(record, &live.entry))
             })
+            .or_else(|| {
+                group.live.iter().find(|live| {
+                    !live.entry.pack_managed
+                        && !group
+                            .old
+                            .iter()
+                            .any(|old| same_hash(&old.entry.sha256, &live.entry.sha256))
+                })
+            })
             .or_else(|| group.live.first());
         let wanted = &group.wanted;
         let old_owns = !group.old.is_empty();
@@ -652,6 +657,9 @@ impl Planner<'_> {
                     .iter()
                     .any(|old| same_hash(&old.entry.sha256, &live.entry.sha256))
         });
+        let report_missing_player = wanted.is_empty()
+            && matching_old.is_some()
+            && live.is_some_and(|live| live.entry.enabled && !local_change);
         let saved_player_versions = self
             .current
             .pack_state
@@ -661,8 +669,11 @@ impl Planner<'_> {
             .unwrap_or_default()
             .into_iter()
             .filter(|entry| {
-                self.observe(&displaced_path(&entry.sha256))
-                    .is_some_and(|hash| same_hash(hash, &entry.sha256))
+                self.check_displaced_object(
+                    &entry_path(entry),
+                    &entry.sha256,
+                    report_missing_player,
+                )
             })
             .collect::<Vec<_>>();
         let removed_deployed_version = live.is_some_and(|live| {
@@ -711,10 +722,7 @@ impl Planner<'_> {
                     .iter()
                     .find(|want| override_matches(record, &want.entry))
             })
-            .filter(|want| {
-                self.observe(&displaced_path(&want.entry.sha256))
-                    .is_some_and(|hash| same_hash(hash, &want.entry.sha256))
-            });
+            .filter(|want| self.check_displaced_object(&want.path, &want.entry.sha256, false));
         let override_hash = previous_override.as_ref().and_then(|record| {
             live.filter(|live| override_matches(record, &live.entry))
                 .map(|live| live.entry.sha256.clone())
@@ -887,6 +895,9 @@ impl Planner<'_> {
             self.plan.pack_state.overrides.remove(&key);
         }
         let (mut entry, source) = if let Some(picked) = picked_live {
+            if wanted.is_empty() && local_change {
+                self.plan.pack_state.displaced_player_versions.remove(&key);
+            }
             (picked.entry.clone(), FileSource::Live(picked.path.clone()))
         } else if let Some(player) = picked_player {
             let source = FileSource::Displaced(displaced_path(&player.sha256));
@@ -977,6 +988,34 @@ impl Planner<'_> {
             }
         }
         Ok(Some(Selected { entry, source }))
+    }
+
+    fn check_displaced_object(
+        &mut self,
+        path: &str,
+        expected_sha256: &str,
+        report_missing: bool,
+    ) -> bool {
+        let stored = displaced_path(expected_sha256);
+        match self.observe(&stored) {
+            Some(actual) if same_hash(actual, expected_sha256) => true,
+            Some(_) => {
+                self.plan.issues.push(Issue::MissingBytes {
+                    path: path.to_owned(),
+                    sha256: expected_sha256.to_owned(),
+                });
+                false
+            }
+            None => {
+                if report_missing {
+                    self.plan.issues.push(Issue::MissingBytes {
+                        path: path.to_owned(),
+                        sha256: expected_sha256.to_owned(),
+                    });
+                }
+                false
+            }
+        }
     }
 
     fn displace_player_version(&mut self, key: &str, live: &Present) {

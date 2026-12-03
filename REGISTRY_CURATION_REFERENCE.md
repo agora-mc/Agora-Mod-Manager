@@ -398,7 +398,7 @@ A pack can mix mods from the curated catalog and Modrinth (referenced by project
 |---|---|---|---|
 | `id` | string | Yes | Unique slug for the pack. |
 | `content_type` | string | Yes | Must be `pack`. |
-| `pack_role` | string | Optional | `"kit"` marks a Kit, a small pack meant to be added on top of an instance that already exists rather than replacing it. Omit the field for an ordinary pack: no other value is accepted, and it is refused on anything that is not a pack. |
+| `pack_role` | string | Optional | `"kit"` marks a Kit, a small pack meant to be added on top of an instance that already exists rather than replacing it. Omit the field for an ordinary pack: no other value is accepted, and it is refused on anything that is not a pack. A `technic_pack` entry cannot be a Kit: Agora has no way to add a Technic pack to an existing instance. |
 | `minecraft_version` | string | Yes | The flexible recipe's suggested Minecraft version (used as the default when the pack has no releases). |
 | `loader` | string | Yes | The flexible recipe's suggested loader: `fabric`, `quilt`, `forge`, `neoforge`. |
 | `loader_version` | string | Yes | Suggested loader version. |
