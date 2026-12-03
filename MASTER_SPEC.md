@@ -6070,17 +6070,19 @@ collisions and do not block the plan. Files: each path's top layer, or the revie
 the whole desired instance and classifies each item: fine, version difference, pack pin not met,
 required dependency missing or wrong, declared incompatibility, or can't verify. A choice that breaks a
 required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`). The
-review holds the resolved artifacts and a fingerprint of the manifest, pack state, and relevant files.
-Apply re-checks that fingerprint under the instance lock and refuses a stale review so the caller can
-request a new preview.
+review holds the resolved artifacts, the answers used to plan them, and a fingerprint of the manifest,
+pack state, and relevant files. Resolve, download, and verify the artifacts before taking the instance
+lock. Apply re-checks the fingerprint under the lock and refuses a stale review. Changed answers need
+a new preview before they can be applied. Comparisons fold path case and preserve the installed spelling.
 
 Operations differ only in the change they feed the planner:
-- **Add:** a new member. A source identity the instance already has is an update of that member, or
-  "already installed" for the same revision.
+- **Add:** a new member, with the base role if the instance has no members. A source identity the
+  instance already has is an update of that member, or "already installed" for the same revision.
 - **Update** (one member, or all): replace its baseline and run the three-way merge for it. Player
   overrides come back as choices with the same default. An adapted member re-resolves for
   `adapted_to`, never back to its original pins.
 - **Update from file:** for archives with no provider, the player picks which member it updates.
+  An empty update baseline is refused. The player can remove or detach a member explicitly.
 - **Remove:** drop the member. Mods no one wants go, unless a remaining mod requires them. Contested
   paths pop its layer: untouched bytes give way to the next layer; a file the player edited is kept
   and the restore offered.

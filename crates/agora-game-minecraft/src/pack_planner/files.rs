@@ -3,8 +3,12 @@ use super::*;
 
 impl Planner<'_> {
     pub(super) fn plan_files(&mut self, transition: &Transition<'_>) -> Result<(), String> {
-        let old = file_members(&self.current.pack_state.members);
-        let new = file_members(&self.plan.pack_state.members);
+        let old = file_members(&self.current.pack_state.members, |path| {
+            self.logical_spelling(path)
+        });
+        let new = file_members(&self.plan.pack_state.members, |path| {
+            self.logical_spelling(path)
+        });
         let paths: BTreeSet<_> = old
             .keys()
             .chain(new.keys())
@@ -175,7 +179,7 @@ impl Planner<'_> {
                 let chosen = self
                     .choices
                     .files
-                    .get(&path)
+                    .get(&fold_path_case(&path))
                     .cloned()
                     .unwrap_or_else(|| default.clone());
                 if chosen != default && chosen != alternative {
@@ -184,6 +188,17 @@ impl Planner<'_> {
                 self.plan.decisions.push(Decision::File {
                     path: path.clone(),
                     reason,
+                    installed: live.clone(),
+                    incoming: {
+                        let versions: BTreeSet<_> =
+                            next_members.iter().map(|layer| &layer.sha256).collect();
+                        let incoming = match versions.len() {
+                            0 => Some(None),
+                            1 => Some(versions.first().map(|hash| (*hash).clone())),
+                            _ => None,
+                        };
+                        incoming.filter(|side| side == &default || side == &alternative)
+                    },
                     options: vec![default.clone(), alternative],
                     default,
                     selected: chosen.clone(),
@@ -195,12 +210,17 @@ impl Planner<'_> {
             // Preserve an observed player edit, even when the player chooses to
             // deploy a member layer now. It can become the next layer later.
             if let Some(hash) = &live {
-                let already_layered = layers.iter().any(|layer| same_hash(&layer.sha256, hash));
                 let edited = prior_top
                     .as_ref()
                     .is_none_or(|layer| !same_hash(&layer.sha256, hash));
-                if !already_layered && (edited || chosen.as_ref() == Some(hash)) {
-                    layers.push(player_layer(hash));
+                let matching = layers
+                    .iter()
+                    .rposition(|layer| same_hash(&layer.sha256, hash));
+                let has_player = layers.iter().any(|layer| {
+                    layer.source == LayerSource::Player && same_hash(&layer.sha256, hash)
+                });
+                if !has_player && (edited || matching.is_none() && chosen.as_ref() == Some(hash)) {
+                    layers.insert(matching.unwrap_or(layers.len()), player_layer(hash));
                 }
             }
             let selected_layer = chosen.as_ref().and_then(|hash| {
@@ -235,7 +255,7 @@ impl Planner<'_> {
                                 &layer.sha256,
                                 FileSource::Member {
                                     member_id: member_id.clone(),
-                                    path: path.clone(),
+                                    path: self.member_file_path(member_id, &path),
                                 },
                             );
                         }
@@ -262,8 +282,8 @@ impl Planner<'_> {
                     }) = selected_layer
                     {
                         FileSource::Member {
+                            path: self.member_file_path(&member_id, &path),
                             member_id,
-                            path: path.clone(),
                         }
                     } else {
                         self.plan.issues.push(Issue::MissingBytes {
@@ -296,20 +316,44 @@ impl Planner<'_> {
             .observe(&displaced)
             .is_some_and(|existing| same_hash(existing, hash))
         {
-            self.plan.displace.entry(hash.into()).or_insert(source);
+            self.plan
+                .displace
+                .entry(hash.to_ascii_lowercase())
+                .or_insert(source);
         }
+    }
+
+    fn member_file_path(&self, member_id: &str, path: &str) -> String {
+        self.plan
+            .pack_state
+            .members
+            .iter()
+            .find(|member| member.member_id == member_id)
+            .and_then(|member| {
+                member
+                    .baseline
+                    .iter()
+                    .find(|file| self.logical_spelling(&file.path) == path)
+            })
+            .map_or_else(|| path.to_owned(), |file| file.path.clone())
     }
 }
 
-fn file_members(members: &[PackMember]) -> BTreeMap<String, Vec<FileLayer>> {
+fn file_members(
+    members: &[PackMember],
+    path_key: impl Fn(&str) -> String,
+) -> BTreeMap<String, Vec<FileLayer>> {
     let mut files = BTreeMap::<String, Vec<FileLayer>>::new();
     for member in members {
         for file in &member.baseline {
             if !is_content_path(&file.path) {
-                files.entry(file.path.clone()).or_default().push(FileLayer {
-                    source: LayerSource::Member(member.member_id.clone()),
-                    sha256: file.sha256.clone(),
-                });
+                files
+                    .entry(path_key(&file.path))
+                    .or_default()
+                    .push(FileLayer {
+                        source: LayerSource::Member(member.member_id.clone()),
+                        sha256: file.sha256.clone(),
+                    });
             }
         }
     }

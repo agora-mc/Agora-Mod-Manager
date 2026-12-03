@@ -1,6 +1,7 @@
 //! Pure desired state for pack membership changes. The caller resolves artifacts,
 //! gathers the instance snapshot, and stages the resulting file and state changes.
 
+use agora_game_api::game::fold_path_case;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
@@ -20,12 +21,13 @@ use crate::pack_merge::{
 };
 
 mod content;
+pub(crate) use content::is_content_path;
 mod dependencies;
 mod files;
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod review_tests;
+#[cfg(test)]
+mod tests;
 
 /// Capture under a consistent read. Inventory paths are physical instance-relative
 /// paths and include any available content-addressed displaced files.
@@ -100,6 +102,53 @@ pub struct ReviewChoices {
     pub apply_anyway: bool,
 }
 
+impl ReviewChoices {
+    fn normalized(&self) -> Self {
+        fn identity(mut id: ContentIdentity) -> ContentIdentity {
+            if let ContentIdentity::Sha256(hash) = &mut id {
+                hash.make_ascii_lowercase();
+            }
+            id
+        }
+        let hash = |value: &Option<String>| value.as_deref().map(str::to_ascii_lowercase);
+        Self {
+            versions: self
+                .versions
+                .iter()
+                .map(|(id, value)| (identity(id.clone()), hash(value)))
+                .collect(),
+            files: self
+                .files
+                .iter()
+                .map(|(path, value)| (fold_path_case(path), hash(value)))
+                .collect(),
+            paths: self
+                .paths
+                .iter()
+                .map(|(path, value)| {
+                    (
+                        fold_path_case(path),
+                        value.as_ref().map(|version| PathVersion {
+                            identity: identity(version.identity.clone()),
+                            sha256: version.sha256.to_ascii_lowercase(),
+                        }),
+                    )
+                })
+                .collect(),
+            same_mod: self
+                .same_mod
+                .iter()
+                .map(|answer| SameModAnswer {
+                    first: identity(answer.first.clone()),
+                    second: identity(answer.second.clone()),
+                    same: answer.same,
+                })
+                .collect(),
+            apply_anyway: self.apply_anyway,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionReason {
     DifferentVersions,
@@ -113,6 +162,9 @@ pub enum Decision {
     Version {
         identity: ContentIdentity,
         reason: VersionReason,
+        installed: Option<String>,
+        /// Outer None means there is no single agreed pack side.
+        incoming: Option<Option<String>>,
         /// None is the absent version. Every option is selectable.
         options: Vec<Option<String>>,
         default: Option<String>,
@@ -121,12 +173,15 @@ pub enum Decision {
     File {
         path: String,
         reason: ConflictKind,
+        installed: Option<String>,
+        incoming: Option<Option<String>>,
         options: Vec<Option<String>>,
         default: Option<String>,
         selected: Option<String>,
     },
     PathCollision {
         path: String,
+        incoming: Option<PathVersion>,
         options: Vec<Option<PathVersion>>,
         default: Option<PathVersion>,
         selected: Option<PathVersion>,
@@ -392,6 +447,7 @@ struct Planner<'a> {
     current: CurrentState<'a>,
     choices: &'a ReviewChoices,
     plan: Plan,
+    spellings: BTreeMap<String, String>,
 }
 
 /// Plan from caller-owned data only. Decisions with defaults populate the preview
@@ -401,6 +457,87 @@ pub fn plan_pack_change(
     change: Change,
     choices: &ReviewChoices,
 ) -> Result<Plan, String> {
+    use std::borrow::Cow;
+    let choices = choices.normalized();
+    let inventory = if current
+        .inventory
+        .values()
+        .any(|hash| hash.bytes().any(|byte| byte.is_ascii_uppercase()))
+    {
+        Cow::Owned(
+            current
+                .inventory
+                .iter()
+                .map(|(path, hash)| (path.clone(), hash.to_ascii_lowercase()))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(current.inventory)
+    };
+    let mut spellings = BTreeMap::new();
+    let mut physical = BTreeSet::new();
+    for path in current.inventory.keys() {
+        if !physical.insert(fold_path_case(path)) {
+            return Err(format!(
+                "Multiple installed files use the same name as {path}"
+            ));
+        }
+        let logical = layered_path(path);
+        spellings
+            .entry(fold_path_case(logical))
+            .or_insert_with(|| logical.to_owned());
+    }
+    for path in current
+        .entries
+        .iter()
+        .map(entry_path)
+        .chain(current.pack_state.layers.keys().cloned())
+        .chain(
+            current
+                .pack_state
+                .members
+                .iter()
+                .chain(change.incoming_members())
+                .flat_map(|member| member.baseline.iter().map(|file| file.path.clone())),
+        )
+    {
+        let logical = layered_path(&path);
+        spellings
+            .entry(fold_path_case(logical))
+            .or_insert_with(|| logical.to_owned());
+    }
+    let mut state = current.pack_state.clone();
+    state.normalize_hashes();
+    let canonical = |path: String| {
+        spellings
+            .get(&fold_path_case(&path))
+            .cloned()
+            .unwrap_or(path)
+    };
+    state.layers = state
+        .layers
+        .into_iter()
+        .map(|(path, layers)| (canonical(path), layers))
+        .collect();
+    state.displaced_player_entries = state
+        .displaced_player_entries
+        .into_iter()
+        .map(|(path, entries)| (canonical(path), entries))
+        .collect();
+    let mut change = change;
+    for (member, entries) in change.incoming_mut() {
+        for file in &mut member.baseline {
+            file.sha256.make_ascii_lowercase();
+        }
+        for entry in entries {
+            entry.sha256.make_ascii_lowercase();
+        }
+    }
+    let current = CurrentState {
+        pack_state: &state,
+        inventory: &inventory,
+        ..current
+    };
     let transition = Transition::new(current.pack_state, change)?;
     let pack_state = transition.next_state(current.pack_state);
     for member in current.pack_state.members.iter().chain(&pack_state.members) {
@@ -409,7 +546,7 @@ pub fn plan_pack_change(
             let path = agora_game_api::RelPath::strict(baseline.path.as_str())
                 .map_err(|error| error.to_string())?;
             if path.as_str() != baseline.path
-                || !paths.insert(path.as_str().to_owned())
+                || !paths.insert(fold_path_case(path.as_str()))
                 || is_state_path(path.as_str())
                 || !safe_hash_component(&baseline.sha256)
             {
@@ -449,7 +586,8 @@ pub fn plan_pack_change(
             applicable: true,
         },
         current,
-        choices,
+        choices: &choices,
+        spellings,
     };
     if transition.already_installed {
         return Ok(planner.plan);
@@ -491,6 +629,14 @@ pub fn plan_pack_change(
 }
 
 impl Planner<'_> {
+    fn logical_spelling(&self, path: &str) -> String {
+        let logical = layered_path(path);
+        self.spellings
+            .get(&fold_path_case(logical))
+            .cloned()
+            .unwrap_or_else(|| logical.to_owned())
+    }
+
     fn observe(&mut self, path: &str) -> Option<&str> {
         let hash = self.current.inventory.get(path);
         self.plan
@@ -522,6 +668,14 @@ impl Planner<'_> {
     }
 }
 
+fn layered_path(path: &str) -> &str {
+    if content::is_content_path(path) {
+        logical_path(path)
+    } else {
+        path
+    }
+}
+
 fn is_state_path(path: &str) -> bool {
     let root = path.split('/').next().unwrap_or_default();
     [DISPLACED_DIR, "instance_manifest.json", "agora-packs.json"]
@@ -537,7 +691,7 @@ fn safe_hash_component(hash: &str) -> bool {
 }
 
 fn displaced_path(hash: &str) -> String {
-    format!("{DISPLACED_DIR}/{hash}")
+    format!("{DISPLACED_DIR}/{}", hash.to_ascii_lowercase())
 }
 
 pub(crate) fn entry_path(entry: &InstalledMod) -> String {

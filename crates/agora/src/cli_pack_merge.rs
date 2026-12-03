@@ -7,7 +7,6 @@
 //! argument parsing, the review's text and JSON, and the questions a user has to
 //! answer before anything changes.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use agora_core::ctx::Ctx;
@@ -91,8 +90,7 @@ pub struct UpdateArgs {
     /// Re-read files from a provider that publish no integrity information, for this command only.
     #[arg(long)]
     pub allow_unverified: bool,
-    /// Accepted for the older form. The pack merge takes the instance lock and refuses while the
-    /// game is running, so this cannot let it through: stop the game and rerun without it.
+    /// Allow this update while the game is running.
     #[arg(long)]
     pub while_running: bool,
     #[command(flatten)]
@@ -180,17 +178,6 @@ pub(crate) async fn run(
             .await
         }
     }
-}
-
-/// `--while-running` cannot be honoured: the merge plans under the instance's
-/// mutation lock, which a running game holds against every pack change.
-fn refuse_while_running(while_running: bool) -> anyhow::Result<()> {
-    if while_running {
-        anyhow::bail!(
-            "A pack merge takes the instance lock and refuses while its game is running. Stop the game and rerun without --while-running."
-        );
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +276,7 @@ fn pins_text(pins: &PackPins) -> String {
 #[derive(Clone, Copy)]
 enum Change {
     Add,
-    Update,
+    Update { allow_while_running: bool },
     Remove,
     Detach,
 }
@@ -298,7 +285,7 @@ impl Change {
     fn verb(self) -> &'static str {
         match self {
             Self::Add => "Added",
-            Self::Update => "Updated",
+            Self::Update { .. } => "Updated",
             Self::Remove => "Removed",
             Self::Detach => "Detached",
         }
@@ -307,7 +294,7 @@ impl Change {
     fn name(self) -> &'static str {
         match self {
             Self::Add => "add",
-            Self::Update => "update",
+            Self::Update { .. } => "update",
             Self::Remove => "remove",
             Self::Detach => "detach",
         }
@@ -318,7 +305,13 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
     let (target, reviewed) = match (&args.archive, &args.provider) {
         (Some(archive), None) => (
             archive.display().to_string(),
-            plan_operation(ctx, &args.instance, PackOperation::Add(archive.clone())).await?,
+            plan_operation(
+                ctx,
+                &args.instance,
+                PackOperation::Add(archive.clone()),
+                false,
+            )
+            .await?,
         ),
         (None, Some(provider)) => {
             let registry = provider_registry(ctx)?;
@@ -354,7 +347,9 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
 }
 
 async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
-    refuse_while_running(args.while_running)?;
+    let change = Change::Update {
+        allow_while_running: args.while_running,
+    };
     if let Some(archive) = &args.file {
         let member = single_member(&args.members, "--file")?;
         let target = format!("member {member} from {}", archive.display());
@@ -365,7 +360,7 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
         return finish(
             ctx,
             &args.instance,
-            Change::Update,
+            change,
             target,
             operation,
             &args.change,
@@ -391,7 +386,7 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
         return finish(
             ctx,
             &args.instance,
-            Change::Update,
+            change,
             target,
             operation,
             &args.change,
@@ -406,6 +401,7 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
     };
     let registry = provider_registry(ctx)?;
     let reviewed = PackService::new(ctx.clone())
+        .with_allow_while_running(args.while_running)
         .plan_provider_update(
             &args.instance,
             &registry,
@@ -416,7 +412,7 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
     finish_reviewed(
         ctx,
         &args.instance,
-        Change::Update,
+        change,
         target,
         reviewed,
         &args.change,
@@ -454,13 +450,18 @@ async fn plan_operation(
     ctx: &Ctx,
     instance: &str,
     operation: PackOperation,
+    allow_while_running: bool,
 ) -> anyhow::Result<ReviewedPackPlan> {
     let ctx = ctx.clone();
     let instance = instance.to_string();
-    tokio::task::spawn_blocking(move || PackService::new(ctx).plan(&instance, operation))
-        .await
-        .map_err(|error| anyhow::anyhow!("Pack planning task failed: {error}"))?
-        .map_err(anyhow::Error::from)
+    tokio::task::spawn_blocking(move || {
+        PackService::new(ctx)
+            .with_allow_while_running(allow_while_running)
+            .plan(&instance, operation)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("Pack planning task failed: {error}"))?
+    .map_err(anyhow::Error::from)
 }
 
 async fn finish(
@@ -472,7 +473,18 @@ async fn finish(
     flags: &ChangeFlags,
     json: bool,
 ) -> anyhow::Result<()> {
-    let reviewed = plan_operation(ctx, instance, operation).await?;
+    let reviewed = plan_operation(
+        ctx,
+        instance,
+        operation,
+        matches!(
+            change,
+            Change::Update {
+                allow_while_running: true
+            }
+        ),
+    )
+    .await?;
     finish_reviewed(ctx, instance, change, target, reviewed, flags, json).await
 }
 
@@ -492,7 +504,7 @@ async fn finish_reviewed(
     let reviewed = if choices == ReviewChoices::default() {
         reviewed
     } else {
-        replan(ctx, instance, reviewed, choices.clone()).await?
+        replan(ctx, instance, reviewed, choices).await?
     };
     let mut review = review_json(instance, change, &target, reviewed.preview());
 
@@ -529,7 +541,7 @@ async fn finish_reviewed(
         );
     }
 
-    let outcome = apply(ctx, instance, reviewed, choices).await?;
+    let outcome = apply(ctx, instance, reviewed).await?;
     if json {
         review["status"] = serde_json::json!("applied");
         review["outcome"] = outcome_value(&outcome);
@@ -559,11 +571,10 @@ async fn apply(
     ctx: &Ctx,
     instance: &str,
     reviewed: ReviewedPackPlan,
-    choices: ReviewChoices,
 ) -> anyhow::Result<PackApplyOutcome> {
     let ctx = ctx.clone();
     let instance = instance.to_string();
-    tokio::task::spawn_blocking(move || PackService::new(ctx).apply(&reviewed, &choices))
+    tokio::task::spawn_blocking(move || PackService::new(ctx).apply(&reviewed))
         .await
         .map_err(|error| anyhow::anyhow!("Pack apply task failed: {error}"))?
         .map_err(anyhow::Error::from)
@@ -597,22 +608,51 @@ fn choices_from(plan: &Plan, flags: &ChangeFlags) -> anyhow::Result<ReviewChoice
     for decision in &plan.decisions {
         match decision {
             Decision::Version {
-                identity, options, ..
-            } if flags.take_pack => {
-                choices
-                    .versions
-                    .insert(identity.clone(), pack_version(plan, identity, options)?);
+                identity,
+                installed,
+                incoming,
+                options,
+                ..
+            } if flags.take_pack || flags.keep_installed => {
+                let side = if flags.take_pack {
+                    incoming.clone().ok_or_else(|| anyhow::anyhow!(
+                        "No single pack version was offered for {}. Review the versions or use --keep-installed.",
+                        identity_label(identity)
+                    ))?
+                } else {
+                    installed.clone()
+                };
+                if options.contains(&side) {
+                    choices.versions.insert(identity.clone(), side);
+                }
             }
-            Decision::File { path, options, .. } if flags.take_pack_files => {
-                choices
-                    .files
-                    .insert(path.clone(), pack_file(plan, path, options)?);
+            Decision::File {
+                path,
+                installed,
+                incoming,
+                ..
+            } if flags.take_pack_files || flags.keep_mine => {
+                let side = if flags.take_pack_files {
+                    file_side(path, incoming)?
+                } else {
+                    installed.clone()
+                };
+                choices.files.insert(path.clone(), side);
             }
-            Decision::PathCollision { path, options, .. } if flags.take_pack_files => {
-                let offered = hash_options(options);
-                choices
-                    .files
-                    .insert(path.clone(), pack_file(plan, path, &offered)?);
+            Decision::PathCollision {
+                path,
+                incoming,
+                default,
+                ..
+            } if flags.take_pack_files || flags.keep_mine => {
+                let side = if flags.take_pack_files {
+                    Some(incoming.clone().ok_or_else(|| {
+                        anyhow::anyhow!("No single pack file was offered for '{path}'.")
+                    })?)
+                } else {
+                    default.clone()
+                };
+                choices.paths.insert(path.clone(), side);
             }
             _ => {}
         }
@@ -637,165 +677,86 @@ fn choices_from(plan: &Plan, flags: &ChangeFlags) -> anyhow::Result<ReviewChoice
         answers.push((key, take_theirs));
     }
     for (key, take_theirs) in answers {
-        let (path, choice) = path_answer(plan, key, take_theirs)?;
-        choices.files.insert(path, choice);
+        path_answer(plan, &mut choices, key, take_theirs)?;
     }
     choices.same_mod = same_mod_answers(plan, &flags.same_mod)?;
     choices.apply_anyway = flags.allow_broken;
     Ok(choices)
 }
 
-fn hash_options(options: &[Option<PathVersion>]) -> Vec<Option<String>> {
-    options
-        .iter()
-        .map(|option| option.as_ref().map(|version| version.sha256.clone()))
-        .collect()
+fn file_side(path: &str, incoming: &Option<Option<String>>) -> anyhow::Result<Option<String>> {
+    incoming
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("No single pack file was offered for '{path}'."))
 }
 
-/// One conflicting path answered by name. `keep_ours` keeps the instance's
-/// file, `take_theirs` the pack's; both are options the review already offers.
 fn path_answer(
     plan: &Plan,
+    choices: &mut ReviewChoices,
     key: &str,
     take_theirs: bool,
-) -> anyhow::Result<(String, Option<String>)> {
-    let mut answered = None;
+) -> anyhow::Result<()> {
+    use agora_game_api::game::fold_path_case;
     for decision in &plan.decisions {
         match decision {
             Decision::File {
                 path,
-                options,
-                default,
+                installed,
+                incoming,
                 ..
-            } if path == key => {
-                let choice = if take_theirs {
-                    pack_file(plan, path, options)?
-                } else {
-                    default.clone()
-                };
-                answered = Some((path.clone(), choice));
+            } if fold_path_case(path) == fold_path_case(key) => {
+                choices.files.insert(
+                    path.clone(),
+                    if take_theirs {
+                        file_side(path, incoming)?
+                    } else {
+                        installed.clone()
+                    },
+                );
+                return Ok(());
             }
             Decision::PathCollision {
                 path,
-                options,
                 default,
+                incoming,
                 ..
-            } if path == key => {
-                let choice = if take_theirs {
-                    pack_file(plan, path, &hash_options(options))?
+            } if fold_path_case(path) == fold_path_case(key) => {
+                let side = if take_theirs {
+                    Some(incoming.clone().ok_or_else(|| {
+                        anyhow::anyhow!("No single pack file was offered for '{path}'.")
+                    })?)
                 } else {
-                    default.as_ref().map(|version| version.sha256.clone())
+                    default.clone()
                 };
-                answered = Some((path.clone(), choice));
+                choices.paths.insert(path.clone(), side);
+                return Ok(());
+            }
+            Decision::Version {
+                identity,
+                installed,
+                incoming,
+                ..
+            } if matches!(
+                identity, ContentIdentity::Project(project) | ContentIdentity::ProviderProject { project, .. }
+                    if key.strip_prefix("mod:") == Some(project.as_str())
+            ) =>
+            {
+                choices.versions.insert(
+                    identity.clone(),
+                    if take_theirs {
+                        file_side(key, incoming)?
+                    } else {
+                        installed.clone()
+                    },
+                );
+                return Ok(());
             }
             _ => {}
         }
     }
-    answered.ok_or_else(|| {
-        anyhow::anyhow!(
-            "'{key}' is not a conflict in this pack change. Check the paths the review lists."
-        )
-    })
-}
-
-/// The version this review's members want, which is the side `--take-pack`
-/// means. Their baselines are the only place that names it.
-fn pack_version(
-    plan: &Plan,
-    identity: &ContentIdentity,
-    options: &[Option<String>],
-) -> anyhow::Result<Option<String>> {
-    let wanted = member_hashes(plan, identity);
-    if wanted.is_empty() {
-        anyhow::bail!(
-            "No pack member in this change ships {} itself, so --take-pack has no version to take. Nothing was changed.",
-            identity_label(identity)
-        );
-    }
-    if wanted.len() > 1 {
-        let listed = wanted.iter().copied().collect::<Vec<_>>().join(", ");
-        anyhow::bail!(
-            "More than one pack member wants a different version of {} ({listed}), so --take-pack cannot choose between them. Nothing was changed; drop one of the members, or use --keep-installed.",
-            identity_label(identity)
-        );
-    }
-    let side = wanted.iter().next().map(|hash| (*hash).to_string());
-    if !options.contains(&side) {
-        anyhow::bail!(
-            "The review does not offer the pack's version of {} ({}). Nothing was changed; run `agora pack list` first.",
-            identity_label(identity),
-            side.as_deref().map(short).unwrap_or("absent")
-        );
-    }
-    Ok(side)
-}
-
-fn member_hashes<'a>(plan: &'a Plan, identity: &ContentIdentity) -> BTreeSet<&'a str> {
-    let mut hashes = BTreeSet::new();
-    for member in &plan.pack_state.members {
-        for file in &member.baseline {
-            let matches = match identity {
-                ContentIdentity::Project(project) => {
-                    file.project.as_deref() == Some(project.as_str())
-                }
-                ContentIdentity::ProviderProject { provider, project } => {
-                    file.project.as_deref() == Some(project.as_str())
-                        && file
-                            .provider
-                            .as_deref()
-                            .is_none_or(|recorded| recorded == provider.as_str())
-                }
-                ContentIdentity::Sha256(hash) => file.sha256 == *hash,
-            };
-            if matches {
-                hashes.insert(file.sha256.as_str());
-            }
-        }
-    }
-    hashes
-}
-
-/// The file this review's members want at `path`, which is the side
-/// `--take-pack-files` means.
-fn pack_file(
-    plan: &Plan,
-    path: &str,
-    options: &[Option<String>],
-) -> anyhow::Result<Option<String>> {
-    let wanted: BTreeSet<&str> = plan
-        .pack_state
-        .members
-        .iter()
-        .flat_map(|member| member.baseline.iter())
-        .filter(|file| logical(&file.path) == logical(path))
-        .map(|file| file.sha256.as_str())
-        .collect();
-    let side = match wanted.len() {
-        0 => None,
-        1 => wanted.iter().next().map(|hash| (*hash).to_string()),
-        _ => {
-            let listed = wanted.iter().copied().collect::<Vec<_>>().join(", ");
-            anyhow::bail!(
-                "Pack members disagree about '{path}' ({listed}), so --take-pack-files cannot choose. Nothing was changed; use --keep-mine, or answer that path with --take-theirs."
-            );
-        }
-    };
-    if !options.contains(&side) {
-        anyhow::bail!(
-            "The review does not offer the pack's copy of '{path}'. Nothing was changed."
-        );
-    }
-    Ok(side)
-}
-
-/// A path without its Windows separators or its `.disabled` marker, which is how
-/// the planner compares them.
-fn logical(path: &str) -> String {
-    let normal = path.replace('\\', "/");
-    match normal.strip_suffix(".disabled") {
-        Some(base) => base.to_string(),
-        None => normal,
-    }
+    anyhow::bail!(
+        "'{key}' is not a conflict in this pack change. Check the paths the review lists."
+    )
 }
 
 fn same_mod_answers(plan: &Plan, specs: &[String]) -> anyhow::Result<Vec<SameModAnswer>> {
@@ -900,6 +861,7 @@ fn print_versions(plan: &Plan) {
             options,
             default,
             selected,
+            ..
         } = decision
         else {
             continue;
@@ -945,6 +907,7 @@ fn print_files(plan: &Plan) {
                 options,
                 default,
                 selected,
+                ..
             } => {
                 println!("  {path}  {}", reason.as_str());
                 println!("      default: {}", option_text(default));
@@ -1221,6 +1184,8 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
             options,
             default,
             selected,
+            installed,
+            incoming,
         } => serde_json::json!({
             "kind": "version",
             "identity": identity,
@@ -1228,6 +1193,9 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
             "options": options,
             "default": default,
             "selected": selected,
+            "installed": installed,
+            "incoming": incoming,
+            "incomingAvailable": incoming.is_some(),
         }),
         Decision::File {
             path,
@@ -1235,6 +1203,8 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
             options,
             default,
             selected,
+            installed,
+            incoming,
         } => serde_json::json!({
             "kind": "file",
             "path": path,
@@ -1242,12 +1212,16 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
             "options": options,
             "default": default,
             "selected": selected,
+            "installed": installed,
+            "incoming": incoming,
+            "incomingAvailable": incoming.is_some(),
         }),
         Decision::PathCollision {
             path,
             options,
             default,
             selected,
+            incoming,
         } => serde_json::json!({
             "kind": "path_collision",
             "path": path,
@@ -1257,6 +1231,7 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
                 .collect::<Vec<_>>(),
             "default": default.as_ref().map(path_version_json),
             "selected": selected.as_ref().map(path_version_json),
+            "incoming": incoming.as_ref().map(path_version_json),
         }),
         Decision::SameMod {
             primary_id,

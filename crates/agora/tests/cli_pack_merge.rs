@@ -508,6 +508,16 @@ fn pack_add_then_remove_restores_the_instance() {
             installed("config/mine.toml", "mine = true"),
         ],
     );
+    let base = build_mrpack(
+        &data_dir,
+        "round-base",
+        &[pack_file("config/base.toml", b"base", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "add", "round", &arg(&base), "--yes"],
+    ));
+    let state_before = std::fs::read(sidecar_path(&data_dir, "round")).unwrap();
     let before = folder_snapshot(&instance_dir(&data_dir, "round"));
     let kit = build_mrpack(
         &data_dir,
@@ -552,9 +562,7 @@ fn pack_add_then_remove_restores_the_instance() {
         "mine = true",
         "the player's displaced file is back"
     );
-    // The instance's own files are what it started with. A merge legitimately
-    // leaves its undo snapshot, the manifest backup and the rewritten manifest
-    // behind, and its pack state returns to absent, so those are compared apart.
+    // The base state remains after the merged add-on is removed.
     let mut after = folder_snapshot(&instance_dir(&data_dir, "round"));
     after.retain(|path, _| {
         !path.starts_with(".agora_snapshots/")
@@ -563,16 +571,19 @@ fn pack_add_then_remove_restores_the_instance() {
             && path != "agora-packs.json"
     });
     let mut content = before.clone();
-    content.retain(|path, _| path != "instance_manifest.json");
+    content.retain(|path, _| {
+        !path.starts_with(".agora_snapshots/")
+            && !path.ends_with(".bak")
+            && path != "instance_manifest.json"
+            && path != "agora-packs.json"
+    });
     assert_eq!(
         content, after,
         "removing the only merged member returns the instance's files to where they started"
     );
-    assert!(
-        !instance_dir(&data_dir, "round")
-            .join("agora-packs.json")
-            .exists(),
-        "the pack state goes back to absent for an instance that had none"
+    assert_eq!(
+        std::fs::read(sidecar_path(&data_dir, "round")).unwrap(),
+        state_before
     );
     assert!(
         !manifest_entry(&data_dir, "round", "sodium.jar")["pack_managed"]
@@ -965,7 +976,14 @@ fn pack_update_with_an_archive_positional_still_updates_the_base_pack() {
 
     let output = run_agora(
         &data_dir,
-        &["pack", "update", "legacy-upd", &arg(&newer), "--yes"],
+        &[
+            "pack",
+            "update",
+            "legacy-upd",
+            &arg(&newer),
+            "--while-running",
+            "--yes",
+        ],
     );
     assert_success(&output);
     assert!(instance_dir(&data_dir, "legacy-upd")

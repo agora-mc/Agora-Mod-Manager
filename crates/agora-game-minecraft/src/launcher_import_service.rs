@@ -282,6 +282,60 @@ fn hash_regular_file(path: &Path) -> io::Result<String> {
     agora_core::helpers::hash_file_sha256(path)
 }
 
+/// Move only the verified objects still named by the refreshed sidecar into
+/// unpublished staging. The launcher publication journal then carries them.
+fn preserve_referenced_displaced(
+    live: &Path,
+    staging: &Path,
+    state: &pack_state::PackState,
+) -> LauncherResult<()> {
+    let source = live.join(pack_state::DISPLACED_DIR);
+    let dest = staging.join(pack_state::DISPLACED_DIR);
+    let failure = |message: String| LauncherError::Generic {
+        code: "ERR_IMPORT_WRITE".into(),
+        message,
+    };
+    match std::fs::symlink_metadata(&source) {
+        Ok(meta) if meta.is_dir() && !agora_game_api::is_a_reparse_point(&meta) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        _ => {
+            return Err(failure(format!(
+                "Cannot read displaced files at {}.",
+                source.display()
+            )))
+        }
+    }
+    for hash in state
+        .displaced_hashes()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(failure(format!("Invalid displaced file hash {hash}.")));
+        }
+        let from = source.join(hash);
+        match std::fs::symlink_metadata(&from) {
+            Ok(meta) if meta.is_file() && !agora_game_api::is_a_reparse_point(&meta) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            _ => {
+                return Err(failure(format!(
+                    "Cannot read displaced file {}.",
+                    from.display()
+                )))
+            }
+        }
+        std::fs::create_dir_all(&dest).map_err(|e| failure(e.to_string()))?;
+        let copied = copy_file_with_hash_control(&from, &dest.join(hash), None, &mut |_| {})
+            .map_err(|e| failure(e.to_string()))?;
+        if copied != hash {
+            return Err(failure(format!(
+                "Displaced file {} does not match its hash.",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn copy_file_with_hash_control(
     src: &Path,
     dst: &Path,
@@ -1535,7 +1589,7 @@ impl LauncherImportService {
         let final_path = self.ctx.paths.instances_root().join(dest_id);
         let mut pack_state = if matches!(item.action, ItemAction::Update) {
             let connection = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
-            let state = pack_state::read_instance(&final_path, &connection, dest_id)?;
+            let mut state = pack_state::read_instance(&final_path, &connection, dest_id)?;
             let merged: Vec<&str> = state
                 .members
                 .iter()
@@ -1548,14 +1602,26 @@ impl LauncherImportService {
                     message: format!("ERR_IMPORT_REFRESH_MERGED_PACKS: Launcher refresh would drop these merged packs: {}. Nothing was changed.", merged.join(", ")),
                 });
             }
-            if merged.is_empty() {
+            if !merged.is_empty() {
                 state
-            } else {
-                pack_state::PackState {
-                    members: state.base().cloned().into_iter().collect(),
-                    ..Default::default()
+                    .members
+                    .retain(|member| member.role == pack_state::PackRole::Base);
+                let base_id = state.base().map(|member| member.member_id.clone());
+                for layers in state.layers.values_mut() {
+                    layers.retain(|layer| match &layer.source {
+                        pack_state::LayerSource::Player => true,
+                        pack_state::LayerSource::Member(id) => Some(id) == base_id.as_ref(),
+                    });
                 }
+                state.layers.retain(|_, layers| !layers.is_empty());
+                state.overrides.retain(|_, choice| {
+                    choice
+                        .declined_members
+                        .retain(|id| Some(id) == base_id.as_ref());
+                    !choice.declined_members.is_empty()
+                });
             }
+            state
         } else {
             pack_state::PackState::default()
         };
@@ -1814,6 +1880,9 @@ impl LauncherImportService {
             pack_inventory::baseline_files(pack_files_for_manifest, &manifest),
             None,
         );
+        if matches!(item.action, ItemAction::Update) {
+            preserve_referenced_displaced(&final_path, &staging, &pack_state)?;
+        }
         pack_state::write_unpublished(&staging, &pack_state)?;
 
         agora_core::helpers::atomic_write_manifest(
@@ -4212,8 +4281,28 @@ name=Dup Instance
         merged["role"] = "merged".into();
         merged["source"]["display_name"] = "Test Kit".into();
         state["members"].as_array_mut().unwrap().push(merged);
-        let bytes = serde_json::to_vec(&state).unwrap();
+        let kept_hash = sha256_hex(b"player config");
+        let dropped_hash = sha256_hex(b"merged pack config");
+        let mut typed_state: pack_state::PackState = serde_json::from_value(state).unwrap();
+        typed_state.layers.insert(
+            "mods/a.jar".into(),
+            vec![
+                pack_state::FileLayer {
+                    source: pack_state::LayerSource::Player,
+                    sha256: kept_hash.clone(),
+                },
+                pack_state::FileLayer {
+                    source: pack_state::LayerSource::Member("merged".into()),
+                    sha256: dropped_hash.clone(),
+                },
+            ],
+        );
+        let bytes = serde_json::to_vec(&typed_state).unwrap();
         std::fs::write(dir.join("agora-packs.json"), &bytes).unwrap();
+        let store = dir.join(pack_state::DISPLACED_DIR);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(&kept_hash), b"player config").unwrap();
+        std::fs::write(store.join(&dropped_hash), b"merged pack config").unwrap();
         std::fs::write(source.path().join("mods/a.jar"), b"new").unwrap();
 
         let result = svc.execute(plan_of(vec![item.clone()])).await.unwrap();
@@ -4228,7 +4317,7 @@ name=Dup Instance
         assert_eq!(std::fs::read(dir.join("agora-packs.json")).unwrap(), bytes);
         let result = svc
             .execute_with_options(
-                plan_of(vec![item]),
+                plan_of(vec![item.clone()]),
                 LauncherRefreshOptions {
                     drop_merged_packs: true,
                 },
@@ -4248,6 +4337,26 @@ name=Dup Instance
                 .members
                 .len(),
             1
+        );
+        assert_eq!(
+            std::fs::read(store.join(&kept_hash)).unwrap(),
+            b"player config"
+        );
+        assert!(!store.join(&dropped_hash).is_file());
+
+        // A regular refresh uses the same preservation rule after the kit is gone.
+        item.existing_import =
+            find_instance_import_by_source(&conn, "prism", "prism:test", "refresh-merged").unwrap();
+        std::fs::write(source.path().join("mods/a.jar"), b"now").unwrap();
+        let result = svc.execute(plan_of(vec![item])).await.unwrap();
+        assert!(
+            matches!(result.outcomes[0], PerItemOutcome::Updated { .. }),
+            "{:?}",
+            result.outcomes
+        );
+        assert_eq!(
+            std::fs::read(store.join(&kept_hash)).unwrap(),
+            b"player config"
         );
     }
 

@@ -27,7 +27,11 @@ fn remove_silently_deletes_player_modified_and_disabled_pack_mods() {
         } else {
             "mods/shared-1.jar"
         };
-        let expected_hash = if disabled { "shared-1" } else { "shared-edited" };
+        let expected_hash = if disabled {
+            "shared-1"
+        } else {
+            "shared-edited"
+        };
 
         assert_eq!(
             plan.files.get(expected_path).map(|f| f.sha256.as_str()),
@@ -103,7 +107,9 @@ fn identical_bytes_under_two_filenames_drops_players_own_mod() {
 
     let plan = fixture.plan(remove("a"), &ReviewChoices::default());
     assert_eq!(
-        plan.files.get("mods/z-player.jar").map(|f| f.sha256.as_str()),
+        plan.files
+            .get("mods/z-player.jar")
+            .map(|f| f.sha256.as_str()),
         Some("identical-bytes"),
         "player's own mod sharing bytes with a pack mod must not be deleted"
     );
@@ -120,7 +126,10 @@ fn removed_member_override_uses_dead_member_instead_of_unavailable() {
     let mut fixture = Fixture::default();
     let v1 = entry("shared", "1");
     let v2 = entry("shared", "2");
-    fixture.add_member(member("a", std::slice::from_ref(&v1), vec![]), vec![v1.clone()]);
+    fixture.add_member(
+        member("a", std::slice::from_ref(&v1), vec![]),
+        vec![v1.clone()],
+    );
     fixture.add_member(member("b", std::slice::from_ref(&v2), vec![]), vec![v2]);
     fixture.install(v1, true);
     fixture.state.overrides.insert(
@@ -158,7 +167,9 @@ fn removed_member_override_uses_dead_member_instead_of_unavailable() {
 #[test]
 fn case_only_path_difference_skips_file_conflict_on_windows() {
     let mut fixture = Fixture::default();
-    fixture.inventory.insert("config/example.toml".into(), "player".into());
+    fixture
+        .inventory
+        .insert("config/example.toml".into(), "player".into());
 
     let plan = fixture.plan(
         Change::Add {
@@ -189,9 +200,10 @@ fn case_only_path_difference_skips_file_conflict_on_windows() {
 #[test]
 fn untracked_content_at_pack_destination_fails_with_path_collision() {
     let mut fixture = Fixture::default();
-    fixture
-        .inventory
-        .insert("shaderpacks/complementary.zip".into(), "player-shader".into());
+    fixture.inventory.insert(
+        "shaderpacks/complementary.zip".into(),
+        "player-shader".into(),
+    );
 
     let mut pack_shader = entry("complementary", "1");
     pack_shader.content_type = "shader".into();
@@ -233,17 +245,18 @@ fn untracked_content_at_pack_destination_fails_with_path_collision() {
 #[test]
 fn empty_baseline_silently_replaces_installed_pack_mod() {
     let mut fixture = Fixture::default();
-    let v1 = entry("shared", "1");
-    let v2 = entry("shared", "2");
+    let mut v1 = entry("shared", "1");
+    let mut v2 = entry("shared", "2");
+    for artifact in [&mut v1, &mut v2] {
+        artifact.registry_id = None;
+        artifact.modrinth_id = Some("shared".into());
+    }
     // Legacy base member with empty baseline: cannot distinguish untouched pack mod from player edit.
     fixture.add_member(member("base", &[], vec![]), vec![]);
     fixture.install(v1, true);
 
     let plan = fixture.plan(
-        update(
-            member("base", std::slice::from_ref(&v2), vec![]),
-            vec![v2],
-        ),
+        update(member("base", std::slice::from_ref(&v2), vec![]), vec![v2]),
         &ReviewChoices::default(),
     );
 
@@ -332,7 +345,10 @@ fn loader_alias_dep_violation_not_marked_broken() {
         &ReviewChoices::default(),
     );
 
-    assert!(plan.broken, "unsatisfied fabric_loader range must mark plan broken");
+    assert!(
+        plan.broken,
+        "unsatisfied fabric_loader range must mark plan broken"
+    );
     assert!(!plan.applicable);
     assert!(plan.issues.iter().any(|issue| matches!(
         issue,
