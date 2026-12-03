@@ -5169,8 +5169,13 @@ pub(crate) mod tests {
         let source = ctx.paths.instance_dir("inst").unwrap();
         let (state, _) = pack_update_fixture(&conn, &source, tmp.path());
         let bytes = serde_json::to_vec(&state).unwrap();
+        let displaced_hash = sha2_256_hex(b"displaced bytes");
         write(&source, pack_state::FILE_NAME, &bytes);
-        write(&source, ".agora-displaced/sample", b"displaced bytes");
+        write(
+            &source,
+            &format!(".agora-displaced/{displaced_hash}"),
+            b"displaced bytes",
+        );
         let snapshots = SnapshotService::new(ctx.clone());
         let snapshot = snapshots.create("inst", Some("backup")).unwrap();
         let artifact = agora_core::backup::export_snapshot(
@@ -5190,7 +5195,7 @@ pub(crate) mod tests {
         snapshots.restore("restored", &imported.id).unwrap();
         assert_eq!(fs::read(dest.join(pack_state::FILE_NAME)).unwrap(), bytes);
         assert_eq!(
-            fs::read(dest.join(".agora-displaced/sample")).unwrap(),
+            fs::read(dest.join(format!(".agora-displaced/{displaced_hash}"))).unwrap(),
             b"displaced bytes"
         );
         assert_eq!(fs::read(dest.join("config/pack.toml")).unwrap(), b"packA");

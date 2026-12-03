@@ -57,6 +57,7 @@ pub mod modrinth;
 pub mod msa;
 pub mod official_launcher;
 pub mod override_sanitizer;
+pub mod pack_adapt;
 pub mod pack_file_import;
 pub mod pack_install;
 pub mod pack_inventory;
@@ -89,3 +90,6 @@ pub use package::game_package;
 
 /// This package's game id, as an instance's identity row records it.
 pub const GAME_ID: &str = "minecraft";
+
+#[cfg(test)]
+mod pack_state_review_tests;

@@ -793,8 +793,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("source");
         let dst = tmp.path().join("clone");
+        let displaced_hash = crate::hash::sha256_hex(b"displaced bytes");
         fs::create_dir_all(src.join(".agora-displaced")).unwrap();
-        fs::write(src.join(".agora-displaced/old"), b"displaced bytes").unwrap();
+        fs::write(
+            src.join(".agora-displaced").join(&displaced_hash),
+            b"displaced bytes",
+        )
+        .unwrap();
         let mut state = crate::pack_update::tests::pack_state_fixture("mods/a.jar", b"a");
         let mut merged = state["members"][0].clone();
         merged["role"] = "merged".into();
@@ -807,7 +812,7 @@ mod tests {
 
         assert_eq!(fs::read(dst.join("agora-packs.json")).unwrap(), bytes);
         assert_eq!(
-            fs::read(dst.join(".agora-displaced/old")).unwrap(),
+            fs::read(dst.join(".agora-displaced").join(&displaced_hash)).unwrap(),
             b"displaced bytes"
         );
     }
