@@ -325,7 +325,7 @@ impl Planner<'_> {
             .filter(|first| supplied.all(|candidate| &candidate == first));
         let default = items.iter().find(|item| {
             matches!(&item.source, FileSource::Live(current) if self.logical_spelling(current) == path)
-        }).map(&version);
+        }).map(version);
         let path_key = fold_path_case(path);
         let selected = if let Some(choice) = self.choices.paths.get(&path_key) {
             choice.clone()
@@ -336,7 +336,7 @@ impl Planner<'_> {
                     items
                         .iter()
                         .find(|item| same_hash(&item.entry.sha256, hash))
-                        .map(&version)
+                        .map(version)
                         .ok_or_else(|| format!("Unavailable path choice for {path}"))
                 })
                 .transpose()?
