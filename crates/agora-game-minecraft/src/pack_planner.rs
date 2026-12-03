@@ -100,6 +100,7 @@ pub struct ReviewChoices {
     pub paths: BTreeMap<String, Option<PathVersion>>,
     pub same_mod: Vec<SameModAnswer>,
     pub apply_anyway: bool,
+    pub pin_mismatch: Option<PinMismatchChoice>,
 }
 
 impl ReviewChoices {
@@ -145,6 +146,7 @@ impl ReviewChoices {
                 })
                 .collect(),
             apply_anyway: self.apply_anyway,
+            pin_mismatch: self.pin_mismatch,
         }
     }
 }
@@ -155,6 +157,20 @@ pub enum VersionReason {
     RemovedVsModified,
     ModifiedVsRemoved,
     OverrideUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMismatchChoice {
+    Migrate,
+    Adapt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PackPinMismatch {
+    pub member_id: String,
+    pub name: String,
+    pub pins: PackPins,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +207,13 @@ pub enum Decision {
         first: ContentIdentity,
         second: ContentIdentity,
     },
+    PackPinMismatch {
+        members: Vec<PackPinMismatch>,
+        instance: PackPins,
+        /// When present, only Adapt is selectable.
+        migrate_unavailable: Option<String>,
+        selected: Option<PinMismatchChoice>,
+    },
     ApplyAnyway {
         /// The review defaults to declining application.
         selected: bool,
@@ -207,6 +230,23 @@ pub enum Issue {
         path: Option<String>,
         expected: String,
         actual: Option<String>,
+    },
+    AdaptationUnavailable {
+        member_id: String,
+        path: String,
+        reason: String,
+    },
+    AdaptationUnknown {
+        member_id: String,
+        path: String,
+        reason: String,
+    },
+    MigrationBlocker {
+        path: Option<String>,
+        reason: String,
+    },
+    MigrationUnavailable {
+        reason: String,
     },
     RequiredDependency {
         path: String,
@@ -275,7 +315,7 @@ impl Fingerprint {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Plan {
     pub entries: Vec<InstalledMod>,
     pub pack_state: PackState,
@@ -440,7 +480,9 @@ fn preserve_member(existing: &PackMember, incoming: &mut PackMember) {
     incoming.role = existing.role;
     incoming.kit = existing.kit;
     incoming.installed_at.clone_from(&existing.installed_at);
-    incoming.adapted_to.clone_from(&existing.adapted_to);
+    if incoming.adapted_to.is_none() {
+        incoming.adapted_to.clone_from(&existing.adapted_to);
+    }
 }
 
 struct Planner<'a> {
@@ -595,6 +637,10 @@ pub fn plan_pack_change(
     planner.plan_content(&transition)?;
     planner.plan_files(&transition)?;
     planner.check_runtime_pins();
+    let incoming_pin = |issue: &Issue| {
+        matches!(issue, Issue::PackPinNotMet { member_id, path: None, .. }
+            if transition.artifacts(member_id).is_some())
+    };
     planner.plan.broken = planner.plan.issues.iter().any(|issue| {
         matches!(
             issue,
@@ -602,10 +648,11 @@ pub fn plan_pack_change(
         )
     });
     if planner.plan.issues.iter().any(|issue| {
-        matches!(
-            issue,
-            Issue::RequiredDependency { .. } | Issue::PackPinNotMet { path: Some(_), .. }
-        )
+        !incoming_pin(issue)
+            && matches!(
+                issue,
+                Issue::RequiredDependency { .. } | Issue::PackPinNotMet { .. }
+            )
     }) {
         planner.plan.decisions.push(Decision::ApplyAnyway {
             selected: choices.apply_anyway,
@@ -618,12 +665,11 @@ pub fn plan_pack_change(
             .iter()
             .any(|decision| matches!(decision, Decision::SameMod { .. }))
         && !planner.plan.issues.iter().any(|issue| {
-            matches!(
-                issue,
-                Issue::MissingBytes { .. }
-                    | Issue::MissingOverride { .. }
-                    | Issue::PackPinNotMet { path: None, .. }
-            )
+            incoming_pin(issue)
+                || matches!(
+                    issue,
+                    Issue::MissingBytes { .. } | Issue::MissingOverride { .. }
+                )
         });
     Ok(planner.plan)
 }
@@ -649,23 +695,45 @@ impl Planner<'_> {
     fn check_runtime_pins(&mut self) {
         for member in &self.plan.pack_state.members {
             let pins = member.adapted_to.as_ref().unwrap_or(&member.pins);
-            let have = self.current.runtime;
-            for (name, want, have) in [
-                ("minecraft", &pins.minecraft, &have.minecraft),
-                ("loader", &pins.loader, &have.loader),
-                ("loader_version", &pins.loader_version, &have.loader_version),
-            ] {
-                if let Some(want) = want.as_ref().filter(|_| want != have) {
-                    self.plan.issues.push(Issue::PackPinNotMet {
-                        member_id: member.member_id.clone(),
-                        path: None,
-                        expected: format!("{name}={want}"),
-                        actual: have.as_ref().map(|have| format!("{name}={have}")),
-                    });
-                }
+            for (name, want, have) in unmet_pins(pins, self.current.runtime) {
+                self.plan.issues.push(Issue::PackPinNotMet {
+                    member_id: member.member_id.clone(),
+                    path: None,
+                    expected: format!("{name}={want}"),
+                    actual: have.map(|have| format!("{name}={have}")),
+                });
             }
         }
     }
+}
+
+pub(crate) fn unmet_pins<'a>(
+    pins: &'a PackPins,
+    runtime: &'a PackPins,
+) -> impl Iterator<Item = (&'static str, &'a str, Option<&'a str>)> {
+    [
+        (
+            "minecraft",
+            pins.minecraft.as_deref(),
+            runtime.minecraft.as_deref(),
+        ),
+        ("loader", pins.loader.as_deref(), runtime.loader.as_deref()),
+        (
+            "loader_version",
+            pins.loader_version.as_deref(),
+            runtime.loader_version.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, want, have)| {
+        let want = want?;
+        let matches = if name == "loader" {
+            have.is_some_and(|have| crate::version_migration::loaders_match(want, have))
+        } else {
+            have == Some(want)
+        };
+        (!matches).then_some((name, want, have))
+    })
 }
 
 fn layered_path(path: &str) -> &str {

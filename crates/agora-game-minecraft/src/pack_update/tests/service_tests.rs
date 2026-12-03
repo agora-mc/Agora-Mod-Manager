@@ -2,6 +2,9 @@ use super::*;
 use crate::pack_planner::{Decision, ReviewChoices};
 use crate::pack_service::{PackOperation, PackService};
 
+#[path = "mismatch_tests.rs"]
+mod mismatch_tests;
+
 const CONFIG: &str = "config/merged.toml";
 const JAR: &str = "mods/personal.jar";
 

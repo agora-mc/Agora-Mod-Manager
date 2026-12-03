@@ -2,11 +2,17 @@
 
 use super::*;
 use crate::pack_planner::{
-    self, Change, CurrentState, FileSource, Fingerprint, Plan, ReviewChoices,
+    self, Change, CurrentState, FileSource, Fingerprint, PinMismatchChoice, Plan, ReviewChoices,
 };
 use crate::providers::install::{authorize_pack_import, ProviderRegistry, ResolveRequest};
+use crate::version_migration::PackMigration;
 use agora_game_api::GameHost;
 use pack_state::{PackMember, PackPins, PackRevision, PackRole, PackSource, PackState};
+use staged_apply::SnapshotParent;
+use std::sync::Arc;
+
+#[path = "pack_mismatch.rs"]
+mod mismatch;
 
 const SNAPSHOT_SETTING: &str = "snapshot_before_pack_changes";
 const MANIFEST: &str = "instance_manifest.json";
@@ -46,9 +52,11 @@ pub struct ProviderRelease {
     pub allow_unverified: bool,
 }
 
+#[derive(Clone)]
 pub struct PackService {
     ctx: Ctx,
     allow_while_running: bool,
+    migration_services: mismatch::Services,
 }
 
 /// Holds the exact resolved artifacts and input fingerprint for one review.
@@ -56,7 +64,11 @@ pub struct ReviewedPackPlan {
     instance_id: String,
     dir: PathBuf,
     prepared: Prepared,
+    effective: Prepared,
+    question: Option<mismatch::Question>,
+    migration: Option<Arc<PackMigration>>,
     fingerprint: Fingerprint,
+    live_paths: BTreeMap<String, Option<String>>,
     alias_digest: String,
     choices: ReviewChoices,
     allow_while_running: bool,
@@ -69,7 +81,7 @@ impl ReviewedPackPlan {
     }
 
     pub fn warnings(&self) -> &[String] {
-        &self.prepared.warnings
+        &self.effective.warnings
     }
 }
 
@@ -83,9 +95,25 @@ pub struct PackApplyOutcome {
 impl PackService {
     pub fn new(ctx: Ctx) -> Self {
         Self {
+            migration_services: mismatch::Services::live(&ctx),
             ctx,
             allow_while_running: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_migration_services(
+        mut self,
+        checker: Arc<dyn crate::migration_report::ModrinthChecker>,
+        provisioner: Arc<dyn crate::version_migration::LoaderProvisioner>,
+        fetcher: Arc<dyn crate::version_migration::ArtifactFetcher>,
+    ) -> Self {
+        self.migration_services = mismatch::Services {
+            checker,
+            provisioner,
+            fetcher,
+        };
+        self
     }
 
     pub fn with_allow_while_running(mut self, allow: bool) -> Self {
@@ -99,7 +127,7 @@ impl PackService {
         registry: &ProviderRegistry,
         release: ProviderRelease,
     ) -> LauncherResult<ReviewedPackPlan> {
-        let pack = self.resolve_provider(registry, release, None).await?;
+        let pack = self.resolve_provider(registry, release).await?;
         self.plan_on_worker(instance_id, PackOperation::AddProvider(Box::new(pack)))
             .await
     }
@@ -145,7 +173,6 @@ impl PackService {
                         version: None,
                         allow_unverified,
                     },
-                    member.adapted_to.as_ref(),
                 )
                 .await?;
             updates.push(ProviderMemberUpdate {
@@ -161,19 +188,16 @@ impl PackService {
         &self,
         registry: &ProviderRegistry,
         release: ProviderRelease,
-        adapted: Option<&PackPins>,
     ) -> LauncherResult<crate::import::ProviderPackImport> {
         let plan = registry
             .usable(&release.provider)?
             .resolve(ResolveRequest {
                 project_id: release.project.clone(),
                 version_id: release.version,
-                minecraft_version: adapted
-                    .and_then(|pins| pins.minecraft.clone())
-                    .unwrap_or_default(),
-                loader: adapted
-                    .and_then(|pins| pins.loader.clone())
-                    .unwrap_or_default(),
+                // The release declares its own runtime. An adapted member resolves its mods
+                // for the recorded target after the source release has been obtained.
+                minecraft_version: String::new(),
+                loader: String::new(),
             })
             .await?;
         authorize_pack_import(
@@ -191,7 +215,7 @@ impl PackService {
         instance_id: &str,
         operation: PackOperation,
     ) -> LauncherResult<ReviewedPackPlan> {
-        let worker = Self::new(self.ctx.clone()).with_allow_while_running(self.allow_while_running);
+        let worker = self.clone();
         let id = instance_id.to_owned();
         tokio::task::spawn_blocking(move || worker.plan(&id, operation))
             .await
@@ -225,7 +249,7 @@ impl PackService {
             .paths
             .staging_dir(&format!("pack-review-{}", uuid::Uuid::new_v4()))?;
         let prepared = Prepared::new(staging, operation, &state, fetcher)?;
-        let _guard = pack_guard(
+        let guard = pack_guard(
             &self.ctx,
             &instance_id,
             "capture pack review",
@@ -237,18 +261,42 @@ impl PackService {
             return Err(stale_review());
         }
         let choices = ReviewChoices::default();
-        let preview = current.plan(&prepared, &choices)?;
+        let mut preview = current.plan(&prepared, &choices)?;
+        let question = if preview.already_installed {
+            None
+        } else {
+            mismatch::Question::new(&prepared, runtime_pins(&current.manifest))
+        };
+        if let Some(question) = &question {
+            question.issue_review(&mut preview, None);
+        }
         let fingerprint = current.fingerprint()?;
-        Ok(ReviewedPackPlan {
+        let review = ReviewedPackPlan {
             instance_id,
             dir,
+            effective: prepared.clone(),
             prepared,
+            question,
+            migration: None,
             fingerprint,
+            live_paths: preview.fingerprint.paths.clone(),
             alias_digest: current.alias_digest,
             choices,
             allow_while_running: self.allow_while_running,
             preview,
-        })
+        };
+        drop(guard);
+        if !review.preview.already_installed
+            && review
+                .prepared
+                .change
+                .incoming_members()
+                .any(|member| member.adapted_to.is_some())
+        {
+            self.replan_inner(&review, &ReviewChoices::default(), true)
+        } else {
+            Ok(review)
+        }
     }
 
     /// Recompute the preview from the same reviewed inputs using the selected answers.
@@ -257,7 +305,16 @@ impl PackService {
         reviewed: &ReviewedPackPlan,
         choices: &ReviewChoices,
     ) -> LauncherResult<ReviewedPackPlan> {
-        let _guard = pack_guard(
+        self.replan_inner(reviewed, choices, false)
+    }
+
+    fn replan_inner(
+        &self,
+        reviewed: &ReviewedPackPlan,
+        choices: &ReviewChoices,
+        resolve_adapted: bool,
+    ) -> LauncherResult<ReviewedPackPlan> {
+        let guard = pack_guard(
             &self.ctx,
             &reviewed.instance_id,
             "review pack choices",
@@ -265,12 +322,101 @@ impl PackService {
         )?;
         let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let current = self.checked_capture(&conn, reviewed)?;
-        let preview = current.plan(&reviewed.prepared, choices)?;
+        drop(guard);
+        drop(conn);
+
+        let (effective, migration) =
+            if !resolve_adapted && choices.pin_mismatch == reviewed.choices.pin_mismatch {
+                (reviewed.effective.clone(), reviewed.migration.clone())
+            } else {
+                let mut effective = reviewed.prepared.clone();
+                let question = reviewed.question.as_ref();
+                if choices.pin_mismatch.is_some() && question.is_none() {
+                    return Err(error("This review has no pack pin mismatch to answer."));
+                }
+                let adapt_selected =
+                    question.filter(|_| choices.pin_mismatch == Some(PinMismatchChoice::Adapt));
+                if adapt_selected.is_some()
+                    || effective
+                        .change
+                        .incoming_members()
+                        .any(|member| member.adapted_to.is_some())
+                {
+                    mismatch::resolve(mismatch::adapt(
+                        &mut effective,
+                        &runtime_pins(&current.manifest),
+                        adapt_selected,
+                        &self.migration_services,
+                    ))?;
+                }
+                let migration = if let Some(question) =
+                    question.filter(|_| choices.pin_mismatch == Some(PinMismatchChoice::Migrate))
+                {
+                    let migration = mismatch::resolve(question.migrate(
+                        &self.ctx,
+                        &current,
+                        &effective,
+                        &self.migration_services,
+                    ))?;
+                    effective
+                        .warnings
+                        .extend(migration.plan.warnings.iter().cloned());
+                    Some(Arc::new(migration))
+                } else {
+                    None
+                };
+                (effective, migration)
+            };
+
+        let _guard = pack_guard(
+            &self.ctx,
+            &reviewed.instance_id,
+            "capture pack choices",
+            reviewed.allow_while_running,
+        )?;
+        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
+        self.checked_capture(&conn, reviewed)?;
+        let current = if let Some(migration) = &migration {
+            migration.check_current(&self.ctx, &reviewed.dir)?;
+            Capture::read_projected(
+                &reviewed.dir,
+                &conn,
+                &reviewed.instance_id,
+                &effective,
+                Some(&self.ctx),
+                Some(migration),
+            )?
+        } else {
+            Capture::read(
+                &reviewed.dir,
+                &conn,
+                &reviewed.instance_id,
+                &effective,
+                Some(&self.ctx),
+            )?
+        };
+        let mut preview = current.plan(&effective, choices)?;
+        if let Some(question) = &reviewed.question {
+            question.issue_review(&mut preview, choices.pin_mismatch);
+        }
+        let mut live_paths = reviewed.live_paths.clone();
+        if let Some(migration) = &migration {
+            mismatch::migration_issues(&mut preview, migration, choices);
+            for path in preview.fingerprint.paths.keys() {
+                live_paths.insert(path.clone(), file_hash(&reviewed.dir, path)?);
+            }
+        } else {
+            live_paths.extend(preview.fingerprint.paths.clone());
+        }
         Ok(ReviewedPackPlan {
             instance_id: reviewed.instance_id.clone(),
             dir: reviewed.dir.clone(),
             prepared: reviewed.prepared.clone(),
+            effective,
+            question: reviewed.question.clone(),
+            migration,
             fingerprint: reviewed.fingerprint.clone(),
+            live_paths,
             alias_digest: reviewed.alias_digest.clone(),
             choices: choices.clone(),
             allow_while_running: reviewed.allow_while_running,
@@ -292,25 +438,133 @@ impl PackService {
     }
 
     fn apply_inner(&self, reviewed: &ReviewedPackPlan) -> LauncherResult<PackApplyOutcome> {
+        if !reviewed.preview.applicable {
+            return Err(error(format!(
+                "The pack change needs review: {:?}",
+                reviewed.preview.issues
+            )));
+        }
+        if let Some(migration) = &reviewed.migration {
+            mismatch::resolve(migration.provision(self.migration_services.provisioner.as_ref()))?;
+        }
         let guard = pack_guard(
             &self.ctx,
             &reviewed.instance_id,
             "apply reviewed pack change",
-            reviewed.allow_while_running,
+            reviewed.allow_while_running && reviewed.migration.is_none(),
         )?;
         let mut conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
-        let current = self.checked_capture(&conn, reviewed)?;
-        let plan = current.plan(&reviewed.prepared, &reviewed.choices)?;
-        apply_desired(
+        self.checked_capture(&conn, reviewed)?;
+        if let Some(migration) = &reviewed.migration {
+            return self.migrate_and_merge(reviewed, migration, &guard, &mut conn);
+        }
+        let current = Capture::read(
+            &reviewed.dir,
+            &conn,
+            &reviewed.instance_id,
+            &reviewed.effective,
             Some(&self.ctx),
+        )?;
+        apply_desired(
+            MergeMode::Ordinary(Some(&self.ctx)),
             &guard,
             &mut conn,
             &reviewed.dir,
             &current,
-            &reviewed.prepared,
-            plan,
+            &reviewed.effective,
+            reviewed.preview.clone(),
         )
         .map_err(|failure| failure.error)
+    }
+
+    fn migrate_and_merge(
+        &self,
+        reviewed: &ReviewedPackPlan,
+        migration: &PackMigration,
+        guard: &InstanceGuard,
+        conn: &mut rusqlite::Connection,
+    ) -> LauncherResult<PackApplyOutcome> {
+        let dir = &reviewed.dir;
+        migration.check_current(&self.ctx, dir)?;
+        let scope = snapshot::recovery_scope_for_writes(
+            crate::snapshot_scope::tracked_entries(),
+            reviewed
+                .preview
+                .fingerprint
+                .paths
+                .keys()
+                .map(String::as_str),
+        )
+        .map_err(error)?;
+        let roots = scope.iter().map(String::as_str).collect::<Vec<_>>();
+        let snapshot = snapshot::create_snapshot_scoped(dir, Some("pack-migrate-merge"), &roots)
+            .map_err(error)?;
+        let parent = SnapshotParent::new(snapshot.id.clone());
+        let migration_report = migration.commit(&self.ctx, guard, conn, dir, &parent)?;
+
+        use test_seams::PackMigrationInterruption;
+        let interruption = self.ctx.test_seams.take_pack_migration_interruption();
+        if interruption == Some(PackMigrationInterruption::Crash) {
+            return Err(error("Interrupted after migration commit."));
+        }
+        let merge = (|| {
+            let capture = Capture::read(
+                dir,
+                conn,
+                &reviewed.instance_id,
+                &reviewed.effective,
+                Some(&self.ctx),
+            )?;
+            for (path, hash) in &reviewed.preview.fingerprint.paths {
+                if file_hash(dir, path)? != *hash {
+                    return Err(stale_review());
+                }
+            }
+            let mode = MergeMode::AfterMigration {
+                ctx: &self.ctx,
+                parent: &parent,
+                fail_receipt: interruption == Some(PackMigrationInterruption::FailMerge),
+            };
+            apply_desired(
+                mode,
+                guard,
+                conn,
+                dir,
+                &capture,
+                &reviewed.effective,
+                reviewed.preview.clone(),
+            )
+            .map_err(|failure| failure.error)
+        })();
+        let mut outcome = match merge {
+            Ok(outcome) => outcome,
+            Err(merge_error) => {
+                let restored = SnapshotParent::rollback(&self.ctx, guard).map_err(|restore_error| error(format!(
+                    "Pack merge failed ({merge_error}). Restoring snapshot {} requires recovery: {restore_error}", snapshot.id,
+                )))?;
+                if restored {
+                    let _ = crate::health::invalidate_health_cache(dir);
+                    return Err(error(format!(
+                        "Pack merge failed ({merge_error}). Restored snapshot {}.",
+                        snapshot.id
+                    )));
+                }
+                // The receipt committed before the interruption, and settling completed cleanup.
+                PackApplyOutcome {
+                    snapshot_id: None,
+                    kept_aside: Vec::new(),
+                    cleanup_pending: false,
+                }
+            }
+        };
+        outcome.snapshot_id = Some(snapshot.id);
+        outcome.kept_aside.extend(
+            migration_report
+                .kept_aside
+                .into_iter()
+                .map(|file| file.kept_at),
+        );
+        Ok(outcome)
     }
 
     fn checked_capture(
@@ -331,7 +585,7 @@ impl PackService {
         {
             return Err(stale_review());
         }
-        for (path, hash) in &reviewed.preview.fingerprint.paths {
+        for (path, hash) in &reviewed.live_paths {
             if file_hash(&dir, path).map_err(|_| stale_review())? != *hash {
                 return Err(stale_review());
             }
@@ -395,6 +649,8 @@ struct Prepared {
     change: Change,
     archives: BTreeMap<PathBuf, String>,
     members: BTreeMap<String, PathBuf>,
+    artifacts: BTreeMap<String, BTreeMap<String, PathBuf>>,
+    adaptation_issues: Vec<pack_planner::Issue>,
     warnings: Vec<String>,
 }
 
@@ -420,6 +676,8 @@ impl Prepared {
             change: Change::Detach(String::new()),
             archives: BTreeMap::new(),
             members: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+            adaptation_issues: Vec::new(),
             warnings: Vec::new(),
         };
         prepared.change = match operation {
@@ -688,6 +946,15 @@ impl Prepared {
     }
 
     fn source(&self, dir: &Path, source: &FileSource) -> LauncherResult<PathBuf> {
+        if let FileSource::Member { member_id, path } = source {
+            if let Some(artifact) = self
+                .artifacts
+                .get(member_id)
+                .and_then(|files| files.get(path))
+            {
+                return Ok(artifact.clone());
+            }
+        }
         let (root, path) = match source {
             FileSource::Live(path) | FileSource::Displaced(path) => (dir, path),
             FileSource::Member { member_id, path } => (
@@ -701,6 +968,23 @@ impl Prepared {
             ),
         };
         Ok(root.join(strict(path).map_err(error)?.as_str()))
+    }
+
+    fn baseline_hash(&self, member_id: &str, path: &str) -> LauncherResult<Option<String>> {
+        if let Some(artifact) = self
+            .artifacts
+            .get(member_id)
+            .and_then(|files| files.get(path))
+        {
+            return file_hash(
+                &self.stage.0,
+                artifact
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .ok_or_else(stale_review)?,
+            );
+        }
+        file_hash(&self.members[member_id], path)
     }
 }
 
@@ -733,9 +1017,23 @@ impl Capture {
         prepared: &Prepared,
         ctx: Option<&Ctx>,
     ) -> LauncherResult<Self> {
+        Self::read_projected(dir, conn, id, prepared, ctx, None)
+    }
+
+    fn read_projected(
+        dir: &Path,
+        conn: &rusqlite::Connection,
+        id: &str,
+        prepared: &Prepared,
+        ctx: Option<&Ctx>,
+        migration: Option<&PackMigration>,
+    ) -> LauncherResult<Self> {
         let manifest_sha256 =
             file_hash(dir, MANIFEST)?.ok_or_else(|| error("The instance manifest is missing."))?;
-        let manifest = helpers::read_manifest(&dir.join(MANIFEST))?;
+        let manifest = match migration {
+            Some(migration) => migration.manifest.clone(),
+            None => helpers::read_manifest(&dir.join(MANIFEST))?,
+        };
         let sidecar_sha256 = file_hash(dir, pack_state::FILE_NAME)?;
         let state = pack_state::read_instance(dir, conn, id)?;
         let entries = manifest_entries(&manifest);
@@ -759,24 +1057,59 @@ impl Capture {
             }
         }
         paths.extend(displaced_paths(dir)?);
+        let mut projected = BTreeMap::new();
+        if let Some(migration) = migration {
+            for (path, source) in migration
+                .paths
+                .iter()
+                .filter(|(_, source)| source.is_none())
+                .chain(
+                    migration
+                        .paths
+                        .iter()
+                        .filter(|(_, source)| source.is_some()),
+                )
+            {
+                paths.insert(path.clone());
+                projected.insert(agora_game_api::game::fold_path_case(path), (path, source));
+            }
+        }
         let mut inventory = BTreeMap::new();
         let mut directory_names = BTreeMap::new();
         let mut metadata = BTreeMap::new();
         for requested in paths {
-            let Some(path) = installed_spelling(dir, &requested, &mut directory_names)? else {
-                continue;
-            };
+            let (path, source, hash) =
+                match projected.get(&agora_game_api::game::fold_path_case(&requested)) {
+                    Some((path, Some(artifact))) => (
+                        (*path).clone(),
+                        artifact.clone(),
+                        Some(
+                            helpers::hash_file_sha256(artifact)
+                                .map_err(|err| error(err.to_string()))?,
+                        ),
+                    ),
+                    Some((_, None)) => continue,
+                    None => {
+                        let Some(path) = installed_spelling(dir, &requested, &mut directory_names)?
+                        else {
+                            continue;
+                        };
+                        let hash = file_hash(dir, &path)?;
+                        let source = dir.join(&path);
+                        (path, source, hash)
+                    }
+                };
             if inventory.contains_key(&path) {
                 continue;
             }
-            if let Some(hash) = file_hash(dir, &path)? {
+            if let Some(hash) = hash {
                 let parse = logical_path(&path).starts_with("mods/")
                     || path.starts_with(".agora-displaced/");
                 if parse {
                     metadata.insert(
                         hash.clone(),
                         crate::jar_metadata::parse_jar_metadata_for_loader_at_mc(
-                            &dir.join(&path),
+                            &source,
                             &manifest.loader,
                             &manifest.minecraft_version,
                         ),
@@ -787,9 +1120,12 @@ impl Capture {
         }
         let mut member_entries = BTreeMap::new();
         for (member, entries) in prepared.change.incoming() {
-            let root = &prepared.members[&member.member_id];
             for file in &member.baseline {
-                if file_hash(root, &file.path)?.as_deref() != Some(&file.sha256) {
+                if prepared
+                    .baseline_hash(&member.member_id, &file.path)?
+                    .as_deref()
+                    != Some(&file.sha256)
+                {
                     return Err(stale_review());
                 }
             }
@@ -861,11 +1197,7 @@ impl Capture {
     }
 
     fn plan(&self, prepared: &Prepared, choices: &ReviewChoices) -> LauncherResult<Plan> {
-        let runtime = PackPins {
-            minecraft: Some(self.manifest.minecraft_version.clone()),
-            loader: Some(self.manifest.loader.clone()),
-            loader_version: Some(self.manifest.loader_version.clone()),
-        };
+        let runtime = runtime_pins(&self.manifest);
         let mut change = prepared.change.clone();
         for (member, entries) in change.incoming_mut() {
             if let Some(parsed) = self.member_entries.get(&member.member_id) {
@@ -888,6 +1220,8 @@ impl Capture {
             choices,
         )
         .map_err(error)?;
+        plan.issues
+            .extend(prepared.adaptation_issues.iter().cloned());
         if self.sidecar_sha256.is_none()
             && self.state == PackState::default()
             && plan.pack_state.base().is_none()
@@ -914,6 +1248,14 @@ impl Capture {
             }
         }
         Ok(plan)
+    }
+}
+
+fn runtime_pins(manifest: &InstanceManifest) -> PackPins {
+    PackPins {
+        minecraft: Some(manifest.minecraft_version.clone()),
+        loader: Some(manifest.loader.clone()),
+        loader_version: Some(manifest.loader_version.clone()),
     }
 }
 
@@ -1072,8 +1414,17 @@ impl From<ChangeFailure> for MergeFailed {
     }
 }
 
+enum MergeMode<'a> {
+    Ordinary(Option<&'a Ctx>),
+    AfterMigration {
+        ctx: &'a Ctx,
+        parent: &'a SnapshotParent,
+        fail_receipt: bool,
+    },
+}
+
 fn apply_desired(
-    ctx: Option<&Ctx>,
+    mode: MergeMode<'_>,
     guard: &InstanceGuard,
     conn: &mut rusqlite::Connection,
     dir: &Path,
@@ -1091,6 +1442,14 @@ fn apply_desired(
             cleanup_pending: false,
         });
     }
+    let (ctx, parent, fail_receipt) = match mode {
+        MergeMode::Ordinary(ctx) => (ctx, None, false),
+        MergeMode::AfterMigration {
+            ctx,
+            parent,
+            fail_receipt,
+        } => (Some(ctx), Some(parent), fail_receipt),
+    };
     let mut desired = plan.files;
     let displaced_prefix = format!("{}/", pack_state::DISPLACED_DIR);
     let referenced: BTreeSet<_> = plan
@@ -1128,14 +1487,18 @@ fn apply_desired(
         .iter()
         .filter(|(path, file)| current.inventory.get(*path) != Some(&file.sha256))
         .collect();
-    let snapshot = take_undo_snapshot(
-        ctx,
-        dir,
-        removals
-            .iter()
-            .map(|p| p.as_str())
-            .chain(writes.iter().map(|(p, _)| p.as_str())),
-    )?;
+    let snapshot = if parent.is_some() {
+        None
+    } else {
+        take_undo_snapshot(
+            ctx,
+            dir,
+            removals
+                .iter()
+                .map(|p| p.as_str())
+                .chain(writes.iter().map(|(p, _)| p.as_str())),
+        )?
+    };
     let report = (|| -> Result<_, ChangeFailure> {
         let mut stage = Stage::begin_with_receipts(guard, dir, conn)?;
         if ctx.is_some() {
@@ -1244,7 +1607,17 @@ fn apply_desired(
             pack_state::stage_write(&mut stage, dir, &state)?;
         }
         stage.write_manifest(&manifest)?;
-        commit_stage(stage, dir, conn).map_err(|failure| ChangeFailure {
+        if let Some(parent) = parent {
+            parent.stage_finish(&mut stage)?;
+        }
+        commit_stage(stage, dir, conn, || {
+            if fail_receipt {
+                Err(error("Injected pack merge commit failure."))
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|failure| ChangeFailure {
             error: failure.error,
             state: failure.state,
             snapshot_id: None,
@@ -1332,6 +1705,8 @@ pub(super) fn apply_legacy_base(
         change: Change::Detach(String::new()),
         archives: BTreeMap::new(),
         members: BTreeMap::new(),
+        artifacts: BTreeMap::new(),
+        adaptation_issues: Vec::new(),
         warnings: Vec::new(),
     };
     let (mut member, entries) =
@@ -1420,7 +1795,7 @@ pub(super) fn apply_legacy_base(
                 }
             }
         }
-    apply_desired(ctx, guard, conn, dir, &current, &prepared, plan)
+    apply_desired(MergeMode::Ordinary(ctx), guard, conn, dir, &current, &prepared, plan)
     })().map_err(MergeFailed::from)
 }
 
@@ -1447,6 +1822,7 @@ pub(super) fn commit_stage(
     stage: Stage<'_>,
     dir: &Path,
     conn: &mut rusqlite::Connection,
+    before_receipt: impl FnOnce() -> LauncherResult<()>,
 ) -> Result<super::staged_apply::ApplyReport, super::staged_apply::ApplyError> {
     #[cfg(test)]
     let stage = {
@@ -1456,7 +1832,7 @@ pub(super) fn commit_stage(
         }
         stage
     };
-    let report = stage.commit_with_receipt(conn, |_| Ok(()))?;
+    let report = stage.commit_with_receipt(conn, |_| before_receipt())?;
     let _ = snapshot::mark_instance_mutated(dir);
     Ok(report)
 }

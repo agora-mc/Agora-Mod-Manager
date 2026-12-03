@@ -47,6 +47,10 @@ use crate::recovery::{
     OwnedPath, PathProof, RecoveryCapability,
 };
 
+#[path = "staged_apply_parent.rs"]
+mod parent;
+pub use parent::SnapshotParent;
+
 /// The folder below an instance root that holds every stage and journal.
 const STAGE_DIR: &str = ".agora_stage";
 /// Where a file the user changed is kept, relative to the instance root.
@@ -1058,7 +1062,8 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
         let publication = new_instance::has_journal(&instance);
         let converting = crate::content_store::convert::has_journal(&instance);
         let restoring = crate::snapshot::has_interrupted_restore(&instance);
-        if !staged && !publication && !converting && !restoring {
+        let parent = SnapshotParent::pending(&instance);
+        if !staged && !publication && !converting && !restoring && !parent {
             continue;
         }
         let id = entry.file_name().to_string_lossy().to_string();
@@ -1094,7 +1099,7 @@ pub fn recover_instances(ctx: &crate::ctx::Ctx) -> (Vec<String>, Vec<String>) {
                 continue;
             }
         }
-        if staged || converting || restoring {
+        if staged || converting || restoring || parent {
             settle_through_guard_at_startup(ctx, &id, &mut actions, &mut warnings);
         }
     }
@@ -1122,6 +1127,11 @@ fn settle_through_guard_at_startup(
             if settled.restore {
                 actions.push(format!(
                     "Finished an interrupted snapshot restore in instance '{id}'."
+                ));
+            }
+            if let Some(snapshot) = &settled.snapshot_parent {
+                actions.push(format!(
+                    "Restored instance '{id}' to snapshot '{snapshot}' after a pack migration was interrupted."
                 ));
             }
             for note in &settled.restore_notes {
@@ -1187,6 +1197,8 @@ pub(crate) struct SettledRecords {
     pub(crate) publication_finished: bool,
     /// An interrupted snapshot restore was rolled back or finished.
     pub(crate) restore: bool,
+    /// The snapshot that reversed a committed migration whose merge did not commit.
+    pub(crate) snapshot_parent: Option<String>,
     /// What settling the restore left the user to know: roots it left in place as not the
     /// restore's, and where it kept what its journal does not prove is the restore's.
     pub(crate) restore_notes: Vec<String>,
@@ -1224,6 +1236,7 @@ pub(crate) fn settle_under_new_guard(
         && !crate::snapshot::has_interrupted_restore(&root)
         && !crate::content_store::convert::has_journal(&root)
         && !has_stage(&root)
+        && !SnapshotParent::pending(&root)
     {
         return Ok(done);
     }
@@ -1337,6 +1350,13 @@ pub(crate) fn settle_under_new_guard(
                 "{} could not be cleared",
                 stage_root(&root).display()
             ));
+        }
+    }
+    // Settle the child receipt first. A committed last child removed the parent record.
+    if left.is_empty() && SnapshotParent::pending(&root) {
+        match SnapshotParent::recover(guard, &root, conn) {
+            Ok(snapshot) => done.snapshot_parent = Some(snapshot),
+            Err(error) => left.push(error.to_string()),
         }
     }
     if left.is_empty() {

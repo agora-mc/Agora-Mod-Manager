@@ -14,7 +14,7 @@ use agora_core::pack_state::{
     self, ContentIdentity, PackMember, PackPins, PackRole, SameModAnswer,
 };
 use agora_game_minecraft::pack_planner::{
-    Decision, Issue, PathVersion, Plan, ReviewChoices, VersionReason,
+    Decision, Issue, PathVersion, PinMismatchChoice, Plan, ReviewChoices, VersionReason,
 };
 use agora_game_minecraft::pack_service::{
     PackApplyOutcome, PackOperation, PackService, ProviderRelease, ReviewedPackPlan,
@@ -122,6 +122,12 @@ pub struct ChangeFlags {
     /// Never implied by the other flags.
     #[arg(long = "allow-broken")]
     pub allow_broken: bool,
+    /// Move the instance to the incoming pack's exact runtime pins, then merge.
+    #[arg(long, conflicts_with = "adapt")]
+    pub migrate: bool,
+    /// Resolve the incoming pack's mods for the instance's current runtime pins.
+    #[arg(long)]
+    pub adapt: bool,
     /// Answer a look-alike question: `<ID>=same` or `<ID>=different` (repeatable).
     #[arg(long = "same-mod", value_name = "ID=SAME|DIFFERENT")]
     pub same_mod: Vec<String>,
@@ -500,8 +506,26 @@ async fn finish_reviewed(
     flags: &ChangeFlags,
     json: bool,
 ) -> anyhow::Result<()> {
-    let choices = choices_from(reviewed.preview(), flags)?;
-    let reviewed = if choices == ReviewChoices::default() {
+    let pin_mismatch = if flags.migrate {
+        Some(PinMismatchChoice::Migrate)
+    } else if flags.adapt {
+        Some(PinMismatchChoice::Adapt)
+    } else {
+        None
+    };
+    // The answer changes the artifacts and can expose different version and path choices.
+    let runtime_choices = ReviewChoices {
+        pin_mismatch,
+        ..Default::default()
+    };
+    let reviewed = if pin_mismatch.is_some() {
+        replan(ctx, instance, reviewed, runtime_choices.clone()).await?
+    } else {
+        reviewed
+    };
+    let mut choices = choices_from(reviewed.preview(), flags)?;
+    choices.pin_mismatch = pin_mismatch;
+    let reviewed = if choices == runtime_choices {
         reviewed
     } else {
         replan(ctx, instance, reviewed, choices).await?
@@ -826,6 +850,24 @@ fn print_review(instance: &str, change: Change, target: &str, reviewed: &Reviewe
     print_versions(plan);
     print_files(plan);
     print_same_mod(plan);
+    for decision in &plan.decisions {
+        if let Decision::PackPinMismatch {
+            members, selected, ..
+        } = decision
+        {
+            let names = members
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let answer = match selected {
+                Some(PinMismatchChoice::Migrate) => "Migrate the instance to the pack's pins",
+                Some(PinMismatchChoice::Adapt) => "Adapt the pack to the instance's pins",
+                None => "Choose how to resolve the pack's pins",
+            };
+            println!("Runtime for {names}: {answer}.");
+        }
+    }
     print_issues(plan);
     println!(
         "{}",
@@ -1004,9 +1046,17 @@ fn issue_line(issue: &Issue) -> String {
             expected,
             actual,
         } => format!(
-            "[PIN] member {member_id} is pinned to {expected}, but the instance has {}. Migrating or adapting to the pack is not built yet (MASTER_SPEC 34.6).",
+            "[PIN] member {member_id} is pinned to {expected}, but the instance has {}.",
             actual.as_deref().unwrap_or("something else")
         ),
+        Issue::AdaptationUnavailable { member_id, path, reason } => {
+            format!("[UNAVAILABLE] {path} from member {member_id} will be skipped. {reason}")
+        }
+        Issue::AdaptationUnknown { member_id, path, reason } => {
+            format!("[UNKNOWN] {path} from member {member_id}. {reason}")
+        }
+        Issue::MigrationBlocker { reason, .. } => format!("[MIGRATION] {reason}"),
+        Issue::MigrationUnavailable { reason } => format!("[MIGRATION] {reason}"),
         Issue::RequiredDependency {
             path,
             dependency,
@@ -1054,6 +1104,11 @@ fn issue_line(issue: &Issue) -> String {
 /// refuses to apply while any of these stands.
 fn blockers(plan: &Plan) -> Vec<String> {
     let mut lines = Vec::new();
+    let mut incoming_pins = std::collections::BTreeSet::new();
+    let allow_anyway = plan
+        .decisions
+        .iter()
+        .any(|decision| matches!(decision, Decision::ApplyAnyway { selected: true }));
     for decision in &plan.decisions {
         if let Decision::SameMod {
             primary_id,
@@ -1068,20 +1123,45 @@ fn blockers(plan: &Plan) -> Vec<String> {
                 identity_label(second)
             ));
         }
+        if let Decision::PackPinMismatch {
+            members,
+            migrate_unavailable,
+            selected: None,
+            ..
+        } = decision
+        {
+            incoming_pins.extend(members.iter().map(|member| member.member_id.as_str()));
+            lines.push(match migrate_unavailable {
+                Some(reason) => format!("[QUESTION] {reason} Use --adapt to resolve the pack's mods for the instance's pins."),
+                None => "[QUESTION] Use --migrate to move the instance to the pack's pins, or --adapt to resolve the pack's mods for the instance's pins.".into(),
+            });
+        }
     }
     for issue in &plan.issues {
         match issue {
             Issue::RequiredDependency { .. }
             | Issue::DeclaredIncompatibility { .. }
-            | Issue::PackPinNotMet { path: Some(_), .. } => {
+            | Issue::MigrationBlocker { .. }
+            | Issue::PackPinNotMet { path: Some(_), .. }
+                if !allow_anyway =>
+            {
                 lines.push(format!(
                     "{} Apply anyway with --allow-broken.",
                     issue_line(issue)
                 ));
             }
-            Issue::MissingBytes { .. }
-            | Issue::MissingOverride { .. }
-            | Issue::PackPinNotMet { path: None, .. } => {
+            Issue::PackPinNotMet {
+                member_id,
+                path: None,
+                ..
+            } if incoming_pins.contains(member_id.as_str()) => {}
+            Issue::PackPinNotMet { path: None, .. } if !allow_anyway => {
+                lines.push(format!(
+                    "{} Apply anyway with --allow-broken.",
+                    issue_line(issue)
+                ));
+            }
+            Issue::MissingBytes { .. } | Issue::MissingOverride { .. } => {
                 lines.push(format!(
                     "{} No flag applies this change; it is refused.",
                     issue_line(issue)
@@ -1243,6 +1323,26 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
             "first": first,
             "second": second,
         }),
+        Decision::PackPinMismatch {
+            members,
+            instance,
+            migrate_unavailable,
+            selected,
+        } => {
+            let options = if migrate_unavailable.is_some() {
+                vec![PinMismatchChoice::Adapt]
+            } else {
+                vec![PinMismatchChoice::Migrate, PinMismatchChoice::Adapt]
+            };
+            serde_json::json!({
+                "kind": "pack_pin_mismatch",
+                "members": members,
+                "instance": instance,
+                "options": options,
+                "migrateUnavailable": migrate_unavailable,
+                "selected": selected,
+            })
+        }
         Decision::ApplyAnyway { selected } => serde_json::json!({
             "kind": "apply_anyway",
             "selected": selected,
@@ -1271,6 +1371,26 @@ fn issue_json(issue: &Issue) -> serde_json::Value {
             "path": path,
             "expected": expected,
             "actual": actual,
+        }),
+        Issue::AdaptationUnavailable {
+            member_id,
+            path,
+            reason,
+        } => serde_json::json!({
+            "kind": "adaptation_unavailable", "memberId": member_id, "path": path, "reason": reason,
+        }),
+        Issue::AdaptationUnknown {
+            member_id,
+            path,
+            reason,
+        } => serde_json::json!({
+            "kind": "adaptation_unknown", "memberId": member_id, "path": path, "reason": reason,
+        }),
+        Issue::MigrationBlocker { path, reason } => serde_json::json!({
+            "kind": "migration_blocker", "path": path, "reason": reason,
+        }),
+        Issue::MigrationUnavailable { reason } => serde_json::json!({
+            "kind": "migration_unavailable", "reason": reason,
         }),
         Issue::RequiredDependency {
             path,

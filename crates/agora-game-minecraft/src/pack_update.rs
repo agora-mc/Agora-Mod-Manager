@@ -77,6 +77,7 @@ use agora_core::{
     models::{InstalledMod, InstanceManifest, PackOrigin, PackOwnership, PackPlatform},
     pack_state, snapshot,
     staged_apply::{self, Expect, NotApplied, Stage},
+    test_seams,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1693,7 +1694,7 @@ pub fn apply_merge(
         drop(stage);
         return Err(unchanged(error));
     }
-    let committed = service::commit_stage(stage, instance_dir, conn);
+    let committed = service::commit_stage(stage, instance_dir, conn, || Ok(()));
     let report = match committed {
         Ok(report) => report,
         Err(failure) => {
@@ -2007,9 +2008,10 @@ fn stamp_stored_file(
 
 #[cfg(test)]
 use agora_core::{
-    db::replace_instance_pack_files,
+    db::{self as core_db, replace_instance_pack_files},
     snapshot_service::SnapshotService,
     staged_apply::{recover_with_receipts, stage_root, Boundary, StagedRecovery},
+    startup_recovery,
 };
 
 #[cfg(test)]

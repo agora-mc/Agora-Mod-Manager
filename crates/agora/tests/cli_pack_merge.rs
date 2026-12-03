@@ -334,6 +334,16 @@ fn fabric_jar(id: &str, version: &str) -> Vec<u8> {
 /// A real .mrpack whose listed files are embedded in the archive, so staging
 /// never needs the network. Pins match [`create_instance`]'s runtime exactly.
 fn build_mrpack(dir: &Path, name: &str, files: &[PackFile]) -> PathBuf {
+    build_pinned_mrpack(dir, name, files, MINECRAFT, "fabric-loader")
+}
+
+fn build_pinned_mrpack(
+    dir: &Path,
+    name: &str,
+    files: &[PackFile],
+    minecraft: &str,
+    loader_key: &str,
+) -> PathBuf {
     use zip::write::SimpleFileOptions;
     let path = dir.join(format!("{name}.mrpack"));
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
@@ -363,7 +373,7 @@ fn build_mrpack(dir: &Path, name: &str, files: &[PackFile]) -> PathBuf {
         "game": "minecraft",
         "versionId": "2.0.0",
         "name": name,
-        "dependencies": { "minecraft": MINECRAFT, "fabric-loader": LOADER_VERSION },
+        "dependencies": { "minecraft": minecraft, (loader_key): LOADER_VERSION },
         "files": index_files,
     });
     zip.start_file("modrinth.index.json", options).unwrap();
@@ -751,6 +761,102 @@ fn pack_add_without_an_answer_to_a_look_alike_question_refuses_and_names_the_fla
     assert!(instance_dir(&data_dir, "look-alike")
         .join("mods/demo-pack.jar")
         .exists());
+}
+
+#[test]
+fn pack_pin_mismatch_requires_an_answer_and_explains_both_flags() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "mismatch", &[]);
+    let pack = build_pinned_mrpack(
+        &data_dir,
+        "newer-kit",
+        &[pack_file("config/demo.toml", b"demo = true", None)],
+        "1.21.1",
+        "fabric-loader",
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, "mismatch"));
+    let output = run_agora_json(
+        &data_dir,
+        &["pack", "add", "mismatch", &arg(&pack), "--yes"],
+    );
+    assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--migrate") && stderr.contains("pack's pins"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--adapt") && stderr.contains("instance's pins"),
+        "{stderr}"
+    );
+    let review = parse_json(&output);
+    assert_eq!(review["applicable"], false);
+    assert!(review["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|decision| {
+            decision["kind"] == "pack_pin_mismatch" && decision["selected"].is_null()
+        }));
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, "mismatch"))
+    );
+}
+
+#[test]
+fn pack_pin_mismatch_adapts_config_and_persists_target_pins() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "mismatch", &[]);
+    let pack = build_pinned_mrpack(
+        &data_dir,
+        "newer-kit",
+        &[pack_file("config/demo.toml", b"demo = true", None)],
+        "1.21.1",
+        "fabric-loader",
+    );
+    let output = run_agora_json(
+        &data_dir,
+        &["pack", "add", "mismatch", &arg(&pack), "--adapt", "--yes"],
+    );
+    assert_success(&output);
+    let review = parse_json(&output);
+    assert!(review["issues"].as_array().unwrap().iter().any(|issue| {
+        issue["kind"] == "adaptation_unknown" && issue["path"] == "config/demo.toml"
+    }));
+    let listed = run_agora_json(&data_dir, &["pack", "list", "mismatch"]);
+    assert_success(&listed);
+    let member = &parse_json(&listed)["members"][0];
+    assert_eq!(member["pins"]["minecraft"], "1.21.1");
+    assert_eq!(member["adapted_to"]["minecraft"], MINECRAFT);
+    assert_eq!(
+        std::fs::read(instance_dir(&data_dir, "mismatch").join("config/demo.toml")).unwrap(),
+        b"demo = true"
+    );
+}
+
+#[test]
+fn pack_pin_mismatch_across_loader_families_offers_only_adapt() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "mismatch", &[]);
+    let pack = build_pinned_mrpack(
+        &data_dir,
+        "different-loader-kit",
+        &[pack_file("config/demo.toml", b"demo = true", None)],
+        MINECRAFT,
+        "quilt-loader",
+    );
+    let output = run_agora(
+        &data_dir,
+        &["pack", "add", "mismatch", &arg(&pack), "--yes"],
+    );
+    assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--adapt") && stderr.contains("loader family"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--migrate"), "{stderr}");
 }
 
 #[test]
