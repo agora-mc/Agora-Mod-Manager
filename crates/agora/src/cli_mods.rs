@@ -618,6 +618,7 @@ pub(crate) async fn run_mods_command(
                 mc_version.as_deref(),
                 None,
                 Some(&query),
+                false,
                 50,
             )?;
             if json {

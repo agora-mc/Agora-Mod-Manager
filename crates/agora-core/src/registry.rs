@@ -312,45 +312,13 @@ impl RegistryService {
         get_item_by_id(&conn, item_id)
     }
 
-    /// Fetch registry items and their category labels in one read session.
+    /// Fetch registry items in one read session (the free function does the read).
     pub fn get_items_by_ids(
         &self,
         item_ids: &[String],
     ) -> LauncherResult<HashMap<String, RegistryItem>> {
         let conn = self.connection()?;
-        let mut items = HashMap::new();
-        if item_ids.is_empty() {
-            return Ok(items);
-        }
-        for chunk in item_ids.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|index| format!("?{index}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT {REGISTRY_ITEM_COLUMNS} FROM registry_items ri WHERE ri.id IN ({placeholders})"
-            );
-            let mut statement = conn
-                .prepare(&query)
-                .map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-            let rows = statement
-                .query_map(rusqlite::params_from_iter(chunk.iter()), row_to_item)
-                .map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-            for row in rows {
-                let item = row.map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-                items.insert(item.id.clone(), item);
-            }
-        }
-        Ok(items)
+        get_items_by_ids(&conn, item_ids)
     }
 
     /// Fetch category display names for registry items in one query.
@@ -458,6 +426,7 @@ impl RegistryService {
         mc_version: Option<&str>,
         loader: Option<&str>,
         query: Option<&str>,
+        kits_only: bool,
         limit: i64,
     ) -> LauncherResult<Vec<RegistryItem>> {
         let conn = self.connection()?;
@@ -470,6 +439,7 @@ impl RegistryService {
             mc_version,
             loader,
             query,
+            kits_only,
             limit,
         )
     }
@@ -949,6 +919,26 @@ pub const REGISTRY_ITEM_COLUMNS: &str = "ri.id, ri.name, ri.content_type, ri.dow
         ri.description, ri.body_markdown, ri.page_url, ri.license_id,
         ri.source_updated_at, ri.modrinth_id, ri.download_sources_json";
 
+/// Position of `pack_role` in a `row_to_item` query: it always trails
+/// [`REGISTRY_ITEM_COLUMNS`], and any query that appends more columns reads
+/// past it.
+const PACK_ROLE_INDEX: usize = 25;
+
+/// The Kit marker column, or a NULL in its place on a catalog compiled before
+/// the marker existed (MASTER_SPEC §34.1 item 5).
+///
+/// The column is additive on purpose: the catalog schema version does not move
+/// for it, because a bump locks every older client out of catalog updates
+/// (§20). A newer client therefore has to read an older catalog without it,
+/// and "no marker" is the honest answer — not a Kit.
+fn pack_role_column(conn: &Connection) -> &'static str {
+    if table_has_column(conn, "registry_items", "pack_role") {
+        "ri.pack_role"
+    } else {
+        "NULL AS pack_role"
+    }
+}
+
 /// A registry item row for browsing (§6.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryItem {
@@ -992,6 +982,12 @@ pub struct RegistryItem {
     /// column and describe only their preferred source.
     #[serde(default)]
     pub download_sources_json: Option<String>,
+    /// `Some("kit")` when the pack is a Kit: a small pack meant to be added on
+    /// top of an existing instance (MASTER_SPEC §34.1 item 5). `None` for an
+    /// ordinary pack, for everything that is not a pack, and for a catalog
+    /// compiled before the marker existed. Prefer [`RegistryItem::is_kit`].
+    #[serde(default)]
+    pub pack_role: Option<String>,
     /// Present only for recommendation queries. Explains the concrete ranking
     /// signal instead of asking the frontend to invent generic copy.
     #[serde(default)]
@@ -1057,6 +1053,16 @@ impl RegistryItem {
             .iter()
             .any(|source| source.strategy == strategy)
     }
+
+    /// Whether the catalog marks this pack as a Kit (§34.1 item 5).
+    ///
+    /// Anything other than the one value the compiler writes is *not* a Kit: a
+    /// marker this build does not recognise is a claim it cannot make sense of,
+    /// and showing an ordinary pack as a Kit would be worse than showing a Kit
+    /// as ordinary.
+    pub fn is_kit(&self) -> bool {
+        self.pack_role.as_deref() == Some("kit")
+    }
 }
 
 /// Valid sort options for browsing (§6.2).
@@ -1090,7 +1096,9 @@ impl SortOption {
 /// listed are excluded. This is the per-source content axis — it is separate
 /// from live third-party browsing gating. `mc_version` and `loader` filter
 /// against `compatible_versions_json` using SQLite's JSON1 functions (same
-/// approach as the web `browseItems`).
+/// approach as the web `browseItems`). `kits_only` keeps the packs the catalog
+/// marks as Kits (§34.1 item 5); a catalog without the marker column matches
+/// nothing rather than offering every pack.
 #[allow(clippy::too_many_arguments)]
 pub fn browse_items(
     conn: &Connection,
@@ -1101,6 +1109,7 @@ pub fn browse_items(
     mc_version: Option<&str>,
     loader: Option<&str>,
     query: Option<&str>,
+    kits_only: bool,
     limit: i64,
 ) -> LauncherResult<Vec<RegistryItem>> {
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -1109,6 +1118,17 @@ pub fn browse_items(
     if let Some(ct) = content_type {
         where_parts.push("ri.content_type = ?".to_string());
         params.push(Box::new(ct.to_string()));
+    }
+    if kits_only {
+        // Only a catalog compiled with the marker can answer; one without the
+        // column matches nothing rather than falling back to "every pack", so
+        // an old catalog shows no Kits instead of guessing (MASTER SPEC §34.1
+        // item 5: Modrinth packs are never guessed either).
+        where_parts.push(if table_has_column(conn, "registry_items", "pack_role") {
+            "ri.pack_role = 'kit'".to_string()
+        } else {
+            "0".to_string()
+        });
     }
     if let Some(q) = query {
         let trimmed = q.trim();
@@ -1165,8 +1185,9 @@ pub fn browse_items(
     };
 
     let sql = format!(
-        "SELECT {REGISTRY_ITEM_COLUMNS}
+        "SELECT {REGISTRY_ITEM_COLUMNS}, {pack_role}
          FROM registry_items ri{join}{where_clause} {order} LIMIT ?",
+        pack_role = pack_role_column(conn),
         join = join,
         where_clause = where_clause,
         order = sort.order_clause(),
@@ -1214,7 +1235,8 @@ pub fn get_items_by_ids(
             .collect::<Vec<_>>()
             .join(", ");
         let query = format!(
-            "SELECT {REGISTRY_ITEM_COLUMNS} FROM registry_items ri WHERE ri.id IN ({placeholders})"
+            "SELECT {REGISTRY_ITEM_COLUMNS}, {pack_role} FROM registry_items ri WHERE ri.id IN ({placeholders})",
+            pack_role = pack_role_column(conn)
         );
         let mut statement = conn
             .prepare(&query)
@@ -1242,16 +1264,18 @@ pub fn get_items_by_ids(
 /// Fetch a single registry item by ID.
 pub fn get_item_by_id(conn: &Connection, item_id: &str) -> LauncherResult<Option<RegistryItem>> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, name, content_type, download_strategy,
                     source_identifier, sha256, upvotes, downvotes,
                     net_score, velocity, status, is_immune,
                     immunity_reason, allow_comments, icon_url,
                     gallery_urls_json, date_added, compatible_versions_json,
                     description, body_markdown, page_url, license_id,
-                    source_updated_at, modrinth_id, download_sources_json
-             FROM registry_items WHERE id = ?1",
-        )
+                    source_updated_at, modrinth_id, download_sources_json,
+                    {pack_role}
+             FROM registry_items ri WHERE ri.id = ?1",
+            pack_role = pack_role_column(conn)
+        ))
         .map_err(|e| LauncherError::Generic {
             code: "ERR_INVALID_QUERY".to_string(),
             message: e.to_string(),
@@ -1527,6 +1551,7 @@ pub fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RegistryItem> {
         source_updated_at: row.get(22)?,
         modrinth_id: row.get(23)?,
         download_sources_json: row.get(24)?,
+        pack_role: row.get(PACK_ROLE_INDEX)?,
         recommendation_reason: None,
         recommendation_overlap: None,
     })
@@ -2529,6 +2554,7 @@ fn for_you_items_query(
             mc_version,
             loader,
             query,
+            false,
             limit,
         )?;
         if !installed.is_empty() {
@@ -2582,13 +2608,14 @@ fn for_you_items_query(
     };
 
     let sql = format!(
-        "SELECT {REGISTRY_ITEM_COLUMNS}, COUNT(ic.category_id) AS recommendation_overlap
+        "SELECT {REGISTRY_ITEM_COLUMNS}, {pack_role}, COUNT(ic.category_id) AS recommendation_overlap
          FROM registry_items ri
          LEFT JOIN item_categories ic ON ri.id = ic.item_id AND ic.category_id IN ({interest_ph})
          {where_clause}
          GROUP BY ri.id
          ORDER BY COUNT(ic.category_id) DESC, ri.net_score DESC
-         LIMIT ?"
+         LIMIT ?",
+        pack_role = pack_role_column(conn)
     );
 
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -2621,8 +2648,9 @@ fn for_you_items_query(
     let rows = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             let mut item = row_to_item(row)?;
-            // Trails REGISTRY_ITEM_COLUMNS, so its index moves with that list.
-            let overlap: i64 = row.get(25)?;
+            // Trails REGISTRY_ITEM_COLUMNS and the pack_role column, so its
+            // index moves with that list.
+            let overlap: i64 = row.get(PACK_ROLE_INDEX + 1)?;
             item.recommendation_overlap = Some(overlap);
             item.recommendation_reason = Some(if overlap == 1 {
                 "Shares 1 category with mods installed in your instances.".to_string()
@@ -2818,6 +2846,118 @@ mod tests {
         let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
         let mods = pack_mods_for_pack(&conn, "test-pack").unwrap();
         assert_eq!(mods[0].modrinth_id, None);
+    }
+
+    /// A catalog compiled with the Kit marker (§34.1 item 5). `temp_registry_db`
+    /// has no such column, so the marker is added the way the compiler writes
+    /// it: an additive column, no schema bump.
+    fn temp_kit_registry_db() -> TempDir {
+        let dir = temp_registry_db();
+        // Readers open the catalog read-only, so the column is added first.
+        let conn = Connection::open(dir.path().join("registry.db")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE registry_items ADD COLUMN pack_role TEXT;
+             INSERT INTO registry_items VALUES (
+                 'essentials', 'Essentials', 'pack', 'curated_pack',
+                 'essentials', NULL, 0, 0, 0, 0.0, 'active',
+                 0, NULL, 1, NULL, NULL,
+                 '2024-01-01T00:00:00Z', '[]',
+                 'A small pack to add on top of an instance', NULL, NULL, NULL,
+                 NULL, NULL, NULL, 'kit');
+             INSERT INTO registry_items VALUES (
+                 'big-pack', 'Big Pack', 'pack', 'curated_pack',
+                 'big-pack', NULL, 0, 0, 0, 0.0, 'active',
+                 0, NULL, 1, NULL, NULL,
+                 '2024-01-01T00:00:00Z', '[]',
+                 'An ordinary pack', NULL, NULL, NULL,
+                 NULL, NULL, NULL, NULL);",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_kit_row_exposes_its_pack_role() {
+        let dir = temp_kit_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let kit = get_item_by_id(&conn, "essentials").unwrap().unwrap();
+        assert_eq!(kit.pack_role.as_deref(), Some("kit"));
+        assert!(kit.is_kit());
+        let ordinary = get_item_by_id(&conn, "big-pack").unwrap().unwrap();
+        assert_eq!(ordinary.pack_role, None);
+        assert!(!ordinary.is_kit());
+    }
+
+    #[test]
+    fn a_catalog_without_the_pack_role_column_reads_as_not_a_kit() {
+        let dir = temp_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let item = get_item_by_id(&conn, "test-mod-1").unwrap().unwrap();
+        assert_eq!(item.pack_role, None);
+        let browsed = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &all_curated_strategies(),
+            None,
+            None,
+            None,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(browsed[0].pack_role, None);
+        let by_ids = get_items_by_ids(&conn, &["test-mod-1".to_string()]).unwrap();
+        assert_eq!(by_ids["test-mod-1"].pack_role, None);
+    }
+
+    #[test]
+    fn browse_items_narrows_to_kits() {
+        let dir = temp_kit_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let ids = |kits_only: bool| -> Vec<String> {
+            browse_items(
+                &conn,
+                Some("pack"),
+                None,
+                &SortOption::NetScore,
+                &all_curated_strategies(),
+                None,
+                None,
+                None,
+                kits_only,
+                100,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect()
+        };
+        let mut both = ids(false);
+        both.sort();
+        assert_eq!(both, vec!["big-pack".to_string(), "essentials".to_string()]);
+        assert_eq!(ids(true), vec!["essentials".to_string()]);
+    }
+
+    #[test]
+    fn the_kit_filter_on_an_older_catalog_matches_nothing() {
+        let dir = temp_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let kits = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &all_curated_strategies(),
+            None,
+            None,
+            None,
+            true,
+            100,
+        )
+        .unwrap();
+        assert!(kits.is_empty());
     }
 
     #[test]
@@ -3111,6 +3251,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3132,6 +3273,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3152,6 +3294,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3172,6 +3315,7 @@ mod tests {
             None,
             None,
             Some("test mod"),
+            false,
             100,
         )
         .unwrap();
@@ -3184,6 +3328,7 @@ mod tests {
             None,
             None,
             Some("does not exist"),
+            false,
             100,
         )
         .unwrap();
@@ -3227,6 +3372,7 @@ mod tests {
                 None,
                 Some("fabric"),
                 None,
+                false,
                 100,
             )
             .unwrap()
@@ -3300,6 +3446,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3319,6 +3466,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3335,6 +3483,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3342,7 +3491,10 @@ mod tests {
         assert_eq!(direct[0].id, "dh-mod");
 
         let empty: Vec<String> = vec![];
-        let none = browse_items(&conn, None, None, &sort, &empty, None, None, None, 100).unwrap();
+        let none = browse_items(
+            &conn, None, None, &sort, &empty, None, None, None, false, 100,
+        )
+        .unwrap();
         assert!(
             none.is_empty(),
             "a whitelist with nothing enabled must hide everything"
@@ -3392,6 +3544,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3399,8 +3552,10 @@ mod tests {
 
         // Every source the item declares is off: nothing can serve it.
         let unrelated: Vec<String> = vec!["direct_hash".into()];
-        let hidden =
-            browse_items(&conn, None, None, &sort, &unrelated, None, None, None, 100).unwrap();
+        let hidden = browse_items(
+            &conn, None, None, &sort, &unrelated, None, None, None, false, 100,
+        )
+        .unwrap();
         assert!(hidden.is_empty(), "no enabled source must hide the item");
     }
 
@@ -3436,6 +3591,7 @@ mod tests {
             source_updated_at: None,
             modrinth_id: modrinth_id.map(str::to_string),
             download_sources_json: sources_json.map(str::to_string),
+            pack_role: None,
             recommendation_reason: None,
             recommendation_overlap: None,
         }
@@ -3482,6 +3638,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -4482,6 +4639,7 @@ mod game_catalog_tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -4511,6 +4669,7 @@ mod game_catalog_tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();

@@ -840,6 +840,8 @@ error_codes! {
     MigrationConflict = "ERR_MIGRATION_CONFLICT", Recovery, 71;
     MigrationDuplicateTarget = "ERR_MIGRATION_DUPLICATE_TARGET", Recovery, 1;
     MigrationFailed = "ERR_MIGRATION_FAILED", Recovery, 72;
+    MigrationLoaderChangeUnsupported = "ERR_MIGRATION_LOADER_CHANGE_UNSUPPORTED", Recovery, 1;
+    MigrationLoaderVersionMissing = "ERR_MIGRATION_LOADER_VERSION_MISSING", Recovery, 1;
     MigrationNeedsReview = "ERR_MIGRATION_NEEDS_REVIEW", Recovery, 1;
     MigrationNoop = "ERR_MIGRATION_NOOP", Recovery, 1;
     MigrationNotReady = "ERR_MIGRATION_NOT_READY", Recovery, 1;

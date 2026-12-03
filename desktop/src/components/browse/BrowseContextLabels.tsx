@@ -8,6 +8,22 @@ export function CuratedBadge() {
   );
 }
 
+/**
+ * The Kit marker (MASTER_SPEC §34.1 item 5): a small pack meant to be added on
+ * top of an instance that already exists. It wears the same badge as Curated so
+ * the card keeps one label style.
+ */
+export function KitBadge() {
+  return (
+    <span
+      className="browse-curated-badge"
+      title="A Kit: a pack to add on top of an existing instance"
+    >
+      Kit
+    </span>
+  );
+}
+
 export function BrowseContextLabels({ context }: { context: BrowseItemContext | null }) {
   if (!context || !context.installed) return null;
   return (

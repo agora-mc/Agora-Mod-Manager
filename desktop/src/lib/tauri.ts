@@ -557,6 +557,10 @@ export interface RegistryItem {
   /// Ordered download sources, best first, as stored in the signed registry.
   /// Absent on registries compiled before the multi-source schema.
   download_sources_json?: string | null;
+  /// `"kit"` when the catalog marks this pack as a Kit: a small pack meant to
+  /// be added on top of an existing instance. Null for an ordinary pack, and
+  /// for a catalog compiled before the marker existed.
+  pack_role?: string | null;
   recommendation_reason?: string | null;
   recommendation_overlap?: number | null;
 }
@@ -3458,6 +3462,7 @@ export const browseSearch = (
   sort?: string,
   mcVersion?: string,
   loader?: string,
+  kitsOnly?: boolean,
   providerFilters?: Record<string, Record<string, string[]>>,
 ) =>
   invoke<BrowsePage>('browse_search', {
@@ -3468,6 +3473,7 @@ export const browseSearch = (
     sort: sort ?? null,
     mcVersion: mcVersion ?? null,
     loader: loader ?? null,
+    kitsOnly: kitsOnly ?? false,
     providerFilters: providerFilters ?? null,
   });
 

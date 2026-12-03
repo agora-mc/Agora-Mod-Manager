@@ -124,4 +124,6 @@ pub mod version_match;
 #[cfg(test)]
 mod instance_location_tests;
 #[cfg(test)]
+mod pack_state_review_tests;
+#[cfg(test)]
 mod test_root;

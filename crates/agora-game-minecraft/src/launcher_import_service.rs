@@ -2197,6 +2197,11 @@ impl LauncherImportService {
                         });
                     }
                 }
+                if let Err(error) = preserve_referenced_displaced(&final_dir, &staging, &pack_state)
+                {
+                    let _ = rollback_staging();
+                    return Err(error);
+                }
                 if let Err(error) = ensure_source_stable(&source_path, &file_inventory) {
                     let _ = rollback_staging();
                     return Err(error);
@@ -3350,6 +3355,68 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         } else if ft.is_file() {
             std::fs::copy(&src_child, &dst_child)
                 .map_err(|e| format!("Cannot copy {}: {e}", src_child.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Preserve `.agora-displaced/` objects still referenced by remaining `pack_state.layers`
+/// across a launcher refresh, leaving any unreferenced objects behind.
+fn preserve_referenced_displaced(
+    final_dir: &Path,
+    staging: &Path,
+    state: &pack_state::PackState,
+) -> LauncherResult<()> {
+    let referenced: std::collections::BTreeSet<&str> = state
+        .layers
+        .values()
+        .flatten()
+        .map(|layer| layer.sha256.as_str())
+        .collect();
+    if referenced.is_empty() {
+        return Ok(());
+    }
+    let src_dir = final_dir.join(pack_state::DISPLACED_DIR);
+    let copy_err = |message: String| LauncherError::Generic {
+        code: "ERR_IMPORT_COPY".into(),
+        message,
+    };
+    match std::fs::symlink_metadata(&src_dir) {
+        Ok(meta) if meta.is_dir() && !unsafe_filesystem_entry(&src_dir) => {}
+        Ok(_) => {
+            return Err(copy_err(format!(
+                "Cannot preserve {}: not a plain folder",
+                src_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(copy_err(format!(
+                "Cannot inspect {}: {err}",
+                src_dir.display()
+            )));
+        }
+    }
+    let dst_dir = staging.join(pack_state::DISPLACED_DIR);
+    std::fs::create_dir_all(&dst_dir)
+        .map_err(|err| copy_err(format!("Cannot create {}: {err}", dst_dir.display())))?;
+    for sha256 in referenced {
+        let src = src_dir.join(sha256);
+        match std::fs::symlink_metadata(&src) {
+            Ok(meta) if meta.is_file() && !unsafe_filesystem_entry(&src) => {
+                std::fs::copy(&src, dst_dir.join(sha256))
+                    .map_err(|err| copy_err(format!("Cannot copy {}: {err}", src.display())))?;
+            }
+            Ok(_) => {
+                return Err(copy_err(format!(
+                    "Cannot preserve displaced object {}: not a regular file",
+                    src.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(copy_err(format!("Cannot inspect {}: {err}", src.display())));
+            }
         }
     }
     Ok(())

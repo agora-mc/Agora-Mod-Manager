@@ -37,6 +37,11 @@ pub struct BrowseRequest {
     pub mc_version: Option<String>,
     #[serde(default)]
     pub loader: Option<String>,
+    /// Only Agora catalog packs marked as Kits (MASTER_SPEC §34.1 item 5). A
+    /// provider other than the catalog has no such marker, so the filter never
+    /// asks one — it would have to guess.
+    #[serde(default)]
+    pub kits_only: bool,
     /// Values for providers' declared filters, by provider id then filter id.
     #[serde(default)]
     pub provider_filters: BTreeMap<String, BTreeMap<String, Vec<String>>>,
@@ -272,6 +277,7 @@ pub async fn search(
                 .as_deref()
                 .is_none_or(crate::resolver::is_mod_content)
         }),
+        kits_only: request.kits_only,
         provider_filters: request.provider_filters.clone(),
     };
     let narrowed = filters.mc_version.is_some() || filters.loader.is_some();
@@ -280,12 +286,19 @@ pub async fn search(
         loader: None,
         ..filters.clone()
     };
-    let providers: Vec<String> = registry
-        .usable_providers()
-        .into_iter()
-        .filter(|(descriptor, _)| offers(descriptor, filters.content_type.as_deref()))
-        .map(|(descriptor, _)| descriptor.id)
-        .collect();
+    // A Kit marker is a claim only the Agora catalog makes (§34.1 item 5), so a
+    // Kits search never asks a provider: it would have to guess, and "not a
+    // Kit" is the only honest answer it can give.
+    let providers: Vec<String> = if filters.kits_only {
+        Vec::new()
+    } else {
+        registry
+            .usable_providers()
+            .into_iter()
+            .filter(|(descriptor, _)| offers(descriptor, filters.content_type.as_deref()))
+            .map(|(descriptor, _)| descriptor.id)
+            .collect()
+    };
 
     let catalog = RegistryService::new(ctx.clone());
     let mean_approval = catalog.mean_approval();
@@ -297,6 +310,7 @@ pub async fn search(
         filters.mc_version.as_deref(),
         filters.loader.as_deref(),
         request.query.as_deref(),
+        filters.kits_only,
         CURATED_LIMIT,
     ) {
         Ok(items) => items,
@@ -369,6 +383,7 @@ async fn count_hidden_by_filters(
         None,
         None,
         query,
+        unfiltered.kits_only,
         CURATED_LIMIT,
     ) {
         Ok(items) => items,
@@ -692,6 +707,38 @@ mod tests {
             loader: Some("fabric".into()),
             ..Default::default()
         }
+    }
+
+    /// A Kits search is a catalog claim only (§34.1 item 5): a provider has no
+    /// marker to offer, so it is never asked, and a missing catalog refuses the
+    /// search rather than answering "no Kits" from what a source happened to
+    /// return.
+    #[tokio::test]
+    async fn a_kits_search_never_asks_a_provider_and_refuses_without_a_catalog() {
+        let (ctx, root) = ctx();
+        let paging = numbered("a.one/paging", 45, true, false);
+        let registry = ProviderRegistry::from_providers(vec![paging.clone()]);
+        let cache = browse_cache::new_cache();
+
+        let outcome = search(
+            &ctx,
+            &registry,
+            &cache,
+            BrowseRequest {
+                query_key: "kits".into(),
+                kits_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(outcome.is_err(), "no catalog means no Kits answer");
+        assert_eq!(
+            paging.calls.load(Ordering::SeqCst),
+            0,
+            "a source without the marker must not be asked"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

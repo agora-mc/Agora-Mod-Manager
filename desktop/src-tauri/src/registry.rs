@@ -62,6 +62,7 @@ pub mod commands {
                 mc_version.as_deref(),
                 loader.as_deref(),
                 None,
+                false,
                 limit.unwrap_or(100),
             )
         })

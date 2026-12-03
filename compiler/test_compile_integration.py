@@ -513,6 +513,8 @@ class TestOtherGamesLeavePreExistingTablesAlone(unittest.TestCase):
                 conn.close()
         self.assertNotIn("game", columns)
         self.assertNotIn("game_compatibility_json", columns)
+        # The Kit marker is additive: a column, no schema bump (§34.1 item 5).
+        self.assertIn("pack_role", columns)
         self.assertEqual(version, 10)
 
 

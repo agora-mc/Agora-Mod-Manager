@@ -4410,6 +4410,7 @@ mod tests {
             source_updated_at: None,
             modrinth_id: None,
             download_sources_json: None,
+            pack_role: None,
             recommendation_reason: None,
             recommendation_overlap: None,
         }
@@ -4827,6 +4828,7 @@ mod tests {
             source_updated_at: None,
             modrinth_id: Some("1bokaNcj".into()),
             download_sources_json: None,
+            pack_role: None,
             recommendation_reason: None,
             recommendation_overlap: None,
         };

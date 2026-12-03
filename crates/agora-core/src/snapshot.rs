@@ -1066,7 +1066,10 @@ fn collect_live_file_metadata_with_fingerprint(
 
     for entry_name in entries {
         let path = instance_dir.join(entry_name);
-        match fs::metadata(&path) {
+        match fs::symlink_metadata(&path) {
+            Ok(_) if crate::helpers::unsafe_filesystem_entry(&path) => {
+                hasher.update(format!("unsupported:{entry_name}").as_bytes());
+            }
             Ok(metadata) if metadata.is_file() => {
                 append_metadata_record_from_metadata(&mut hasher, entry_name, &metadata);
                 result.push(live_file_metadata_entry_from_metadata(
@@ -1112,9 +1115,9 @@ fn walk_file_metadata(
         let file_type = entry
             .file_type()
             .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
-        // Preserve the old behaviour of ignoring symlinks/reparse-like
-        // entries rather than following them outside the instance tree.
-        if file_type.is_symlink() {
+        // Preserve the old behaviour of ignoring symlinks and junctions
+        // rather than following them outside the instance tree.
+        if file_type.is_symlink() || crate::helpers::unsafe_filesystem_entry(&path) {
             continue;
         }
         let metadata = entry
