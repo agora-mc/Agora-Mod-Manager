@@ -213,6 +213,7 @@ error_codes! {
     PackStateUnsupported = "ERR_PACK_STATE_UNSUPPORTED", Instance, 1;
     PackStateWrite = "ERR_PACK_STATE_WRITE", Instance, 1;
     PackUpdate = "ERR_PACK_UPDATE", Install, 1;
+    PackReviewStale = "ERR_PACK_REVIEW_STALE", Install, 1;
     PackVersionNotFound = "ERR_PACK_VERSION_NOT_FOUND", Install, 1;
     Path = "ERR_PATH", Install, 1;
     PathTraversal = "ERR_PATH_TRAVERSAL", Install, 1;

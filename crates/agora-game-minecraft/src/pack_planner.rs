@@ -55,16 +55,45 @@ pub enum Change {
         member: PackMember,
         entries: Vec<InstalledMod>,
     },
+    UpdateAll(Vec<(PackMember, Vec<InstalledMod>)>),
     Remove(String),
     Detach(String),
 }
 
-#[derive(Debug, Clone, Default)]
+impl Change {
+    pub(crate) fn incoming(&self) -> Vec<(&PackMember, &[InstalledMod])> {
+        match self {
+            Self::Add { member, entries } | Self::Update { member, entries } => {
+                vec![(member, entries)]
+            }
+            Self::UpdateAll(updates) => updates.iter().map(|(m, e)| (m, e.as_slice())).collect(),
+            Self::Remove(_) | Self::Detach(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn incoming_members(&self) -> impl Iterator<Item = &PackMember> {
+        self.incoming().into_iter().map(|(member, _)| member)
+    }
+
+    pub(crate) fn incoming_mut(&mut self) -> Vec<(&mut PackMember, &mut Vec<InstalledMod>)> {
+        match self {
+            Self::Add { member, entries } | Self::Update { member, entries } => {
+                vec![(member, entries)]
+            }
+            Self::UpdateAll(updates) => updates.iter_mut().map(|(m, e)| (m, e)).collect(),
+            Self::Remove(_) | Self::Detach(_) => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewChoices {
     /// Exact selected artifact hash, or None to keep a deletion.
     pub versions: BTreeMap<ContentIdentity, Option<String>>,
     /// Exact selected file hash, or None to leave the file absent.
     pub files: BTreeMap<String, Option<String>>,
+    /// Colliding identities can refer to identical bytes, so these choices include the identity.
+    pub paths: BTreeMap<String, Option<PathVersion>>,
     pub same_mod: Vec<SameModAnswer>,
     pub apply_anyway: bool,
 }
@@ -93,6 +122,12 @@ pub enum Decision {
         options: Vec<Option<String>>,
         default: Option<String>,
         selected: Option<String>,
+    },
+    PathCollision {
+        path: String,
+        options: Vec<Option<PathVersion>>,
+        default: Option<PathVersion>,
+        selected: Option<PathVersion>,
     },
     SameMod {
         primary_id: String,
@@ -138,9 +173,6 @@ pub enum Issue {
         id: String,
         identities: Vec<ContentIdentity>,
     },
-    PathCollision {
-        path: String,
-    },
     MissingBytes {
         path: String,
         sha256: String,
@@ -149,6 +181,12 @@ pub enum Issue {
         identity: ContentIdentity,
         version_id: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathVersion {
+    pub identity: ContentIdentity,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,11 +241,34 @@ struct Transition<'a> {
     incoming: Option<(PackMember, Vec<InstalledMod>)>,
     detach: bool,
     already_installed: bool,
+    additional: Vec<(&'a PackMember, PackMember, Vec<InstalledMod>)>,
 }
 
 impl<'a> Transition<'a> {
     fn new(state: &'a PackState, change: Change) -> Result<Self, String> {
         let find = |id: &str| state.members.iter().find(|member| member.member_id == id);
+        if let Change::UpdateAll(mut updates) = change {
+            let mut ids = BTreeSet::new();
+            let mut resolved = Vec::new();
+            for (mut member, entries) in updates.drain(..) {
+                let previous = find(&member.member_id)
+                    .ok_or_else(|| format!("Unknown pack member {}", member.member_id))?;
+                if !ids.insert(member.member_id.clone()) {
+                    return Err(format!("Duplicate pack update for {}", member.member_id));
+                }
+                preserve_member(previous, &mut member);
+                resolved.push((previous, member, entries));
+            }
+            let mut resolved = resolved.into_iter();
+            let (previous, member, entries) = resolved.next().ok_or("No pack updates supplied")?;
+            return Ok(Self {
+                previous: Some(previous),
+                incoming: Some((member, entries)),
+                detach: false,
+                already_installed: false,
+                additional: resolved.collect(),
+            });
+        }
         let detach = matches!(&change, Change::Detach(_));
         let (previous, incoming, detach, already_installed) = match change {
             Change::Add {
@@ -257,12 +318,14 @@ impl<'a> Transition<'a> {
                 }
                 (Some(existing), None, detach, false)
             }
+            Change::UpdateAll(_) => unreachable!("handled above"),
         };
         Ok(Self {
             previous,
             incoming,
             detach,
             already_installed,
+            additional: Vec::new(),
         })
     }
 
@@ -282,7 +345,36 @@ impl<'a> Transition<'a> {
         } else if let Some((incoming, _)) = &self.incoming {
             state.members.push(incoming.clone());
         }
+        for (_, incoming, _) in &self.additional {
+            let member = state
+                .members
+                .iter_mut()
+                .find(|m| m.member_id == incoming.member_id)
+                .expect("update belongs to this state");
+            member.clone_from(incoming);
+        }
         state
+    }
+
+    fn updates_member(&self, id: &str) -> bool {
+        self.previous.is_some_and(|member| member.member_id == id)
+            || self
+                .additional
+                .iter()
+                .any(|(member, _, _)| member.member_id == id)
+    }
+
+    fn artifacts(&self, id: &str) -> Option<&[InstalledMod]> {
+        self.incoming
+            .as_ref()
+            .filter(|(member, _)| member.member_id == id)
+            .map(|(_, entries)| entries.as_slice())
+            .or_else(|| {
+                self.additional
+                    .iter()
+                    .find(|(_, member, _)| member.member_id == id)
+                    .map(|(_, _, entries)| entries.as_slice())
+            })
     }
 }
 
@@ -390,7 +482,6 @@ pub fn plan_pack_change(
                 issue,
                 Issue::MissingBytes { .. }
                     | Issue::MissingOverride { .. }
-                    | Issue::PathCollision { .. }
                     | Issue::PackPinNotMet { path: None, .. }
             )
         });
@@ -447,7 +538,7 @@ fn displaced_path(hash: &str) -> String {
     format!("{DISPLACED_DIR}/{hash}")
 }
 
-fn entry_path(entry: &InstalledMod) -> String {
+pub(crate) fn entry_path(entry: &InstalledMod) -> String {
     physical_path(
         &format!(
             "{}/{}",
@@ -456,6 +547,10 @@ fn entry_path(entry: &InstalledMod) -> String {
         ),
         entry.enabled,
     )
+}
+
+pub(crate) fn entry_for_artifact(path: &str, hash: &str) -> InstalledMod {
+    content::bare_entry(path, hash)
 }
 
 fn same_hash(left: &str, right: &str) -> bool {

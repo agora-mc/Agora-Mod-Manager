@@ -292,6 +292,7 @@ pub struct Stage<'g> {
     journal_path: PathBuf,
     journal: StagedJournal,
     pending: Vec<Pending>,
+    reviewed: Vec<(StrictRelPath, Option<String>)>,
     next_name: usize,
     /// Set by a commit that finished, or stopped by the test seam: nothing for `Drop` to do.
     settled: bool,
@@ -392,6 +393,7 @@ impl<'g> Stage<'g> {
             journal_path,
             journal,
             pending: Vec::new(),
+            reviewed: Vec::new(),
             next_name: 0,
             settled: false,
             crash: None,
@@ -524,6 +526,12 @@ impl<'g> Stage<'g> {
     /// move a protected file out of it, for example). Nothing in it is the caller's to change.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Bind the transaction to bytes (or absence) observed by a prior review,
+    /// including files that influenced the review without being changed.
+    pub fn require_reviewed(&mut self, path: &StrictRelPath, hash: Option<String>) {
+        self.reviewed.push((path.clone(), hash));
     }
 
     /// Stage the removal of the file at `path`. A path with nothing there is not an error.
@@ -735,6 +743,20 @@ impl<'g> Stage<'g> {
     /// Turn the staged changes into journaled moves, deciding where each replaced or removed file
     /// goes. Nothing in the instance changes here.
     fn plan(&mut self) -> LauncherResult<(Vec<Op>, ApplyReport)> {
+        for (path, expected) in &self.reviewed {
+            let actual = inspect(&self.root, path.as_str())?
+                .map(|()| hash_file(&self.root.join(path.as_str())))
+                .transpose()?;
+            if &actual != expected {
+                return Err(LauncherError::Generic {
+                    code: "ERR_PACK_REVIEW_STALE".into(),
+                    message: format!(
+                        "{} changed after review. Review the operation again.",
+                        path.as_str()
+                    ),
+                });
+            }
+        }
         let mut ops = Vec::new();
         let mut report = ApplyReport::default();
         let mut aside_taken = Vec::<String>::new();

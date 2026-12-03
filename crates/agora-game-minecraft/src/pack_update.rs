@@ -76,13 +76,16 @@ use agora_core::{
     instance_runtime::InstanceGuard,
     models::{InstalledMod, InstanceManifest, PackOrigin, PackOwnership, PackPlatform},
     pack_state, snapshot,
-    staged_apply::{Expect, NotApplied, Stage},
+    staged_apply::{self, Expect, NotApplied, Stage},
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+#[path = "pack_service.rs"]
+pub mod service;
 
 // ---------------------------------------------------------------------------
 // Disabled-suffix and pack-scope helpers (mirror pack_merge + pack_inventory)
@@ -405,6 +408,12 @@ pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
             continue;
         }
         let logical = logical_path(&rel).to_string();
+        if let Some(url) = file_entry.downloads.first() {
+            download_urls.insert(logical.clone(), url.clone());
+            if let Some(pid) = project_id_from_url(url) {
+                mod_ids.insert(logical.clone(), pid);
+            }
+        }
 
         // Embedded fallback: some packs ship the file inside the archive.
         let mut embedded = None;
@@ -440,13 +449,6 @@ pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
             let size = file_entry.file_size.unwrap_or(0);
             if file_entry.file_size.is_none() {
                 size_unknown_count += 1;
-            }
-            let url = file_entry.downloads.first().cloned();
-            if let Some(url) = &url {
-                download_urls.insert(logical.clone(), url.clone());
-                if let Some(pid) = project_id_from_url(url) {
-                    mod_ids.insert(logical.clone(), pid);
-                }
             }
             files.insert(
                 logical.clone(),
@@ -1521,7 +1523,7 @@ pub fn reconcile_manifest(
 /// (MASTER_SPEC §32.4) under `guard`: files, manifest and base baseline are staged together. A
 /// failure leaves the instance exactly as it was; so does a crash before the commit point, once
 /// the next start (or the next change to the instance) settles it, and a crash after it finishes.
-/// The mandatory snapshot is still taken first, as a recovery point the user can restore.
+/// The undo snapshot is taken first when enabled.
 ///
 /// `resolutions` maps every conflicting key to how it was settled. A plan with an
 /// unresolved conflict is rejected rather than guessed at.
@@ -1536,33 +1538,6 @@ pub fn apply_merge(
     plan: &PackMergePlan,
     resolutions: &BTreeMap<String, ConflictResolution>,
     reconciled_manifest: &InstanceManifest,
-) -> Result<MergeOutcome, MergeFailed> {
-    apply_merge_with_archive(
-        guard,
-        ctx,
-        conn,
-        instance_id,
-        instance_dir,
-        staged_dir,
-        plan,
-        resolutions,
-        reconciled_manifest,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_merge_with_archive(
-    guard: &InstanceGuard,
-    ctx: Option<&Ctx>,
-    conn: &mut rusqlite::Connection,
-    instance_id: &str,
-    instance_dir: &Path,
-    staged_dir: &Path,
-    plan: &PackMergePlan,
-    resolutions: &BTreeMap<String, ConflictResolution>,
-    reconciled_manifest: &InstanceManifest,
-    archive_sha256: Option<String>,
 ) -> Result<MergeOutcome, MergeFailed> {
     if !staged_dir.is_dir() {
         return Err(format!(
@@ -1637,38 +1612,23 @@ fn apply_merge_with_archive(
     // overrides reach `defaultconfigs/` or `kubejs/` — or any root a future
     // pack format introduces — is covered because the plan says so.
     let planned_writes = planned_write_paths(plan, resolutions);
-    let scope = snapshot::recovery_scope_for_writes(
-        crate::snapshot_scope::tracked_entries(),
-        planned_writes.iter().map(String::as_str),
-    )?;
-    let scope_refs: Vec<&str> = scope.iter().map(String::as_str).collect();
-    // Belt and braces: if the derivation ever misses something, fail here,
-    // before any live file is touched, rather than after.
-    let uncovered =
-        snapshot::uncovered_writes(&scope_refs, planned_writes.iter().map(String::as_str))?;
-    if !uncovered.is_empty() {
-        return Err(format!(
-            "refusing to apply: these paths would be written but could not be rolled back: {}",
-            uncovered.join(", ")
-        )
-        .into());
-    }
-    let mut state = pack_state::materialize_for_snapshot(guard, instance_dir, conn, instance_id)
+    let mut state = pack_state::read_instance(instance_dir, conn, instance_id)
         .map_err(|error| error.to_string())?;
-    let snapshot = snapshot::create_snapshot_scoped(instance_dir, Some("pack-merge"), &scope_refs)?;
+    let snapshot_id =
+        service::take_undo_snapshot(ctx, instance_dir, planned_writes.iter().map(String::as_str))
+            .map_err(|error| error.to_string())?;
+    let snapshot_note = snapshot_id
+        .as_ref()
+        .map_or_else(String::new, |id| format!(" The undo snapshot is {id}."));
 
     let restored = |error: String| {
-        format!(
-            "merge apply failed and the instance was restored to its state before the merge \
-             (nothing in it was changed; the pre-merge snapshot {} is kept): {error}",
-            snapshot.id
-        )
+        format!("merge apply failed and the instance was restored to its state before the merge: {error}.{snapshot_note}")
     };
     // From here on every failure names the snapshot taken above.
     let unchanged = |error: String| MergeFailed {
         message: restored(error),
         rolled_back: true,
-        snapshot_id: Some(snapshot.id.clone()),
+        snapshot_id: snapshot_id.clone(),
     };
 
     let mut stage = Stage::begin_with_receipts(guard, instance_dir, conn)
@@ -1719,7 +1679,7 @@ fn apply_merge_with_archive(
                     .as_ref()
                     .expect("pack origin was present"),
                 baseline,
-                archive_sha256,
+                None,
             );
         }
         pack_state::stage_write(&mut stage, instance_dir, &state)
@@ -1733,12 +1693,7 @@ fn apply_merge_with_archive(
         drop(stage);
         return Err(unchanged(error));
     }
-    #[cfg(test)]
-    if let Some(boundary) = PACK_UPDATE_TEST_CRASH.with(|slot| slot.take()) {
-        stage.crash_at(boundary);
-    }
-
-    let committed = stage.commit_with_receipt(conn, |_| Ok(()));
+    let committed = service::commit_stage(stage, instance_dir, conn);
     let report = match committed {
         Ok(report) => report,
         Err(failure) => {
@@ -1746,29 +1701,20 @@ fn apply_merge_with_archive(
             let message = match failure.state {
                 NotApplied::Unchanged | NotApplied::RolledBack => restored(failure.to_string()),
                 NotApplied::RecoveryPending => format!(
-                    "merge apply failed and putting the instance back did not finish; it is \
-                     tried again the next time Agora starts or changes this instance, and the \
-                     pre-merge snapshot {} can restore it: {failure}",
-                    snapshot.id
+                    "merge apply failed and putting the instance back did not finish; Agora retries \
+                     the next time it starts or changes this instance: {failure}.{snapshot_note}"
                 ),
             };
             return Err(MergeFailed {
                 message,
                 rolled_back,
-                snapshot_id: Some(snapshot.id.clone()),
+                snapshot_id: snapshot_id.clone(),
             });
         }
     };
 
-    // Bump the mutation generation, exactly as the install pipeline does
-    // after its own apply. This is what tells the pre-launch snapshot logic
-    // that an existing recovery point no longer describes the instance;
-    // without it a merge is invisible to that check and a stale pre-launch
-    // snapshot stays eligible for reuse.
-    let _ = snapshot::mark_instance_mutated(instance_dir);
-
     Ok(MergeOutcome {
-        snapshot_id: snapshot.id,
+        snapshot_id: snapshot_id.unwrap_or_default(),
         rollback_performed: false,
         kept_aside: report
             .kept_aside
@@ -2060,7 +2006,11 @@ fn stamp_stored_file(
 }
 
 #[cfg(test)]
-use agora_core::staged_apply::{recover_with_receipts, stage_root, Boundary, StagedRecovery};
+use agora_core::{
+    db::replace_instance_pack_files,
+    snapshot_service::SnapshotService,
+    staged_apply::{recover_with_receipts, stage_root, Boundary, StagedRecovery},
+};
 
 #[cfg(test)]
 thread_local! {
@@ -2219,17 +2169,18 @@ pub fn update_pack<F: PackFileFetcher>(
         Ok(hash) => hash,
         Err(error) => return failed("stage", format!("cannot hash pack archive: {error}")),
     };
-    let outcome = match apply_merge_with_archive(
+    let outcome = match service::apply_legacy_base(
         guard,
         ctx,
         conn,
         instance_id,
         instance_dir,
         staged_dir,
+        theirs,
+        archive_sha256,
         &preview.plan,
         resolutions,
         &reconciled,
-        Some(archive_sha256),
     ) {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -2244,6 +2195,7 @@ pub fn update_pack<F: PackFileFetcher>(
         }
     };
 
+    let snapshot_id = outcome.snapshot_id.unwrap_or_default();
     let changed = preview.plan.actions.len();
     let kept = preview
         .plan
@@ -2260,7 +2212,7 @@ pub fn update_pack<F: PackFileFetcher>(
 
     if skip_health_scan {
         return PackUpdateOutcome::Updated {
-            snapshot_id: outcome.snapshot_id,
+            snapshot_id,
             changed,
             kept,
             health: None,
@@ -2270,17 +2222,18 @@ pub fn update_pack<F: PackFileFetcher>(
     // Read-only, and deliberately after the commit. The manifest is already
     // reconciled, so this cannot fire spurious drift warnings against the files
     // the merge just installed.
-    let report = crate::health::cached_health(instance_dir, &reconciled, None, None);
+    let committed = helpers::read_manifest(&manifest_path).unwrap_or(reconciled);
+    let report = crate::health::cached_health(instance_dir, &committed, None, None);
     if report.blockers.is_empty() {
         PackUpdateOutcome::Updated {
-            snapshot_id: outcome.snapshot_id,
+            snapshot_id,
             changed,
             kept,
             health: Some(report),
         }
     } else {
         PackUpdateOutcome::HealthBlocked {
-            snapshot_id: outcome.snapshot_id,
+            snapshot_id,
             health: report,
         }
     }
@@ -2468,6 +2421,8 @@ pub(crate) mod tests {
     use rusqlite::Connection;
     use std::io::Write;
     use tempfile::TempDir;
+
+    mod service_tests;
 
     fn sha(c: char) -> String {
         std::iter::repeat_n(c, 64).collect()
@@ -3466,6 +3421,49 @@ pub(crate) mod tests {
         let fetcher = FakeFetcher::default();
         let staged = tmp.path().join("staged");
         assert!(stage_pack(&mrpack, &staged, &fetcher).is_err());
+    }
+
+    #[test]
+    fn legacy_base_update_still_offers_take_theirs() {
+        let tmp = TempDir::new().unwrap();
+        let (mut conn, _dbtmp) = test_conn();
+        let (_guard_dir, guard) = test_guard();
+        seed_instance_row(&conn, "inst");
+        let inst = seed_instance(&tmp, "inst");
+        stamp_legacy_origin(&inst);
+
+        // A pre-inventory base has no baseline or project ID for this jar.
+        let path = "mods/shared.jar";
+        write(&inst, path, b"installed jar");
+        let archive = build_mrpack(
+            tmp.path(),
+            "same-filename",
+            vec![],
+            vec![("overrides/mods/shared.jar", b"incoming jar")],
+        );
+        let preview = preview_pack_update(&conn, "inst", &inst, &archive).unwrap();
+        assert_eq!(preview.plan.conflicts.len(), 1);
+        let conflict = &preview.plan.conflicts[0];
+        assert_eq!(conflict.kind, crate::pack_merge::ConflictKind::NoBaseline);
+        assert_ne!(conflict.ours_sha, conflict.theirs_sha);
+
+        let outcome = update_pack(
+            &guard,
+            None,
+            &mut conn,
+            "inst",
+            &inst,
+            &archive,
+            &tmp.path().join("staged"),
+            &BTreeMap::from([(conflict.key.clone(), ConflictResolution::TakeTheirs)]),
+            &FakeFetcher::default(),
+            true,
+        );
+        assert!(
+            matches!(outcome, PackUpdateOutcome::Updated { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(fs::read(inst.join(path)).unwrap(), b"incoming jar");
     }
 
     #[test]
@@ -5051,7 +5049,7 @@ pub(crate) mod tests {
                 &serde_json::to_vec(&state).unwrap(),
             );
         }
-        let snapshots = agora_core::snapshot_service::SnapshotService::new(ctx.clone());
+        let snapshots = SnapshotService::new(ctx.clone());
         let snapshot = snapshots.create("inst", Some("pre-update")).unwrap();
         let before = preview_pack_update(&conn, "inst", &inst, &archive).unwrap();
         assert!(before.plan.conflicts.is_empty());
@@ -5098,7 +5096,7 @@ pub(crate) mod tests {
         let bytes = serde_json::to_vec(&state).unwrap();
         write(&source, pack_state::FILE_NAME, &bytes);
         write(&source, ".agora-displaced/sample", b"displaced bytes");
-        let snapshots = agora_core::snapshot_service::SnapshotService::new(ctx.clone());
+        let snapshots = SnapshotService::new(ctx.clone());
         let snapshot = snapshots.create("inst", Some("backup")).unwrap();
         let artifact = agora_core::backup::export_snapshot(
             &source,

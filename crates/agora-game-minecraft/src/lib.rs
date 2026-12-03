@@ -63,6 +63,7 @@ pub mod pack_inventory;
 pub mod pack_merge;
 pub mod pack_planner;
 pub mod pack_update;
+pub use pack_update::service as pack_service;
 pub mod package;
 pub mod plugin_backend;
 pub mod providers;

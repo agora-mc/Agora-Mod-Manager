@@ -68,7 +68,7 @@ pub struct ProviderOrigin {
 }
 
 /// An installed mod tracked by `instance_manifest.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledMod {
     /// Which content provider this file came from, for anything installed
     /// through a provider plugin. Absent for curated, Modrinth-legacy, manual

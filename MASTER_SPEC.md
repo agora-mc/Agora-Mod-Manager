@@ -6032,9 +6032,9 @@ instance without the file reads as one base member (id `base`) derived from thos
 Recently Deleted replays the captured legacy rows on restore, including interrupted-restore
 recovery. This compatibility exception preserves the lazy baseline for instances without the file.
 When the file exists, the replayed rows have no effect on pack state.
+When a lazy baseline lacks project identity and the live jar no longer supplies it, an update may see a rename as a removal and an addition.
 Launcher import and refresh write the base state into their staging folder like any other writer. A
-launcher refresh of an instance that has merged members is refused with its own error until M3 adds
-"refresh anyway, dropping the merged packs".
+launcher refresh lists the merged packs it would drop and requires an explicit option to proceed.
 - **Members:** `member_id` (permanent uuid), role `base | merged`, `kit`, source `{ provider,
   project, display_name }` (provider is a string a content-provider plugin can supply; nothing switches
   on it), revision `{ version_id, version_number, archive_sha256 }`, pins `{ minecraft, loader,
@@ -6063,14 +6063,16 @@ Desired state, per content identity (project id when known, else exact file hash
 
 Look-alikes with different identities and the same primary jar id (`mod_jar_id`) are a review
 question with no default. The plan cannot apply until the player answers (§34.1 item 6).
+When distinct identities target one path, the review offers each candidate and absence, defaulting to the file currently installed or absence when the path is empty.
 Shared aliases or nested module ids (`provided_mod_ids`) are reported as informational
 collisions and do not block the plan. Files: each path's top layer, or the review's choice
 (default: the player's file). The planner then resolves dependencies for
 the whole desired instance and classifies each item: fine, version difference, pack pin not met,
 required dependency missing or wrong, declared incompatibility, or can't verify. A choice that breaks a
 required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`). The
-plan carries a fingerprint (manifest hash and the contested files' hashes); apply re-checks it under the
-instance lock and re-plans if anything changed.
+review holds the resolved artifacts and a fingerprint of the manifest, pack state, and relevant files.
+Apply re-checks that fingerprint under the instance lock and refuses a stale review so the caller can
+request a new preview.
 
 Operations differ only in the change they feed the planner:
 - **Add:** a new member. A source identity the instance already has is an update of that member, or
@@ -6089,7 +6091,7 @@ Removing the base pack is not offered; detach covers it.
 ### 34.5 Transactions
 Each operation is one journaled operation (§32.11) on staged apply with receipts: files, manifest,
 `agora-packs.json` and displaced bytes commit together, and recovery needs no snapshot. A snapshot is
-also taken by default as the player's undo point, with a setting to skip it. Migration plus merge
+also taken by default as the player's undo point, controlled by `snapshot_before_pack_changes`. Migration plus merge
 (§34.6) is one parent operation: the snapshot is mandatory there, and a failed merge returns the
 instance to it.
 
