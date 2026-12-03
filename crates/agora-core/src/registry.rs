@@ -312,46 +312,13 @@ impl RegistryService {
         get_item_by_id(&conn, item_id)
     }
 
-    /// Fetch registry items and their category labels in one read session.
+    /// Fetch registry items in one read session (the free function does the read).
     pub fn get_items_by_ids(
         &self,
         item_ids: &[String],
     ) -> LauncherResult<HashMap<String, RegistryItem>> {
         let conn = self.connection()?;
-        let mut items = HashMap::new();
-        if item_ids.is_empty() {
-            return Ok(items);
-        }
-        for chunk in item_ids.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|index| format!("?{index}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT {REGISTRY_ITEM_COLUMNS}, {pack_role} FROM registry_items ri WHERE ri.id IN ({placeholders})",
-                pack_role = pack_role_column(&conn)
-            );
-            let mut statement = conn
-                .prepare(&query)
-                .map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-            let rows = statement
-                .query_map(rusqlite::params_from_iter(chunk.iter()), row_to_item)
-                .map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-            for row in rows {
-                let item = row.map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-                items.insert(item.id.clone(), item);
-            }
-        }
-        Ok(items)
+        get_items_by_ids(&conn, item_ids)
     }
 
     /// Fetch category display names for registry items in one query.
