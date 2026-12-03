@@ -77,33 +77,9 @@ pub(crate) enum PackCmd {
         /// The newer .mrpack file.
         mrpack: PathBuf,
     },
-    /// Apply a newer .mrpack to an instance. Every conflict needs --keep-ours or
-    /// --take-theirs; without --yes nothing is changed.
-    Update {
-        /// Target instance ID.
-        instance: String,
-        /// The newer .mrpack file.
-        mrpack: PathBuf,
-        #[arg(
-            long,
-            help = "Change the instance even while its game is running (the file the game already has open will not change on disk until it exits)"
-        )]
-        while_running: bool,
-        #[arg(
-            long = "keep-ours",
-            value_name = "KEY",
-            help = "Keep the instance's file for this conflict (repeatable)"
-        )]
-        keep_ours: Vec<String>,
-        #[arg(
-            long = "take-theirs",
-            value_name = "KEY",
-            help = "Take the new pack's file for this conflict (repeatable)"
-        )]
-        take_theirs: Vec<String>,
-        #[arg(long, help = "Apply the update without asking")]
-        yes: bool,
-    },
+    /// List, add, update, remove and detach the packs merged into an instance.
+    #[command(flatten)]
+    Merge(crate::cli_pack_merge::PackMergeCmd),
     #[command(flatten)]
     Parity(crate::cli_content_parity::PackParityCmd),
 }
@@ -1137,25 +1113,8 @@ pub(crate) async fn run_pack_command(
         PackCmd::UpdatePreview { instance, mrpack } => {
             crate::cli_updates::pack_update_preview(ctx, &instance, &mrpack, json)?
         }
-        PackCmd::Update {
-            instance,
-            mrpack,
-            keep_ours,
-            take_theirs,
-            yes,
-            while_running,
-        } => {
-            crate::cli_updates::pack_update(
-                ctx,
-                &instance,
-                &mrpack,
-                &keep_ours,
-                &take_theirs,
-                yes,
-                while_running,
-                json,
-            )
-            .await?
+        PackCmd::Merge(action) => {
+            Box::pin(crate::cli_pack_merge::run(action, ctx, output_fmt)).await?
         }
     }
     Ok(())
