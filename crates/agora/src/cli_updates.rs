@@ -404,17 +404,15 @@ fn load_pack_preview(
     instance: &str,
     mrpack: &Path,
 ) -> anyhow::Result<(PathBuf, PackUpdatePreview)> {
-    let load = InstallService::new(ctx.clone()).load_instance(instance)?;
-    let conn = ctx.db()?;
     let sanitized = agora_core::paths::sanitize_id(instance);
-    let preview = agora_game_minecraft::pack_update::preview_pack_update(
-        &conn,
+    let instance_dir = ctx.paths.instance_dir(&sanitized)?;
+    let preview = agora_game_minecraft::pack_update::preview_pack_update_for_instance(
+        ctx,
         &sanitized,
-        &load.instance_dir,
+        &instance_dir,
         mrpack,
-    )
-    .map_err(anyhow::Error::msg)?;
-    Ok((load.instance_dir, preview))
+    )?;
+    Ok((instance_dir, preview))
 }
 
 fn print_pack_preview(instance: &str, preview: &PackUpdatePreview) {

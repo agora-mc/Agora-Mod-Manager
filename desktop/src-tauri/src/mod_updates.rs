@@ -37,9 +37,8 @@ pub async fn preview_pack_update(
         .run_blocking(
             agora_core::task_scheduler::BlockingPriority::UserInitiated,
             move || {
-                let conn = task_ctx.db().map_err(|e| e.to_string())?;
-                agora_game_minecraft::pack_update::preview_pack_update(
-                    &conn,
+                agora_game_minecraft::pack_update::preview_pack_update_for_instance(
+                    &task_ctx,
                     &sanitized,
                     &instance_dir,
                     std::path::Path::new(&mrpack_path),
@@ -48,7 +47,6 @@ pub async fn preview_pack_update(
         )
         .await
         .map_err(|e| pack_update_error(format!("Pack preview task failed: {e}")))?
-        .map_err(pack_update_error)
 }
 
 /// Apply a pack update.

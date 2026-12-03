@@ -8,14 +8,14 @@
     "crates/agora-game-minecraft/src/download_cache.rs": 5,
     "crates/agora-game-minecraft/src/export_service.rs": 4,
     "crates/agora-game-minecraft/src/health.rs": 5,
-    "crates/agora-game-minecraft/src/import.rs": 19,
-    "crates/agora-game-minecraft/src/import_service.rs": 10,
+    "crates/agora-game-minecraft/src/import.rs": 20,
+    "crates/agora-game-minecraft/src/import_service.rs": 9,
     "crates/agora-game-minecraft/src/install_pipeline.rs": 3,
     "crates/agora-game-minecraft/src/install_service.rs": 3,
     "crates/agora-game-minecraft/src/installed_artifact.rs": 11,
     "crates/agora-game-minecraft/src/installed_content.rs": 3,
     "crates/agora-game-minecraft/src/installed_profile.rs": 4,
-    "crates/agora-game-minecraft/src/instance_service.rs": 23,
+    "crates/agora-game-minecraft/src/instance_service.rs": 24,
     "crates/agora-game-minecraft/src/java.rs": 5,
     "crates/agora-game-minecraft/src/launch_planner.rs": 11,
     "crates/agora-game-minecraft/src/launcher_import_service.rs": 30,
@@ -33,7 +33,7 @@
     "crates/agora-game-minecraft/src/server_export.rs": 11,
     "crates/agora-game-minecraft/src/skins.rs": 4,
     "crates/agora-game-minecraft/src/template_service.rs": 7,
-    "crates/agora-game-minecraft/src/version_migration.rs": 14,
+    "crates/agora-game-minecraft/src/version_migration.rs": 15,
     "crates/agora-game-minecraft/src/worlds.rs": 14
   }
 }

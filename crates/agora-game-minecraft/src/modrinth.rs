@@ -15,7 +15,7 @@ use agora_core::ctx::Ctx;
 use agora_core::db;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::game_host::standalone_http;
-use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow};
+use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow, PackOwnership};
 use agora_game_api::GameHost;
 
 use serde::{Deserialize, Serialize};
@@ -1074,7 +1074,7 @@ pub async fn install_raw_modrinth(
         hash_verified: true,
         provider: None,
         update_pinned: false,
-        pack_managed: false,
+        pack_managed: PackOwnership::Player.pack_managed(),
         installed_as_dependency: false,
         filename: candidate.filename.clone(),
         registry_id: None,

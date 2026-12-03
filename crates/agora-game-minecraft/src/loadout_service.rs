@@ -52,12 +52,17 @@ impl LoadoutService {
         unlisted: UnlistedMods,
     ) -> LauncherResult<()> {
         let instance_dir = self.ctx.paths.instance_dir(instance_id)?;
-        let _guard = if self.allow_while_running {
+        let guard = if self.allow_while_running {
             InstanceGuard::for_mutation_while_running(&self.ctx, instance_id, "apply_loadout")?
         } else {
             InstanceGuard::for_mutation(&self.ctx, instance_id, "apply_loadout")?
         };
         InstallService::new(self.ctx.clone()).check_not_locked(instance_id)?;
+        crate::pack_inventory::pack_state::materialize_legacy_baseline(
+            &self.ctx,
+            &guard,
+            &instance_dir,
+        )?;
         loadout::apply_profile_with_undo(
             &instance_dir,
             profile_name,

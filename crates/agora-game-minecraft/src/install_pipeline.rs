@@ -41,6 +41,7 @@ use agora_core::{
     ctx::Ctx,
     error::HashConfirmation,
     instance_runtime::InstanceGuard,
+    models::PackOwnership,
     staged_apply::{self, Expect, Stage},
     task_scheduler::{BlockingPriority, TaskScheduler},
 };
@@ -1801,6 +1802,16 @@ impl InstallPipeline {
         });
         let snapshot_dir = instance_dir.to_path_buf();
         let snapshot_label = plan.snapshot.label.clone();
+        if let Some(ctx) = &content_store {
+            if let Err(error) = crate::pack_inventory::pack_state::materialize_legacy_baseline(
+                ctx,
+                guard,
+                instance_dir,
+            ) {
+                cleanup_staging_dir(scheduler, &staging_dir).await;
+                return fail(error.to_string(), None, false);
+            }
+        }
         let snapshot = match run_blocking_phase(scheduler, "install recovery snapshot", move || {
             agora_core::snapshot::create_snapshot(
                 &snapshot_dir,
@@ -3911,7 +3922,7 @@ fn prepare_manifest(
             update_pinned: false,
             // Individual install through the transaction pipeline. Pack-driven
             // installs stamp their own provenance; see PackOrigin.
-            pack_managed: false,
+            pack_managed: PackOwnership::Player.pack_managed(),
             installed_as_dependency: add.installed_as_dependency,
             filename: installed_filename.clone(),
             registry_id: metadata.registry_id.clone(),
@@ -4409,7 +4420,11 @@ fn carry_forward_ownership(
                 .unwrap_or(false)
     });
     if let Some(old) = replaced {
-        incoming.pack_managed |= old.pack_managed;
+        incoming.pack_managed = PackOwnership::Replacing {
+            incoming: incoming.pack_managed,
+            previous: old.pack_managed,
+        }
+        .pack_managed();
         incoming.update_pinned |= old.update_pinned;
     }
 }

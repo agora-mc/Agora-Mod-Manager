@@ -102,6 +102,10 @@ struct DirMapping {
 
 const DIR_MAPPINGS: &[DirMapping] = &[
     DirMapping {
+        dir: crate::pack_inventory::pack_state::DISPLACED_DIR,
+        pref: |_| true,
+    },
+    DirMapping {
         dir: "saves",
         pref: |p| p.copy_saves,
     },
@@ -190,6 +194,24 @@ pub fn clone_instance(
         "instance_manifest.json",
         &mut entry_count,
     )?;
+    let pack_file = crate::pack_inventory::pack_state::FILE_NAME;
+    let state_prefs = ClonePrefs {
+        use_hard_links: false,
+        use_sym_links: false,
+        ..prefs.clone()
+    };
+    if crate::pack_inventory::pack_state::read_existing(src_dir)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        copy_optional_manifest(
+            &src_dir.join(pack_file),
+            &staging_path.join(pack_file),
+            &state_prefs,
+            pack_file,
+            &mut entry_count,
+        )?;
+    }
 
     for mapping in DIR_MAPPINGS {
         if !(mapping.pref)(prefs) {
@@ -200,7 +222,12 @@ pub fn clone_instance(
             continue;
         }
         let dst_child = staging_path.join(mapping.dir);
-        copy_entry(&src_child, &dst_child, prefs, &mut entry_count)?;
+        let copy_prefs = if mapping.dir == crate::pack_inventory::pack_state::DISPLACED_DIR {
+            &state_prefs
+        } else {
+            prefs
+        };
+        copy_entry(&src_child, &dst_child, copy_prefs, &mut entry_count)?;
     }
 
     publish_staging(&staging_path, dest_dir)?;
@@ -759,6 +786,30 @@ mod tests {
             assert!(dst.join(dir).exists(), "missing {dir}");
         }
         assert!(dst.join("instance_manifest.json").exists());
+    }
+
+    #[test]
+    fn a_cloned_pack_instance_keeps_its_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("clone");
+        fs::create_dir_all(src.join(".agora-displaced")).unwrap();
+        fs::write(src.join(".agora-displaced/old"), b"displaced bytes").unwrap();
+        let mut state = crate::pack_update::tests::pack_state_fixture("mods/a.jar", b"a");
+        let mut merged = state["members"][0].clone();
+        merged["role"] = "merged".into();
+        merged["member_id"] = "merged".into();
+        state["members"].as_array_mut().unwrap().push(merged);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        fs::write(src.join("agora-packs.json"), &bytes).unwrap();
+
+        clone_instance(&src, &dst, &ClonePrefs::default()).unwrap();
+
+        assert_eq!(fs::read(dst.join("agora-packs.json")).unwrap(), bytes);
+        assert_eq!(
+            fs::read(dst.join(".agora-displaced/old")).unwrap(),
+            b"displaced bytes"
+        );
     }
 
     #[test]

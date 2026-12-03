@@ -14,7 +14,7 @@ use agora_core::{
     helpers,
     instance_runtime::InstanceGuard,
     library::{self as core_library},
-    models::{InstalledMod, ProviderOrigin},
+    models::{InstalledMod, PackOwnership, ProviderOrigin},
     snapshot,
     staged_apply::{ApplyReport, Expect, Stage},
 };
@@ -727,7 +727,7 @@ pub fn add_item_to_instance(
         hash_verified: false,
         provider,
         update_pinned: false,
-        pack_managed: false,
+        pack_managed: PackOwnership::Player.pack_managed(),
         installed_as_dependency: false,
         filename,
         registry_id,

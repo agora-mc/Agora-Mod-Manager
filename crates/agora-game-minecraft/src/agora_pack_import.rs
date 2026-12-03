@@ -23,7 +23,7 @@ use agora_core::db::local_state_connection;
 use agora_core::db::InstancePackGap;
 use agora_core::error::{HashConfirmation, LauncherError, LauncherResult};
 use agora_core::models::{
-    InstalledMod, InstanceManifest, ModVersionCandidate, PackOrigin, PackPlatform,
+    InstalledMod, InstanceManifest, ModVersionCandidate, PackOrigin, PackOwnership, PackPlatform,
 };
 use agora_core::registry::RegistryItem;
 use agora_core::{ctx::Ctx, instance_runtime::InstanceGuard, staged_apply::Stage};
@@ -1367,9 +1367,7 @@ fn all_entries_mut(
 
 /// Mark the pack's files as pack-owned and refresh the pack inventory.
 ///
-/// The manifest and the inventory change together (MASTER_SPEC §32.4's receipt rule): the manifest
-/// is written through staged apply under the instance guard, and the inventory with the apply's
-/// receipt is its commit point, so a crash never leaves one without the other.
+/// The manifest and the base member's baseline change in one staged apply.
 ///
 /// `pack_managed` is what the Mods tab groups on ("From the modpack" vs "Added
 /// by you"); installing a file does not set it, so without this every imported
@@ -1393,7 +1391,7 @@ pub fn finalize_pack_files(
         agora_core::helpers::read_manifest(&manifest_path).map_err(|e| e.to_string())?;
     for entry in all_entries_mut(&mut manifest) {
         if pack_filenames.contains(&entry.filename) {
-            entry.pack_managed = true;
+            entry.pack_managed = PackOwnership::Pack.pack_managed();
         }
     }
 
@@ -1401,6 +1399,10 @@ pub fn finalize_pack_files(
         .paths
         .instance_dir(instance_id)
         .map_err(|e| e.to_string())?;
+    let mut conn = ctx.db().map_err(|e| e.to_string())?;
+    use crate::pack_inventory::{baseline_files, pack_state};
+    let mut state = pack_state::read_instance(&instance_dir, &conn, instance_id)
+        .map_err(|error| error.to_string())?;
     let files = crate::pack_inventory::collect_pack_inventory(&instance_dir)?;
     let hash = if files.is_empty() {
         None
@@ -1433,19 +1435,18 @@ pub fn finalize_pack_files(
         (None, None) => {}
     }
     manifest.manifest_version = agora_core::models::CURRENT_MANIFEST_VERSION;
-    let mut conn = ctx.db().map_err(|e| e.to_string())?;
     let mut stage =
         Stage::begin_with_receipts(&guard, &instance_dir, &conn).map_err(|e| e.to_string())?;
+    if let Some(origin) = &manifest.pack_origin {
+        let archive_sha256 = state
+            .base()
+            .and_then(|base| base.revision.archive_sha256.clone());
+        state.set_base(origin, baseline_files(files, &manifest), archive_sha256);
+        pack_state::stage_write(&mut stage, &instance_dir, &state).map_err(|e| e.to_string())?;
+    }
     stage.write_manifest(&manifest).map_err(|e| e.to_string())?;
     stage
-        .commit_with_receipt(&mut conn, |tx| {
-            agora_core::db::replace_instance_pack_files(tx, instance_id, &files).map_err(|error| {
-                LauncherError::Generic {
-                    code: "ERR_LOCAL_STATE_FAILED".into(),
-                    message: error.to_string(),
-                }
-            })
-        })
+        .commit_with_receipt(&mut conn, |_| Ok(()))
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1536,7 +1537,13 @@ fn record_pack_gaps(ctx: &Ctx, instance_id: &str, gaps: &[InstancePackGap]) -> R
 /// snapshot stops the retry: nothing is installed without a restore point.
 async fn snapshot_before_retry(ctx: &Ctx, instance_id: &str) -> LauncherResult<()> {
     let instance_dir = ctx.paths.instance_dir(instance_id)?;
+    let ctx = ctx.clone();
+    let instance_id = instance_id.to_string();
     tokio::task::spawn_blocking(move || {
+        let guard = InstanceGuard::for_mutation_while_running(&ctx, &instance_id, "pack retry")
+            .map_err(|error| error.to_string())?;
+        crate::pack_inventory::pack_state::materialize_legacy_baseline(&ctx, &guard, &instance_dir)
+            .map_err(|error| error.to_string())?;
         agora_core::snapshot::create_snapshot(
             &instance_dir,
             Some("Before adding pack mods"),
@@ -3235,7 +3242,7 @@ mod tests {
         let before = std::fs::read(&manifest_path).unwrap();
         let conn = local_state_connection(&ctx.paths.local_state_db()).unwrap();
         conn.execute_batch(
-            "CREATE TRIGGER refuse_inventory BEFORE INSERT ON instance_pack_files
+            "CREATE TRIGGER refuse_receipt BEFORE INSERT ON staged_apply_receipts
              BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
         )
         .unwrap();

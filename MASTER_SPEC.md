@@ -6024,9 +6024,17 @@ two packs or add small modular packs (**Kits**: "Create essentials", "optimizati
 
 ### 34.3 Where pack state lives
 One file, `agora-packs.json`, beside `instance_manifest.json`, written through staged apply (§32.4) in
-the same commit as the files and the manifest. Snapshots, restore, clone, export and backup already
-copy the instance folder, so they carry pack state with the files it describes. `instance_pack_files`
-becomes a migration source only: schema 35 moves each instance's base baseline into the file.
+the same commit as the files and the manifest. Snapshots and clones copy explicit lists of state files
+and folders, so `agora-packs.json` and `.agora-displaced/` join those lists; restore then brings pack
+state back with the files it describes. `instance_pack_files` remains the legacy source: an
+instance without the file reads as one base member (id `base`) derived from those rows and
+`pack_origin`, with nothing written on read; the next pack write, or a snapshot, materializes the file.
+Recently Deleted replays the captured legacy rows on restore, including interrupted-restore
+recovery. This compatibility exception preserves the lazy baseline for instances without the file.
+When the file exists, the replayed rows have no effect on pack state.
+Launcher import and refresh write the base state into their staging folder like any other writer. A
+launcher refresh of an instance that has merged members is refused with its own error until M3 adds
+"refresh anyway, dropping the merged packs".
 - **Members:** `member_id` (permanent uuid), role `base | merged`, `kit`, source `{ provider,
   project, display_name }` (provider is a string a content-provider plugin can supply; nothing switches
   on it), revision `{ version_id, version_number, archive_sha256 }`, pins `{ minecraft, loader,
@@ -6096,8 +6104,9 @@ a pack filter and ownership badge on the mod list, and a review grouped by kind 
 per group and expandable rows. A Kit's Browse card offers "Add to an instance"; other packs offer both.
 
 ### 34.8 Order and acceptance
-M0 the migration apply bug; M1 `agora-packs.json` and schema 35, snapshot/clone/export carry it, base
-update writes only its member, derived `pack_managed`; M2 the planner (no writes); M3 add / update /
+M0 the migration apply bug; M1 `agora-packs.json` with lazy legacy reading, snapshot/clone/export
+carry it, base update writes only its member, one writer for `pack_managed`; M2 the planner (no
+writes) and derived `pack_managed`; M3 add / update /
 remove / detach / update-from-file with layers, journal and CLI; M4 desktop; M5 version mismatch; M6
 Kits in the catalog and Browse, and the legacy wrapper.
 

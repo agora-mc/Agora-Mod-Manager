@@ -1,6 +1,6 @@
 //! Inventory of files contributed by an instance's pack.
 //!
-//! Stored durably in `instance_pack_files` (full per-file list) while only
+//! Stored per member in `agora-packs.json` (full per-file list) while only
 //! [`agora_core::models::PackOrigin::pack_content_hash`] lives in the manifest so
 //! manifests stay small yet drift remains detectable if the DB is lost.
 //!
@@ -11,7 +11,8 @@
 //! Hashing is order-independent (sort by `relative_path` before hashing) and
 //! changes if any file's path or content hash changes.
 
-use agora_core::db::InstancePackFile;
+pub(crate) use agora_core::pack_state;
+use agora_core::{db::InstancePackFile, models::InstanceManifest};
 use sha2::Digest;
 use std::path::Path;
 
@@ -86,6 +87,51 @@ pub fn pack_content_hash(files: &[InstancePackFile]) -> String {
         hasher.update(b"\0");
     }
     hex::encode(hasher.finalize())
+}
+
+pub(crate) fn baseline_files(
+    files: Vec<InstancePackFile>,
+    manifest: &InstanceManifest,
+) -> Vec<pack_state::BaselineFile> {
+    let entries: std::collections::HashMap<_, _> = [
+        ("mods", &manifest.mods),
+        ("resourcepacks", &manifest.resourcepacks),
+        ("shaderpacks", &manifest.shaders),
+        ("datapacks", &manifest.datapacks),
+    ]
+    .into_iter()
+    .flat_map(|(folder, entries)| {
+        entries
+            .iter()
+            .map(move |entry| (format!("{folder}/{}", entry.filename), entry))
+    })
+    .collect();
+    files
+        .into_iter()
+        .map(|file| {
+            let mut baseline = pack_state::BaselineFile::from(file);
+            let path = baseline
+                .path
+                .strip_suffix(".disabled")
+                .unwrap_or(&baseline.path);
+            if let Some(entry) = entries
+                .get(path)
+                .filter(|entry| entry.sha256 == baseline.sha256)
+            {
+                baseline.project = entry
+                    .provider
+                    .as_ref()
+                    .map(|origin| origin.project_id.clone())
+                    .or_else(|| entry.modrinth_id.clone())
+                    .or_else(|| entry.registry_id.clone());
+                baseline.version_id = entry
+                    .provider
+                    .as_ref()
+                    .map(|origin| origin.version_id.clone());
+            }
+            baseline
+        })
+        .collect()
 }
 
 fn collect_under(instance_dir: &Path, subdir: &str, out: &mut Vec<InstancePackFile>) {

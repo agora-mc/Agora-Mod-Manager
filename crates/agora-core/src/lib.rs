@@ -91,6 +91,7 @@ pub mod models;
 pub mod network;
 pub mod network_gate;
 pub mod operation_manager;
+pub mod pack_state;
 pub mod paths;
 pub mod pe_version;
 pub mod plugins;

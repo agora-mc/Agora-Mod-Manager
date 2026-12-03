@@ -20,6 +20,8 @@ pub const TRACKED_ENTRIES: &[&str] = &[
     "saves",
     "options.txt",
     "instance_manifest.json",
+    "agora-packs.json",
+    ".agora-displaced",
 ];
 
 /// Tracked entries captured by the mandatory pre-launch snapshot.
@@ -40,6 +42,8 @@ pub const PRELAUNCH_TRACKED_ENTRIES: &[&str] = &[
     "datapacks",
     "options.txt",
     "instance_manifest.json",
+    "agora-packs.json",
+    ".agora-displaced",
 ];
 
 /// The full tracked-entry set.
@@ -51,8 +55,19 @@ pub fn tracked_entries() -> &'static [&'static str] {
 /// Minecraft instance owns, checked by the same rules every other package's declaration is.
 /// Core reads this instead of holding a Minecraft folder list of its own.
 pub fn declaration() -> agora_game_api::SnapshotScope {
-    agora_game_api::SnapshotScope::declared(TRACKED_ENTRIES, Some(PRELAUNCH_TRACKED_ENTRIES))
-        .expect("build bug: the Minecraft snapshot scope is refused")
+    // The launcher owns pack state. Core adds these roots to the package's scope.
+    let game_entries = |entries: &[&'static str]| {
+        entries
+            .iter()
+            .copied()
+            .filter(|entry| *entry != "agora-packs.json" && *entry != ".agora-displaced")
+            .collect::<Vec<_>>()
+    };
+    agora_game_api::SnapshotScope::declared(
+        &game_entries(TRACKED_ENTRIES),
+        Some(&game_entries(PRELAUNCH_TRACKED_ENTRIES)),
+    )
+    .expect("build bug: the Minecraft snapshot scope is refused")
 }
 
 /// The tracked-entry set a mandatory pre-launch snapshot captures.

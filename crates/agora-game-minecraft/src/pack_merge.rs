@@ -13,9 +13,8 @@
 //! # The three sides
 //!
 //! * **BASE** — what the pack contributed at install time. Already recorded via
-//!   `pack_inventory.rs:31` `collect_pack_inventory` and stored in
-//!   `instance_pack_files` (`db.rs:1135` `list_instance_pack_files` /
-//!   `db.rs:1164` `replace_instance_pack_files`).
+//!   `collect_pack_inventory` and stored in the selected member's baseline
+//!   in `agora-packs.json`.
 //! * **THEIRS** — the same inventory shape, computed from the new version of the
 //!   pack (staged somewhere, then inventoried with the same `collect_pack_inventory`).
 //! * **OURS** — the instance as it actually is on disk right now, via

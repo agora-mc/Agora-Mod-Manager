@@ -14,7 +14,7 @@ use ac::{
     ctx::Ctx,
     dependency_ops::AliasMap,
     error::{LauncherError, LauncherResult},
-    models::{InstalledMod, InstanceManifest},
+    models::{InstalledMod, InstanceManifest, PackOwnership},
 };
 use std::path::PathBuf;
 
@@ -761,7 +761,7 @@ impl InstallService {
             let installed_mod = InstalledMod {
                 provider: None,
                 update_pinned: false,
-                pack_managed: false,
+                pack_managed: PackOwnership::Player.pack_managed(),
                 installed_as_dependency: false,
                 filename: filename.to_string(),
                 registry_id: registry_id.map(|s| s.to_string()),
@@ -971,7 +971,7 @@ impl InstallService {
                 hash_verified: false,
                 provider: None,
                 update_pinned: false,
-                pack_managed: false,
+                pack_managed: PackOwnership::Player.pack_managed(),
                 installed_as_dependency: false,
                 filename: file_name.to_string(),
                 registry_id: None,
