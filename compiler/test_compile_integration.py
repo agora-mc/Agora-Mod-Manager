@@ -518,6 +518,40 @@ class TestOtherGamesLeavePreExistingTablesAlone(unittest.TestCase):
         self.assertEqual(version, 10)
 
 
+class TestPackRecipeMayListNonModContent(unittest.TestCase):
+    """A curated pack's recipe may list a shader or resource pack: the pack's
+    recipe rows must not be inserted before those items exist (the foreign key
+    on pack_mods.mod_id), whatever directory order the compiler reads."""
+
+    def test_recipe_listing_a_shader_compiles(self):
+        compile_module = TestOtherGamesLeavePreExistingTablesAlone._compile_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            registry = root / "registry"
+            shutil.copytree(REPO_ROOT / "registry", registry)
+            shader = json.loads((registry / "mods" / "iris.json").read_text(encoding="utf-8"))
+            shader["id"] = "fixture-shader"
+            shader["name"] = "Fixture Shader"
+            shader["content_type"] = "shader"
+            (registry / "shaders").mkdir(exist_ok=True)
+            (registry / "shaders" / "fixture-shader.json").write_text(
+                json.dumps(shader), encoding="utf-8"
+            )
+            pack_path = registry / "packs" / "optimized-survival.json"
+            pack = json.loads(pack_path.read_text(encoding="utf-8"))
+            pack["mods"].append(
+                {"id": "fixture-shader", "source": "manifest", "status": "optional"}
+            )
+            pack_path.write_text(json.dumps(pack), encoding="utf-8")
+
+            rows = compile_registry_rows(compile_module, registry, root / "out")
+
+        self.assertIn(
+            ["optimized-survival", "fixture-shader"],
+            [row[:2] for row in rows["pack_mods"]],
+        )
+
+
 class TestCuratorWarningCompiled(_CompileFixtures):
     """A curator_warning in a manifest lands in curator_reviews; absent means NULL."""
 

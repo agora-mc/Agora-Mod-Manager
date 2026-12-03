@@ -4053,11 +4053,16 @@ def compile_registry(
     for _path, data in all_items:
         enrich_registry_item_scores(data, _governance_results)
 
-    # Insert items, handling pack-specific fields.
+    # Insert items, handling pack-specific fields. Packs go last: a pack's
+    # recipe rows reference its members (pack_mods.mod_id), which may be
+    # shaders or resource packs read from directories after packs/.
     mod_count = 0
     pack_count = 0
     other_count = 0
-    for path, data in all_items:
+    insert_order = sorted(
+        all_items, key=lambda item: item[1].get("content_type", "mod") == "pack"
+    )
+    for path, data in insert_order:
         content_type = data.get("content_type", "mod")
         is_pack = content_type == "pack"
         if is_pack:

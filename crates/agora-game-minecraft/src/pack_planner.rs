@@ -251,6 +251,9 @@ pub enum Decision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Issue {
+    NothingSelected {
+        pack_name: String,
+    },
     VersionDifference {
         identity: ContentIdentity,
     },

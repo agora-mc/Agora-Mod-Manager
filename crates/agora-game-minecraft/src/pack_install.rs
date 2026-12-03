@@ -88,7 +88,7 @@ pub fn parse_pack_manifest(json: &str) -> Result<PackManifest, String> {
         if m.id.trim().is_empty() {
             return Err(format!("Pack manifest mod entry {} has an empty 'id'", i));
         }
-        if m.source != "modrinth" && m.source != "agora" {
+        if m.source != "modrinth" {
             return Err(format!(
                 "Pack manifest mod entry {} has unsupported source '{}'",
                 i, m.source

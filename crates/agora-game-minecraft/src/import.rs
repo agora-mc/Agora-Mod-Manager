@@ -287,7 +287,7 @@ fn mrpack_override_path(
 /// `carries_mods` is true for the `files` list, which is where a pack's `.jar`
 /// payload belongs. An overrides archive never carries mods, so it applies the
 /// stricter rule (`.jar` and `.class` included).
-fn validate_pack_file(
+pub(crate) fn validate_pack_file(
     path: &Path,
     policy: OverridePolicy,
     carries_mods: bool,

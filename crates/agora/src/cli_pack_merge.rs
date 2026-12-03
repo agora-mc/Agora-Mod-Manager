@@ -1219,6 +1219,7 @@ fn print_issues(plan: &Plan) {
 
 fn issue_line(issue: &Issue) -> String {
     match issue {
+        Issue::NothingSelected { pack_name } => format!("Nothing selected from {pack_name}."),
         Issue::VersionDifference { identity } => format!(
             "[DIFFERS] {} has more than one version in play.",
             identity_label(identity)
@@ -1359,6 +1360,12 @@ fn blockers(plan: &Plan) -> Vec<String> {
             Issue::MissingBytes { .. } | Issue::MissingOverride { .. } => {
                 lines.push(format!(
                     "{} No flag applies this change; it is refused.",
+                    issue_line(issue)
+                ));
+            }
+            Issue::NothingSelected { .. } => {
+                lines.push(format!(
+                    "{} Choose content with --include-mod.",
                     issue_line(issue)
                 ));
             }
@@ -1572,6 +1579,9 @@ fn path_version_json(version: &PathVersion) -> serde_json::Value {
 
 fn issue_json(issue: &Issue) -> serde_json::Value {
     match issue {
+        Issue::NothingSelected { pack_name } => serde_json::json!({
+            "kind": "nothing_selected", "pack_name": pack_name,
+        }),
         Issue::VersionDifference { identity } => serde_json::json!({
             "kind": "version_difference",
             "identity": identity,

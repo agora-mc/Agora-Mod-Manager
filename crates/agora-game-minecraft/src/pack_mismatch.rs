@@ -193,7 +193,7 @@ pub(super) async fn adapt(
         let mut baseline = BTreeMap::new();
         for file in original.values() {
             if !is_adaptable_mod(&file.path) {
-                prepared.adaptation_issues.push(Issue::AdaptationUnknown {
+                prepared.issues.push(Issue::AdaptationUnknown {
                     member_id: member.member_id.clone(),
                     path: file.path.clone(),
                     reason: "This pack file can't be checked for compatibility.".into(),
@@ -214,13 +214,11 @@ pub(super) async fn adapt(
                 .unwrap_or_else(|| "Compatibility could not be checked.".into());
             match (result.outcome, result.target) {
                 (AdaptOutcome::Unavailable, _) => {
-                    prepared
-                        .adaptation_issues
-                        .push(Issue::AdaptationUnavailable {
-                            member_id: member.member_id.clone(),
-                            path,
-                            reason,
-                        });
+                    prepared.issues.push(Issue::AdaptationUnavailable {
+                        member_id: member.member_id.clone(),
+                        path,
+                        reason,
+                    });
                     continue;
                 }
                 (AdaptOutcome::Adapted, Some(target))
@@ -266,7 +264,7 @@ pub(super) async fn adapt(
                     continue;
                 }
                 (AdaptOutcome::Unchanged, _) => {}
-                _ => prepared.adaptation_issues.push(Issue::AdaptationUnknown {
+                _ => prepared.issues.push(Issue::AdaptationUnknown {
                     member_id: member.member_id.clone(),
                     path,
                     reason,

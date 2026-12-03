@@ -2447,6 +2447,7 @@ pub fn stage_pack<F: PackFileFetcher>(
         entry
             .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read override {entry_name}: {e}"))?;
+        refuse_pack_file(rel)?;
         write_staged(staged_dir, rel, &bytes)?;
     }
 
@@ -2456,6 +2457,7 @@ pub fn stage_pack<F: PackFileFetcher>(
         if !in_pack_scope(&rel) {
             continue;
         }
+        refuse_pack_file(&rel)?;
         let bytes = if let Ok(mut entry) = archive.by_name(&rel) {
             let mut b = Vec::new();
             entry
@@ -2476,6 +2478,18 @@ pub fn stage_pack<F: PackFileFetcher>(
     }
 
     Ok(())
+}
+
+/// The importer's refusal of executables, scripts and Agora's own files. A
+/// `.jar` under `overrides/mods/` stays allowed, as it always was for a merge:
+/// packs ship mods hosted elsewhere that way.
+fn refuse_pack_file(rel: &str) -> Result<(), String> {
+    crate::import::validate_pack_file(
+        Path::new(rel),
+        crate::override_sanitizer::OverridePolicy::Standard,
+        true,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn write_staged(staged_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
@@ -3484,6 +3498,51 @@ pub(crate) mod tests {
             jar_bytes
         );
         assert_eq!(fs::read(staged.join("config/foo.toml")).unwrap(), b"cfg");
+    }
+
+    #[test]
+    fn stage_pack_refuses_what_the_importer_refuses() {
+        let tmp = TempDir::new().unwrap();
+        let exe = b"MZ".to_vec();
+        let (exe_sha1, exe_sha512) = (sha1_hex(&exe), sha512_hex(&exe));
+        type Case<'a> = (
+            &'a str,
+            Vec<(&'a str, &'a str, &'a str, &'a str)>,
+            Vec<(&'a str, &'a [u8])>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "indexed executable",
+                vec![(
+                    "mods/run.bat",
+                    &exe_sha1,
+                    &exe_sha512,
+                    r#"["https://cdn.modrinth.com/x/run.bat"]"#,
+                )],
+                vec![],
+            ),
+            (
+                "override script",
+                vec![],
+                vec![("overrides/config/run.ps1", b"x")],
+            ),
+        ];
+        for (label, files, overrides) in cases {
+            let mrpack = build_mrpack(tmp.path(), label, files, overrides);
+            let fetcher = FakeFetcher {
+                map: HashMap::from([(
+                    "https://cdn.modrinth.com/x/run.bat".to_string(),
+                    exe.clone(),
+                )]),
+            };
+            let staged = tmp
+                .path()
+                .join(format!("staged-{}", label.replace(' ', "-")));
+            let err = stage_pack(&mrpack, &staged, &fetcher).expect_err(&format!(
+                "{label} must be refused like the importer refuses it"
+            ));
+            assert!(err.contains("cannot place"), "{label}: {err}");
+        }
     }
 
     #[test]
