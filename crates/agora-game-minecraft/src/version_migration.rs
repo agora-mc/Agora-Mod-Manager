@@ -2411,8 +2411,9 @@ fn check_failpoint(name: &'static str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::migration_report::{NoopSuccessorLookup, SupportInfo};
-    use agora_core::models::InstanceRow;
     use agora_core::{
+        db as core_db, helpers as core_helpers,
+        models::{InstanceRow, CURRENT_MANIFEST_VERSION},
         staged_apply::{self as staged, Boundary},
         startup_recovery,
     };
