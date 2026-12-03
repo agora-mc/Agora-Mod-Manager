@@ -80,6 +80,9 @@ fn old_handle_cannot_be_reapplied_after_snapshot_restore() {
     let member_id = read_state(&dir).members[1].member_id.clone();
 
     let remove_plan = service
+        .plan("inst", PackOperation::Remove(member_id.clone()))
+        .unwrap();
+    let unused_plan = service
         .plan("inst", PackOperation::Remove(member_id))
         .unwrap();
     let outcome = service.apply(&remove_plan).unwrap();
@@ -94,6 +97,33 @@ fn old_handle_cannot_be_reapplied_after_snapshot_restore() {
         "ERR_PACK_REVIEW_STALE",
         "an already-applied handle must not apply a second time after snapshot restore"
     );
+    assert_eq!(
+        service.apply(&unused_plan).unwrap_err().code(),
+        "ERR_PACK_REVIEW_STALE",
+        "a restore must also expire unused handles even when it brings their reviewed bytes back"
+    );
+}
+
+#[test]
+fn successful_no_op_consumes_the_review_and_its_replans() {
+    let (root, ctx, _) = fixture();
+    let service = PackService::new(ctx);
+    let pack = archive(root.path(), "kit", &[(CONFIG, b"kit")]);
+    apply(&service, PackOperation::Add(pack.clone()));
+
+    let reviewed = service.plan("inst", PackOperation::Add(pack)).unwrap();
+    let replanned = service
+        .replan(&reviewed, &ReviewChoices::default())
+        .unwrap();
+    assert!(replanned.preview().already_installed);
+    service.apply(&replanned).unwrap();
+
+    for old in [&reviewed, &replanned] {
+        assert_eq!(
+            service.apply(old).unwrap_err().code(),
+            "ERR_PACK_REVIEW_STALE"
+        );
+    }
 }
 
 #[test]
@@ -419,11 +449,14 @@ fn filtered_update_archive_does_not_report_err_pack_update_empty() {
     ) else {
         panic!("expected filtered update to fail");
     };
-    assert_ne!(
+    assert_eq!(
         err.code(),
-        "ERR_PACK_UPDATE_EMPTY",
+        "ERR_PACK_ARCHIVE_NO_INSTALLABLE_FILES",
         "an update whose files were all filtered out must be distinguished from a genuinely empty pack"
     );
+    assert!(err
+        .to_string()
+        .contains("nothing in this archive Agora installs"));
 }
 
 #[test]

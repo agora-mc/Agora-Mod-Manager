@@ -203,6 +203,7 @@ error_codes! {
     OptionalDependency = "ERR_OPTIONAL_DEPENDENCY", Install, 1;
     OverrideSecurityViolation = "ERR_OVERRIDE_SECURITY_VIOLATION", Install, 30;
     Pack = "ERR_PACK", Install, 1;
+    PackArchiveNoInstallableFiles = "ERR_PACK_ARCHIVE_NO_INSTALLABLE_FILES", Install, 1;
     PackChanged = "ERR_PACK_CHANGED", Install, 1;
     PackEmpty = "ERR_PACK_EMPTY", Install, 1;
     PackEntrySource = "ERR_PACK_ENTRY_SOURCE", Install, 1;

@@ -6,10 +6,14 @@ use crate::pack_planner::{
 };
 use crate::providers::install::{authorize_pack_import, ProviderRegistry, ResolveRequest};
 use crate::version_migration::PackMigration;
+use agora_game_api::game::fold_path_case;
 use agora_game_api::GameHost;
 use pack_state::{PackMember, PackPins, PackRevision, PackRole, PackSource, PackState};
 use staged_apply::SnapshotParent;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[path = "pack_mismatch.rs"]
 mod mismatch;
@@ -68,6 +72,8 @@ pub struct ReviewedPackPlan {
     question: Option<mismatch::Question>,
     migration: Option<Arc<PackMigration>>,
     fingerprint: Fingerprint,
+    epoch: snapshot::InstanceEpoch,
+    consumed: Arc<AtomicBool>,
     live_paths: BTreeMap<String, Option<String>>,
     alias_digest: String,
     choices: ReviewChoices,
@@ -271,6 +277,7 @@ impl PackService {
             question.issue_review(&mut preview, None);
         }
         let fingerprint = current.fingerprint()?;
+        let epoch = snapshot::instance_epoch(&dir).map_err(|err| error(err.to_string()))?;
         let review = ReviewedPackPlan {
             instance_id,
             dir,
@@ -279,6 +286,8 @@ impl PackService {
             question,
             migration: None,
             fingerprint,
+            epoch,
+            consumed: Arc::new(AtomicBool::new(false)),
             live_paths: preview.fingerprint.paths.clone(),
             alias_digest: current.alias_digest,
             choices,
@@ -416,6 +425,8 @@ impl PackService {
             question: reviewed.question.clone(),
             migration,
             fingerprint: reviewed.fingerprint.clone(),
+            epoch: reviewed.epoch,
+            consumed: reviewed.consumed.clone(),
             live_paths,
             alias_digest: reviewed.alias_digest.clone(),
             choices: choices.clone(),
@@ -438,6 +449,9 @@ impl PackService {
     }
 
     fn apply_inner(&self, reviewed: &ReviewedPackPlan) -> LauncherResult<PackApplyOutcome> {
+        if reviewed.consumed.load(Ordering::Acquire) {
+            return Err(stale_review());
+        }
         if !reviewed.preview.applicable {
             return Err(error(format!(
                 "The pack change needs review: {:?}",
@@ -455,26 +469,29 @@ impl PackService {
         )?;
         let mut conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         self.checked_capture(&conn, reviewed)?;
-        if let Some(migration) = &reviewed.migration {
-            return self.migrate_and_merge(reviewed, migration, &guard, &mut conn);
-        }
-        let current = Capture::read(
-            &reviewed.dir,
-            &conn,
-            &reviewed.instance_id,
-            &reviewed.effective,
-            Some(&self.ctx),
-        )?;
-        apply_desired(
-            MergeMode::Ordinary(Some(&self.ctx)),
-            &guard,
-            &mut conn,
-            &reviewed.dir,
-            &current,
-            &reviewed.effective,
-            reviewed.preview.clone(),
-        )
-        .map_err(|failure| failure.error)
+        let outcome = if let Some(migration) = &reviewed.migration {
+            self.migrate_and_merge(reviewed, migration, &guard, &mut conn)?
+        } else {
+            let current = Capture::read(
+                &reviewed.dir,
+                &conn,
+                &reviewed.instance_id,
+                &reviewed.effective,
+                Some(&self.ctx),
+            )?;
+            apply_desired(
+                MergeMode::Ordinary(Some(&self.ctx)),
+                &guard,
+                &mut conn,
+                &reviewed.dir,
+                &current,
+                &reviewed.effective,
+                reviewed.preview.clone(),
+            )
+            .map_err(|failure| failure.error)?
+        };
+        reviewed.consumed.store(true, Ordering::Release);
+        Ok(outcome)
     }
 
     fn migrate_and_merge(
@@ -573,7 +590,10 @@ impl PackService {
         reviewed: &ReviewedPackPlan,
     ) -> LauncherResult<Capture> {
         let dir = self.ctx.paths.instance_dir(&reviewed.instance_id)?;
-        if dir != reviewed.dir {
+        if reviewed.consumed.load(Ordering::Acquire)
+            || dir != reviewed.dir
+            || snapshot::instance_epoch(&dir).map_err(|_| stale_review())? != reviewed.epoch
+        {
             return Err(stale_review());
         }
         if file_hash(&dir, MANIFEST)
@@ -627,6 +647,13 @@ fn empty_update() -> LauncherError {
     }
 }
 
+fn no_installable_archive_files() -> LauncherError {
+    LauncherError::Generic {
+        code: "ERR_PACK_ARCHIVE_NO_INSTALLABLE_FILES".into(),
+        message: "There is nothing in this archive Agora installs.".into(),
+    }
+}
+
 fn error(message: impl Into<String>) -> LauncherError {
     LauncherError::Generic {
         code: "ERR_PACK_UPDATE".into(),
@@ -638,7 +665,7 @@ fn stale_review() -> LauncherError {
     LauncherError::Generic {
         code: "ERR_PACK_REVIEW_STALE".into(),
         message:
-            "The instance or archive changed after the pack review. Review the operation again."
+            "This pack review was already applied or its instance or archive changed. Review the operation again."
                 .into(),
     }
 }
@@ -745,13 +772,21 @@ impl Prepared {
             }
         };
         for (member, _) in prepared.change.incoming_mut() {
-            if state
-                .members
-                .iter()
-                .any(|prior| prior.member_id == member.member_id)
-                && member.baseline.is_empty()
-            {
-                return Err(empty_update());
+            if member.baseline.is_empty() {
+                return Err(
+                    if state
+                        .members
+                        .iter()
+                        .any(|prior| prior.member_id == member.member_id)
+                    {
+                        empty_update()
+                    } else {
+                        LauncherError::Generic {
+                            code: "ERR_PACK_EMPTY".into(),
+                            message: "This pack is empty.".into(),
+                        }
+                    },
+                );
             }
             if state.members.is_empty() {
                 member.role = PackRole::Base;
@@ -767,7 +802,10 @@ impl Prepared {
         fetcher: &impl PackFileFetcher,
     ) -> LauncherResult<(PackMember, Vec<InstalledMod>)> {
         let hash = helpers::hash_file_sha256(&archive).map_err(|e| error(e.to_string()))?;
-        let theirs = theirs_from_mrpack(&archive).map_err(error)?;
+        let (theirs, excluded_files) = read_mrpack_contents(&archive).map_err(error)?;
+        if theirs.files.is_empty() && excluded_files {
+            return Err(no_installable_archive_files());
+        }
         let target = self.stage.0.join(self.members.len().to_string());
         stage_pack(&archive, &target, fetcher).map_err(error)?;
         if helpers::hash_file_sha256(&archive).map_err(|e| error(e.to_string()))? != hash {
@@ -785,6 +823,9 @@ impl Prepared {
         prior: Option<&PackMember>,
     ) -> LauncherResult<(PackMember, Vec<InstalledMod>)> {
         let inventory = crate::pack_inventory::collect_pack_inventory(&target).map_err(error)?;
+        if inventory.is_empty() && !theirs.files.is_empty() {
+            return Err(no_installable_archive_files());
+        }
         let runtime = theirs.runtime_requirement;
         let entries = inventory
             .iter()
@@ -1103,8 +1144,8 @@ impl Capture {
                 continue;
             }
             if let Some(hash) = hash {
-                let parse = logical_path(&path).starts_with("mods/")
-                    || path.starts_with(".agora-displaced/");
+                let folded = fold_path_case(&path);
+                let parse = folded.starts_with("mods/") || folded.starts_with(".agora-displaced/");
                 if parse {
                     metadata.insert(
                         hash.clone(),

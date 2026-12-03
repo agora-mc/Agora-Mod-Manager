@@ -27,6 +27,7 @@ use crate::instance_service::TrashFn;
 use agora_core::{
     ctx::Ctx,
     error::{LauncherError, LauncherResult},
+    snapshot,
 };
 use agora_game_api::path::validate_path_component;
 use agora_game_api::{GameHost, HostLock};
@@ -886,6 +887,15 @@ pub(crate) fn stash_instance(
         return Err(io_err("ERR_INSTANCE_DELETE", "Cannot record entry", e));
     }
     let target = dir.join(INSTANCE_SUBDIR);
+    // Returning from Recently Deleted can preserve the manifest's identity and bytes.
+    // Invalidate live reviews before moving the folder, so crash recovery carries the same epoch.
+    if let Err(error) = snapshot::mark_instance_mutated(instance_dir) {
+        abandon(&dir);
+        return Err(err(
+            "ERR_INSTANCE_DELETE",
+            format!("Cannot advance the instance epoch: {error}"),
+        ));
+    }
     let moved = std::fs::rename(instance_dir, &target);
     drop(locations);
     if let Err(e) = moved {

@@ -2076,7 +2076,7 @@ fn free_aside(root: &Path, relative: &str, taken: &[String]) -> LauncherResult<S
 }
 
 /// A plain folder, or nothing yet: anything else (a link, a file) is refused.
-fn plain_or_absent(path: &Path) -> LauncherResult<()> {
+pub(crate) fn plain_or_absent(path: &Path) -> LauncherResult<()> {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => plain_directory(path),
