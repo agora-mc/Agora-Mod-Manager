@@ -17,7 +17,9 @@
 //! The network and install steps sit behind [`PackBackend`] so the decision
 //! logic can be tested without a network; [`CoreBackend`] is the real one.
 
-use agora_core::artifact_hash::{blank_asserted_hash, HashOrigin};
+use agora_core::artifact_hash::{
+    blank_asserted_hash, verify_download, ConfirmableHash, HashOrigin,
+};
 #[cfg(test)]
 use agora_core::db::local_state_connection;
 use agora_core::db::InstancePackGap;
@@ -181,6 +183,12 @@ pub fn pack_display_name(instance: &AgoraPackInstance) -> String {
         .clone()
         .or_else(|| instance.id.clone())
         .unwrap_or_else(|| "imported-pack".to_string())
+}
+
+pub(crate) fn declared_pack_name(instance: &AgoraPackInstance) -> &str {
+    non_empty(&instance.name)
+        .or_else(|| non_empty(&instance.id))
+        .unwrap_or_default()
 }
 
 /// Where a pack entry would be fetched from, judged from the pack and this
@@ -512,7 +520,7 @@ pub trait PackBackend: Send + Sync {
 /// A pack-pinned SHA-256: absent, or exactly 64 hex digits. Anything else is a
 /// corrupt pin, and a corrupt pin must not be read as "no pin". The error names
 /// the file and what the pack wrote.
-fn normalize_pin(entry: &AgoraPackEntry) -> Result<Option<String>, String> {
+pub(crate) fn normalize_pin(entry: &AgoraPackEntry) -> Result<Option<String>, String> {
     // Absent means no pin. A blank pin is a damaged one and fails closed.
     let Some(value) = entry.sha256.as_deref().map(str::trim) else {
         return Ok(None);
@@ -993,6 +1001,155 @@ impl CoreBackend {
             .map(|detail| detail.row)
             .ok_or_else(|| BackendError::Failed(format!("Instance '{instance_id}' not found.")))
     }
+
+    pub(crate) async fn candidate_for_pack_merge(
+        &self,
+        runtime: &AgoraPackInstance,
+        entry: &AgoraPackEntry,
+    ) -> LauncherResult<PackCandidate> {
+        let candidates = if let Some(id) = non_empty(&entry.registry_id) {
+            self.registry_versions_at(id, &runtime.minecraft_version, &runtime.loader)
+                .await
+                .map_err(|err| {
+                    parse_error(&from_backend_error(entry, err).reason.unwrap_or_default())
+                })?
+        } else if let Some(id) = non_empty(&entry.modrinth_id) {
+            crate::modrinth::ModrinthService::new(self.ctx.clone())
+                .list_raw_modrinth_versions(None, id, Some("mod"))
+                .await?
+                .into_iter()
+                .filter(|version| {
+                    version.mc_versions.contains(&runtime.minecraft_version)
+                        && version.loaders.contains(&runtime.loader)
+                })
+                .map(|version| modrinth_pack_candidate(id, version))
+                .collect()
+        } else {
+            return Err(parse_error(&format!(
+                "The pack records no source for {}.",
+                entry.display_name()
+            )));
+        };
+        select_pinned(&candidates, entry).cloned().ok_or_else(|| {
+            parse_error(&format!(
+                "The pinned file {} is not offered for the pack's Minecraft version and loader.",
+                entry.display_name(),
+            ))
+        })
+    }
+
+    async fn registry_versions_at(
+        &self,
+        registry_id: &str,
+        minecraft: &str,
+        loader: &str,
+    ) -> Result<Vec<PackCandidate>, BackendError> {
+        let item = agora_core::registry::RegistryService::new(self.ctx.clone())
+            .get_item_by_id(registry_id)
+            .map_err(|e| BackendError::Failed(e.to_string()))?
+            .ok_or_else(|| {
+                BackendError::Failed(format!(
+                    "'{registry_id}' is not in the catalog this install has."
+                ))
+            })?;
+        let candidates = crate::resolver::Resolver::new(self.ctx.clone())
+            .list_curated_versions(&item, minecraft, loader)
+            .await
+            .map_err(|error| {
+                if error.code() == "ERR_NO_ENABLED_SOURCE" {
+                    BackendError::NeedsAction(PackNeedsAction::OpenSettings, error.to_string())
+                } else if is_unreachable(&error) {
+                    BackendError::Offline
+                } else {
+                    BackendError::Failed(format!("Could not list versions: {error}"))
+                }
+            })?;
+        let content_type = if item.content_type.is_empty() {
+            "mod".to_string()
+        } else {
+            item.content_type.clone()
+        };
+        candidates
+            .iter()
+            .map(|candidate| {
+                let expected_sha256 = expected_sha256_for_candidate(&item, candidate)
+                    .map_err(|error| BackendError::Failed(error.to_string()))?;
+                Ok(PackCandidate {
+                    version: candidate.version.clone(),
+                    filename: candidate.filename.clone(),
+                    download_url: candidate.download_url.clone(),
+                    sha1: candidate.sha1.clone(),
+                    sha512: candidate.sha512.clone(),
+                    expected_sha256,
+                    curator_pin: curator_pin_for_pack(&item, candidate),
+                    content_type: content_type.clone(),
+                    registry_id: Some(item.id.clone()),
+                    modrinth_id: item.modrinth_id.clone(),
+                    source: "registry".into(),
+                })
+            })
+            .collect()
+    }
+}
+
+fn modrinth_pack_candidate(
+    project_id: &str,
+    version: crate::modrinth::RawModrinthVersionCandidate,
+) -> PackCandidate {
+    PackCandidate {
+        version: version.version,
+        filename: version.filename,
+        download_url: version.download_url,
+        sha1: version.sha1,
+        sha512: version.sha512,
+        expected_sha256: None,
+        curator_pin: None,
+        content_type: "mod".into(),
+        registry_id: None,
+        modrinth_id: Some(project_id.to_string()),
+        source: "modrinth_raw".into(),
+    }
+}
+
+pub(crate) fn verify_merge_candidate(
+    candidate: &PackCandidate,
+    pin: Option<String>,
+    bytes: &[u8],
+) -> LauncherResult<bool> {
+    let expectations: Vec<_> = [
+        (HashOrigin::PackPin, pin),
+        (HashOrigin::CuratorPin, candidate.curator_pin.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(origin, pin)| pin.map(|sha256| ConfirmableHash { origin, sha256 }))
+    .collect();
+    // Parse source digests before verification so malformed pins never become absent checks.
+    let hashes = crate::install_service::ExpectedHashes::published(
+        &candidate.filename,
+        candidate.sha1.as_deref(),
+        candidate.expected_sha256.as_deref(),
+        candidate.sha512.as_deref(),
+    )?;
+    if candidate.modrinth_id.is_some()
+        && candidate.registry_id.is_none()
+        && hashes.published_sha1.is_none()
+    {
+        return Err(parse_error(&format!(
+            "Modrinth did not publish a SHA-1 for {}.",
+            candidate.filename
+        )));
+    }
+    Ok(verify_download(
+        bytes,
+        hashes.published_sha1.as_ref().map(|hash| hash.as_str()),
+        hashes.published_sha256.as_ref().map(|hash| hash.as_str()),
+        hashes.published_sha512.as_ref().map(|hash| hash.as_str()),
+        &expectations,
+        false,
+        &candidate.filename,
+        Some(&candidate.version),
+    )?
+    .verified)
 }
 
 #[async_trait]
@@ -1069,51 +1226,8 @@ impl PackBackend for CoreBackend {
         registry_id: &str,
     ) -> Result<Vec<PackCandidate>, BackendError> {
         let instance = self.instance(instance_id)?;
-        let item = agora_core::registry::RegistryService::new(self.ctx.clone())
-            .get_item_by_id(registry_id)
-            .map_err(|e| BackendError::Failed(e.to_string()))?
-            .ok_or_else(|| {
-                BackendError::Failed(format!(
-                    "'{registry_id}' is not in the catalog this install has."
-                ))
-            })?;
-        let candidates = crate::resolver::Resolver::new(self.ctx.clone())
-            .list_curated_versions(&item, &instance.minecraft_version, &instance.loader)
+        self.registry_versions_at(registry_id, &instance.minecraft_version, &instance.loader)
             .await
-            .map_err(|error| {
-                if error.code() == "ERR_NO_ENABLED_SOURCE" {
-                    BackendError::NeedsAction(PackNeedsAction::OpenSettings, error.to_string())
-                } else if is_unreachable(&error) {
-                    BackendError::Offline
-                } else {
-                    BackendError::Failed(format!("Could not list versions: {error}"))
-                }
-            })?;
-        let content_type = if item.content_type.is_empty() {
-            "mod".to_string()
-        } else {
-            item.content_type.clone()
-        };
-        candidates
-            .iter()
-            .map(|c| -> Result<PackCandidate, BackendError> {
-                let expected_sha256 = expected_sha256_for_candidate(&item, c)
-                    .map_err(|error| BackendError::Failed(error.to_string()))?;
-                Ok(PackCandidate {
-                    version: c.version.clone(),
-                    filename: c.filename.clone(),
-                    download_url: c.download_url.clone(),
-                    sha1: c.sha1.clone(),
-                    sha512: c.sha512.clone(),
-                    expected_sha256,
-                    curator_pin: curator_pin_for_pack(&item, c),
-                    content_type: content_type.clone(),
-                    registry_id: Some(item.id.clone()),
-                    modrinth_id: item.modrinth_id.clone(),
-                    source: "registry".into(),
-                })
-            })
-            .collect()
     }
 
     async fn modrinth_versions(
@@ -1142,19 +1256,7 @@ impl PackBackend for CoreBackend {
         })?;
         Ok(versions
             .into_iter()
-            .map(|v| PackCandidate {
-                version: v.version,
-                filename: v.filename,
-                download_url: v.download_url,
-                sha1: v.sha1,
-                sha512: v.sha512,
-                expected_sha256: None,
-                curator_pin: None,
-                content_type: "mod".into(),
-                registry_id: None,
-                modrinth_id: Some(project_id.to_string()),
-                source: "modrinth_raw".into(),
-            })
+            .map(|version| modrinth_pack_candidate(project_id, version))
             .collect())
     }
 

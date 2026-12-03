@@ -14,7 +14,8 @@ use agora_core::pack_state::{
     self, ContentIdentity, PackMember, PackPins, PackRole, SameModAnswer,
 };
 use agora_game_minecraft::pack_planner::{
-    Decision, Issue, PathVersion, PinMismatchChoice, Plan, ReviewChoices, VersionReason,
+    Decision, Issue, LocalArchiveChoice, PathVersion, PinMismatchChoice, Plan, ReviewChoices,
+    VersionReason,
 };
 use agora_game_minecraft::pack_service::{
     PackApplyOutcome, PackOperation, PackService, ProviderRelease, ReviewedPackPlan,
@@ -30,7 +31,7 @@ pub enum PackMergeCmd {
         /// Instance ID.
         instance: String,
     },
-    /// Merge a pack into an instance: from an .mrpack file, or from a content provider.
+    /// Merge a local pack file or a content provider's pack into an instance.
     Add(AddArgs),
     /// Update one member (or every member) from its provider or a local archive.
     Update(UpdateArgs),
@@ -58,7 +59,7 @@ pub enum PackMergeCmd {
 pub struct AddArgs {
     /// Instance ID.
     pub instance: String,
-    /// The .mrpack file to merge in.
+    /// The .mrpack or .agora-pack.json file to merge in.
     #[arg(required_unless_present = "provider", conflicts_with = "provider")]
     pub archive: Option<PathBuf>,
     /// Content provider to take the pack from, e.g. `modrinth` (with --project).
@@ -73,6 +74,12 @@ pub struct AddArgs {
     /// Merge provider files that publish no integrity information, for this command only.
     #[arg(long, requires = "provider")]
     pub allow_unverified: bool,
+    /// Update the matching local member, or pick one with --update-member=ID.
+    #[arg(long, require_equals = true, value_name = "ID", conflicts_with_all = ["new_member", "provider"])]
+    pub update_member: Option<Option<String>>,
+    /// Add a separate member even though a local member has the same name.
+    #[arg(long, conflicts_with = "provider")]
+    pub new_member: bool,
     #[command(flatten)]
     pub change: ChangeFlags,
 }
@@ -338,7 +345,17 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
                     .await?,
             )
         }
-        _ => anyhow::bail!("Give an .mrpack path, or --provider with --project."),
+        _ => anyhow::bail!("Give a local pack file, or --provider with --project."),
+    };
+    let answer = local_archive_answer(&reviewed, &args)?;
+    let reviewed = if let Some(answer) = answer {
+        let choices = ReviewChoices {
+            local_archive: Some(answer),
+            ..Default::default()
+        };
+        replan(ctx, &args.instance, reviewed, choices).await?
+    } else {
+        reviewed
     };
     finish_reviewed(
         ctx,
@@ -350,6 +367,31 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
         json,
     )
     .await
+}
+
+fn local_archive_answer(
+    reviewed: &ReviewedPackPlan,
+    args: &AddArgs,
+) -> anyhow::Result<Option<LocalArchiveChoice>> {
+    if reviewed.preview().already_installed {
+        return Ok(None);
+    }
+    let candidates = reviewed
+        .preview()
+        .decisions
+        .iter()
+        .find_map(|decision| match decision {
+            Decision::LocalArchive { candidates, .. } => Some(candidates.as_slice()),
+            _ => None,
+        });
+    match (&args.update_member, candidates) {
+        (Some(Some(id)), Some(_)) => Ok(Some(LocalArchiveChoice::UpdateMember(id.clone()))),
+        (Some(None), Some([member])) => Ok(Some(LocalArchiveChoice::UpdateMember(member.member_id.clone()))),
+        (Some(None), Some(_)) => anyhow::bail!("Several local members have this name. Use --update-member=ID with an ID from `agora pack list`."),
+        (Some(_), None) => anyhow::bail!("There is no local member with this pack's name to update."),
+        (None, Some(_)) if args.new_member => Ok(Some(LocalArchiveChoice::NewMember)),
+        (None, _) => Ok(None),
+    }
 }
 
 async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
@@ -514,10 +556,17 @@ async fn finish_reviewed(
         None
     };
     // The answer changes the artifacts and can expose different version and path choices.
-    let runtime_choices = ReviewChoices {
-        pin_mismatch,
-        ..Default::default()
-    };
+    let runtime_choices =
+        ReviewChoices {
+            pin_mismatch,
+            local_archive: reviewed.preview().decisions.iter().find_map(
+                |decision| match decision {
+                    Decision::LocalArchive { selected, .. } => selected.clone(),
+                    _ => None,
+                },
+            ),
+            ..Default::default()
+        };
     let reviewed = if pin_mismatch.is_some() {
         replan(ctx, instance, reviewed, runtime_choices.clone()).await?
     } else {
@@ -525,6 +574,7 @@ async fn finish_reviewed(
     };
     let mut choices = choices_from(reviewed.preview(), flags)?;
     choices.pin_mismatch = pin_mismatch;
+    choices.local_archive = runtime_choices.local_archive.clone();
     let reviewed = if choices == runtime_choices {
         reviewed
     } else {
@@ -851,6 +901,23 @@ fn print_review(instance: &str, change: Change, target: &str, reviewed: &Reviewe
     print_files(plan);
     print_same_mod(plan);
     for decision in &plan.decisions {
+        if let Decision::LocalArchive {
+            candidates,
+            selected,
+        } = decision
+        {
+            for member in candidates {
+                println!(
+                    "  Is this a newer version of '{}' ({})?",
+                    member.name, member.member_id
+                );
+            }
+            match selected {
+                Some(LocalArchiveChoice::UpdateMember(id)) => println!("  Update member {id}."),
+                Some(LocalArchiveChoice::NewMember) => println!("  Add a new member."),
+                None => {}
+            }
+        }
         if let Decision::PackPinMismatch {
             members, selected, ..
         } = decision
@@ -1110,6 +1177,9 @@ fn blockers(plan: &Plan) -> Vec<String> {
         .iter()
         .any(|decision| matches!(decision, Decision::ApplyAnyway { selected: true }));
     for decision in &plan.decisions {
+        if matches!(decision, Decision::LocalArchive { selected: None, .. }) {
+            lines.push("[QUESTION] Is this a newer version of an installed local pack? Answer --update-member (or --update-member=ID) or --new-member.".into());
+        }
         if let Decision::SameMod {
             primary_id,
             first,
@@ -1322,6 +1392,15 @@ fn decision_json(decision: &Decision) -> serde_json::Value {
             "primaryId": primary_id,
             "first": first,
             "second": second,
+        }),
+        Decision::LocalArchive {
+            candidates,
+            selected,
+        } => serde_json::json!({
+            "kind": "local_archive",
+            "members": candidates,
+            "default": null,
+            "selected": selected,
         }),
         Decision::PackPinMismatch {
             members,

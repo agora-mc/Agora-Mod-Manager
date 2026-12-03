@@ -684,7 +684,7 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 | `agora export <INSTANCE> <DEST> [--world <FOLDER>] [--allow-unverified-loader]` | Export a standalone, ready-to-run server folder |
 | `agora pack update-preview <INSTANCE> <MRPACK>` | Show what a newer .mrpack would change. Changes nothing |
 | `agora pack list <INSTANCE> [--json]` | List an instance's pack members: role, kit, source, revision, pins and `adapted_to` |
-| `agora pack add <INSTANCE> <MRPACK> [flags]` | Merge a pack into an existing instance from an .mrpack |
+| `agora pack add <INSTANCE> <ARCHIVE> [flags]` | Merge an `.mrpack` or `.agora-pack.json` into an existing instance |
 | `agora pack add <INSTANCE> --provider <P> --project <ID> [--version <V>] [--allow-unverified] [flags]` | Merge a provider's pack into an existing instance |
 | `agora pack update <INSTANCE> [<MEMBER>...] [flags]` | Update one member, or every member, from its provider |
 | `agora pack update <INSTANCE> <MEMBER> --file <ARCHIVE> [flags]` | Update one member from a local archive |
@@ -989,7 +989,7 @@ agora pack detach <INSTANCE> <MEMBER> --yes
 
 `pack list` prints every member of an instance: its id, role (`base` for the pack the instance was made from, `merged` for one added later), whether it is a kit, its provider, project and display name, its revision, its Minecraft and loader pins, the pins an adaptation moved it to, and how many files it ships. `--json` prints `{"instance", "legacy", "members"}`, each member with its whole record including its file baseline. An instance that predates pack merging has no `agora-packs.json`; `pack list` then reads the pack it was made from as one `base` member, and writes nothing.
 
-`pack add` merges an .mrpack, or a content provider's pack, into an instance that already exists. What the merge does is MASTER_SPEC 34.4; the CLI asks the questions it produces. Every changing command takes `--dry-run` (plan and print, change nothing), `--json`, and these answers:
+`pack add` merges an `.mrpack`, `.agora-pack.json`, or a content provider's pack into an instance that already exists. What the merge does is MASTER_SPEC 34.4; the CLI asks the questions it produces. Every changing command takes `--dry-run` (plan and print, change nothing), `--json`, and these answers:
 
 | Flag | Meaning |
 | --- | --- |
@@ -1002,6 +1002,8 @@ agora pack detach <INSTANCE> <MEMBER> --yes
 | `--adapt` | Resolve the incoming pack's mods for the instance's runtime. The review lists unavailable mods and content whose compatibility could not be checked |
 | `--same-mod <ID>=same\|different` | Answer one look-alike question (repeatable) |
 | `--keep-ours <KEY>` / `--take-theirs <KEY>` | Answer one conflicting path (repeatable), with the keys `pack update-preview` lists |
+
+When a local file has the same declared pack name as an installed local member, `pack add` asks whether it is a newer version. Agora manifests can declare their name or fall back to their ID. Matching ignores case and surrounding whitespace. Use `--update-member` to update the sole match, `--update-member=ID` to select a match by ID from `pack list`, or `--new-member` to install a separate pack. The JSON review reports the candidates and answer as a `local_archive` decision. Re-adding the same archive bytes reports that the revision is already installed.
 
 Without `--yes` a changing command prints the review and writes nothing. Look-alike questions need `--same-mod`, and broken plans need `--allow-broken`. When an add or update changes the runtime pins, choose `--migrate` or `--adapt` to get an applicable review. A loader-family change offers only `--adapt`. A migration review includes pins and dependencies that could break other members or personal mods. Unavailable mods are omitted from an adapted member, and its later updates use the recorded target runtime.
 

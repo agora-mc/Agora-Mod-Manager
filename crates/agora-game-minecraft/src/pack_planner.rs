@@ -101,6 +101,7 @@ pub struct ReviewChoices {
     pub same_mod: Vec<SameModAnswer>,
     pub apply_anyway: bool,
     pub pin_mismatch: Option<PinMismatchChoice>,
+    pub local_archive: Option<LocalArchiveChoice>,
 }
 
 impl ReviewChoices {
@@ -147,6 +148,7 @@ impl ReviewChoices {
                 .collect(),
             apply_anyway: self.apply_anyway,
             pin_mismatch: self.pin_mismatch,
+            local_archive: self.local_archive.clone(),
         }
     }
 }
@@ -171,6 +173,20 @@ pub struct PackPinMismatch {
     pub member_id: String,
     pub name: String,
     pub pins: PackPins,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalArchiveChoice {
+    UpdateMember(String),
+    NewMember,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalArchiveMember {
+    pub member_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +222,10 @@ pub enum Decision {
         primary_id: String,
         first: ContentIdentity,
         second: ContentIdentity,
+    },
+    LocalArchive {
+        candidates: Vec<LocalArchiveMember>,
+        selected: Option<LocalArchiveChoice>,
     },
     PackPinMismatch {
         members: Vec<PackPinMismatch>,
