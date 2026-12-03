@@ -87,3 +87,6 @@ pub use package::game_package;
 
 /// This package's game id, as an instance's identity row records it.
 pub const GAME_ID: &str = "minecraft";
+
+#[cfg(test)]
+mod pack_state_review_tests;
