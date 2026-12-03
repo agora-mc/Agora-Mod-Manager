@@ -45,7 +45,7 @@ export function BrowseTileCard({ item, context, onSelectMod, selected = false, o
         <div className="browse-card-title-row">
           <h3 className="browse-card-title">{item.name}</h3>
           {item.source === 'curated' && <CuratedBadge />}
-          {item.registryItem?.pack_role === 'kit' && <KitBadge />}
+          {item.contentType === 'pack' && item.registryItem?.pack_role === 'kit' && <KitBadge />}
         </div>
         <p className="browse-card-source">
           {item.author ? `by ${item.author} · ` : ''}{sourceLabel(item)}

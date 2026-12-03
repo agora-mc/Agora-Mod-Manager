@@ -1061,7 +1061,7 @@ impl RegistryItem {
     /// and showing an ordinary pack as a Kit would be worse than showing a Kit
     /// as ordinary.
     pub fn is_kit(&self) -> bool {
-        self.pack_role.as_deref() == Some("kit")
+        self.content_type == "pack" && self.pack_role.as_deref() == Some("kit")
     }
 }
 
@@ -1125,7 +1125,7 @@ pub fn browse_items(
         // an old catalog shows no Kits instead of guessing (MASTER SPEC §34.1
         // item 5: Modrinth packs are never guessed either).
         where_parts.push(if table_has_column(conn, "registry_items", "pack_role") {
-            "ri.pack_role = 'kit'".to_string()
+            "(ri.content_type = 'pack' AND ri.pack_role = 'kit')".to_string()
         } else {
             "0".to_string()
         });
@@ -4796,6 +4796,100 @@ mod game_catalog_tests {
             svc.get_game_item_for_install_with_key("crash-logger", &public)
                 .is_err(),
             "an install must not read a bundle whose signature no longer matches"
+        );
+    }
+}
+
+#[cfg(test)]
+mod kits_review_tests {
+    use super::*;
+    use crate::db::registry_connection;
+    use tempfile::TempDir;
+
+    fn all_curated_strategies() -> Vec<String> {
+        CURATED_DOWNLOAD_STRATEGIES
+            .iter()
+            .map(|strategy| strategy.to_string())
+            .collect()
+    }
+
+    fn kit_db_with_schema() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("registry.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE registry_items (
+                id TEXT PRIMARY KEY, name TEXT, content_type TEXT, download_strategy TEXT,
+                source_identifier TEXT, sha256 TEXT, upvotes INTEGER, downvotes INTEGER,
+                net_score INTEGER, velocity REAL, status TEXT, is_immune INTEGER,
+                immunity_reason TEXT, allow_comments INTEGER, icon_url TEXT,
+                gallery_urls_json TEXT, date_added TEXT, compatible_versions_json TEXT,
+                description TEXT, body_markdown TEXT, page_url TEXT, license_id TEXT,
+                source_updated_at TEXT, modrinth_id TEXT, download_sources_json TEXT,
+                pack_role TEXT
+            );
+            CREATE TABLE categories (id TEXT PRIMARY KEY, display_name TEXT, is_community INTEGER);
+            CREATE TABLE item_categories (item_id TEXT, category_id TEXT);",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn insert_row(
+        conn: &Connection,
+        id: &str,
+        content_type: &str,
+        strategy: &str,
+        pack_role_sql: &str,
+    ) {
+        conn.execute_batch(&format!(
+            "INSERT INTO registry_items VALUES (
+                '{id}', '{id}', '{content_type}', '{strategy}',
+                'src', NULL, 0, 0, 0, 0.0, 'active',
+                0, NULL, 1, NULL, NULL,
+                '2026-01-01T00:00:00Z', '[]',
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, {pack_role_sql}
+            );"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn non_pack_with_kit_role_is_not_treated_as_a_kit() {
+        let dir = kit_db_with_schema();
+        {
+            let rw = Connection::open(dir.path().join("registry.db")).unwrap();
+            insert_row(&rw, "real-kit", "pack", "curated_pack", "'kit'");
+            insert_row(&rw, "forged-mod", "mod", "github_release", "'kit'");
+        }
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+
+        let forged = get_item_by_id(&conn, "forged-mod").unwrap().unwrap();
+        assert!(
+            !forged.is_kit(),
+            "a non-pack row with pack_role = 'kit' must not report is_kit()"
+        );
+
+        let kits: Vec<String> = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &all_curated_strategies(),
+            None,
+            None,
+            None,
+            true,
+            100,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+        assert_eq!(
+            kits,
+            vec!["real-kit".to_string()],
+            "kits_only must exclude non-packs even if pack_role = 'kit' is present in the row"
         );
     }
 }
