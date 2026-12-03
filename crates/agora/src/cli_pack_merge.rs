@@ -905,10 +905,11 @@ fn print_versions(plan: &Plan) {
             continue;
         };
         println!(
-            "  {}  {}  (default: {})",
+            "  {}  {}  (selected {}, default {})",
             identity_label(identity),
             version_reason(*reason),
-            option_text(selected)
+            option_text(selected),
+            option_text(default)
         );
         for option in options {
             let mark = match (option == selected, option == default) {
@@ -1140,7 +1141,7 @@ fn version_reason(reason: VersionReason) -> &'static str {
 
 fn option_text(option: &Option<String>) -> String {
     match option {
-        Some(hash) => format!("{hash} ({}…)", short(hash)),
+        Some(hash) => format!("{}…", short(hash)),
         None => "absent".to_string(),
     }
 }

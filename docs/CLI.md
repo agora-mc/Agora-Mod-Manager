@@ -683,7 +683,14 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 | `agora backup prune <INSTANCE> [--keep <N>] [--yes]` | Delete snapshots beyond the newest N (default 10) |
 | `agora export <INSTANCE> <DEST> [--world <FOLDER>] [--allow-unverified-loader]` | Export a standalone, ready-to-run server folder |
 | `agora pack update-preview <INSTANCE> <MRPACK>` | Show what a newer .mrpack would change. Changes nothing |
-| `agora pack update <INSTANCE> <MRPACK> [--while-running]` | Apply a newer .mrpack; asks for `--yes` and an answer to every conflict |
+| `agora pack list <INSTANCE> [--json]` | List an instance's pack members: role, kit, source, revision, pins and `adapted_to` |
+| `agora pack add <INSTANCE> <MRPACK> [flags]` | Merge a pack into an existing instance from an .mrpack |
+| `agora pack add <INSTANCE> --provider <P> --project <ID> [--version <V>] [--allow-unverified] [flags]` | Merge a provider's pack into an existing instance |
+| `agora pack update <INSTANCE> [<MEMBER>...] [flags]` | Update one member, or every member, from its provider |
+| `agora pack update <INSTANCE> <MEMBER> --file <ARCHIVE> [flags]` | Update one member from a local archive |
+| `agora pack remove <INSTANCE> <MEMBER> [flags]` | Remove a merged member, putting back the files it displaced |
+| `agora pack detach <INSTANCE> <MEMBER> [flags]` | Stop tracking a merged member but keep everything it installed |
+| `agora pack update <INSTANCE> <MRPACK> [flags]` | The older form: update the base pack from a newer .mrpack |
 | `agora migrate-data --from <PATH>` | Plan migration from an older CLI data root |
 | `agora migrate-data --from <PATH> --yes` | Execute the migration |
 
@@ -965,7 +972,44 @@ agora pack update <INSTANCE> <MRPACK> --yes
 
 `mod pin` keeps one installed file out of update checks, and `mod unpin` lets it be offered again. Pins are stored in the instance manifest. `mod changelog` prints what changed between the installed file and its pending update, from the signed registry. It reports when there is no newer version or when the source published no changelog.
 
-`pack update-preview` compares an .mrpack against the instance and lists the changes, the downloads, and every conflict, without changing anything. `pack update` applies the same merge. It refuses unless every conflict has an answer: `--keep-ours <KEY>` keeps the instance's file and `--take-theirs <KEY>` adopts the pack's file, and each key must be one the preview listed. It also refuses without `--yes`.
+`pack update-preview` compares an .mrpack against the instance and lists the changes, the downloads, and every conflict, without changing anything. `pack update <INSTANCE> <MRPACK>` applies that comparison to the instance's base pack: nothing changes without `--yes`, and `--keep-ours <KEY>` / `--take-theirs <KEY>` answer one path each. To merge a pack, update a member, or remove one, see the next section.
+
+### Merging packs into an instance
+
+```text
+agora pack list <INSTANCE>
+agora pack add <INSTANCE> <MRPACK> --dry-run
+agora pack add <INSTANCE> <MRPACK> --yes
+agora pack add <INSTANCE> --provider modrinth --project <PROJECT_ID> --yes
+agora pack update <INSTANCE> --yes
+agora pack update <INSTANCE> <MEMBER> --file <MRPACK> --yes
+agora pack remove <INSTANCE> <MEMBER> --yes
+agora pack detach <INSTANCE> <MEMBER> --yes
+```
+
+`pack list` prints every member of an instance: its id, role (`base` for the pack the instance was made from, `merged` for one added later), whether it is a kit, its provider, project and display name, its revision, its Minecraft and loader pins, the pins an adaptation moved it to, and how many files it ships. `--json` prints `{"instance", "legacy", "members"}`, each member with its whole record including its file baseline. An instance that predates pack merging has no `agora-packs.json`; `pack list` then reads the pack it was made from as one `base` member, and writes nothing.
+
+`pack add` merges an .mrpack, or a content provider's pack, into an instance that already exists. What the merge does is MASTER_SPEC 34.4; the CLI asks the questions it produces. Every changing command takes `--dry-run` (plan and print, change nothing), `--json`, and these answers:
+
+| Flag | Meaning |
+| --- | --- |
+| `--keep-installed` | Keep the version that is installed (the default) |
+| `--take-pack` | Take the pack's version wherever a version differs |
+| `--keep-mine` | Keep your own file wherever the pack ships a different one (the default) |
+| `--take-pack-files` | Take the pack's file wherever it ships a different one |
+| `--allow-broken` | Apply even though a required dependency or one of the pack's own pins does not hold. Never implied by the other flags |
+| `--same-mod <ID>=same\|different` | Answer one look-alike question (repeatable) |
+| `--keep-ours <KEY>` / `--take-theirs <KEY>` | Answer one conflicting path (repeatable), with the keys `pack update-preview` lists |
+
+Without `--yes` a changing command prints the review and writes nothing. Two things refuse outright and name the flag that answers them: a look-alike question (two mods claiming one jar id with no shared project or hash, §34.1 item 6, which has no default), and a broken plan (§34.4: a required dependency missing or at the wrong version, a declared incompatibility, or a file that does not meet the pack's pins) unless `--allow-broken`. A mismatch between the pack's own Minecraft or loader pin and the instance cannot be answered by any flag yet: migrating the instance to the pack's pins, or adapting the pack's mods to the instance, is MASTER_SPEC 34.6 and is not built. The refusal says exactly that.
+
+`pack update` replaces one member's baseline and runs the same merge for it, from that member's provider or, with `--file`, from a local archive. With no member named it updates every member, and a member that came from a local archive then needs `--file`. `pack update <INSTANCE> <MRPACK>` is the form that predates merging: it updates the instance's base pack, or takes the archive as the instance's first pack when there is none.
+
+`pack remove` drops a merged member: content no other member wants goes, and a path that two sources wrote gets its next layer back, from the bytes kept in the instance's `.agora-displaced/` folder. The base pack cannot be removed; `pack detach` is how its content stays as the player's own — the member is dropped and everything it installed is kept.
+
+`--while-running` is accepted for the older form and refused: a pack merge takes the instance lock, and a running game holds it. Stop the game and run the command again without the flag.
+
+Each operation is one journaled staged change (MASTER_SPEC 34.5): files, manifest, `agora-packs.json` and the displaced bytes commit together, and a snapshot is taken as the undo point. `--json` prints one object: `status` (`planned` or `applied`), `instance`, `operation`, `source`, `applicable`, `broken`, `alreadyInstalled`, `decisions`, `issues`, `blockers`, and `outcome` (`snapshotId`, `keptAside`, `cleanupPending`) once it is applied.
 
 `plugin check-update` fetches a plugin's signed update document and reports what it means. It downloads only the metadata, never a package. With no plugin id it checks everything installed, and reports plugins with no update source rather than skipping them silently. The result distinguishes cases that a single "up to date" would blur together: a newer release that needs a newer Agora is reported as exactly that, and an installed version ahead of what the publisher lists is reported rather than downgraded.
 
