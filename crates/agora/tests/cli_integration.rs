@@ -6947,7 +6947,7 @@ fn mod_changelog_unknown_file_fails() {
 }
 
 #[test]
-fn pack_update_preview_lists_the_change_and_writes_nothing() {
+fn pack_update_preview_prints_the_merge_review_and_writes_nothing() {
     let (_tmp, data_dir) = temp_data_dir();
     create_loader_instance(&data_dir, "pack-preview", &["sodium.jar"]);
     let mrpack = data_dir.join("updates-test-pack.mrpack");
@@ -6969,8 +6969,15 @@ fn pack_update_preview_lists_the_change_and_writes_nothing() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("Updates Test Pack"), "{stdout}");
-    assert!(stdout.contains("add: 1"), "{stdout}");
+    // MASTER_SPEC 34.7: update-preview prints the merge review (`pack update --dry-run`).
+    assert!(
+        stdout.contains("Pack update for 'pack-preview'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Nothing was changed (--dry-run)"),
+        "{stdout}"
+    );
     assert!(
         !data_dir
             .join("instances/pack-preview/config/updates-test.toml")
