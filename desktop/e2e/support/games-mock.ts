@@ -37,6 +37,103 @@ const UNMOCKED_LOG_KEY = '__agora_games_mock_unmocked';
 export async function installGamesMock(page: Page, table: GamesMockTable): Promise<void> {
   await page.addInitScript(
     ({ table, settingsKey, unmockedKey }) => {
+      // An instance's merged packs (MASTER_SPEC 34.7): one base member and one merged kit, with
+      // only the fields the Packs section reads spelled out honestly.
+      const packMembers = {
+        instance: 'test-instance',
+        legacy: false,
+        members: [
+          {
+            member_id: 'base',
+            role: 'base',
+            kit: false,
+            source: { provider: 'modrinth', project: null, display_name: 'Community Survival' },
+            revision: {
+              version_id: 'version-1',
+              version_number: '1.2.0',
+              archive_sha256: 'c'.repeat(64),
+            },
+            pins: { minecraft: '1.21', loader: 'fabric', loader_version: '0.19.5' },
+            adapted_to: null,
+            installed_at: '2026-10-01T10:00:00Z',
+            baseline: [
+              {
+                path: 'mods/sodium.jar',
+                sha256: 'a'.repeat(64),
+                size: 1024,
+                project: 'sodium',
+                provider: 'modrinth',
+                version_id: 'sodium-1',
+              },
+            ],
+          },
+          {
+            member_id: 'member-2',
+            role: 'merged',
+            kit: true,
+            source: { provider: 'modrinth', project: 'optimization-kit', display_name: 'Optimization Kit' },
+            revision: {
+              version_id: 'version-2',
+              version_number: '2.0.0',
+              archive_sha256: 'd'.repeat(64),
+            },
+            pins: { minecraft: '1.21', loader: 'fabric', loader_version: '0.19.5' },
+            adapted_to: null,
+            installed_at: '2026-10-02T10:00:00Z',
+            baseline: [
+              {
+                path: 'config/sodium-options.json',
+                sha256: 'e'.repeat(64),
+                size: 512,
+                project: null,
+                version_id: null,
+              },
+            ],
+          },
+        ],
+      };
+      // The smallest review that asks every kind of question: one version decision, one file
+      // decision, and one unanswered look-alike — which is what keeps `applicable` false.
+      const packReview = {
+        reviewId: 'review-1',
+        plan: {
+          applicable: false,
+          broken: false,
+          alreadyInstalled: false,
+          decisions: [
+            {
+              kind: 'version',
+              identity: { project: 'sodium' },
+              reason: 'different_versions',
+              installed: 'a'.repeat(64),
+              incoming: 'b'.repeat(64),
+              incomingAvailable: true,
+              options: ['a'.repeat(64), 'b'.repeat(64)],
+              default: 'a'.repeat(64),
+              selected: 'a'.repeat(64),
+            },
+            {
+              kind: 'file',
+              path: 'config/sodium-options.json',
+              reason: 'both_modified',
+              installed: 'e'.repeat(64),
+              incoming: 'f'.repeat(64),
+              incomingAvailable: true,
+              options: ['e'.repeat(64), 'f'.repeat(64)],
+              default: 'e'.repeat(64),
+              selected: 'e'.repeat(64),
+            },
+            {
+              kind: 'sameMod',
+              primaryId: 'iris',
+              first: { project: 'iris' },
+              second: { provider_project: { provider: 'modrinth', project: 'iris-shaders' } },
+            },
+          ],
+          issues: [],
+        },
+        warnings: [],
+      };
       // The shell asks which games are turned off on every start. A null answer is a failed list,
       // which hides nothing (specs that need rows pass their own). The game switcher asks for each
       // game's exe icon; null means "this game has none".
@@ -104,6 +201,14 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
         downloads_scan: 0,
         downloads_default_folder: null,
         downloads_ignore: null,
+        // The instance page's Packs section reads an instance's merged members and holds one open
+        // review of a change to them (MASTER_SPEC 34.7). A spec that drives the section answers
+        // these itself.
+        pack_list: packMembers,
+        pack_plan: packReview,
+        pack_replan: packReview,
+        pack_apply: { snapshotId: 'snapshot-1', keptAside: [], cleanupPending: false },
+        pack_discard: null,
         ...table.replies,
       };
       const sequences: Record<string, unknown[]> = {};
