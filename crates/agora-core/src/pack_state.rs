@@ -292,6 +292,13 @@ pub fn read_existing(instance_dir: &Path) -> LauncherResult<Option<PackState>> {
     Ok(Some(state))
 }
 
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn validate(path: &Path, state: &PackState) -> LauncherResult<()> {
     let mut ids = BTreeSet::new();
     let mut roles = 0;
@@ -299,16 +306,19 @@ fn validate(path: &Path, state: &PackState) -> LauncherResult<()> {
         return Err(error(
             ERR_PACK_STATE_INVALID,
             path,
-            "has an invalid format version",
+            format_args!("has an invalid format version {}", state.format_version),
         ));
     }
     for member in &state.members {
         roles += usize::from(member.role == PackRole::Base);
-        if roles > 1 || member.member_id.is_empty() || !ids.insert(&member.member_id) {
+        if roles > 1 || member.member_id.is_empty() || !ids.insert(member.member_id.as_str()) {
             return Err(error(
                 ERR_PACK_STATE_INVALID,
                 path,
-                "has invalid or duplicate member identities",
+                format_args!(
+                    "has invalid or duplicate member identity '{}'",
+                    member.member_id
+                ),
             ));
         }
         let mut paths = BTreeSet::new();
@@ -319,8 +329,52 @@ fn validate(path: &Path, state: &PackState) -> LauncherResult<()> {
                 return Err(error(
                     ERR_PACK_STATE_INVALID,
                     path,
-                    "has duplicate baseline paths",
+                    format_args!("has duplicate baseline path '{}'", relative.as_str()),
                 ));
+            }
+        }
+    }
+    let mut layer_paths = BTreeSet::new();
+    for (raw_path, stack) in &state.layers {
+        let relative = RelPath::strict(raw_path.as_str())
+            .map_err(|err| error(ERR_PACK_STATE_INVALID, path, err))?;
+        if !layer_paths.insert(relative.as_str().to_owned()) {
+            return Err(error(
+                ERR_PACK_STATE_INVALID,
+                path,
+                format_args!("has duplicate layer path '{}'", relative.as_str()),
+            ));
+        }
+        if stack.is_empty() {
+            return Err(error(
+                ERR_PACK_STATE_INVALID,
+                path,
+                format_args!("has empty layer stack for '{}'", relative.as_str()),
+            ));
+        }
+        for layer in stack {
+            if !is_sha256_hex(&layer.sha256) {
+                return Err(error(
+                    ERR_PACK_STATE_INVALID,
+                    path,
+                    format_args!(
+                        "has invalid layer sha256 '{}' for '{}'",
+                        layer.sha256,
+                        relative.as_str()
+                    ),
+                ));
+            }
+            if let LayerSource::Member(member_id) = &layer.source {
+                if !ids.contains(member_id.as_str()) {
+                    return Err(error(
+                        ERR_PACK_STATE_INVALID,
+                        path,
+                        format_args!(
+                            "layer for '{}' references unknown member '{member_id}'",
+                            relative.as_str()
+                        ),
+                    ));
+                }
             }
         }
     }

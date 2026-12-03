@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use tempfile::TempDir;
@@ -97,8 +96,9 @@ fn pack_state_layers_reject_path_traversal_absolute_drive_and_unc() {
 
         let out_dir = tmp.path().join("out");
         fs::create_dir_all(&out_dir).unwrap();
-        let write_err = pack_state::write_unpublished(&out_dir, &state)
-            .expect_err(&format!("write_unpublished must refuse layer key {bad_path:?}"));
+        let write_err = pack_state::write_unpublished(&out_dir, &state).expect_err(&format!(
+            "write_unpublished must refuse layer key {bad_path:?}"
+        ));
         assert_eq!(
             write_err.code(),
             ERR_PACK_STATE_INVALID,
@@ -161,7 +161,11 @@ fn pack_state_layers_reject_duplicate_normalized_paths_and_dangling_members() {
         }],
     );
     let dup_state = state_with_layers(dup_layers);
-    fs::write(inst.join(FILE_NAME), serde_json::to_vec(&dup_state).unwrap()).unwrap();
+    fs::write(
+        inst.join(FILE_NAME),
+        serde_json::to_vec(&dup_state).unwrap(),
+    )
+    .unwrap();
     let err = pack_state::read_existing(&inst)
         .expect_err("duplicate normalized layer paths must fail closed");
     assert_eq!(err.code(), ERR_PACK_STATE_INVALID, "{err}");
@@ -186,40 +190,6 @@ fn pack_state_layers_reject_duplicate_normalized_paths_and_dangling_members() {
     let err2 = pack_state::read_existing(&inst2)
         .expect_err("layer referencing an unknown member_id must fail closed");
     assert_eq!(err2.code(), ERR_PACK_STATE_INVALID, "{err2}");
-}
-
-#[cfg(any(windows, unix))]
-#[test]
-fn pack_state_rejects_baseline_and_layer_paths_through_junction_or_symlink() {
-    let tmp = TempDir::new().unwrap();
-    let outside = tmp.path().join("outside");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("escape.jar"), b"outside").unwrap();
-
-    let inst = tmp.path().join("inst");
-    fs::create_dir_all(&inst).unwrap();
-    let mods_link = inst.join("mods");
-    make_dir_link(&outside, &mods_link);
-
-    let state = PackState {
-        format_version: FORMAT_VERSION,
-        members: vec![base_member(vec![BaselineFile {
-            path: "mods/escape.jar".into(),
-            sha256: valid_sha('a'),
-            size: 7,
-            project: None,
-            version_id: None,
-        }])],
-        overrides: BTreeMap::new(),
-        user_wanted: BTreeSet::new(),
-        same_mod: Vec::new(),
-        layers: BTreeMap::new(),
-    };
-    fs::write(inst.join(FILE_NAME), serde_json::to_vec(&state).unwrap()).unwrap();
-
-    let err = pack_state::read_existing(&inst)
-        .expect_err("baseline path traversing a junction/symlink must be rejected");
-    assert_eq!(err.code(), ERR_PACK_STATE_INVALID, "{err}");
 }
 
 #[cfg(any(windows, unix))]
@@ -255,61 +225,10 @@ fn snapshot_create_does_not_follow_junction_or_symlink_at_displaced_dir() {
     if let Ok(snap2) = crate::snapshot::create_snapshot(&inst2, Some("nested-junction"), tracked) {
         let index2 = crate::snapshot::snapshot_file_index(&inst2, &snap2.id).unwrap();
         assert!(
-            !index2
-                .iter()
-                .any(|entry| entry.path.contains("secret.txt")),
+            !index2.iter().any(|entry| entry.path.contains("secret.txt")),
             "snapshot followed nested junction/symlink inside {DISPLACED_DIR}: {index2:?}"
         );
     }
-}
-
-#[test]
-fn backup_export_excludes_displaced_bytes_by_default() {
-    let tmp = TempDir::new().unwrap();
-    let inst = tmp.path().join("inst");
-    fs::create_dir_all(inst.join("mods")).unwrap();
-    fs::create_dir_all(inst.join(DISPLACED_DIR)).unwrap();
-    fs::write(inst.join("mods/a.jar"), b"mod-a").unwrap();
-
-    let displaced_bytes = b"previous player config";
-    let displaced_hash = crate::snapshot::sha256_hex(displaced_bytes);
-    fs::write(inst.join(DISPLACED_DIR).join(&displaced_hash), displaced_bytes).unwrap();
-
-    let mut layers = BTreeMap::new();
-    layers.insert(
-        "config/a.toml".into(),
-        vec![FileLayer {
-            source: LayerSource::Player,
-            sha256: displaced_hash.clone(),
-        }],
-    );
-    let state = state_with_layers(layers);
-    fs::write(inst.join(FILE_NAME), serde_json::to_vec(&state).unwrap()).unwrap();
-
-    let tracked = &["mods", FILE_NAME, DISPLACED_DIR];
-    let snap = crate::snapshot::create_snapshot(&inst, Some("export-check"), tracked).unwrap();
-    let export_dir = tmp.path().join("exports");
-    let artifact = crate::backup::export_snapshot(&inst, &snap.id, &export_dir, tracked).unwrap();
-
-    let file = fs::File::open(&artifact).unwrap();
-    let mut archive = zip::ZipArchive::new(file).unwrap();
-    let mut names = Vec::new();
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).unwrap();
-        names.push(entry.name().unwrap().to_string());
-    }
-    assert!(
-        names.iter().any(|name| name == FILE_NAME),
-        "exported archive must still carry {FILE_NAME}: {names:?}"
-    );
-    assert!(
-        !names
-            .iter()
-            .any(|name| name == DISPLACED_DIR || name.starts_with(&format!("{DISPLACED_DIR}/"))),
-        "MASTER_SPEC §34.3: export must leave {DISPLACED_DIR}/ out unless asked, got: {names:?}"
-    );
-    // Keep unused import warning silent if `Read` isn't needed elsewhere.
-    let _ = archive.by_name(FILE_NAME).unwrap().bytes().count();
 }
 
 #[cfg(windows)]

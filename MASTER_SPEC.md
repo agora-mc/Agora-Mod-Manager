@@ -6047,7 +6047,8 @@ launcher refresh of an instance that has merged members is refused with its own 
 - **Layers** for each path more than one source has written: an ordered stack of `{ source: member |
   player, sha256 }`, top deployed. Displaced bytes are kept content-addressed in `.agora-displaced/` in
   the instance folder (only contested files), so removing a pack can put the previous file back, with
-  no snapshot and no network. Export leaves that folder out unless asked.
+  no snapshot and no network. Sharing exports (.mrpack, Agora pack) leave that folder out unless
+  asked; backups keep it.
 - `pack_managed` on a manifest entry is derived from the members' baselines by one function when the
   manifest is written; nothing sets it by hand.
 
