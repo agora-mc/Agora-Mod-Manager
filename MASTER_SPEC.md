@@ -6094,16 +6094,24 @@ Removing the base pack is not offered; detach covers it.
 ### 34.5 Transactions
 Each operation is one journaled operation (§32.11) on staged apply with receipts: files, manifest,
 `agora-packs.json` and displaced bytes commit together, and recovery needs no snapshot. A snapshot is
-also taken by default as the player's undo point, controlled by `snapshot_before_pack_changes`. Migration plus merge
-(§34.6) is one parent operation: the snapshot is mandatory there, and a failed merge returns the
-instance to it.
+also taken by default as the player's undo point, controlled by `snapshot_before_pack_changes`.
+Migration plus merge (§34.6) is one parent operation with a mandatory undo snapshot. Both child
+commits hold the same instance lock. The migration publishes the rollback record with its receipt,
+and the merge removes the record with its receipt. After settling any interrupted child apply,
+recovery restores the snapshot and the runtime row if the record remains. A failed merge follows
+the same recovery path.
 
 ### 34.6 Version and loader mismatch (built last)
-(a) Migrate to the pack's exact pins: an exact-target migration mode (today's picks its own loader build
-and refuses a same-version target; a loader-only mismatch goes through the loader change path), planned
-against every member so breaking the other packs is visible. (b) Adapt: re-resolve each of the pack's
-mods by project id for the instance's version and loader; configs, scripts and datapacks can't be
-checked and the review counts them as unknown. The member records `adapted_to`.
+Adding or updating a member with different runtime pins requires an explicit choice in the review.
+
+- **Migrate** to the pack's exact Minecraft version and loader build, including a loader-build-only
+  change. Review the migration and merge together against the deployed content and every member's
+  pins. Breakage reported by that review requires `--allow-broken`. A loader-family change or
+  incompatible incoming runtime pins limit the decision to Adapt.
+- **Adapt** resolves mods by project id for the instance's Minecraft version and loader. The review
+  names unavailable mods, which the adapted baseline omits. It marks unchecked mods, configs,
+  scripts, and datapacks as unknown. The member records `adapted_to`, which remains the target for
+  resolving mods on later updates.
 
 ### 34.7 Adapters
 CLI: `agora pack add|update|remove|detach|list <instance> [pack]`, each with `--dry-run` and `--json`;

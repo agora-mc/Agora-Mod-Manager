@@ -89,10 +89,12 @@ use crate::migration_report::{
 };
 use agora_core::{
     ctx::Ctx,
+    db,
     error::{LauncherError, LauncherResult},
     instance_runtime::InstanceGuard,
     models::{InstalledMod, InstanceManifest, PackOwnership},
-    staged_apply::{Expect, NotApplied, Stage},
+    snapshot,
+    staged_apply::{ApplyReport, Expect, NotApplied, SnapshotParent, Stage},
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -1084,6 +1086,7 @@ pub async fn execute_migration(
             &instance_dir,
             &staging_dir,
             &stored_artifacts,
+            None,
         )
     }) {
         // Nothing in the instance changed yet: dropping the stage removes it.
@@ -2039,6 +2042,175 @@ fn verify_artifact_bytes(bytes: &[u8], target: &TargetBuildInfo) -> Result<(), S
     }
 }
 
+/// Fetch one reviewed build and stage the same bytes that were verified.
+pub(crate) async fn fetch_review_artifact(
+    fetcher: &dyn ArtifactFetcher,
+    target: &TargetBuildInfo,
+    path: &Path,
+) -> LauncherResult<Vec<u8>> {
+    let bytes = fetcher.fetch(&target.download_url).await?;
+    let checked = verify_artifact_bytes(&bytes, target).and_then(|()| write_staged(path, &bytes));
+    checked.map_err(|error| pack_migration_error(format!("{}: {error}", target.filename)))?;
+    Ok(bytes)
+}
+
+pub(crate) struct PackMigration {
+    pub(crate) plan: MigrationPlan,
+    pub(crate) manifest: InstanceManifest,
+    pub(crate) paths: BTreeMap<String, Option<std::path::PathBuf>>,
+    staging: std::path::PathBuf,
+    stored: BTreeMap<String, crate::content_bridge::StoredFile>,
+}
+
+impl PackMigration {
+    pub(crate) async fn prepare(
+        ctx: &Ctx,
+        plan: MigrationPlan,
+        manifest: &InstanceManifest,
+        review_root: &Path,
+        fetcher: &dyn ArtifactFetcher,
+    ) -> LauncherResult<Self> {
+        let staging = review_root.join(uuid::Uuid::new_v4().to_string());
+        let artifacts = staging.join("artifacts");
+        crate::content_bridge::plain_folder_below(review_root, &artifacts)?;
+        let mut stored = BTreeMap::new();
+        let mut paths = BTreeMap::new();
+        for swap in &plan.swaps {
+            let filename = if swap.old_enabled {
+                swap.old_filename.clone()
+            } else {
+                format!("{}.disabled", base_filename(&swap.old_filename))
+            };
+            let old = crate::content_bridge::content_path(&swap.content_type, &filename)?;
+            paths.insert(old.as_str().into(), None);
+        }
+        for swap in &plan.swaps {
+            let key = staging_artifact_name(swap);
+            let artifact = artifacts.join(&key);
+            let bytes = fetch_review_artifact(fetcher, &swap.target, &artifact).await?;
+            let destination =
+                crate::content_bridge::content_path(&swap.content_type, &swap.new_filename)?;
+            if let Some(object) = crate::content_bridge::store_bytes(
+                ctx,
+                destination.as_str(),
+                &bytes,
+                Some(&swap.target.version_number),
+                Some(&swap.target.download_url),
+            )? {
+                stored.insert(key, object);
+            }
+            paths.insert(destination.as_str().into(), Some(artifact));
+        }
+        let (manifest, _) = build_future_manifest(&plan, manifest, &artifacts, &stored)
+            .map_err(pack_migration_error)?;
+        Ok(Self {
+            plan,
+            manifest,
+            paths,
+            staging,
+            stored,
+        })
+    }
+
+    pub(crate) async fn provision(
+        &self,
+        provisioner: &dyn LoaderProvisioner,
+    ) -> LauncherResult<()> {
+        if let Some(loader_build) = &self.plan.target_loader_version {
+            provisioner
+                .ensure_loader(
+                    &normalize_manifest_loader(&self.plan.loader),
+                    &self.plan.target_version,
+                    loader_build,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_current(&self, ctx: &Ctx, dir: &Path) -> LauncherResult<()> {
+        match snapshot::snapshot_readiness(dir) {
+            snapshot::SnapshotReadiness::Ready => {}
+            snapshot::SnapshotReadiness::Pending => return Err(pack_migration_error("The instance is still finalizing its initial recovery snapshot. Try again shortly.")),
+            snapshot::SnapshotReadiness::Failed => return Err(pack_migration_error(snapshot::snapshot_readiness_error(dir).unwrap_or_else(|| "The initial recovery snapshot failed.".into()))),
+        }
+        let plan = &self.plan;
+        let (manifest, row) = load_instance(ctx, &plan.instance_id)?;
+        if manifest.is_locked || row.is_locked {
+            return Err(pack_migration_error(
+                "The instance became locked after planning.",
+            ));
+        }
+        if let Some(reason) = plan_is_stale(plan, &manifest) {
+            return Err(pack_migration_error(reason));
+        }
+        let index = snapshot::live_file_index(dir, crate::snapshot_scope::tracked_entries())
+            .map_err(pack_migration_error)?;
+        if hash_serializable(&index) != plan.instance_state_hash {
+            return Err(pack_migration_error(
+                "The instance changed after planning. Review the pack change again.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit(
+        &self,
+        ctx: &Ctx,
+        guard: &InstanceGuard,
+        conn: &mut rusqlite::Connection,
+        dir: &Path,
+        parent: &SnapshotParent,
+    ) -> LauncherResult<ApplyReport> {
+        let mut stage = Stage::begin_with_receipts(guard, dir, conn)?;
+        for swap in &self.plan.swaps {
+            let path = self
+                .staging
+                .join("artifacts")
+                .join(staging_artifact_name(swap));
+            let bytes =
+                std::fs::read(path).map_err(|error| pack_migration_error(error.to_string()))?;
+            verify_artifact_bytes(&bytes, &swap.target).map_err(pack_migration_error)?;
+        }
+        stage_migration(
+            &self.plan,
+            ctx,
+            &mut stage,
+            dir,
+            &self.staging,
+            &self.stored,
+            Some(&self.manifest),
+        )
+        .map_err(pack_migration_error)?;
+        parent.stage_begin(&mut stage)?;
+        let plan = &self.plan;
+        let report = stage
+            .commit_with_receipt(conn, |tx| {
+                update_migration_row(
+                    tx,
+                    &plan.instance_id,
+                    &plan.loader,
+                    &plan.source_version,
+                    &plan.source_loader_version,
+                    &plan.target_version,
+                    &new_loader_version(plan),
+                )
+                .map(|_| ())
+                .map_err(pack_migration_error)
+            })
+            .map_err(|failure| failure.error)?;
+        let _ = crate::health::invalidate_health_cache(dir);
+        Ok(report)
+    }
+}
+
+fn pack_migration_error(message: impl Into<String>) -> LauncherError {
+    LauncherError::Generic {
+        code: "ERR_PACK_UPDATE".into(),
+        message: message.into(),
+    }
+}
+
 fn write_staged(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let partial = path.with_extension("part");
@@ -2079,7 +2251,7 @@ fn build_future_manifest(
             crate::jar_metadata::parse_jar_metadata_for_loader_at_mc(
                 &staged,
                 &normalize_manifest_loader(&future.loader),
-                &future.minecraft_version,
+                &plan.target_version,
             )
         } else {
             agora_core::dependency_ops::JarDeps::default()
@@ -2145,6 +2317,7 @@ fn stage_migration(
     instance_dir: &Path,
     staging_dir: &Path,
     stored: &BTreeMap<String, crate::content_bridge::StoredFile>,
+    reviewed_manifest: Option<&InstanceManifest>,
 ) -> Result<(), String> {
     let manifest_path = instance_dir.join("instance_manifest.json");
     let artifacts_dir = staging_dir.join("artifacts");
@@ -2231,6 +2404,7 @@ fn stage_migration(
             Some(stored) => {
                 crate::content_bridge::stage_object(ctx, stage, &path, &stored.sha256, expect)
             }
+            None if reviewed_manifest.is_some() => stage.write_from(&path, &staged, expect),
             None => stage.write_moving(&path, &staged, expect),
         }
         .map_err(|error| format!("failed to promote {}: {error}", swap.new_filename))?;
@@ -2243,14 +2417,20 @@ fn stage_migration(
 
     // The new manifest, through staged apply's manifest rule (the canonical writer's bytes and its
     // schema upgrade backup).
-    let prepared = staging_dir.join("instance_manifest.next.json");
-    if !prepared.is_file() {
-        return Err("prepared manifest vanished before commit".into());
-    }
     check_failpoint("manifest-commit")?;
-    let next = agora_core::helpers::read_manifest(&prepared).map_err(|e| e.to_string())?;
+    let next;
+    let manifest = if let Some(manifest) = reviewed_manifest {
+        manifest
+    } else {
+        let prepared = staging_dir.join("instance_manifest.next.json");
+        if !prepared.is_file() {
+            return Err("prepared manifest vanished before commit".into());
+        }
+        next = agora_core::helpers::read_manifest(&prepared).map_err(|e| e.to_string())?;
+        &next
+    };
     stage
-        .write_manifest(&next)
+        .write_manifest(manifest)
         .map_err(|e| format!("failed to commit instance manifest: {e}"))
 }
 
@@ -2290,25 +2470,16 @@ fn update_migration_row(
 ) -> Result<u64, String> {
     check_failpoint("db-commit")
         .map_err(|error| format!("failed to persist the migration instance row: {error}"))?;
-    let affected = conn
-        .execute(
-            "UPDATE minecraft_instances
-             SET minecraft_version = ?1,
-                 loader_version = ?2
-             WHERE instance_id = ?3
-               AND loader = ?4
-               AND minecraft_version = ?5
-               AND loader_version = ?6",
-            rusqlite::params![
-                new_mc,
-                new_loader_version,
-                instance_id,
-                expected_loader,
-                expected_mc,
-                expected_loader_version
-            ],
-        )
-        .map_err(|e| format!("failed to persist the migration instance row: {e}"))?;
+    let affected = db::update_instance_versions(
+        conn,
+        instance_id,
+        expected_loader,
+        expected_mc,
+        expected_loader_version,
+        new_mc,
+        new_loader_version,
+    )
+    .map_err(|e| format!("failed to persist the migration instance row: {e}"))?;
     if affected != 1 {
         return Err(format!(
             "the instance row changed concurrently (matched {affected} rows)"

@@ -998,10 +998,12 @@ agora pack detach <INSTANCE> <MEMBER> --yes
 | `--keep-mine` | Keep your own file wherever the pack ships a different one (the default) |
 | `--take-pack-files` | Take the pack's file wherever it ships a different one |
 | `--allow-broken` | Apply even though a required dependency or one of the pack's own pins does not hold. Never implied by the other flags |
+| `--migrate` | Move the instance to the incoming pack's exact Minecraft version and loader build, then merge. Takes an undo snapshot even when pack snapshots are disabled |
+| `--adapt` | Resolve the incoming pack's mods for the instance's runtime. The review lists unavailable mods and content whose compatibility could not be checked |
 | `--same-mod <ID>=same\|different` | Answer one look-alike question (repeatable) |
 | `--keep-ours <KEY>` / `--take-theirs <KEY>` | Answer one conflicting path (repeatable), with the keys `pack update-preview` lists |
 
-Without `--yes` a changing command prints the review and writes nothing. Two things refuse outright and name the flag that answers them: a look-alike question (two mods claiming one jar id with no shared project or hash, §34.1 item 6, which has no default), and a broken plan (§34.4: a required dependency missing or at the wrong version, a declared incompatibility, or a file that does not meet the pack's pins) unless `--allow-broken`. A mismatch between the pack's own Minecraft or loader pin and the instance cannot be answered by any flag yet: migrating the instance to the pack's pins, or adapting the pack's mods to the instance, is MASTER_SPEC 34.6 and is not built. The refusal says exactly that.
+Without `--yes` a changing command prints the review and writes nothing. Look-alike questions need `--same-mod`, and broken plans need `--allow-broken`. When an add or update changes the runtime pins, choose `--migrate` or `--adapt` to get an applicable review. A loader-family change offers only `--adapt`. A migration review includes pins and dependencies that could break other members or personal mods. Unavailable mods are omitted from an adapted member, and its later updates use the recorded target runtime.
 
 `pack update` replaces one member's baseline and runs the same merge for it, from that member's provider or, with `--file`, from a local archive. With no member named it updates every member, and a member that came from a local archive then needs `--file`. `pack update <INSTANCE> <MRPACK>` is the form that predates merging: it updates the instance's base pack, or takes the archive as the instance's first pack when there is none.
 
