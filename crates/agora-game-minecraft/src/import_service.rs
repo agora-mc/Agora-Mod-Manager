@@ -747,17 +747,6 @@ impl ImportService {
             }),
             _ => None,
         };
-        // A pack-like import's inventory (M1c): the full per-file list goes to
-        // `instance_pack_files`, its hash to the manifest, which is put right here if it disagrees.
-        let pack_like = matches!(
-            request.source,
-            ImportSource::Mrpack { .. }
-                | ImportSource::PrismZip(_)
-                | ImportSource::Directory(_)
-                | ImportSource::TechnicSolder(_)
-                | ImportSource::TechnicZip(_)
-                | ImportSource::ProviderPack(_)
-        );
         let instance_dir = match self.ctx.paths.instance_dir(&result.instance_id) {
             Ok(dir) => dir,
             Err(error) => {
@@ -766,33 +755,8 @@ impl ImportService {
                 return Err(error);
             }
         };
-        let pack_files = if pack_like {
-            match crate::pack_inventory::collect_pack_inventory(&instance_dir) {
-                Ok(files) => {
-                    if let Err(error) = stamp_pack_content_hash(&instance_dir, &files) {
-                        let _ = rollback();
-                        op.fail(error.to_string());
-                        return Err(error);
-                    }
-                    Some(files)
-                }
-                // The import stands without it; the next pack merge then has no baseline and
-                // treats the files as the user's, which is the safe reading.
-                Err(error) => {
-                    eprintln!(
-                        "[import] no pack inventory for {}: {error}",
-                        result.instance_id
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // The commit point: the row, the record, the inventory and the publication's receipt in one
-        // transaction. Before it a crash leaves the published folder for the next start to remove;
-        // after it, the instance, whole.
+        // The pack state is already in the published folder. The row, import record and receipt
+        // commit together. Until then, recovery removes an unregistered publication.
         let mut conn = conn;
         let registered = new_instance::commit_with_receipt(&instance_dir, &mut conn, |tx| {
             let failed = |error: anyhow::Error| LauncherError::Generic {
@@ -802,10 +766,6 @@ impl ImportService {
             agora_core::db::upsert_instance(tx, crate::GAME_ID, &row).map_err(failed)?;
             if let Some(record) = &file_record {
                 agora_core::db::replace_instance_import(tx, record, &[]).map_err(failed)?;
-            }
-            if let Some(files) = &pack_files {
-                agora_core::db::replace_instance_pack_files(tx, &result.instance_id, files)
-                    .map_err(failed)?;
             }
             Ok(())
         });
@@ -1046,29 +1006,6 @@ impl ImportService {
             }
         }
     }
-}
-
-/// Remove a promoted instance directory so no filesystem-only unregistered
-/// instance remains after a registration failure.
-/// Put the manifest's pack content hash right for `files`, before the instance is registered
-/// (defense in depth for import paths that stamp it differently).
-fn stamp_pack_content_hash(
-    instance_dir: &std::path::Path,
-    files: &[agora_core::db::InstancePackFile],
-) -> LauncherResult<()> {
-    let computed_hash =
-        (!files.is_empty()).then(|| crate::pack_inventory::pack_content_hash(files));
-    let manifest_path = instance_dir.join("instance_manifest.json");
-    let Ok(mut manifest) = agora_core::helpers::read_manifest(&manifest_path) else {
-        return Ok(());
-    };
-    if let Some(origin) = manifest.pack_origin.as_mut() {
-        if origin.pack_content_hash != computed_hash {
-            origin.pack_content_hash = computed_hash;
-            agora_core::helpers::atomic_write_manifest(&manifest_path, &manifest)?;
-        }
-    }
-    Ok(())
 }
 
 fn remove_promoted(
@@ -1900,7 +1837,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mrpack_import_stamps_pack_origin_and_inventory_via_service() {
+    async fn a_new_pack_import_writes_the_pack_state_file() {
         let ctx = test_ctx();
         seed_base_version(&ctx, "1.20.1");
         let svc = ImportService::new(ctx.clone());
@@ -1964,17 +1901,22 @@ mod tests {
         assert!(!origin.origin_url.as_deref().unwrap().contains("token"));
         assert!(origin.pack_content_hash.is_some());
 
-        // Check DB inventory is non-empty and hash matches manifest
+        let instance_dir = svc.ctx.paths.instance_dir("Service-Pack").unwrap();
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(instance_dir.join("agora-packs.json")).unwrap())
+                .unwrap();
+        let member = &state["members"][0];
+        assert_eq!(member["role"], "base");
+        assert_eq!(member["source"]["display_name"], "Service Pack");
+        assert_eq!(member["revision"]["version_id"], "2.0.1");
+        let live = crate::pack_inventory::collect_pack_inventory(&instance_dir).unwrap();
+        assert_eq!(member["baseline"][0]["path"], "config/service.toml");
+        assert_eq!(member["baseline"][0]["sha256"], live[0].sha256);
+        let computed = crate::pack_inventory::pack_content_hash(&live);
+        assert_eq!(origin.pack_content_hash.as_deref(), Some(computed.as_str()));
         let conn = agora_core::db::local_state_connection(&svc.ctx.paths.local_state_db()).unwrap();
         let files = agora_core::db::list_instance_pack_files(&conn, "Service-Pack").unwrap();
-        assert!(!files.is_empty(), "stored inventory must be non-empty");
-        let computed = crate::pack_inventory::pack_content_hash(&files);
-        assert_eq!(origin.pack_content_hash.as_deref(), Some(computed.as_str()));
-
-        // Also verify that the inventory collected from the instance dir matches DB
-        let instance_dir = svc.ctx.paths.instance_dir("Service-Pack").unwrap();
-        let live = crate::pack_inventory::collect_pack_inventory(&instance_dir).unwrap();
-        assert_eq!(live, files);
+        assert!(files.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2036,31 +1978,13 @@ mod tests {
             Some("https://solder.example.com/api")
         );
         assert!(!origin.origin_url.as_deref().unwrap().contains("token"));
-        // No files, so hash None is honest; DB inventory should be empty.
+        // No files, so the base member has an empty baseline.
         assert!(origin.pack_content_hash.is_none());
-        let conn = agora_core::db::local_state_connection(&svc.ctx.paths.local_state_db()).unwrap();
-        let files = agora_core::db::list_instance_pack_files(&conn, "Solder-Service-Pack").unwrap();
-        assert!(files.is_empty());
-
-        // Now test non-empty inventory via manual file + service DB write path:
-        // Simulate a pack that had written a config file by creating one
-        // and re-collecting.
         let instance_dir = svc.ctx.paths.instance_dir("Solder-Service-Pack").unwrap();
-        std::fs::create_dir_all(instance_dir.join("config")).unwrap();
-        std::fs::write(
-            instance_dir.join("config").join("solder.toml"),
-            b"solder cfg",
-        )
-        .unwrap();
-        let files2 = crate::pack_inventory::collect_pack_inventory(&instance_dir).unwrap();
-        assert!(!files2.is_empty());
-        let hash2 = crate::pack_inventory::pack_content_hash(&files2);
-        // Store and verify round-trip
-        agora_core::db::replace_instance_pack_files(&conn, "Solder-Service-Pack", &files2).unwrap();
-        let listed =
-            agora_core::db::list_instance_pack_files(&conn, "Solder-Service-Pack").unwrap();
-        assert_eq!(listed, files2);
-        assert_eq!(crate::pack_inventory::pack_content_hash(&listed), hash2);
+        let state = crate::pack_inventory::pack_state::read_existing(&instance_dir)
+            .unwrap()
+            .unwrap();
+        assert!(state.base().unwrap().baseline.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

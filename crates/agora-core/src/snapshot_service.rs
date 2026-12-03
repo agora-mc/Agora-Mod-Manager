@@ -62,7 +62,7 @@ impl SnapshotService {
                 ),
             });
         };
-        let entries: Vec<String> = scope
+        let mut entries: Vec<String> = scope
             .tracked_entries()
             .into_iter()
             .map(str::to_string)
@@ -77,6 +77,8 @@ impl SnapshotService {
                 ),
             });
         }
+        entries.push(crate::pack_state::FILE_NAME.into());
+        entries.push(crate::pack_state::DISPLACED_DIR.into());
         Ok(entries)
     }
 
@@ -95,12 +97,11 @@ impl SnapshotService {
     /// Capture a full snapshot of an instance.
     pub fn create(&self, instance_id: &str, label: Option<&str>) -> LauncherResult<Snapshot> {
         let instance_dir = self.ctx.paths.instance_dir(instance_id)?;
-        let _guard = crate::instance_runtime::InstanceGuard::for_mutation(
+        let guard = crate::instance_runtime::InstanceGuard::for_mutation(
             &self.ctx,
             instance_id,
             "snapshot",
         )?;
-
         // A game instance declares its own scope from its definition; capture
         // the same way a change there takes an automatic snapshot.
         if self.is_game_instance(instance_id)? {
@@ -122,6 +123,7 @@ impl SnapshotService {
 
         let declared = self.declared_scope(instance_id)?;
         let entries: Vec<&str> = declared.iter().map(String::as_str).collect();
+        crate::pack_state::materialize_legacy_baseline(&self.ctx, &guard, &instance_dir)?;
 
         let snapshot = snapshot::create_snapshot_with_origin(
             &instance_dir,
@@ -162,7 +164,7 @@ impl SnapshotService {
         crate::settings::admit_major_action(&self.ctx)?;
         let instance_dir = self.ctx.paths.instance_dir(instance_id)?;
         let is_game_instance = self.is_game_instance(instance_id)?;
-        let _guard = if is_game_instance && force_while_running {
+        let guard = if is_game_instance && force_while_running {
             crate::instance_runtime::InstanceGuard::for_mutation_while_running(
                 &self.ctx,
                 instance_id,
@@ -222,6 +224,9 @@ impl SnapshotService {
         // not copy gigabytes of world data it was never going to touch.
         let label = pre_restore_label(chrono::Utc::now());
         let scope_refs: Vec<&str> = scope.iter().map(String::as_str).collect();
+        if scope_refs.contains(&crate::pack_state::FILE_NAME) {
+            crate::pack_state::materialize_legacy_baseline(&self.ctx, &guard, &instance_dir)?;
+        }
         snapshot::create_snapshot_scoped(&instance_dir, Some(&label), &scope_refs).map_err(
             |error| LauncherError::Generic {
                 code: "ERR_SNAPSHOT".into(),

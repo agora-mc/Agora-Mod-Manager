@@ -149,6 +149,7 @@ pub fn definition_for(ctx: &Ctx, instance_id: &str) -> Result<GameDefinition, St
 fn declared_state_paths(definition: &GameDefinition) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     paths.insert(INSTANCE_MANIFEST_ROOT.to_string());
+    paths.insert(crate::pack_state::FILE_NAME.to_string());
     for rule in &definition.load_orders {
         // A view-destination file is generated output, not instance state.
         if rule.destination == LoadOrderDestination::Instance {
@@ -243,6 +244,7 @@ fn read_state_file(dir: &Path, relative: &str) -> Result<Option<Vec<u8>>, String
 fn tracked_paths(definition: &GameDefinition) -> BTreeSet<String> {
     let mut paths: BTreeSet<String> = declared_state_paths(definition).into_iter().collect();
     paths.insert(LOADOUTS_SCOPE_ROOT.to_string());
+    paths.insert(crate::pack_state::DISPLACED_DIR.to_string());
     for folder in definition
         .snapshot
         .iter()
@@ -272,6 +274,7 @@ fn declared_scope_folders(definition: &GameDefinition) -> Vec<String> {
         .map(|folder| (*folder).to_string())
         .collect();
     folders.push(LOADOUTS_SCOPE_ROOT.to_string());
+    folders.push(crate::pack_state::DISPLACED_DIR.to_string());
     folders
 }
 
@@ -307,6 +310,7 @@ fn capture_files(
     for folder in declared {
         paths.extend(folder_state_paths(&dir, folder)?);
     }
+    paths.extend(folder_state_paths(&dir, crate::pack_state::DISPLACED_DIR)?);
     let mut files = Vec::with_capacity(paths.len());
     for relative in paths {
         snapshot::validate_relative_path(&relative)?;

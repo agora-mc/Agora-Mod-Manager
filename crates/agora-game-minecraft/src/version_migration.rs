@@ -91,7 +91,7 @@ use agora_core::{
     ctx::Ctx,
     error::{LauncherError, LauncherResult},
     instance_runtime::InstanceGuard,
-    models::{InstalledMod, InstanceManifest},
+    models::{InstalledMod, InstanceManifest, PackOwnership},
     staged_apply::{Expect, NotApplied, Stage},
 };
 use async_trait::async_trait;
@@ -817,6 +817,12 @@ pub async fn execute_migration(
     }
 
     // 4. Mandatory recovery snapshot of the pre-migration state.
+    if let Err(error) =
+        crate::pack_inventory::pack_state::materialize_legacy_baseline(ctx, &guard, &instance_dir)
+    {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return failed("snapshot", error.to_string());
+    }
     let snapshot = match agora_core::snapshot::create_snapshot_with_origin(
         &instance_dir,
         Some(&format!(
@@ -1460,7 +1466,7 @@ fn build_future_manifest(
         let installed = InstalledMod {
             provider: None,
             update_pinned: false,
-            pack_managed: false,
+            pack_managed: PackOwnership::Player.pack_managed(),
             installed_as_dependency: old.installed_as_dependency,
             filename: entry_filename.clone(),
             registry_id: old.registry_id.clone(),

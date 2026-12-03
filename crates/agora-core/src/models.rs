@@ -266,9 +266,8 @@ pub struct PackOrigin {
     /// CDN links can be presigned, and manifests must never carry tokens.
     #[serde(default)]
     pub origin_url: Option<String>,
-    /// Hash over the sorted `(relative_path, sha256)` inventory stored in
-    /// `instance_pack_files`. Lets drift be detected even if the local database
-    /// is lost, without carrying the whole list in every manifest.
+    /// Hash over the base pack's sorted inventory in `agora-packs.json`, so
+    /// manifest readers can compare it without loading the full baseline.
     #[serde(default)]
     pub pack_content_hash: Option<String>,
     /// What the pack itself asked for, which can differ from what the instance
@@ -624,6 +623,24 @@ pub fn source_implies_pack_managed(source: &str) -> bool {
     agora_game_api::ContentSource::parse(source).came_with_a_pack()
 }
 
+/// The provenance a manifest writer has available in M1.
+pub enum PackOwnership {
+    Pack,
+    Player,
+    Replacing { incoming: bool, previous: bool },
+}
+
+impl PackOwnership {
+    /// Convert provenance to the legacy manifest flag.
+    pub const fn pack_managed(self) -> bool {
+        match self {
+            Self::Pack => true,
+            Self::Player => false,
+            Self::Replacing { incoming, previous } => incoming || previous,
+        }
+    }
+}
+
 /// Populate `pack_managed` on entries loaded from a pre-v2 manifest.
 ///
 /// Deliberately one-way: it can only set the flag, never clear it, so a
@@ -642,7 +659,7 @@ pub fn heal_pack_managed(manifest: &mut InstanceManifest) {
         .chain(manifest.worlds.iter_mut())
     {
         if !entry.pack_managed && source_implies_pack_managed(&entry.source) {
-            entry.pack_managed = true;
+            entry.pack_managed = PackOwnership::Pack.pack_managed();
         }
     }
 }

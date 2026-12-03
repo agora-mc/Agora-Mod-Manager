@@ -5,7 +5,7 @@
 
 use agora_core::{db, snapshot, snapshot_service::SnapshotService};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The file set a full Minecraft snapshot captured, as the code before the declaration produced
 /// it: the same folders `TRACKED_ENTRIES` named, in the same shape.
@@ -51,33 +51,41 @@ fn fill(root: &Path) {
     write(root, "undeclared/keep.txt", b"a folder Agora does not own");
 }
 
-fn instance() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    fill(dir.path());
-    dir
+fn instance() -> (tempfile::TempDir, PathBuf) {
+    let app = tempfile::tempdir().unwrap();
+    let dir = app.path().join("instances").join("golden");
+    fill(&dir);
+    (app, dir)
 }
 
 #[test]
 fn the_declaration_core_reads_is_the_list_the_package_publishes() {
     let declaration = agora_game_minecraft::snapshot_scope::declaration();
+    let game_entries = |entries: &[&'static str]| {
+        entries
+            .iter()
+            .copied()
+            .filter(|entry| *entry != "agora-packs.json" && *entry != ".agora-displaced")
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
         declaration.tracked_entries(),
-        agora_game_minecraft::snapshot_scope::tracked_entries()
+        game_entries(agora_game_minecraft::snapshot_scope::tracked_entries())
     );
     assert_eq!(
         declaration.prelaunch_entries(),
-        agora_game_minecraft::snapshot_scope::prelaunch_tracked_entries()
+        game_entries(agora_game_minecraft::snapshot_scope::prelaunch_tracked_entries())
     );
 }
 
 #[test]
 fn a_full_snapshot_captures_exactly_the_golden_file_set() {
-    let dir = instance();
+    let (_app, dir) = instance();
     let declaration = agora_game_minecraft::snapshot_scope::declaration();
     let scope = declaration.tracked_entries();
-    let taken = snapshot::create_snapshot(dir.path(), Some("golden"), &scope).unwrap();
+    let taken = snapshot::create_snapshot(&dir, Some("golden"), &scope).unwrap();
 
-    let mut captured: Vec<String> = snapshot::snapshot_file_entries(dir.path(), &taken.id)
+    let mut captured: Vec<String> = snapshot::snapshot_file_entries(&dir, &taken.id)
         .unwrap()
         .into_iter()
         .map(|entry| entry.relative_path)
@@ -131,30 +139,26 @@ fn a_manual_capture_through_the_service_captures_the_golden_file_set() {
 
 #[test]
 fn a_restore_touches_only_the_declared_folders() {
-    let dir = instance();
+    let (_app, dir) = instance();
     let declaration = agora_game_minecraft::snapshot_scope::declaration();
     let scope = declaration.tracked_entries();
-    let taken = snapshot::create_snapshot(dir.path(), Some("before"), &scope).unwrap();
+    let taken = snapshot::create_snapshot(&dir, Some("before"), &scope).unwrap();
 
     // Change a tracked file, and both files the snapshot does not own.
-    write(dir.path(), "mods/a.jar", b"changed");
-    write(dir.path(), "notes.txt", b"edited since the snapshot");
-    write(
-        dir.path(),
-        "undeclared/keep.txt",
-        b"edited since the snapshot",
-    );
+    write(&dir, "mods/a.jar", b"changed");
+    write(&dir, "notes.txt", b"edited since the snapshot");
+    write(&dir, "undeclared/keep.txt", b"edited since the snapshot");
 
-    let outcome = snapshot::restore_snapshot(dir.path(), &taken.id, &scope).unwrap();
+    let outcome = snapshot::restore_snapshot(&dir, &taken.id, &scope).unwrap();
 
-    assert_eq!(fs::read(dir.path().join("mods/a.jar")).unwrap(), b"mod a");
+    assert_eq!(fs::read(dir.join("mods/a.jar")).unwrap(), b"mod a");
     assert_eq!(
-        fs::read(dir.path().join("notes.txt")).unwrap(),
+        fs::read(dir.join("notes.txt")).unwrap(),
         b"edited since the snapshot",
         "a file at the instance root is not snapshot state"
     );
     assert_eq!(
-        fs::read(dir.path().join("undeclared/keep.txt")).unwrap(),
+        fs::read(dir.join("undeclared/keep.txt")).unwrap(),
         b"edited since the snapshot",
         "a folder the package does not declare is not snapshot state"
     );
@@ -173,11 +177,11 @@ fn a_restore_touches_only_the_declared_folders() {
 /// (MASTER_SPEC §32.7).
 #[test]
 fn a_pack_rollback_removes_a_file_written_to_a_folder_the_package_does_not_track() {
-    let dir = instance();
+    let (_app, dir) = instance();
     let tracked = agora_game_minecraft::snapshot_scope::tracked_entries();
     // What `apply_merge` does before it touches the instance: the tracked entries plus the roots
     // the plan will write.
-    write(dir.path(), "scripts/old.zs", b"shipped before");
+    write(&dir, "scripts/old.zs", b"shipped before");
     let scope =
         snapshot::recovery_scope_for_writes(tracked, ["scripts/old.zs", "scripts/new.zs"]).unwrap();
     assert!(
@@ -185,27 +189,22 @@ fn a_pack_rollback_removes_a_file_written_to_a_folder_the_package_does_not_track
         "the plan's writes bring scripts/ into the recovery scope: {scope:?}"
     );
     let scope_refs: Vec<&str> = scope.iter().map(String::as_str).collect();
-    let taken =
-        snapshot::create_snapshot_scoped(dir.path(), Some("pack-merge"), &scope_refs).unwrap();
+    let taken = snapshot::create_snapshot_scoped(&dir, Some("pack-merge"), &scope_refs).unwrap();
 
     // The merge writes, then fails somewhere later in the protected region.
-    write(dir.path(), "scripts/old.zs", b"the update's version");
-    write(
-        dir.path(),
-        "scripts/new.zs",
-        b"the failed update's new script",
-    );
-    write(dir.path(), "mods/a.jar", b"the update's jar");
+    write(&dir, "scripts/old.zs", b"the update's version");
+    write(&dir, "scripts/new.zs", b"the failed update's new script");
+    write(&dir, "mods/a.jar", b"the update's jar");
 
-    snapshot::restore_snapshot(dir.path(), &taken.id, tracked).unwrap();
+    snapshot::restore_snapshot(&dir, &taken.id, tracked).unwrap();
 
     assert!(
-        !dir.path().join("scripts/new.zs").exists(),
+        !dir.join("scripts/new.zs").exists(),
         "the rollback removes the file the failed update created"
     );
     assert_eq!(
-        fs::read(dir.path().join("scripts/old.zs")).unwrap(),
+        fs::read(dir.join("scripts/old.zs")).unwrap(),
         b"shipped before"
     );
-    assert_eq!(fs::read(dir.path().join("mods/a.jar")).unwrap(), b"mod a");
+    assert_eq!(fs::read(dir.join("mods/a.jar")).unwrap(), b"mod a");
 }

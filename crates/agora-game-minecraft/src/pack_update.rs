@@ -19,13 +19,13 @@
 //!   the limitation surfaced explicitly. This is the honest answer to "can we
 //!   plan without downloading every jar?": yes for config, estimated for mods.
 //!
-//! * [`preview_pack_update`] — the offline preview. Pulls BASE from the DB,
+//! * [`preview_pack_update`] — the offline preview. Pulls BASE from the base member,
 //!   OURS from the instance directory, THEIRS from the `.mrpack`, wires up the
 //!   mod-id identity channel (using the Modrinth project id from the download
 //!   URL, which is stable across jar renames), runs the planner, and annotates
 //!   which decisions rest on byte-verified vs estimated mod content.
 //!
-//! * [`new_pack_baseline`] — the decision for what `instance_pack_files` becomes
+//! * [`new_pack_baseline`] — the decision for what the base member's baseline becomes
 //!   after a successful merge: **the new pack's contribution (THEIRS), not the
 //!   post-merge on-disk state**. Recording the on-disk state would launder a
 //!   user-resolved keep into the baseline and silently reclassify their edit as a
@@ -41,7 +41,7 @@
 //!
 //! * It does not reconcile `instance_manifest.json` after a merge (the
 //!   `InstalledMod` list stays as it was until a later reconcile step), and it
-//!   does not run a post-apply health scan. File state and the `instance_pack_files`
+//!   does not run a post-apply health scan. File state and the pack baseline
 //!   baseline are made correct; manifest reconciliation belongs beside the health
 //!   scan and the existing install flow's manifest logic.
 //! * [`apply_merge`] consumes a pre-staged tree; fetching jars from the network is
@@ -70,12 +70,12 @@
 use crate::pack_merge::{plan_pack_update_with_mod_ids, PackMergePlan};
 use agora_core::{
     ctx::Ctx,
-    db::{list_instance_pack_files, replace_instance_pack_files, InstancePackFile},
-    error::LauncherError,
+    db::InstancePackFile,
+    error::{LauncherError, LauncherResult},
     helpers,
     instance_runtime::InstanceGuard,
-    models::InstalledMod,
-    snapshot,
+    models::{InstalledMod, InstanceManifest, PackOrigin, PackOwnership, PackPlatform},
+    pack_state, snapshot,
     staged_apply::{Expect, NotApplied, Stage},
 };
 use serde::Deserialize;
@@ -625,17 +625,38 @@ impl PackUpdatePreview {
 /// Produce an offline preview of updating `instance_id` to the pack in
 /// `mrpack_path`. No network is used; mod-jar content decisions are estimated and
 /// flagged via [`PackUpdatePreview::unverified`].
-pub fn preview_pack_update(
+pub fn preview_pack_update_for_instance(
+    ctx: &Ctx,
+    instance_id: &str,
+    instance_dir: &Path,
+    mrpack_path: &Path,
+) -> LauncherResult<PackUpdatePreview> {
+    let _guard =
+        InstanceGuard::for_mutation_while_running(ctx, instance_id, "pack update preview")?;
+    let conn = ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
+    preview_pack_update(&conn, instance_id, instance_dir, mrpack_path)
+}
+
+fn preview_pack_update(
     conn: &rusqlite::Connection,
     instance_id: &str,
     instance_dir: &Path,
     mrpack_path: &Path,
-) -> Result<PackUpdatePreview, String> {
-    let base = list_instance_pack_files(conn, instance_id)
-        .map_err(|e| format!("cannot read instance pack inventory: {e}"))?;
-    let ours = crate::pack_inventory::collect_pack_inventory(instance_dir)?;
-    let mut theirs_side = theirs_from_mrpack(mrpack_path)?;
-    validate_runtime_requirement(conn, instance_id, &theirs_side.runtime_requirement)?;
+) -> LauncherResult<PackUpdatePreview> {
+    let preview_error = |message: String| LauncherError::Generic {
+        code: "ERR_PACK_UPDATE".into(),
+        message,
+    };
+    let state = pack_state::read_instance(instance_dir, conn, instance_id)?;
+    let base = state
+        .base()
+        .map(|member| member.inventory())
+        .unwrap_or_default();
+    let ours =
+        crate::pack_inventory::collect_pack_inventory(instance_dir).map_err(preview_error)?;
+    let mut theirs_side = theirs_from_mrpack(mrpack_path).map_err(preview_error)?;
+    validate_runtime_requirement(conn, instance_id, &theirs_side.runtime_requirement)
+        .map_err(preview_error)?;
 
     // Convergence: if a local file is byte-identical to the new pack's jar, we
     // need not download it and the content decision is exact.
@@ -673,16 +694,24 @@ pub fn preview_pack_update(
         theirs_side.files_needing_download = theirs_side.files_needing_download.saturating_sub(1);
     }
 
-    let manifest = helpers::read_manifest(&instance_dir.join("instance_manifest.json"))
-        .map_err(|e| format!("cannot read instance manifest: {e}"))?;
+    let manifest = helpers::read_manifest(&instance_dir.join("instance_manifest.json"))?;
 
     // Mod-id identity channel. THEIRS uses the Modrinth project id from the CDN
-    // URL; BASE/OURS use the project id the import recorded in the manifest. This
+    // URL; BASE uses the baseline, and OURS uses the live manifest. This
     // makes rename detection work without parsing the new jars. Paths without an
     // id (user-added mods, non-CDN jars) fall back to path equality inside the
     // planner, which is the documented degradation.
-    let base_ids = manifest_mod_ids(&manifest);
     let ours_ids = manifest_mod_ids(&manifest);
+    let base_ids = state
+        .base()
+        .into_iter()
+        .flat_map(|base| &base.baseline)
+        .filter_map(|file| {
+            let path = logical_path(&file.path);
+            let project = file.project.as_ref().or_else(|| ours_ids.get(path))?;
+            Some((path.to_string(), project.clone()))
+        })
+        .collect();
 
     let plan = plan_pack_update_with_mod_ids(
         &base,
@@ -739,7 +768,7 @@ fn read_all(path: PathBuf) -> std::io::Result<Vec<u8>> {
 // New baseline decision (Q3)
 // ---------------------------------------------------------------------------
 
-/// What `instance_pack_files` becomes after a successful merge: **the new pack's
+/// What the base member's baseline becomes after a successful merge: **the new pack's
 /// contribution (THEIRS), not the post-merge on-disk state**.
 ///
 /// Why not the on-disk state? The baseline answers "what would the pack give me
@@ -1163,7 +1192,7 @@ fn build_pack_entry(
         enabled,
         content_type: ct.to_string(),
         update_pinned: false,
-        pack_managed: true,
+        pack_managed: PackOwnership::Pack.pack_managed(),
         installed_as_dependency: false,
         depends_on: jar.depends_on,
         optional_deps: jar.optional_deps,
@@ -1195,12 +1224,12 @@ fn push_pack_entry(
 }
 
 pub fn reconcile_manifest(
-    old: &agora_core::models::InstanceManifest,
+    old: &InstanceManifest,
     plan: &PackMergePlan,
     resolutions: &BTreeMap<String, ConflictResolution>,
     theirs: &MrpackTheirs,
     staged_dir: &Path,
-) -> Result<agora_core::models::InstanceManifest, String> {
+) -> Result<InstanceManifest, String> {
     let mut new = old.clone();
 
     // ---- Pack provenance ----
@@ -1214,6 +1243,25 @@ pub fn reconcile_manifest(
     // `origin_url` and `platform` describe the pack itself rather than this
     // release and are carried forward; a blank name from a malformed index is
     // not an improvement on the name we already had.
+    if new.pack_origin.is_none() && !theirs.pack_name.trim().is_empty() {
+        new.pack_origin = Some(PackOrigin {
+            platform: PackPlatform::Modrinth,
+            pack_name: theirs.pack_name.trim().into(),
+            project_id: None,
+            version_id: None,
+            version_number: None,
+            origin_url: None,
+            pack_content_hash: None,
+            pack_minecraft_version: Some(theirs.runtime_requirement.minecraft_version.clone()),
+            pack_loader: Some(theirs.runtime_requirement.loader.clone()),
+            pack_loader_version: Some(theirs.runtime_requirement.loader_version.clone()),
+            launcher_kind: None,
+            installation_key: None,
+            source_key: None,
+            cloned_from: None,
+            installed_at: String::new(),
+        });
+    }
     if let Some(origin) = new.pack_origin.as_mut() {
         if !theirs.pack_name.trim().is_empty() {
             origin.pack_name = theirs.pack_name.trim().to_string();
@@ -1227,6 +1275,7 @@ pub fn reconcile_manifest(
         // for jars that were never fetched. Cleared so a stale hash from the
         // previous release cannot survive as if it described this one.
         origin.pack_content_hash = None;
+        origin.installed_at = chrono::Utc::now().to_rfc3339();
     }
 
     // ---- Non-conflicting actions ----
@@ -1437,7 +1486,7 @@ pub fn reconcile_manifest(
                         enabled: !theirs_path_str.ends_with(DISABLED_SUFFIX),
                         content_type: ct.to_string(),
                         update_pinned: false,
-                        pack_managed: true,
+                        pack_managed: PackOwnership::Pack.pack_managed(),
                         installed_as_dependency: false,
                         depends_on: jar.depends_on,
                         optional_deps: jar.optional_deps,
@@ -1469,8 +1518,7 @@ pub fn reconcile_manifest(
 ///
 /// `staged_dir` must already contain every file the plan references (jars and
 /// overrides extracted with real bytes — see [`stage_pack`]). The merge is one staged apply
-/// (MASTER_SPEC §32.4) under `guard`: its files and manifest are staged, then moved, and the new
-/// baseline (THEIRS) in `instance_pack_files` with the apply's receipt is the commit point. A
+/// (MASTER_SPEC §32.4) under `guard`: files, manifest and base baseline are staged together. A
 /// failure leaves the instance exactly as it was; so does a crash before the commit point, once
 /// the next start (or the next change to the instance) settles it, and a crash after it finishes.
 /// The mandatory snapshot is still taken first, as a recovery point the user can restore.
@@ -1487,7 +1535,34 @@ pub fn apply_merge(
     staged_dir: &Path,
     plan: &PackMergePlan,
     resolutions: &BTreeMap<String, ConflictResolution>,
-    reconciled_manifest: &agora_core::models::InstanceManifest,
+    reconciled_manifest: &InstanceManifest,
+) -> Result<MergeOutcome, MergeFailed> {
+    apply_merge_with_archive(
+        guard,
+        ctx,
+        conn,
+        instance_id,
+        instance_dir,
+        staged_dir,
+        plan,
+        resolutions,
+        reconciled_manifest,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_merge_with_archive(
+    guard: &InstanceGuard,
+    ctx: Option<&Ctx>,
+    conn: &mut rusqlite::Connection,
+    instance_id: &str,
+    instance_dir: &Path,
+    staged_dir: &Path,
+    plan: &PackMergePlan,
+    resolutions: &BTreeMap<String, ConflictResolution>,
+    reconciled_manifest: &InstanceManifest,
+    archive_sha256: Option<String>,
 ) -> Result<MergeOutcome, MergeFailed> {
     if !staged_dir.is_dir() {
         return Err(format!(
@@ -1502,7 +1577,8 @@ pub fn apply_merge(
     // conflict the user cannot answer. A stage with nothing in it is a staging
     // failure, not a pack that legitimately ships zero files, so refuse here
     // rather than after the instance has been mutated.
-    if crate::pack_inventory::collect_pack_inventory(staged_dir)?.is_empty() {
+    let baseline = crate::pack_inventory::collect_pack_inventory(staged_dir)?;
+    if baseline.is_empty() {
         return Err(format!(
             "staged THEIRS tree is empty: {}; refusing to apply a merge that would erase the pack baseline",
             staged_dir.display()
@@ -1577,6 +1653,8 @@ pub fn apply_merge(
         )
         .into());
     }
+    let mut state = pack_state::materialize_for_snapshot(guard, instance_dir, conn, instance_id)
+        .map_err(|error| error.to_string())?;
     let snapshot = snapshot::create_snapshot_scoped(instance_dir, Some("pack-merge"), &scope_refs)?;
 
     let restored = |error: String| {
@@ -1602,7 +1680,7 @@ pub fn apply_merge(
     }
     // Everything the merge changes is staged here; nothing in the instance changes until the
     // commit below, and a failure on the way drops the stage with the instance untouched.
-    let staged = (|| -> Result<Vec<InstancePackFile>, String> {
+    let staged = (|| -> Result<(), String> {
         let mut stored: BTreeMap<String, crate::content_bridge::StoredFile> = BTreeMap::new();
         for action in &plan.actions {
             if let Some((path, file)) =
@@ -1628,43 +1706,39 @@ pub fn apply_merge(
         // *this* list -- `theirs.files` carries provisional placeholder hashes
         // for jars that were never fetched, and stamping those would make the
         // manifest disagree with the baseline it is supposed to summarize.
-        let baseline = crate::pack_inventory::collect_pack_inventory(staged_dir)?;
         let mut manifest_to_write = reconciled_manifest.clone();
         for (path, file) in &stored {
             stamp_stored_file(&mut manifest_to_write, path, file);
         }
         if let Some(origin) = manifest_to_write.pack_origin.as_mut() {
             origin.pack_content_hash = Some(crate::pack_inventory::pack_content_hash(&baseline));
+            let baseline = crate::pack_inventory::baseline_files(baseline, &manifest_to_write);
+            state.set_base(
+                manifest_to_write
+                    .pack_origin
+                    .as_ref()
+                    .expect("pack origin was present"),
+                baseline,
+                archive_sha256,
+            );
         }
+        pack_state::stage_write(&mut stage, instance_dir, &state)
+            .map_err(|error| error.to_string())?;
         stage
             .write_manifest(&manifest_to_write)
             .map_err(|e| format!("failed to stage the reconciled manifest: {e}"))?;
-        Ok(baseline)
+        Ok(())
     })();
-    let baseline = match staged {
-        Ok(staged) => staged,
-        Err(error) => {
-            drop(stage);
-            return Err(unchanged(error));
-        }
-    };
+    if let Err(error) = staged {
+        drop(stage);
+        return Err(unchanged(error));
+    }
     #[cfg(test)]
     if let Some(boundary) = PACK_UPDATE_TEST_CRASH.with(|slot| slot.take()) {
         stage.crash_at(boundary);
     }
 
-    // The commit point: the new baseline and this apply's receipt, in one transaction, after the
-    // staged files and manifest are moved in. The baseline used to be written after the files, so
-    // a failure (or a crash) between left the next update diffing against a baseline that never
-    // existed.
-    let committed = stage.commit_with_receipt(conn, |tx| {
-        replace_instance_pack_files(tx, instance_id, &baseline).map_err(|e| {
-            LauncherError::Generic {
-                code: "ERR_LOCAL_STATE_FAILED".into(),
-                message: format!("failed to record the new pack baseline: {e}"),
-            }
-        })
-    });
+    let committed = stage.commit_with_receipt(conn, |_| Ok(()));
     let report = match committed {
         Ok(report) => report,
         Err(failure) => {
@@ -1749,6 +1823,7 @@ fn planned_write_paths(
     }
     // The merge always rewrites the manifest.
     push("instance_manifest.json");
+    push(pack_state::FILE_NAME);
     paths
 }
 
@@ -2095,7 +2170,7 @@ pub fn update_pack<F: PackFileFetcher>(
 
     let preview = match preview_pack_update(conn, instance_id, instance_dir, mrpack_path) {
         Ok(preview) => preview,
-        Err(error) => return failed("preview", error),
+        Err(error) => return failed("preview", error.to_string()),
     };
     // Keep this guard in the applying path as well as in preview. It protects
     // the stage boundary if the instance runtime changes while previewing.
@@ -2140,7 +2215,11 @@ pub fn update_pack<F: PackFileFetcher>(
         Err(error) => return failed("manifest", error),
     };
 
-    let outcome = match apply_merge(
+    let archive_sha256 = match helpers::hash_file_sha256(mrpack_path) {
+        Ok(hash) => hash,
+        Err(error) => return failed("stage", format!("cannot hash pack archive: {error}")),
+    };
+    let outcome = match apply_merge_with_archive(
         guard,
         ctx,
         conn,
@@ -2150,6 +2229,7 @@ pub fn update_pack<F: PackFileFetcher>(
         &preview.plan,
         resolutions,
         &reconciled,
+        Some(archive_sha256),
     ) {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -2382,7 +2462,7 @@ fn write_staged(staged_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use agora_core::db::{init_local_state_db, run_migrations, InstancePackFile};
     use rusqlite::Connection;
@@ -2449,6 +2529,13 @@ mod tests {
 
     fn write_manifest(instance_dir: &Path, id: &str) {
         write_manifest_with_mods(instance_dir, id, vec![]);
+    }
+
+    fn stamp_legacy_origin(instance_dir: &Path) {
+        let path = instance_dir.join("instance_manifest.json");
+        let mut manifest = helpers::read_manifest(&path).unwrap();
+        manifest.pack_origin = Some(origin_fixture());
+        fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     }
 
     fn write_manifest_with_mods(instance_dir: &Path, id: &str, mods: Vec<InstalledMod>) {
@@ -2840,7 +2927,12 @@ mod tests {
         assert_eq!(fs::read(inst.join("config/foo.toml")).unwrap(), b"configB");
 
         // New baseline written = THEIRS (pack files), NOT including the user mod.
-        let baseline = list_instance_pack_files(&conn, "inst").unwrap();
+        let baseline = pack_state::read_existing(&inst)
+            .unwrap()
+            .unwrap()
+            .base()
+            .unwrap()
+            .inventory();
         assert!(
             baseline
                 .iter()
@@ -3071,9 +3163,12 @@ mod tests {
         let staged = tmp.path().join("staged");
         write(&staged, "mods/a.jar", b"a-new");
 
-        // A connection with no `user_instances` row: the FK on
-        // instance_pack_files rejects the baseline write.
         let (mut conn, _dbtmp) = test_conn();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_receipt BEFORE INSERT ON staged_apply_receipts
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+        )
+        .unwrap();
         let (_guard_dir, guard) = test_guard();
         let old_manifest = helpers::read_manifest(&inst.join("instance_manifest.json")).unwrap();
         let theirs_struct = MrpackTheirs {
@@ -3111,6 +3206,7 @@ mod tests {
         )
         .expect_err("a failed baseline write must fail the merge");
         assert!(error.contains("restored"), "{error}");
+        assert!(!inst.join(pack_state::FILE_NAME).exists());
         assert_eq!(
             std::fs::read(inst.join("mods/a.jar")).unwrap(),
             b"a-old",
@@ -3456,7 +3552,9 @@ mod tests {
         let before_runtime = agora_core::db::get_instance(&conn, "inst")
             .unwrap()
             .expect("seeded instance");
-        let preview_error = preview_pack_update(&conn, "inst", &inst, &mrpack).unwrap_err();
+        let preview_error = preview_pack_update(&conn, "inst", &inst, &mrpack)
+            .unwrap_err()
+            .to_string();
         assert!(
             preview_error.contains("unsupported pack runtime")
                 || preview_error.contains("pack runtime mismatch"),
@@ -3666,6 +3764,7 @@ mod tests {
         };
         let inst = seed_instance(&tmp, "inst");
         write_manifest_with_mods(&inst, "inst", vec![sodium]);
+        stamp_legacy_origin(&inst);
 
         // BASE from the DB (pack's original hash of the old jar).
         agora_core::db::replace_instance_pack_files(
@@ -3725,6 +3824,7 @@ mod tests {
         let (conn, _dbtmp) = test_conn();
         seed_instance_row(&conn, "inst");
         let inst = seed_instance(&tmp, "inst");
+        stamp_legacy_origin(&inst);
 
         agora_core::db::replace_instance_pack_files(
             &conn,
@@ -4178,6 +4278,7 @@ mod tests {
         // feature exists to avoid.
         let tmp = TempDir::new().unwrap();
         let inst = seed_instance(&tmp, "inst");
+        stamp_legacy_origin(&inst);
         write(&inst, "config/foo.toml", b"user edited this");
         let (mut conn, _dbtmp) = test_conn();
         let (_guard_dir, guard) = test_guard();
@@ -4803,6 +4904,251 @@ mod tests {
         staged
     }
 
+    pub(crate) fn pack_state_fixture(path: &str, bytes: &[u8]) -> serde_json::Value {
+        serde_json::json!({
+            "format_version": 1,
+            "members": [{
+                "member_id": "base",
+                "role": "base",
+                "kit": false,
+                "source": {"provider": "modrinth", "project": "proj-1", "display_name": "Old Name"},
+                "revision": {"version_id": "old-version", "version_number": "1.0.0", "archive_sha256": null},
+                "pins": {"minecraft": "1.21", "loader": "fabric", "loader_version": "0.15.0"},
+                "adapted_to": null,
+                "installed_at": "2024-01-01T00:00:00Z",
+                "baseline": [{"path": path, "sha256": sha2_256_hex(bytes), "size": bytes.len()}]
+            }],
+            "overrides": {},
+            "user_wanted": [],
+            "same_mod": [],
+            "layers": {}
+        })
+    }
+
+    fn pack_update_fixture(
+        conn: &Connection,
+        inst: &Path,
+        root: &Path,
+    ) -> (serde_json::Value, PathBuf) {
+        seed_instance_row(conn, "inst");
+        let path = "config/pack.toml";
+        write(inst, path, b"packA");
+        let mut manifest = bare_manifest(vec![]);
+        manifest.pack_origin = Some(origin_fixture());
+        write(
+            inst,
+            "instance_manifest.json",
+            &serde_json::to_vec(&manifest).unwrap(),
+        );
+        let archive = build_mrpack(
+            root,
+            "release-B",
+            vec![],
+            vec![("overrides/config/pack.toml", b"packB")],
+        );
+        (pack_state_fixture(path, b"packA"), archive)
+    }
+
+    #[test]
+    fn a_legacy_pack_instance_reads_as_one_base_member() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, _dbtmp) = test_conn();
+        let inst = seed_instance(&tmp, "inst");
+        pack_update_fixture(&conn, &inst, tmp.path());
+        let files = crate::pack_inventory::collect_pack_inventory(&inst).unwrap();
+        agora_core::db::replace_instance_pack_files(&conn, "inst", &files).unwrap();
+        let first = pack_state::read_instance(&inst, &conn, "inst").unwrap();
+        let second = pack_state::read_instance(&inst, &conn, "inst").unwrap();
+        assert_eq!(first.members.len(), 1);
+        let base = first.base().unwrap();
+        assert_eq!(base.member_id, "base");
+        assert_eq!(base.member_id, second.base().unwrap().member_id);
+        assert_eq!(base.inventory(), files);
+        assert!(!inst.join("agora-packs.json").exists());
+    }
+
+    #[test]
+    fn a_base_update_keeps_another_members_baseline() {
+        let tmp = TempDir::new().unwrap();
+        let (mut conn, _dbtmp) = test_conn();
+        let (_guard_dir, guard) = test_guard();
+        let inst = seed_instance(&tmp, "inst");
+        let (mut state, archive) = pack_update_fixture(&conn, &inst, tmp.path());
+        let mut merged = pack_state_fixture("config/merged.toml", b"merged")["members"][0].clone();
+        merged["member_id"] = "another-member".into();
+        merged["role"] = "merged".into();
+        merged["source"]["display_name"] = "Another Pack".into();
+        state["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(merged.clone());
+        write(
+            &inst,
+            "agora-packs.json",
+            &serde_json::to_vec(&state).unwrap(),
+        );
+        write(&inst, "config/merged.toml", b"merged");
+
+        let result = update_pack(
+            &guard,
+            None,
+            &mut conn,
+            "inst",
+            &inst,
+            &archive,
+            &tmp.path().join("staged"),
+            &BTreeMap::new(),
+            &FakeFetcher::default(),
+            true,
+        );
+        assert!(
+            matches!(result, PackUpdateOutcome::Updated { .. }),
+            "{result:?}"
+        );
+        let after: serde_json::Value =
+            serde_json::from_slice(&fs::read(inst.join("agora-packs.json")).unwrap()).unwrap();
+        assert_eq!(after["members"][1], merged);
+        assert_eq!(
+            after["members"][0]["baseline"][0]["sha256"],
+            sha2_256_hex(b"packB")
+        );
+        assert_eq!(
+            fs::read(inst.join("config/merged.toml")).unwrap(),
+            b"merged"
+        );
+    }
+
+    #[test]
+    fn restoring_a_pre_update_snapshot_restores_the_baseline() {
+        check_snapshot_restores_baseline(false);
+    }
+
+    #[test]
+    fn restoring_a_pre_update_snapshot_restores_the_baseline_for_a_legacy_instance() {
+        check_snapshot_restores_baseline(true);
+    }
+
+    fn check_snapshot_restores_baseline(legacy: bool) {
+        let tmp = TempDir::new().unwrap();
+        let ctx = crate::testing_context(tmp.path().to_path_buf());
+        init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let mut conn = ctx.db().unwrap();
+        let inst = ctx.paths.instance_dir("inst").unwrap();
+        let (state, archive) = pack_update_fixture(&conn, &inst, tmp.path());
+        let state_path = inst.join("agora-packs.json");
+        if legacy {
+            agora_core::db::replace_instance_pack_files(
+                &conn,
+                "inst",
+                &crate::pack_inventory::collect_pack_inventory(&inst).unwrap(),
+            )
+            .unwrap();
+            assert!(!state_path.exists());
+        } else {
+            write(
+                &inst,
+                "agora-packs.json",
+                &serde_json::to_vec(&state).unwrap(),
+            );
+        }
+        let snapshots = agora_core::snapshot_service::SnapshotService::new(ctx.clone());
+        let snapshot = snapshots.create("inst", Some("pre-update")).unwrap();
+        let before = preview_pack_update(&conn, "inst", &inst, &archive).unwrap();
+        assert!(before.plan.conflicts.is_empty());
+        let guard = InstanceGuard::for_mutation(&ctx, "inst", "test pack update").unwrap();
+        let result = update_pack(
+            &guard,
+            None,
+            &mut conn,
+            "inst",
+            &inst,
+            &archive,
+            &tmp.path().join("staged"),
+            &BTreeMap::new(),
+            &FakeFetcher::default(),
+            true,
+        );
+        assert!(
+            matches!(result, PackUpdateOutcome::Updated { .. }),
+            "{result:?}"
+        );
+        drop(guard);
+        snapshots.restore("inst", &snapshot.id).unwrap();
+        let after = preview_pack_update(&conn, "inst", &inst, &archive).unwrap();
+        assert!(
+            after.plan.conflicts.is_empty(),
+            "{:?}",
+            after.plan.conflicts
+        );
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+        assert!(state_path.is_file());
+    }
+
+    #[test]
+    fn a_native_backup_round_trips_pack_state_and_displaced_files() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = crate::testing_context(tmp.path().to_path_buf());
+        init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let conn = ctx.db().unwrap();
+        let source = ctx.paths.instance_dir("inst").unwrap();
+        let (state, _) = pack_update_fixture(&conn, &source, tmp.path());
+        let bytes = serde_json::to_vec(&state).unwrap();
+        write(&source, pack_state::FILE_NAME, &bytes);
+        write(&source, ".agora-displaced/sample", b"displaced bytes");
+        let snapshots = agora_core::snapshot_service::SnapshotService::new(ctx.clone());
+        let snapshot = snapshots.create("inst", Some("backup")).unwrap();
+        let artifact = agora_core::backup::export_snapshot(
+            &source,
+            &snapshot.id,
+            &tmp.path().join("exports"),
+            crate::snapshot_scope::tracked_entries(),
+        )
+        .unwrap();
+
+        seed_instance_row(&conn, "restored");
+        let dest = ctx.paths.instance_dir("restored").unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let imported =
+            agora_core::backup::import_instance_backup_blocking(&ctx, "restored", &artifact)
+                .unwrap();
+        snapshots.restore("restored", &imported.id).unwrap();
+        assert_eq!(fs::read(dest.join(pack_state::FILE_NAME)).unwrap(), bytes);
+        assert_eq!(
+            fs::read(dest.join(".agora-displaced/sample")).unwrap(),
+            b"displaced bytes"
+        );
+        assert_eq!(fs::read(dest.join("config/pack.toml")).unwrap(), b"packA");
+    }
+
+    #[test]
+    fn a_corrupt_pack_state_file_is_an_error_not_a_fallback() {
+        check_pack_state_error(b"{", "ERR_PACK_STATE_INVALID");
+    }
+
+    #[test]
+    fn a_newer_pack_state_file_is_an_error_not_a_fallback() {
+        check_pack_state_error(br#"{"format_version":2}"#, "ERR_PACK_STATE_UNSUPPORTED");
+    }
+
+    fn check_pack_state_error(contents: &[u8], expected: &str) {
+        let tmp = TempDir::new().unwrap();
+        let (conn, _dbtmp) = test_conn();
+        let inst = seed_instance(&tmp, "inst");
+        let (_, archive) = pack_update_fixture(&conn, &inst, tmp.path());
+        agora_core::db::replace_instance_pack_files(
+            &conn,
+            "inst",
+            &crate::pack_inventory::collect_pack_inventory(&inst).unwrap(),
+        )
+        .unwrap();
+        write(&inst, "agora-packs.json", contents);
+        let error = preview_pack_update(&conn, "inst", &inst, &archive).unwrap_err();
+        assert_eq!(error.code(), expected, "{error}");
+    }
+
     /// M: the stage cannot be set up after the recovery snapshot was taken (here a file stands
     /// where the stage folder goes). The failure names that snapshot, and says nothing changed.
     #[test]
@@ -4842,12 +5188,17 @@ mod tests {
     /// and leaves the old baseline; after it the new files and the new baseline stand. Never the
     /// new files with the old baseline (MASTER_SPEC §32.4's receipt rule).
     #[test]
-    fn a_merge_cut_off_by_a_crash_settles_to_the_old_pack_or_the_new_one() {
-        for (boundary, committed) in [
-            (Boundary::AfterPlan, false),
-            (Boundary::AfterMove(1), false),
+    fn a_crash_at_each_pack_update_boundary_leaves_files_manifest_and_pack_state_together() {
+        let mut boundaries = vec![(Boundary::BeforePlan, false), (Boundary::AfterPlan, false)];
+        // Three replacements: jar, manifest and pack state. Each retires the
+        // old file and installs a new one, then later cleans up one backup.
+        boundaries.extend((1..=6).map(|move_number| (Boundary::AfterMove(move_number), false)));
+        boundaries.extend([
             (Boundary::AfterReceipt, true),
-        ] {
+            (Boundary::AfterCommit, true),
+        ]);
+        boundaries.extend((1..=3).map(|cleanup| (Boundary::AfterCleanup(cleanup), true)));
+        for (boundary, committed) in boundaries {
             let tmp = TempDir::new().unwrap();
             let inst = seed_instance(&tmp, "inst");
             write(&inst, "mods/packmod.jar", b"packA");
@@ -4856,6 +5207,12 @@ mod tests {
             let (plan, reconciled, _dbtmp, mut conn) =
                 update_plan_and_reconcile(&inst, b"packA", staged.path());
             let manifest_before = fs::read(inst.join("instance_manifest.json")).unwrap();
+            let state_before = pack_state_fixture("mods/packmod.jar", b"packA");
+            write(
+                &inst,
+                "agora-packs.json",
+                &serde_json::to_vec(&state_before).unwrap(),
+            );
 
             PACK_UPDATE_TEST_CRASH.with(|slot| slot.set(Some(boundary)));
             let result = apply_merge(
@@ -4881,15 +5238,32 @@ mod tests {
             let ctx = Ctx::for_testing(guard_dir.path().to_path_buf());
             let outcomes = recover_with_receipts(&ctx.lock_manager, "inst", &inst, &conn);
             assert_eq!(outcomes.len(), 1, "{boundary:?}: {outcomes:?}");
-            let baseline = list_instance_pack_files(&conn, "inst").unwrap();
+            let state: serde_json::Value =
+                serde_json::from_slice(&fs::read(inst.join("agora-packs.json")).unwrap()).unwrap();
             if committed {
                 assert!(
                     matches!(outcomes[0], StagedRecovery::Finished { .. }),
                     "{boundary:?}"
                 );
                 assert_eq!(fs::read(inst.join("mods/packmod.jar")).unwrap(), b"packB");
-                assert_eq!(baseline.len(), 1, "{boundary:?}");
-                assert_eq!(baseline[0].sha256, sha2_256_hex(b"packB"), "{boundary:?}");
+                assert_eq!(
+                    state["members"][0]["baseline"][0]["sha256"],
+                    sha2_256_hex(b"packB"),
+                    "{boundary:?}"
+                );
+                let manifest =
+                    helpers::read_manifest(&inst.join("instance_manifest.json")).unwrap();
+                let origin = manifest.pack_origin.unwrap();
+                assert_eq!(
+                    state["members"][0]["source"]["display_name"],
+                    origin.pack_name
+                );
+                assert_eq!(state["members"][0]["installed_at"], origin.installed_at);
+                let live = crate::pack_inventory::collect_pack_inventory(&inst).unwrap();
+                assert_eq!(
+                    origin.pack_content_hash.unwrap(),
+                    crate::pack_inventory::pack_content_hash(&live)
+                );
             } else {
                 assert!(
                     matches!(outcomes[0], StagedRecovery::RolledBack { .. }),
@@ -4901,10 +5275,7 @@ mod tests {
                     manifest_before,
                     "{boundary:?}"
                 );
-                assert!(
-                    baseline.is_empty(),
-                    "{boundary:?}: the old (empty) baseline stands"
-                );
+                assert_eq!(state, state_before, "{boundary:?}");
             }
         }
     }

@@ -2,6 +2,7 @@
 
 use crate::clone::ClonePrefs;
 use crate::loader_service::LoaderService;
+use crate::pack_inventory::{self, pack_state};
 use agora_core::db::{self, instance_id_exists};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::models::{InstanceManifest, InstanceRow};
@@ -242,9 +243,9 @@ impl InstanceService {
     pub fn lock(&self, instance_id: &str) -> LauncherResult<()> {
         let instance_id = self.validate_id(instance_id)?;
         let instance_dir = self.ctx.paths.instance_dir(&instance_id)?;
-        let _guard = self
-            .ctx
-            .lock(HostLock::Instance(instance_id.clone()), "lock_instance")?;
+        let guard =
+            InstanceGuard::for_mutation_while_running(&self.ctx, &instance_id, "lock_instance")?;
+        pack_state::materialize_legacy_baseline(&self.ctx, &guard, &instance_dir)?;
         let label = format!("Locked {}", chrono::Local::now().format("%Y-%m-%d %H:%M"));
         let snapshot = agora_core::snapshot::create_snapshot_scoped_with_origin(
             &instance_dir,
@@ -472,6 +473,7 @@ impl InstanceService {
         let undo_snapshot_id = if template.files.is_empty() {
             None
         } else {
+            pack_state::materialize_legacy_baseline(&self.ctx, &guard, &instance_dir)?;
             Some(
                 agora_core::snapshot::create_snapshot(
                     &instance_dir,
@@ -1523,8 +1525,6 @@ impl InstanceService {
                 message: format!("An instance named '{new_id}' already exists."),
             });
         }
-        drop(conn);
-
         // Read source manifest via the shared loader — heals pack_managed and
         // synthesizes a name-only PackOrigin for legacy instances.
         let manifest_path = self.ctx.paths.instance_manifest(&source_id)?;
@@ -1556,6 +1556,9 @@ impl InstanceService {
                 user_preferences: serde_json::json!({}),
             }
         };
+        let src_dir = self.ctx.paths.instance_dir(&source_id)?;
+        let mut pack_state = pack_state::read_instance(&src_dir, &conn, &source_id)?;
+        drop(conn);
 
         // Build new row and manifest
         let now = chrono::Utc::now().to_rfc3339();
@@ -1590,13 +1593,16 @@ impl InstanceService {
             is_locked: false,
             ..source_manifest.clone()
         };
-        // Clone keeps pack identity so it can still be updated, but records
-        // where it came from and refreshes installed_at. pack_content_hash
-        // is recomputed after the directory is cloned, so clear it here.
+        // Keep the pack's baseline, including any paths the player edited or chose
+        // not to copy. The clone records its parent and refreshes installed_at.
         if let Some(mut origin) = new_manifest.pack_origin.take() {
             origin.cloned_from = Some(source_id.clone());
             origin.installed_at = chrono::Utc::now().to_rfc3339();
-            origin.pack_content_hash = None;
+            if let Some(base) = pack_state.base_mut() {
+                base.installed_at.clone_from(&origin.installed_at);
+                origin.pack_content_hash = (!base.baseline.is_empty())
+                    .then(|| pack_inventory::pack_content_hash(&base.inventory()));
+            }
             new_manifest.pack_origin = Some(origin);
         }
 
@@ -1611,7 +1617,6 @@ impl InstanceService {
         // Journaled from its first moment (MASTER_SPEC §32.4): a clone cut off at any point,
         // however large, leaves nothing the next start does not remove.
         let staging = begin_new_instance(&new_id, &dest_dir)?;
-        let src_dir = self.ctx.paths.instance_dir(&source_id)?;
 
         if let Err(error) = clone_into(&src_dir, &staging, &request.prefs) {
             let _ = std::fs::remove_dir_all(&staging);
@@ -1622,18 +1627,12 @@ impl InstanceService {
             });
         }
 
-        // Recompute pack content hash from the cloned directory (respecting
-        // ClonePrefs; symlinks/hardlinks are hashed via file contents, so
-        // recomputing is more accurate than copying DB rows).
-        if let Some(origin) = new_manifest.pack_origin.as_mut() {
-            let pack_files =
-                crate::pack_inventory::collect_pack_inventory(&staging).unwrap_or_default();
-            let pack_hash = if pack_files.is_empty() {
-                None
-            } else {
-                Some(crate::pack_inventory::pack_content_hash(&pack_files))
-            };
-            origin.pack_content_hash = pack_hash;
+        if !pack_state.members.is_empty() {
+            if let Err(error) = pack_state::write_unpublished(&staging, &pack_state) {
+                let _ = std::fs::remove_dir_all(&staging);
+                op.fail(error.to_string());
+                return Err(error);
+            }
         }
 
         // Write updated manifest
@@ -1700,13 +1699,6 @@ impl InstanceService {
             last_result: "cloned".into(),
             launcher_kind: source_import.launcher_kind,
         });
-        // The pack inventory, recomputed from the cloned folder so ClonePrefs filtering and
-        // symlink/hardlink handling are reflected, not just copied DB rows.
-        let pack_files = if new_manifest.pack_origin.is_some() {
-            crate::pack_inventory::collect_pack_inventory(&dest_dir).ok()
-        } else {
-            None
-        };
         let mut conn = conn;
         if let Err(error) = register_new_instance_with(&dest_dir, &mut conn, &new_row, |tx| {
             let failed = |error: anyhow::Error| LauncherError::Generic {
@@ -1715,9 +1707,6 @@ impl InstanceService {
             };
             if let Some(record) = &clone_record {
                 db::replace_instance_import(tx, record, &[]).map_err(failed)?;
-            }
-            if let Some(files) = &pack_files {
-                db::replace_instance_pack_files(tx, &new_id, files).map_err(failed)?;
             }
             Ok(())
         }) {
@@ -3587,11 +3576,12 @@ $#
             origin.pack_content_hash.as_deref(),
             Some(crate::pack_inventory::pack_content_hash(&live_files).as_str())
         );
-        // DB inventory for clone must exist and match live files (recomputed, not empty)
+        // The clone retains the legacy baseline in its own sidecar.
         let conn = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        let state = pack_state::read_existing(&clone_dir).unwrap().unwrap();
+        assert_eq!(state.base().unwrap().inventory(), pack_files);
         let db_files = agora_core::db::list_instance_pack_files(&conn, "ClonedPack").unwrap();
-        assert!(!db_files.is_empty());
-        assert_eq!(db_files, live_files);
+        assert!(db_files.is_empty());
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -3675,6 +3665,24 @@ $#
                 "vanilla",
             )
             .unwrap();
+        }
+
+        fn seed_legacy_pack(ctx: &Ctx) -> std::path::PathBuf {
+            seed(ctx, "pack");
+            let manifest_path = ctx.paths.instance_manifest("pack").unwrap();
+            let mut manifest = read_manifest(&manifest_path).unwrap().unwrap();
+            manifest.pack_origin = Some(
+                serde_json::from_value(serde_json::json!({
+                    "platform": "modrinth",
+                    "pack_name": "Legacy Pack",
+                    "project_id": "legacy-pack",
+                    "version_id": "legacy-v1",
+                    "installed_at": "2026-01-01T00:00:00Z",
+                }))
+                .unwrap(),
+            );
+            std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            ctx.paths.instance_dir("pack").unwrap()
         }
 
         fn db_state(ctx: &Ctx, id: &str) -> String {
@@ -3842,6 +3850,83 @@ $#
             assert_eq!(db_state(&ctx, "pack"), db_before);
             assert!(service.list_recently_deleted(DAYS).unwrap().is_empty());
             assert_eq!(service.list().unwrap()[0].name, "Name pack");
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn recently_deleted_preserves_the_legacy_pack_baseline_through_restore_and_recovery() {
+            for interrupted in [false, true] {
+                let (ctx, root) = context();
+                let dir = seed_legacy_pack(&ctx);
+                let conn = ctx.db().unwrap();
+                let before = pack_state::read_instance(&dir, &conn, "pack").unwrap();
+                assert_eq!(before.members.len(), 1);
+                let base = before.base().unwrap();
+                assert_eq!(base.member_id, "base");
+                assert_eq!(
+                    base.inventory(),
+                    db::list_instance_pack_files(&conn, "pack").unwrap()
+                );
+                assert!(!base.baseline.is_empty());
+                assert!(!dir.join(pack_state::FILE_NAME).exists());
+
+                let service = InstanceService::new(ctx.clone());
+                service.delete("pack").unwrap();
+                assert!(db::list_instance_pack_files(&conn, "pack")
+                    .unwrap()
+                    .is_empty());
+                let entry = service.list_recently_deleted(DAYS).unwrap().remove(0);
+                if interrupted {
+                    move_folder_back_before_rows(&ctx, &entry.entry_id);
+                    let (trash, _) = fake_trash(root.join("bin"));
+                    service.cleanup_recently_deleted(&trash, DAYS);
+                } else {
+                    service.restore_deleted(&entry.entry_id).unwrap();
+                }
+
+                let restored = pack_state::read_instance(&dir, &conn, "pack").unwrap();
+                assert_eq!(restored, before, "interrupted={interrupted}");
+                assert!(!dir.join(pack_state::FILE_NAME).exists());
+                assert!(service.list_recently_deleted(DAYS).unwrap().is_empty());
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+
+        #[test]
+        fn recently_deleted_prefers_restored_pack_state_over_replayed_legacy_rows() {
+            let (ctx, root) = context();
+            let dir = seed_legacy_pack(&ctx);
+            let conn = ctx.db().unwrap();
+            let stale = db::list_instance_pack_files(&conn, "pack").unwrap();
+            let fixture = crate::pack_update::tests::pack_state_fixture;
+            let mut state = fixture("mods/a.jar", b"jar-bytes");
+            let mut merged = fixture("config/merged.toml", b"merged")["members"][0].clone();
+            merged["member_id"] = "merged-pack".into();
+            merged["role"] = "merged".into();
+            state["members"].as_array_mut().unwrap().push(merged);
+            let expected: pack_state::PackState = serde_json::from_value(state).unwrap();
+            assert_ne!(expected.base().unwrap().inventory(), stale);
+            std::fs::create_dir_all(dir.join("config")).unwrap();
+            std::fs::write(dir.join("config/merged.toml"), b"merged").unwrap();
+            std::fs::write(
+                dir.join(pack_state::FILE_NAME),
+                serde_json::to_vec(&expected).unwrap(),
+            )
+            .unwrap();
+
+            let service = InstanceService::new(ctx.clone());
+            service.delete("pack").unwrap();
+            assert!(db::list_instance_pack_files(&conn, "pack")
+                .unwrap()
+                .is_empty());
+            let entry = service.list_recently_deleted(DAYS).unwrap().remove(0);
+            service.restore_deleted(&entry.entry_id).unwrap();
+
+            assert_eq!(db::list_instance_pack_files(&conn, "pack").unwrap(), stale);
+            assert_eq!(
+                pack_state::read_instance(&dir, &conn, "pack").unwrap(),
+                expected
+            );
             let _ = std::fs::remove_dir_all(root);
         }
 
@@ -4524,6 +4609,17 @@ $#
             let _ = std::fs::remove_dir_all(root);
         }
 
+        fn move_folder_back_before_rows(ctx: &Ctx, entry_id: &str) {
+            std::fs::rename(
+                ctx.paths
+                    .recently_deleted_root()
+                    .join(entry_id)
+                    .join("instance"),
+                ctx.paths.instance_dir("pack").unwrap(),
+            )
+            .unwrap();
+        }
+
         #[test]
         fn reconcile_finishes_a_restore_that_crashed_before_the_rows_came_back() {
             let (ctx, root) = context();
@@ -4531,15 +4627,7 @@ $#
             let service = InstanceService::new(ctx.clone());
             service.delete("pack").unwrap();
             let entry = service.list_recently_deleted(DAYS).unwrap().remove(0);
-            // Crash simulation: folder moved back, rows not restored.
-            std::fs::rename(
-                ctx.paths
-                    .recently_deleted_root()
-                    .join(&entry.entry_id)
-                    .join("instance"),
-                ctx.paths.instance_dir("pack").unwrap(),
-            )
-            .unwrap();
+            move_folder_back_before_rows(&ctx, &entry.entry_id);
             assert!(service.list().unwrap().is_empty());
             let (trash, _) = fake_trash(root.join("bin"));
             service.cleanup_recently_deleted(&trash, DAYS);

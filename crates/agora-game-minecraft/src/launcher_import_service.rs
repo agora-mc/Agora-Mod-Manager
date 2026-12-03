@@ -25,13 +25,13 @@
 
 #[cfg(test)]
 use crate::hash::sha256_hex;
-use agora_core::ctx::Ctx;
 use agora_core::db::{
     self, find_instance_import_by_source, InstanceImportFileRecord, InstanceImportJob,
     InstanceImportRecord,
 };
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink::CancellationToken;
+use agora_core::{ctx::Ctx, instance_runtime::InstanceGuard};
 use agora_game_api::{GameHost, HostLock, ProgressEvent, ProgressPhase};
 
 use crate::health::{self, HealthScore};
@@ -40,7 +40,8 @@ use crate::launcher_import::{
     LoaderTuple,
 };
 use crate::loader_service::LoaderService;
-use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow};
+use crate::pack_inventory::{self, pack_state};
+use agora_core::models::{InstalledMod, InstanceManifest, InstanceRow, PackOwnership};
 use agora_core::recovery::{path_identity, PathIdentity};
 use agora_game_api::LaunchNetworkPolicy as NetworkPolicy;
 use serde::{Deserialize, Serialize};
@@ -310,8 +311,12 @@ fn copy_file_with_hash_control(
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn is_excluded_source_name(name: &str, is_directory: bool) -> bool {
-    agora_core::helpers::is_excluded_source_name(name, is_directory)
+fn is_excluded_source_name(name: &str, is_directory: bool, at_root: bool) -> bool {
+    (at_root
+        && name
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(pack_state::FILE_NAME))
+        || agora_core::helpers::is_excluded_source_name(name, is_directory)
 }
 
 fn unsafe_filesystem_entry(path: &Path) -> bool {
@@ -367,7 +372,7 @@ fn copy_payload_control(
             let fname = entry.file_name().to_string_lossy().into_owned();
 
             // Exclude known launcher/Agora control files and directories.
-            if is_excluded_source_name(&fname, file_type.is_dir()) {
+            if is_excluded_source_name(&fname, file_type.is_dir(), src_dir == src_root) {
                 continue;
             }
 
@@ -437,7 +442,7 @@ fn hash_payload(root: &Path) -> Result<Vec<InstanceImportFileRecord>, String> {
             }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_excluded_source_name(&name, file_type.is_dir()) {
+            if is_excluded_source_name(&name, file_type.is_dir(), dir == root) {
                 continue;
             }
             if file_type.is_dir() {
@@ -670,7 +675,7 @@ fn inventory_directory(
             provider: None,
             update_pinned: false,
             // Copied out of another launcher's instance, not user-added here.
-            pack_managed: true,
+            pack_managed: PackOwnership::Pack.pack_managed(),
             installed_as_dependency: false,
             filename,
             registry_id: None,
@@ -1503,26 +1508,40 @@ impl LauncherImportService {
         };
 
         // ── Acquire destination lock ─────────────────────────────────────
-        let lock = self
-            .ctx
-            .lock_async(
-                HostLock::Instance(dest_id.clone()),
-                "launcher-import-execute",
-            )
-            .await
-            .map_err(|e| LauncherError::Generic {
-                code: "ERR_LOCK_ACQUIRE".into(),
-                message: format!("Cannot lock instance '{}': {}", dest_id, e.message),
-            })?;
+        let lock = InstanceGuard::for_mutation_while_running_async(
+            &self.ctx,
+            dest_id,
+            "launcher-import-execute",
+        )
+        .await?;
 
         // ── Create import job ────────────────────────────────────────────
+        let final_path = self.ctx.paths.instances_root().join(dest_id);
+        let mut pack_state = if matches!(item.action, ItemAction::Update) {
+            let connection = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
+            let state = pack_state::read_instance(&final_path, &connection, dest_id)?;
+            let merged: Vec<&str> = state
+                .members
+                .iter()
+                .filter(|member| member.role == pack_state::PackRole::Merged)
+                .map(|member| member.source.display_name.as_str())
+                .collect();
+            if !merged.is_empty() {
+                return Err(LauncherError::Generic {
+                    code: "ERR_IMPORT_REFRESH_MERGED_PACKS".into(),
+                    message: format!("ERR_IMPORT_REFRESH_MERGED_PACKS: Launcher refresh would drop these merged packs: {}. Nothing was changed.", merged.join(", ")),
+                });
+            }
+            state
+        } else {
+            pack_state::PackState::default()
+        };
         let job_id = format!("import-job-{}", Uuid::new_v4());
         let staging_path = self
             .ctx
             .paths
             .staging_root()
             .join(format!(".agora-import-{dest_id}-{}", Uuid::new_v4()));
-        let final_path = self.ctx.paths.instances_root().join(dest_id);
         let quarantine_path = matches!(item.action, ItemAction::Update).then(|| {
             self.ctx
                 .paths
@@ -1705,7 +1724,12 @@ impl LauncherImportService {
             LauncherKind::Modrinth => "modrinth",
         };
         let pack_files_for_manifest =
-            crate::pack_inventory::collect_pack_inventory(&staging).unwrap_or_default();
+            pack_inventory::collect_pack_inventory(&staging).map_err(|message| {
+                LauncherError::Generic {
+                    code: "ERR_PACK_STATE_WRITE".into(),
+                    message,
+                }
+            })?;
         let pack_hash_for_manifest = if pack_files_for_manifest.is_empty() {
             None
         } else {
@@ -1746,7 +1770,7 @@ impl LauncherImportService {
         let manifest = InstanceManifest {
             manifest_version: agora_core::models::CURRENT_MANIFEST_VERSION,
             game_data: Default::default(),
-            pack_origin: Some(pack_origin),
+            pack_origin: Some(pack_origin.clone()),
             instance_id: dest_id.clone(),
             name: dest_name.clone(),
             minecraft_version: mc_version.clone(),
@@ -1761,6 +1785,13 @@ impl LauncherImportService {
             worlds,
             user_preferences: copied_memory_preferences(item, source_label),
         };
+
+        pack_state.set_base(
+            &pack_origin,
+            pack_inventory::baseline_files(pack_files_for_manifest, &manifest),
+            None,
+        );
+        pack_state::write_unpublished(&staging, &pack_state)?;
 
         agora_core::helpers::atomic_write_manifest(
             &staging.join("instance_manifest.json"),
@@ -1951,26 +1982,13 @@ impl LauncherImportService {
                     last_result: "imported".to_string(),
                 };
 
-                // ── Register: row, provenance and pack inventory together ─
-                // The import record is this import's receipt (recovery judges an interrupted job
-                // by its fingerprint), so it is written in the row's own transaction: never one
-                // without the other (MASTER_SPEC §32.4).
-                let pack_files = match crate::pack_inventory::collect_pack_inventory(&final_dir) {
-                    Ok(files) => Some(files),
-                    // The import stands without it; the next pack merge then has no baseline and
-                    // treats the files as the user's, which is the safe reading.
-                    Err(error) => {
-                        eprintln!("[launcher-import] no pack inventory for {dest_id}: {error}");
-                        None
-                    }
-                };
+                // The row, provenance and job receipt commit together (§32.4).
                 if let Err(e) = db::commit_instance_import(
                     &conn,
                     crate::GAME_ID,
                     &row,
                     &import_record,
                     &file_inventory,
-                    pack_files.as_deref(),
                     // The job's own id is its receipt: recovery finishes the job if, and only
                     // if, this transaction committed.
                     Some(&job_id),
@@ -2026,6 +2044,7 @@ impl LauncherImportService {
                 };
 
                 if final_dir.exists() {
+                    pack_state::materialize_legacy_baseline(&self.ctx, &lock, &final_dir)?;
                     agora_core::snapshot::create_snapshot(
                         &final_dir,
                         Some("Before launcher import update"),
@@ -2276,25 +2295,13 @@ impl LauncherImportService {
                     last_result: "updated".to_string(),
                 };
 
-                // ── Commit: row, provenance and pack inventory together ───
-                // One transaction: the new row is never kept with the old files (recovery restores
-                // the old files whenever the new import record, its receipt, is absent).
-                let pack_files = match crate::pack_inventory::collect_pack_inventory(&final_dir) {
-                    Ok(files) => Some(files),
-                    // The import stands without it; the next pack merge then has no baseline and
-                    // treats the files as the user's, which is the safe reading.
-                    Err(error) => {
-                        eprintln!("[launcher-import] no pack inventory for {dest_id}: {error}");
-                        None
-                    }
-                };
+                // When the job receipt is absent, recovery puts the old folder back.
                 if let Err(e) = db::commit_instance_import(
                     &conn,
                     crate::GAME_ID,
                     &row,
                     &import_record,
                     &file_inventory,
-                    pack_files.as_deref(),
                     // The job's own id is its receipt: recovery finishes the job if, and only
                     // if, this transaction committed.
                     Some(&job_id),
@@ -4150,6 +4157,55 @@ name=Dup Instance
     }
 
     #[tokio::test]
+    async fn a_launcher_refresh_refuses_to_drop_merged_packs() {
+        let ctx = test_ctx();
+        let svc = LauncherImportService::new(ctx.clone());
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("mods")).unwrap();
+        std::fs::write(source.path().join("mods/a.jar"), b"old").unwrap();
+        let mut item = runnable_plan_item(source.path(), "refresh-merged", 3, false, None);
+        let imported = svc.execute(plan_of(vec![item.clone()])).await.unwrap();
+        assert!(matches!(
+            imported.outcomes[0],
+            PerItemOutcome::Imported { .. }
+        ));
+        let conn = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        item.existing_import =
+            find_instance_import_by_source(&conn, "prism", "prism:test", "refresh-merged").unwrap();
+        assert!(item.existing_import.is_some());
+        item.action = ItemAction::Update;
+        item.fingerprint = plan_fingerprint(
+            &item.source_key,
+            item.launcher_kind,
+            &item.destination_id,
+            &item.action,
+            false,
+        );
+
+        let dir = ctx.paths.instance_dir("refresh-merged").unwrap();
+        let mut state = crate::pack_update::tests::pack_state_fixture("mods/a.jar", b"old");
+        let mut merged = state["members"][0].clone();
+        merged["member_id"] = "merged".into();
+        merged["role"] = "merged".into();
+        merged["source"]["display_name"] = "Test Kit".into();
+        state["members"].as_array_mut().unwrap().push(merged);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        std::fs::write(dir.join("agora-packs.json"), &bytes).unwrap();
+        std::fs::write(source.path().join("mods/a.jar"), b"new").unwrap();
+
+        let result = svc.execute(plan_of(vec![item])).await.unwrap();
+        match &result.outcomes[0] {
+            PerItemOutcome::Failed { error, .. } => assert!(
+                error.contains("ERR_IMPORT_REFRESH_MERGED_PACKS") && error.contains("Test Kit"),
+                "the refusal names the merged pack: {error}"
+            ),
+            other => panic!("expected a merged-pack refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dir.join("mods/a.jar")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join("agora-packs.json")).unwrap(), bytes);
+    }
+
+    #[tokio::test]
     async fn test_execute_reports_byte_progress_across_the_whole_run() {
         let sink = std::sync::Arc::new(agora_core::event_sink::CollectingProgressSink::new());
         let ctx = test_ctx().with_progress_sink(sink.clone());
@@ -4740,7 +4796,6 @@ name=Dup Instance
             },
             &[],
             None,
-            None,
         )
         .unwrap();
         // The second update's job, with the same plan fingerprint, cut off between its renames.
@@ -4994,7 +5049,6 @@ name=Dup Instance
                 last_result: "updated".into(),
             },
             &[],
-            None,
             None,
         )
         .unwrap();
@@ -5721,7 +5775,6 @@ name=Dup Instance
                 last_result: "updated".into(),
             },
             &[],
-            None,
             Some(job_id),
         )
         .unwrap();

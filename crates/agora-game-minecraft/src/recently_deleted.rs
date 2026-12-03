@@ -716,6 +716,10 @@ fn validate_dump(conn: &Connection, dumps: &[TableDump], original_id: &str) -> L
 /// Re-insert captured rows in one transaction (so a failure inserts nothing),
 /// optionally under a different instance id. Permission rows are skipped when
 /// the id changes.
+///
+/// Replaying captured `instance_pack_files` rows is a compatibility exception.
+/// An instance without `agora-packs.json` needs them for its lazy baseline.
+/// When the file exists, it is authoritative even after the rows are replayed.
 pub(crate) fn replay_db_state(
     conn: &mut Connection,
     dumps: &[TableDump],

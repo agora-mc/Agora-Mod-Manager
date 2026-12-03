@@ -3872,6 +3872,7 @@ pub fn list_instance_pack_files(
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+#[cfg(test)]
 pub fn delete_instance_pack_files(conn: &Connection, instance_id: &str) -> anyhow::Result<()> {
     conn.execute(
         "DELETE FROM instance_pack_files WHERE instance_id = ?1",
@@ -3884,6 +3885,7 @@ pub fn delete_instance_pack_files(conn: &Connection, instance_id: &str) -> anyho
 ///
 /// A pack install defines the whole set at once, so this is replace-all
 /// rather than incremental. Runs in a single transaction.
+#[cfg(any(test, feature = "test-support"))]
 pub fn replace_instance_pack_files(
     conn: &Connection,
     instance_id: &str,
@@ -3909,8 +3911,8 @@ pub fn replace_instance_pack_files(
     })
 }
 
-/// Register an imported instance: its row, its import record, (when given) its pack inventory and
-/// (when given) the import's receipt, in **one** transaction (MASTER_SPEC §32.4's receipt rule).
+/// Register an imported instance: its row, its import record and (when given) the import's receipt,
+/// in one transaction (MASTER_SPEC §32.4's receipt rule).
 /// The receipt is the import job's own id: recovery finishes the job if, and only if, it is there.
 /// (A record's fingerprint is not proof: two updates of one source with the same settings share it.)
 pub fn commit_instance_import(
@@ -3919,15 +3921,11 @@ pub fn commit_instance_import(
     row: &InstanceRow,
     record: &InstanceImportRecord,
     files: &[InstanceImportFileRecord],
-    pack_files: Option<&[InstancePackFile]>,
     receipt: Option<&str>,
 ) -> anyhow::Result<()> {
     in_one_transaction(conn, |tx| -> anyhow::Result<()> {
         upsert_instance(tx, game, row)?;
         replace_instance_import(tx, record, files)?;
-        if let Some(pack_files) = pack_files {
-            replace_instance_pack_files(tx, &row.instance_id, pack_files)?;
-        }
         if let Some(receipt) = receipt {
             tx.execute(
                 "INSERT INTO staged_apply_receipts (operation_id, created_at) VALUES (?1, ?2)",
@@ -4926,25 +4924,17 @@ mod tests {
         }
     }
 
-    /// The instance row, its import record (the import's receipt: recovery judges an interrupted
-    /// import by its fingerprint) and the pack inventory are one unit. A failure writing any of
-    /// them leaves every one as it was, so recovery never pairs old files with new metadata.
+    /// Recovery uses the receipt to decide whether the new folder and manifest stand.
     #[test]
-    fn an_imports_row_record_and_inventory_commit_together_or_not_at_all() {
+    fn an_imports_row_record_and_receipt_commit_together_or_not_at_all() {
         let (conn, _path) = test_db();
-        let pack = |sha: &str| InstancePackFile {
-            relative_path: "mods/a.jar".into(),
-            sha256: sha.into(),
-            size: 1,
-        };
         commit_instance_import(
             &conn,
             "minecraft",
             &import_test_row("Before"),
             &import_test_record("fp-old"),
             &[],
-            Some(&[pack("old")]),
-            None,
+            Some("old-receipt"),
         )
         .unwrap();
 
@@ -4960,8 +4950,7 @@ mod tests {
             &import_test_row("After"),
             &import_test_record("fp-new"),
             &[],
-            Some(&[pack("new")]),
-            None,
+            Some("new-receipt"),
         )
         .unwrap_err();
         assert!(error.to_string().contains("disk is full"), "{error}");
@@ -4970,8 +4959,8 @@ mod tests {
         assert_eq!(row.name, "Before", "the instance row is not the new one");
         let record = get_instance_import(&conn, "imported").unwrap().unwrap();
         assert_eq!(record.source_fingerprint, "fp-old");
-        let files = list_instance_pack_files(&conn, "imported").unwrap();
-        assert_eq!(files, vec![pack("old")]);
+        assert!(receipt_recorded(&conn, "old-receipt").unwrap());
+        assert!(!receipt_recorded(&conn, "new-receipt").unwrap());
     }
 
     #[test]

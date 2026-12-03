@@ -8,9 +8,10 @@ use crate::runtime_manager::RuntimeProgress;
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::game_host::{check_launch_policy, launch_network_policy_from_db};
-use agora_core::instance_runtime::{clear_failed_start, read as read_lease, RuntimeState};
+use agora_core::instance_runtime::{
+    clear_failed_start, read as read_lease, InstanceGuard, RuntimeState,
+};
 use agora_core::lkg::{classify_launch, LaunchEvents, LaunchOutcome};
-use agora_core::lock_manager::{LockGuard, LockResource};
 use agora_core::models::InstanceManifest;
 use agora_core::process_identity::{self, ProcessIdentity};
 use agora_core::process_session_manager::ProcessSession;
@@ -286,14 +287,12 @@ impl LaunchService {
     ) -> LauncherResult<LaunchResult> {
         self.ctx.admit_major_action()?;
         validate_instance_id(&request.instance_id)?;
-        let lock = self
-            .ctx
-            .lock_manager
-            .acquire_async(
-                LockResource::Instance(request.instance_id.clone()),
-                "launch",
-            )
-            .await?;
+        let lock = InstanceGuard::for_mutation_while_running_async(
+            &self.ctx,
+            &request.instance_id,
+            "launch",
+        )
+        .await?;
         self.launch_locked(request, progress, lock).await
     }
 
@@ -301,7 +300,7 @@ impl LaunchService {
         &self,
         request: LaunchRequest,
         progress: &dyn LaunchProgress,
-        lock: LockGuard,
+        lock: InstanceGuard,
     ) -> LauncherResult<LaunchResult> {
         progress.phase("loading-inputs", "Loading instance and account state");
         let started = Instant::now();
@@ -333,14 +332,12 @@ impl LaunchService {
     ) -> LauncherResult<LaunchResult> {
         self.ctx.admit_major_action()?;
         validate_instance_id(&request.instance_id)?;
-        let lock = self
-            .ctx
-            .lock_manager
-            .acquire_async(
-                LockResource::Instance(request.instance_id.clone()),
-                "launch-recovery",
-            )
-            .await?;
+        let lock = InstanceGuard::for_mutation_while_running_async(
+            &self.ctx,
+            &request.instance_id,
+            "launch-recovery",
+        )
+        .await?;
         match action {
             LaunchRecoveryAction::None => {}
             LaunchRecoveryAction::ProvisionJava { major } => {
@@ -569,7 +566,7 @@ impl LaunchService {
         &self,
         request: LaunchInputs,
         progress: &dyn LaunchProgress,
-        lock: LockGuard,
+        lock: InstanceGuard,
     ) -> LauncherResult<LaunchResult> {
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let _op_handle = self.ctx.operation_manager.register_for_instance(
@@ -591,6 +588,13 @@ impl LaunchService {
                         .unwrap_or_else(|| "The initial recovery snapshot failed.".into()),
                 });
             }
+        }
+        if request.manifest.pack_origin.is_some() {
+            crate::pack_inventory::pack_state::materialize_legacy_baseline(
+                &self.ctx,
+                &lock,
+                &request.game_dir,
+            )?;
         }
         progress.phase("checking-health", "Checking instance health");
         let health_started = Instant::now();
@@ -659,7 +663,7 @@ impl LaunchService {
                     &self.ctx.paths,
                     &request.instance_id,
                     &lease_generation,
-                    &lock,
+                    lock.lock(),
                 );
                 return Err(error);
             }
@@ -930,7 +934,7 @@ impl LaunchService {
                     &self.ctx.paths,
                     &request.instance_id,
                     &lease_generation,
-                    &lock,
+                    lock.lock(),
                 );
                 return Err(error);
             }

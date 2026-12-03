@@ -3235,7 +3235,10 @@ pub(crate) fn validate_relative_path(relative_path: &str) -> Result<(), String> 
     // The scope itself is validated separately (against the snapshot's own
     // recorded roots). This guard only keeps a path out of Agora's own
     // coordination folders, whatever the game's scope is.
-    if root.starts_with(".agora") && root != LOADOUTS_SCOPE_ROOT {
+    if root.starts_with(".agora")
+        && root != LOADOUTS_SCOPE_ROOT
+        && root != crate::pack_state::DISPLACED_DIR
+    {
         return Err(format!(
             "snapshot path is inside Agora's own state: {relative_path}"
         ));
@@ -3609,7 +3612,9 @@ pub(crate) fn validate_scope_root(name: &str) -> Result<(), String> {
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
-        || (name.starts_with(".agora") && name != LOADOUTS_SCOPE_ROOT)
+        || (name.starts_with(".agora")
+            && name != LOADOUTS_SCOPE_ROOT
+            && name != crate::pack_state::DISPLACED_DIR)
         || agora_game_api::RelPath::strict(name).is_err()
     {
         return Err(format!("invalid snapshot scope root {name:?}"));

@@ -1,10 +1,12 @@
 use crate::content_bridge::{EnrichOptions, EnrichTarget, MetadataSource};
 use crate::hash::{sha1_hex, sha256_hex, sha512_hex};
 use crate::override_sanitizer::OverridePolicy;
+use crate::pack_inventory::{self, pack_state};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::event_sink::{OperationId, ProgressEvent, ProgressPhase, ProgressSink};
 use agora_core::models::{
-    InstalledMod, InstanceManifest, PackOrigin, PackPlatform, CURRENT_MANIFEST_VERSION,
+    InstalledMod, InstanceManifest, PackOrigin, PackOwnership, PackPlatform,
+    CURRENT_MANIFEST_VERSION,
 };
 use agora_core::{ctx::Ctx, staged_apply::new_instance};
 use serde::{Deserialize, Serialize};
@@ -359,7 +361,7 @@ fn inventory_pack_content(
             provider: None,
             update_pinned: false,
             // Inventoried from the .mrpack index: contributed by the pack.
-            pack_managed: true,
+            pack_managed: PackOwnership::Pack.pack_managed(),
             installed_as_dependency: false,
             filename,
             registry_id: None,
@@ -668,7 +670,7 @@ fn cleanup_staging(target: &ImportTarget) {
 
 /// Publish a completed staged import.  `rename` is atomic because both paths
 /// are direct children of the same instances root.
-fn finalize_import(target: &ImportTarget) -> LauncherResult<()> {
+fn finalize_import(target: &ImportTarget, archive: Option<&Path>) -> LauncherResult<()> {
     if target.final_dir.exists() {
         return Err(import_error(
             "ERR_INSTANCE_EXISTS",
@@ -677,6 +679,35 @@ fn finalize_import(target: &ImportTarget) -> LauncherResult<()> {
                 target.instance_id
             ),
         ));
+    }
+    let manifest_path = target.staging_dir.join("instance_manifest.json");
+    let mut manifest = agora_core::helpers::read_manifest(&manifest_path)?;
+    if let Some(origin) = manifest.pack_origin.as_mut() {
+        let files = pack_inventory::collect_pack_inventory(&target.staging_dir)
+            .map_err(|error| import_error("ERR_PACK_STATE_WRITE", error))?;
+        origin.pack_content_hash =
+            (!files.is_empty()).then(|| pack_inventory::pack_content_hash(&files));
+        let archive_sha256 = archive
+            .map(agora_core::helpers::hash_file_sha256)
+            .transpose()
+            .map_err(|error| {
+                import_error(
+                    "ERR_PACK_STATE_WRITE",
+                    format!("Cannot hash the imported pack archive: {error}"),
+                )
+            })?;
+        let mut state = pack_state::PackState::default();
+        let baseline = pack_inventory::baseline_files(files, &manifest);
+        state.set_base(
+            manifest
+                .pack_origin
+                .as_ref()
+                .expect("pack origin was present"),
+            baseline,
+            archive_sha256,
+        );
+        pack_state::write_unpublished(&target.staging_dir, &state)?;
+        agora_core::helpers::atomic_write_manifest(&manifest_path, &manifest)?;
     }
     // Published, not yet registered: the caller registers it (`new_instance::commit_with_receipt`),
     // and until then a crash leaves it for the next start to remove.
@@ -828,6 +859,14 @@ fn copy_directory_excluding_top_level(
 /// Whether an instance-relative path is, or is inside, one of Agora's own crash records.
 fn reserved(relative: &str) -> bool {
     new_instance::is_reserved_name(relative)
+        || relative
+            .split(['/', '\\'])
+            .find(|part| !part.is_empty() && *part != ".")
+            .is_some_and(|part| {
+                let part = part.trim_end_matches(['.', ' ']);
+                part.eq_ignore_ascii_case(pack_state::FILE_NAME)
+                    || part.eq_ignore_ascii_case(pack_state::DISPLACED_DIR)
+            })
 }
 
 /// The instance-relative path of `name` inside the folder at `relative` (`""` is the top).
@@ -1336,7 +1375,7 @@ pub fn import_mrpack_inner(
             return Err(error);
         }
     };
-    if let Err(error) = finalize_import(&target) {
+    if let Err(error) = finalize_import(&target, Some(mrpack_path)) {
         cleanup_staging(&target);
         return Err(error);
     }
@@ -2033,7 +2072,7 @@ pub fn import_prism_zip_named(
             return Err(error);
         }
     };
-    if let Err(error) = finalize_import(&target) {
+    if let Err(error) = finalize_import(&target, None) {
         cleanup_staging(&target);
         return Err(error);
     }
@@ -2288,7 +2327,7 @@ pub fn import_directory_named(
         cleanup_staging(&target);
         return Err(error);
     }
-    if let Err(error) = finalize_import(&target) {
+    if let Err(error) = finalize_import(&target, None) {
         cleanup_staging(&target);
         return Err(error);
     }
@@ -2578,7 +2617,7 @@ pub fn import_technic_solder_pack(
             code: "ERR_IMPORT_WRITE".into(),
             message: format!("Cannot write manifest: {e}"),
         })?;
-        finalize_import(&target)?;
+        finalize_import(&target, None)?;
         Ok(imported_mods)
     })();
     match result {
@@ -2726,7 +2765,7 @@ pub fn import_technic_zip_pack(
             code: "ERR_IMPORT_WRITE".into(),
             message: format!("Cannot write manifest: {e}"),
         })?;
-        finalize_import(&target)?;
+        finalize_import(&target, None)?;
         Ok(imported_mods)
     })();
     match result {
@@ -4846,7 +4885,7 @@ pub fn import_provider_pack(
             manifest_json,
         )
         .map_err(|e| import_error("ERR_IMPORT_WRITE", format!("Cannot write manifest: {e}")))?;
-        finalize_import(&target)?;
+        finalize_import(&target, None)?;
         Ok(imported)
     })();
 
