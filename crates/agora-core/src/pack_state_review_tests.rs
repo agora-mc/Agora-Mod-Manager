@@ -3,7 +3,7 @@
 //! Each test asserts the behavior required by §34.3 and is named after the
 //! defect it exposes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use crate::pack_state::{
     self, BaselineFile, FileLayer, LayerSource, PackMember, PackPins, PackRevision, PackRole,
-    PackSource, PackState, DISPLACED_DIR, ERR_PACK_STATE_INVALID, FILE_NAME, FORMAT_VERSION,
+    PackSource, PackState, DISPLACED_DIR, ERR_PACK_STATE_INVALID, FILE_NAME,
 };
 
 fn valid_sha(ch: char) -> String {
@@ -46,18 +46,18 @@ fn base_member(baseline: Vec<BaselineFile>) -> PackMember {
 
 fn state_with_layers(layers: BTreeMap<String, Vec<FileLayer>>) -> PackState {
     PackState {
-        format_version: FORMAT_VERSION,
         members: vec![base_member(vec![BaselineFile {
             path: "config/a.toml".into(),
             sha256: valid_sha('a'),
             size: 4,
             project: None,
+            provider: None,
             version_id: None,
         }])],
-        overrides: BTreeMap::new(),
-        user_wanted: BTreeSet::new(),
-        same_mod: Vec::new(),
         layers,
+        // Everything else is the empty state this fixture always meant; the
+        // state grew fields after it was written.
+        ..PackState::default()
     }
 }
 
