@@ -1,7 +1,10 @@
 use super::*;
 use crate::loader_manifests::{LoaderCatalog, LoaderEntry, LoaderReleaseChannel};
 use crate::migration_report::{NoopSuccessorLookup, SupportInfo};
-use agora_core::models::InstanceRow;
+use agora_core::{
+    db as core_db, helpers as core_helpers,
+    models::{InstanceRow, CURRENT_MANIFEST_VERSION},
+};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Mutex;
@@ -17,7 +20,7 @@ fn test_ctx() -> (Ctx, std::path::PathBuf) {
         uuid::Uuid::new_v4()
     ));
     let ctx = crate::testing_context(root.clone());
-    agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+    core_db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
     (ctx, root)
 }
 
@@ -172,7 +175,7 @@ fn seed(ctx: &Ctx, instance_id: &str, loader: &str, loader_version: &str, items:
     let dir = ctx.paths.instance_dir(instance_id).unwrap();
     std::fs::create_dir_all(dir.join("mods")).unwrap();
     let mut manifest = InstanceManifest {
-        manifest_version: agora_core::models::CURRENT_MANIFEST_VERSION,
+        manifest_version: CURRENT_MANIFEST_VERSION,
         game_data: Default::default(),
         pack_origin: None,
         instance_id: instance_id.into(),
@@ -247,12 +250,12 @@ fn seed(ctx: &Ctx, instance_id: &str, loader: &str, loader_version: &str, items:
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db()).unwrap();
-    agora_core::db::upsert_instance(&conn, crate::GAME_ID, &row).unwrap();
+    let conn = core_db::local_state_connection(&ctx.paths.local_state_db()).unwrap();
+    core_db::upsert_instance(&conn, crate::GAME_ID, &row).unwrap();
 }
 
 fn read_manifest(ctx: &Ctx, instance_id: &str) -> InstanceManifest {
-    agora_core::helpers::read_manifest(&ctx.paths.instance_manifest(instance_id).unwrap()).unwrap()
+    core_helpers::read_manifest(&ctx.paths.instance_manifest(instance_id).unwrap()).unwrap()
 }
 
 struct CatalogOverrideReset;
@@ -700,7 +703,7 @@ async fn vanilla_migration_must_not_retain_or_receive_loader_version() {
 #[test]
 fn is_exact_noop_and_already_at_target_build_must_not_read_empty_inputs_as_match() {
     let mut manifest = InstanceManifest {
-        manifest_version: agora_core::models::CURRENT_MANIFEST_VERSION,
+        manifest_version: CURRENT_MANIFEST_VERSION,
         game_data: Default::default(),
         pack_origin: None,
         instance_id: "empty-check".into(),
