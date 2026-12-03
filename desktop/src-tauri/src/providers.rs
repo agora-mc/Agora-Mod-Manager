@@ -179,6 +179,8 @@ pub async fn browse_search(
     sort: Option<String>,
     mc_version: Option<String>,
     loader: Option<String>,
+    // Only Agora catalog packs marked as Kits (MASTER_SPEC §34.1 item 5).
+    kits_only: Option<bool>,
     provider_filters: Option<
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>,
     >,
@@ -198,6 +200,7 @@ pub async fn browse_search(
             sort,
             mc_version,
             loader,
+            kits_only: kits_only.unwrap_or(false),
             provider_filters: provider_filters.unwrap_or_default(),
         },
     )

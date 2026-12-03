@@ -90,6 +90,9 @@ pub struct BrowseFilters {
     pub sort: String,
     pub mc_version: Option<String>,
     pub loader: Option<String>,
+    /// Only Agora catalog packs marked as Kits (MASTER_SPEC §34.1 item 5).
+    #[serde(default)]
+    pub kits_only: bool,
     /// Values for providers' own declared filters, by provider id then
     /// filter id.
     #[serde(default)]

@@ -1570,3 +1570,72 @@ test('the card score line is plain text, not vote buttons', async ({ page }) => 
   await expect(stats).toHaveAttribute('title', /Net score 5/);
   await expect(stats.locator('button, a, svg')).toHaveCount(0);
 });
+
+/** A catalog pack card. `packRole` is the manifest's Kit marker, when it has one. */
+function packItem(id: string, name: string, packRole: string | null = null) {
+  return {
+    ...item(id, name),
+    contentType: 'pack',
+    registryItem: {
+      ...item(id, name).registryItem,
+      content_type: 'pack',
+      download_strategy: 'curated_pack',
+      pack_role: packRole,
+    },
+  };
+}
+
+test('the Kits filter narrows to catalog packs marked as Kits, which wear a Kit label', async ({ page }) => {
+  await installBrowseMock(page);
+  const initial = await openBrowse(page);
+  await resolveCall(page, initial, {
+    items: [packItem('essentials', 'Essentials', 'kit'), packItem('community-survival', 'Community Survival'), item('sodium', 'Sodium')],
+    total: 3,
+    page: 0,
+    hasMore: false,
+  });
+
+  const kitCard = page.locator('li.browse-list-card', { hasText: 'Essentials' });
+  await expect(kitCard).toBeVisible();
+  await expect(kitCard.locator('.browse-curated-badge', { hasText: 'Kit' })).toBeVisible();
+  const ordinaryPackCard = page.locator('li.browse-list-card', { hasText: 'Community Survival' });
+  await expect(ordinaryPackCard.locator('.browse-curated-badge', { hasText: 'Kit' })).toHaveCount(0);
+
+  await page.getByRole('switch', { name: 'Kits' }).click();
+
+  // The filter is part of the query, not a client-side sift of one page: a Kit
+  // on a later page must still be reachable.
+  let kitsCall = -1;
+  await expect.poll(async () => {
+    kitsCall = await page.evaluate(() => {
+      const calls = (window as any).__browseCalls as Array<{ args: Record<string, unknown> }>;
+      return calls.findIndex((call, index) => index !== 0 && call.args.kitsOnly === true);
+    });
+    return kitsCall;
+  }).toBeGreaterThanOrEqual(1);
+  await resolveCall(page, kitsCall, {
+    items: [packItem('essentials', 'Essentials', 'kit')],
+    total: 1,
+    page: 0,
+    hasMore: false,
+  });
+
+  await expect(page.locator('li.browse-list-card', { hasText: 'Essentials' })).toBeVisible();
+  await expect(page.getByText('Community Survival')).toHaveCount(0);
+  await expect(page.getByText('Sodium', { exact: true })).toHaveCount(0);
+});
+
+test('the Kits filter is not offered when only live sources answer', async ({ page }) => {
+  // Modrinth packs carry no Kit marker, and Browse must never guess one.
+  await installBrowseMock(page);
+  await overrideCommands(page, {
+    get_registry_status: {
+      has_cached_db: false, cached_tag: null, cached_schema_version: null,
+      latest_tag: 'test', update_available: false, checked: true,
+      message: 'No catalog yet.',
+    },
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Browse', exact: true }).click();
+  await expect(page.getByRole('switch', { name: 'Kits' })).toHaveCount(0);
+});

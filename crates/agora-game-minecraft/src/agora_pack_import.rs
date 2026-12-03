@@ -2817,6 +2817,7 @@ mod tests {
             source_updated_at: None,
             modrinth_id: None,
             download_sources_json: sources.map(str::to_string),
+            pack_role: None,
             recommendation_reason: None,
             recommendation_overlap: None,
         }
