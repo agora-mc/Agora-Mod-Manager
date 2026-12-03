@@ -24,6 +24,8 @@ mod dependencies;
 mod files;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod review_tests;
 
 /// Capture under a consistent read. Inventory paths are physical instance-relative
 /// paths and include any available content-addressed displaced files.
