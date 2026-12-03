@@ -428,7 +428,7 @@ pub fn satisfies_dependency(item: &InstalledMod, on_disk: &HashSet<String>) -> b
 }
 
 /// Return every loader-visible ID supplied by an installed physical JAR.
-fn installed_mod_ids(mod_entry: &InstalledMod, aliases: &AliasMap) -> HashSet<String> {
+pub fn installed_mod_ids(mod_entry: &InstalledMod, aliases: &AliasMap) -> HashSet<String> {
     mod_entry
         .mod_jar_id
         .iter()

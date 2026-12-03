@@ -186,7 +186,7 @@
 //! The planner below implements the full table, including 4b, 8b, 9, 10, 11, and
 //! the disabled-aware merge for 12.
 
-use agora_core::db::InstancePackFile;
+pub(crate) use agora_core::db::InstancePackFile;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

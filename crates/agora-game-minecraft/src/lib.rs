@@ -61,6 +61,7 @@ pub mod pack_file_import;
 pub mod pack_install;
 pub mod pack_inventory;
 pub mod pack_merge;
+pub mod pack_planner;
 pub mod pack_update;
 pub mod package;
 pub mod plugin_backend;

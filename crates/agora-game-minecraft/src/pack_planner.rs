@@ -1,0 +1,506 @@
+//! Pure desired state for pack membership changes. The caller resolves artifacts,
+//! gathers the instance snapshot, and stages the resulting file and state changes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sha2::{Digest, Sha256};
+
+use crate::content_bridge::{subdir_for_content_type, tracked_content_type};
+use crate::health::{AliasMap, JarDeps};
+use crate::pack_inventory::{
+    pack_state::{
+        ContentIdentity, FileLayer, LayerSource, PackMember, PackPins, PackRole, PackState,
+        PlayerOverride, SameModAnswer, DISPLACED_DIR,
+    },
+    InstalledMod, ProviderOrigin,
+};
+use crate::pack_merge::{
+    is_disabled, logical_path, physical_path, plan_pack_update, ConflictKind, InstancePackFile,
+    PackMergePlan,
+};
+
+mod content;
+mod dependencies;
+mod files;
+#[cfg(test)]
+mod tests;
+
+/// Capture under a consistent read. Inventory paths are physical instance-relative
+/// paths and include any available content-addressed displaced files.
+pub struct CurrentState<'a> {
+    /// The four content lists, with their content type set from the manifest list.
+    pub entries: &'a [InstalledMod],
+    pub inventory: &'a BTreeMap<String, String>,
+    pub pack_state: &'a PackState,
+    /// Entries for prior members, including versions that are not deployed.
+    /// Baseline rows are still usable when an artifact has no metadata.
+    pub member_entries: &'a BTreeMap<String, Vec<InstalledMod>>,
+    /// Optional parsed metadata keyed by the exact artifact hash. Supplies
+    /// version requirements and nested versions that flat manifest fields lose.
+    pub jar_metadata: &'a BTreeMap<String, JarDeps>,
+    pub aliases: &'a AliasMap,
+    pub runtime: &'a PackPins,
+    pub manifest_sha256: &'a str,
+    /// The hash of the sidecar bytes. None means it was absent (including lazy reads).
+    pub pack_state_file_sha256: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Change {
+    Add {
+        member: PackMember,
+        entries: Vec<InstalledMod>,
+    },
+    Update {
+        member: PackMember,
+        entries: Vec<InstalledMod>,
+    },
+    Remove(String),
+    Detach(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewChoices {
+    /// Exact selected artifact hash, or None to keep a deletion.
+    pub versions: BTreeMap<ContentIdentity, Option<String>>,
+    /// Exact selected file hash, or None to leave the file absent.
+    pub files: BTreeMap<String, Option<String>>,
+    pub same_mod: Vec<SameModAnswer>,
+    pub apply_anyway: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionReason {
+    DifferentVersions,
+    RemovedVsModified,
+    ModifiedVsRemoved,
+    OverrideUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Version {
+        identity: ContentIdentity,
+        reason: VersionReason,
+        /// None is the absent version. Every option is selectable.
+        options: Vec<Option<String>>,
+        default: Option<String>,
+        selected: Option<String>,
+    },
+    File {
+        path: String,
+        reason: ConflictKind,
+        options: Vec<Option<String>>,
+        default: Option<String>,
+        selected: Option<String>,
+    },
+    SameMod {
+        primary_id: String,
+        first: ContentIdentity,
+        second: ContentIdentity,
+    },
+    ApplyAnyway {
+        /// The review defaults to declining application.
+        selected: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Issue {
+    VersionDifference {
+        identity: ContentIdentity,
+    },
+    PackPinNotMet {
+        member_id: String,
+        path: Option<String>,
+        expected: String,
+        actual: Option<String>,
+    },
+    RequiredDependency {
+        path: String,
+        dependency: String,
+        wrong_version: bool,
+    },
+    DeclaredIncompatibility {
+        path: String,
+        incompatible: String,
+    },
+    CannotVerify {
+        path: String,
+        dependency: Option<String>,
+    },
+    RetainedDependency {
+        path: String,
+        required_by: String,
+        dependency: String,
+    },
+    ProvidedIdCollision {
+        id: String,
+        identities: Vec<ContentIdentity>,
+    },
+    PathCollision {
+        path: String,
+    },
+    MissingBytes {
+        path: String,
+        sha256: String,
+    },
+    MissingOverride {
+        identity: ContentIdentity,
+        version_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileSource {
+    Live(String),
+    Member { member_id: String, path: String },
+    Displaced(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredFile {
+    pub sha256: String,
+    pub source: FileSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    pub manifest_sha256: String,
+    /// The logical state hash also covers baselines read lazily from the database.
+    pub pack_state_sha256: String,
+    pub pack_state_file_sha256: Option<String>,
+    /// None records absence, including at destinations and disabled variants.
+    pub paths: BTreeMap<String, Option<String>>,
+}
+
+impl Fingerprint {
+    pub fn hash_pack_state(state: &PackState) -> Result<String, serde_json::Error> {
+        serde_json::to_vec(state).map(|bytes| hex::encode(Sha256::digest(bytes)))
+    }
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    pub entries: Vec<InstalledMod>,
+    pub pack_state: PackState,
+    /// Desired inventory. Apply can compare it with the original inventory in
+    /// `fingerprint.paths` to obtain writes and removals. Displacements are separate.
+    pub files: BTreeMap<String, DesiredFile>,
+    /// Hash -> bytes to keep in the displaced store before applying file changes.
+    pub displace: BTreeMap<String, FileSource>,
+    pub decisions: Vec<Decision>,
+    /// Findings are additive. An entry with metadata and no finding is OK.
+    pub issues: Vec<Issue>,
+    pub fingerprint: Fingerprint,
+    pub already_installed: bool,
+    pub broken: bool,
+    pub applicable: bool,
+}
+
+struct Transition<'a> {
+    previous: Option<&'a PackMember>,
+    incoming: Option<(PackMember, Vec<InstalledMod>)>,
+    detach: bool,
+    already_installed: bool,
+}
+
+impl<'a> Transition<'a> {
+    fn new(state: &'a PackState, change: Change) -> Result<Self, String> {
+        let find = |id: &str| state.members.iter().find(|member| member.member_id == id);
+        let detach = matches!(&change, Change::Detach(_));
+        let (previous, incoming, detach, already_installed) = match change {
+            Change::Add {
+                mut member,
+                entries,
+            } => {
+                let existing = state.members.iter().find(|existing| {
+                    existing.source.provider == member.source.provider
+                        && (member.source.project.is_some()
+                            && existing.source.project == member.source.project
+                            || member.revision.archive_sha256.is_some()
+                                && existing.revision.archive_sha256
+                                    == member.revision.archive_sha256)
+                });
+                let same_revision = existing.is_some_and(|existing| {
+                    existing.revision == member.revision
+                        && (member.revision.version_id.is_some()
+                            || member.revision.archive_sha256.is_some()
+                            || existing.baseline == member.baseline)
+                });
+                if same_revision {
+                    (None, None, false, true)
+                } else {
+                    if let Some(existing) = existing {
+                        preserve_member(existing, &mut member);
+                    } else if find(&member.member_id).is_some()
+                        || (member.role == PackRole::Base && state.base().is_some())
+                    {
+                        return Err(format!("Duplicate pack member {}", member.member_id));
+                    }
+                    (existing, Some((member, entries)), false, false)
+                }
+            }
+            Change::Update {
+                mut member,
+                entries,
+            } => {
+                let existing = find(&member.member_id)
+                    .ok_or_else(|| format!("Unknown pack member {}", member.member_id))?;
+                preserve_member(existing, &mut member);
+                (Some(existing), Some((member, entries)), false, false)
+            }
+            Change::Remove(id) | Change::Detach(id) => {
+                let existing = find(&id).ok_or_else(|| format!("Unknown pack member {id}"))?;
+                if !detach && existing.role == PackRole::Base {
+                    return Err("Detach the base pack to retain its content".into());
+                }
+                (Some(existing), None, detach, false)
+            }
+        };
+        Ok(Self {
+            previous,
+            incoming,
+            detach,
+            already_installed,
+        })
+    }
+
+    fn next_state(&self, old: &PackState) -> PackState {
+        let mut state = old.clone();
+        if let Some(previous) = self.previous {
+            let index = state
+                .members
+                .iter()
+                .position(|member| member.member_id == previous.member_id)
+                .expect("previous member came from this state");
+            if let Some((incoming, _)) = &self.incoming {
+                state.members[index] = incoming.clone();
+            } else {
+                state.members.remove(index);
+            }
+        } else if let Some((incoming, _)) = &self.incoming {
+            state.members.push(incoming.clone());
+        }
+        state
+    }
+}
+
+fn preserve_member(existing: &PackMember, incoming: &mut PackMember) {
+    incoming.member_id.clone_from(&existing.member_id);
+    incoming.role = existing.role;
+    incoming.kit = existing.kit;
+    incoming.installed_at.clone_from(&existing.installed_at);
+    incoming.adapted_to.clone_from(&existing.adapted_to);
+}
+
+struct Planner<'a> {
+    current: CurrentState<'a>,
+    choices: &'a ReviewChoices,
+    plan: Plan,
+}
+
+/// Plan from caller-owned data only. Decisions with defaults populate the preview
+/// immediately. Unanswered same-mod questions always prevent application.
+pub fn plan_pack_change(
+    current: CurrentState<'_>,
+    change: Change,
+    choices: &ReviewChoices,
+) -> Result<Plan, String> {
+    let transition = Transition::new(current.pack_state, change)?;
+    let pack_state = transition.next_state(current.pack_state);
+    for member in current.pack_state.members.iter().chain(&pack_state.members) {
+        let mut paths = BTreeSet::new();
+        for baseline in &member.baseline {
+            let path = agora_game_api::RelPath::strict(baseline.path.as_str())
+                .map_err(|error| error.to_string())?;
+            if path.as_str() != baseline.path
+                || !paths.insert(path.as_str().to_owned())
+                || is_state_path(path.as_str())
+                || !safe_hash_component(&baseline.sha256)
+            {
+                return Err(format!("Invalid or duplicate pack path {}", baseline.path));
+            }
+        }
+    }
+    let mut planner = Planner {
+        plan: Plan {
+            pack_state,
+            entries: current.entries.to_vec(),
+            files: current
+                .inventory
+                .iter()
+                .map(|(path, sha256)| {
+                    (
+                        path.clone(),
+                        DesiredFile {
+                            sha256: sha256.clone(),
+                            source: FileSource::Live(path.clone()),
+                        },
+                    )
+                })
+                .collect(),
+            displace: BTreeMap::new(),
+            decisions: Vec::new(),
+            issues: Vec::new(),
+            fingerprint: Fingerprint {
+                manifest_sha256: current.manifest_sha256.into(),
+                pack_state_sha256: Fingerprint::hash_pack_state(current.pack_state)
+                    .map_err(|error| error.to_string())?,
+                pack_state_file_sha256: current.pack_state_file_sha256.map(str::to_owned),
+                paths: BTreeMap::new(),
+            },
+            already_installed: transition.already_installed,
+            broken: false,
+            applicable: true,
+        },
+        current,
+        choices,
+    };
+    if transition.already_installed {
+        return Ok(planner.plan);
+    }
+    planner.plan_content(&transition)?;
+    planner.plan_files(&transition)?;
+    planner.check_runtime_pins();
+    planner.plan.broken = planner.plan.issues.iter().any(|issue| {
+        matches!(
+            issue,
+            Issue::RequiredDependency { .. } | Issue::PackPinNotMet { .. }
+        )
+    });
+    if planner.plan.issues.iter().any(|issue| {
+        matches!(
+            issue,
+            Issue::RequiredDependency { .. } | Issue::PackPinNotMet { path: Some(_), .. }
+        )
+    }) {
+        planner.plan.decisions.push(Decision::ApplyAnyway {
+            selected: choices.apply_anyway,
+        });
+    }
+    planner.plan.applicable = (!planner.plan.broken || choices.apply_anyway)
+        && !planner
+            .plan
+            .decisions
+            .iter()
+            .any(|decision| matches!(decision, Decision::SameMod { .. }))
+        && !planner.plan.issues.iter().any(|issue| {
+            matches!(
+                issue,
+                Issue::MissingBytes { .. }
+                    | Issue::MissingOverride { .. }
+                    | Issue::PathCollision { .. }
+                    | Issue::PackPinNotMet { path: None, .. }
+            )
+        });
+    Ok(planner.plan)
+}
+
+impl Planner<'_> {
+    fn observe(&mut self, path: &str) -> Option<&str> {
+        let hash = self.current.inventory.get(path);
+        self.plan
+            .fingerprint
+            .paths
+            .insert(path.to_owned(), hash.cloned());
+        hash.map(String::as_str)
+    }
+
+    fn check_runtime_pins(&mut self) {
+        for member in &self.plan.pack_state.members {
+            let pins = member.adapted_to.as_ref().unwrap_or(&member.pins);
+            let have = self.current.runtime;
+            for (name, want, have) in [
+                ("minecraft", &pins.minecraft, &have.minecraft),
+                ("loader", &pins.loader, &have.loader),
+                ("loader_version", &pins.loader_version, &have.loader_version),
+            ] {
+                if let Some(want) = want.as_ref().filter(|_| want != have) {
+                    self.plan.issues.push(Issue::PackPinNotMet {
+                        member_id: member.member_id.clone(),
+                        path: None,
+                        expected: format!("{name}={want}"),
+                        actual: have.as_ref().map(|have| format!("{name}={have}")),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn is_state_path(path: &str) -> bool {
+    let root = path.split('/').next().unwrap_or_default();
+    [DISPLACED_DIR, "instance_manifest.json", "agora-packs.json"]
+        .iter()
+        .any(|reserved| root.eq_ignore_ascii_case(reserved))
+}
+
+fn safe_hash_component(hash: &str) -> bool {
+    !hash.is_empty()
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn displaced_path(hash: &str) -> String {
+    format!("{DISPLACED_DIR}/{hash}")
+}
+
+fn entry_path(entry: &InstalledMod) -> String {
+    physical_path(
+        &format!(
+            "{}/{}",
+            subdir_for_content_type(&entry.content_type),
+            logical_path(&entry.filename)
+        ),
+        entry.enabled,
+    )
+}
+
+fn same_hash(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+fn content_identity(entry: &InstalledMod) -> ContentIdentity {
+    if let Some(origin) = &entry.provider {
+        return project_identity(&origin.provider_id, &origin.project_id);
+    }
+    if let Some(project) = &entry.modrinth_id {
+        return project_identity("modrinth", project);
+    }
+    if let Some(project) = &entry.registry_id {
+        return project_identity("agora", project);
+    }
+    ContentIdentity::Sha256(entry.sha256.to_ascii_lowercase())
+}
+
+fn project_identity(provider: &str, project: &str) -> ContentIdentity {
+    if provider == "agora" {
+        ContentIdentity::Project(project.into())
+    } else {
+        ContentIdentity::ProviderProject {
+            provider: provider.into(),
+            project: project.into(),
+        }
+    }
+}
+
+/// Reuse the three-way classification when paths have already been matched.
+/// Normalizing the compared paths here does not match any content identities.
+fn three_way(
+    path: &str,
+    base: Option<&str>,
+    theirs: Option<&str>,
+    ours: Option<(&str, &str)>,
+) -> PackMergePlan {
+    let file = |relative_path: &str, sha256: &str| InstancePackFile {
+        relative_path: relative_path.into(),
+        sha256: sha256.into(),
+        size: 0,
+    };
+    let base = base.map(|hash| file(path, hash));
+    let theirs = theirs.map(|hash| file(path, hash));
+    let ours = ours.map(|(path, hash)| file(path, hash));
+    plan_pack_update(base.as_slice(), theirs.as_slice(), ours.as_slice())
+}

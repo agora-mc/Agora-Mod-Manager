@@ -6053,14 +6053,19 @@ launcher refresh of an instance that has merged members is refused with its own 
 
 ### 34.4 One planner for every operation
 Desired state, per content identity (project id when known, else exact file hash):
-1. the player deleted it (three-way "ours deleted") -> absent;
+1. the player deleted it (three-way "ours deleted") -> absent unless another member re-added
+   it. If the member now ships changed bytes, offer the existing `RemovedVsModified` choice
+   to restore it, defaulting to keeping the deletion;
 2. a player override -> that version;
 3. else the members that want it: one version -> that one; several -> the recorded choice, or a review
    conflict defaulting to what is installed;
 4. `user_wanted` with no member -> stays.
 
-Look-alikes without a shared identity are a review question (§34.1 item 6). Files: each path's top
-layer, or the review's choice (default: the player's file). The planner then resolves dependencies for
+Look-alikes with different identities and the same primary jar id (`mod_jar_id`) are a review
+question with no default. The plan cannot apply until the player answers (§34.1 item 6).
+Shared aliases or nested module ids (`provided_mod_ids`) are reported as informational
+collisions and do not block the plan. Files: each path's top layer, or the review's choice
+(default: the player's file). The planner then resolves dependencies for
 the whole desired instance and classifies each item: fine, version difference, pack pin not met,
 required dependency missing or wrong, declared incompatibility, or can't verify. A choice that breaks a
 required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`). The
