@@ -852,7 +852,10 @@ function BrowseContent({
 
   const handleSortChange = (next: SortOption) => {
     setSort(next);
-    if (next === 'for_you') setCategory(null);
+    if (next === 'for_you') {
+      setCategory(null);
+      setKitsOnly(false);
+    }
     try { localStorage.setItem('browse_sort', next); } catch { /* ignore */ }
   };
 
