@@ -36,6 +36,10 @@ pub struct PackState {
     /// Preserve manifest provenance when a different identity takes the path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub displaced_player_entries: BTreeMap<String, Vec<crate::models::InstalledMod>>,
+    /// The player's version before a member deployed a different version of
+    /// the same content identity, including its original placement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub displaced_player_versions: BTreeMap<String, Vec<crate::models::InstalledMod>>,
     /// A previously pack-free instance can return to its absent sidecar.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_when_empty: bool,
@@ -52,6 +56,7 @@ impl Default for PackState {
             layers: BTreeMap::new(),
             temporary_claims: BTreeSet::new(),
             displaced_player_entries: BTreeMap::new(),
+            displaced_player_versions: BTreeMap::new(),
             remove_when_empty: false,
         }
     }
@@ -260,6 +265,78 @@ impl PackMember {
 }
 
 impl PackState {
+    pub fn normalize_hashes(&mut self) {
+        fn hash_record(key: &str) -> String {
+            key.strip_prefix("sha256:").map_or_else(
+                || key.to_owned(),
+                |hash| format!("sha256:{}", hash.to_ascii_lowercase()),
+            )
+        }
+        for member in &mut self.members {
+            if let Some(hash) = &mut member.revision.archive_sha256 {
+                hash.make_ascii_lowercase();
+            }
+            for file in &mut member.baseline {
+                file.sha256.make_ascii_lowercase();
+            }
+        }
+        for layer in self.layers.values_mut().flatten() {
+            layer.sha256.make_ascii_lowercase();
+        }
+        for entry in self
+            .displaced_player_entries
+            .values_mut()
+            .flatten()
+            .chain(self.displaced_player_versions.values_mut().flatten())
+        {
+            entry.sha256.make_ascii_lowercase();
+            if let Some(hash) = &mut entry.object_sha256 {
+                hash.make_ascii_lowercase();
+            }
+        }
+        for answer in &mut self.same_mod {
+            for identity in [&mut answer.first, &mut answer.second] {
+                if let ContentIdentity::Sha256(hash) = identity {
+                    hash.make_ascii_lowercase();
+                }
+            }
+        }
+        self.user_wanted = self
+            .user_wanted
+            .iter()
+            .map(|key| hash_record(key))
+            .collect();
+        self.temporary_claims = self
+            .temporary_claims
+            .iter()
+            .map(|key| hash_record(key))
+            .collect();
+        self.overrides = std::mem::take(&mut self.overrides)
+            .into_iter()
+            .map(|(key, mut value)| {
+                value.version_id = hash_record(&value.version_id);
+                (hash_record(&key), value)
+            })
+            .collect();
+        self.displaced_player_versions = std::mem::take(&mut self.displaced_player_versions)
+            .into_iter()
+            .map(|(key, entry)| (hash_record(&key), entry))
+            .collect();
+    }
+
+    pub fn displaced_hashes(&self) -> impl Iterator<Item = &str> {
+        self.layers
+            .values()
+            .flatten()
+            .map(|layer| layer.sha256.as_str())
+            .chain(
+                self.displaced_player_versions
+                    .values()
+                    .flatten()
+                    .map(|entry| entry.sha256.as_str()),
+            )
+    }
+
     pub fn base(&self) -> Option<&PackMember> {
         self.members
             .iter()
@@ -357,6 +434,15 @@ pub fn read_existing(instance_dir: &Path) -> LauncherResult<Option<PackState>> {
         ));
     }
     let state: PackState = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let mut canonical = state.clone();
+    canonical.normalize_hashes();
+    if canonical != state {
+        return Err(error(
+            ERR_PACK_STATE_INVALID,
+            &path,
+            "contains a non-lowercase content hash",
+        ));
+    }
     validate(&path, &state)?;
     Ok(Some(state))
 }
@@ -419,6 +505,7 @@ fn legacy_state(
         base.baseline = files.into_iter().map(BaselineFile::from).collect();
         state.members.push(base);
     }
+    state.normalize_hashes();
     Ok(state)
 }
 
@@ -435,8 +522,10 @@ pub fn read_instance(
 }
 
 fn encode(path: &Path, state: &PackState) -> LauncherResult<Vec<u8>> {
-    validate(path, state)?;
-    serde_json::to_vec_pretty(state).map_err(|err| error("ERR_PACK_STATE_WRITE", path, err))
+    let mut state = state.clone();
+    state.normalize_hashes();
+    validate(path, &state)?;
+    serde_json::to_vec_pretty(&state).map_err(|err| error("ERR_PACK_STATE_WRITE", path, err))
 }
 
 /// Add pack state to the same staged apply as its files and manifest.

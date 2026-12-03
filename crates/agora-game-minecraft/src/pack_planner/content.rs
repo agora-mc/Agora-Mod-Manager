@@ -57,6 +57,30 @@ impl Identities {
 impl Planner<'_> {
     pub(super) fn plan_content(&mut self, transition: &Transition<'_>) -> Result<(), String> {
         let current = &self.current;
+        let projects: BTreeMap<_, BTreeSet<_>> = current
+            .entries
+            .iter()
+            .chain(current.member_entries.values().flatten())
+            .chain(
+                self.plan
+                    .pack_state
+                    .members
+                    .iter()
+                    .filter_map(|member| transition.artifacts(&member.member_id))
+                    .flatten(),
+            )
+            .map(content_identity)
+            .fold(BTreeMap::new(), |mut projects, identity| {
+                if let ContentIdentity::Project(project)
+                | ContentIdentity::ProviderProject { project, .. } = &identity
+                {
+                    projects
+                        .entry(project.clone())
+                        .or_insert_with(BTreeSet::new)
+                        .insert(identity);
+                }
+                projects
+            });
         let old: Vec<_> = current
             .pack_state
             .members
@@ -69,6 +93,7 @@ impl Planner<'_> {
                         .get(&member.member_id)
                         .map_or(&[], Vec::as_slice),
                     current.entries,
+                    &projects,
                 )
             })
             .collect();
@@ -84,7 +109,12 @@ impl Planner<'_> {
                         .get(&member.member_id)
                         .map(Vec::as_slice)
                 });
-                wants(member, artifacts.unwrap_or_default(), current.entries)
+                wants(
+                    member,
+                    artifacts.unwrap_or_default(),
+                    current.entries,
+                    &projects,
+                )
             })
             .collect();
         let mut live = self.live_content(&old, &wanted);
@@ -120,7 +150,8 @@ impl Planner<'_> {
                 }
                 for incoming in &wanted {
                     if incoming.member_id == "base"
-                        && logical_path(&incoming.path) == logical_path(&previous.path)
+                        && self.logical_spelling(&incoming.path)
+                            == self.logical_spelling(&previous.path)
                         && (is_hash(&previous.identity) || is_hash(&incoming.identity))
                     {
                         identities.join(&previous.identity, &incoming.identity);
@@ -154,10 +185,29 @@ impl Planner<'_> {
         for path in live.iter().map(|entry| &entry.path) {
             self.plan.files.remove(path);
         }
-        self.plan.entries.clear();
+        self.plan
+            .entries
+            .retain(|entry| !is_content_path(&entry_path(entry)));
         let mut selected = Vec::new();
         let mut removable = Vec::new();
-        for (identity, group) in &groups {
+        for (identity, group) in &mut groups {
+            group.live.retain(|live| {
+                let separate_copy = !live.entry.pack_managed
+                    && group
+                        .old
+                        .iter()
+                        .any(|old| same_hash(&old.entry.sha256, &live.entry.sha256))
+                    && !group.old.iter().chain(&group.wanted).any(|want| {
+                        self.logical_spelling(&want.path) == self.logical_spelling(&live.path)
+                    });
+                if separate_copy {
+                    selected.push(Selected {
+                        entry: live.entry.clone(),
+                        source: FileSource::Live(live.path.clone()),
+                    });
+                }
+                !separate_copy
+            });
             if let Some(entry) = self.select_content(identity, group, transition)? {
                 selected.push(entry);
             } else if group.wanted.is_empty() {
@@ -179,7 +229,7 @@ impl Planner<'_> {
         let mut by_path = BTreeMap::<String, Vec<Selected>>::new();
         for item in selected {
             by_path
-                .entry(logical_path(&entry_path(&item.entry)).to_owned())
+                .entry(self.logical_spelling(&entry_path(&item.entry)))
                 .or_default()
                 .push(item);
         }
@@ -193,10 +243,15 @@ impl Planner<'_> {
             by_path.entry(path.clone()).or_default();
         }
         for (path, items) in by_path {
-            let Some(Selected { entry, source }) = self.choose_path(&path, items)? else {
+            let Some(Selected { mut entry, source }) = self.choose_path(&path, items)? else {
                 continue;
             };
-            let path = entry_path(&entry);
+            let path = physical_path(&self.logical_spelling(&entry_path(&entry)), entry.enabled);
+            entry.filename = logical_path(&path)
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .into();
             self.observe(&path);
             self.observe(&physical_path(logical_path(&path), !entry.enabled));
             let file = DesiredFile {
@@ -224,10 +279,16 @@ impl Planner<'_> {
             .unwrap_or_default();
         if let Some(prior) = self.current.pack_state.layers.get(path) {
             for layer in prior {
+                let entry = player_entries
+                    .iter()
+                    .find(|entry| same_hash(&entry.sha256, &layer.sha256));
                 if layer.source != LayerSource::Player
-                    || items
-                        .iter()
-                        .any(|item| same_hash(&item.entry.sha256, &layer.sha256))
+                    || items.iter().any(|item| {
+                        same_hash(&item.entry.sha256, &layer.sha256)
+                            && entry.is_none_or(|recorded| {
+                                content_identity(recorded) == content_identity(&item.entry)
+                            })
+                    })
                 {
                     continue;
                 }
@@ -237,9 +298,7 @@ impl Planner<'_> {
                     .is_some_and(|hash| same_hash(hash, &layer.sha256))
                 {
                     items.push(Selected {
-                        entry: player_entries
-                            .iter()
-                            .find(|entry| same_hash(&entry.sha256, &layer.sha256))
+                        entry: entry
                             .cloned()
                             .unwrap_or_else(|| bare_entry(path, &layer.sha256)),
                         source: FileSource::Displaced(stored),
@@ -257,12 +316,20 @@ impl Planner<'_> {
         };
         let mut options: Vec<_> = items.iter().map(|item| Some(version(item))).collect();
         options.push(None);
+        let mut supplied = items
+            .iter()
+            .filter(|item| item.entry.pack_managed)
+            .map(&version);
+        let incoming = supplied
+            .next()
+            .filter(|first| supplied.all(|candidate| &candidate == first));
         let default = items.iter().find(|item| {
-            matches!(&item.source, FileSource::Live(current) if logical_path(current) == path)
+            matches!(&item.source, FileSource::Live(current) if self.logical_spelling(current) == path)
         }).map(&version);
-        let selected = if let Some(choice) = self.choices.paths.get(path) {
+        let path_key = fold_path_case(path);
+        let selected = if let Some(choice) = self.choices.paths.get(&path_key) {
             choice.clone()
-        } else if let Some(choice) = self.choices.files.get(path) {
+        } else if let Some(choice) = self.choices.files.get(&path_key) {
             choice
                 .as_ref()
                 .map(|hash| {
@@ -281,6 +348,7 @@ impl Planner<'_> {
         }
         self.plan.decisions.push(Decision::PathCollision {
             path: path.to_owned(),
+            incoming,
             options,
             default,
             selected: selected.clone(),
@@ -297,7 +365,7 @@ impl Planner<'_> {
                 .iter()
                 .filter(|member| {
                     member.baseline.iter().any(|file| {
-                        logical_path(&file.path) == path && same_hash(&file.sha256, &hash)
+                        self.logical_spelling(&file.path) == path && same_hash(&file.sha256, &hash)
                     })
                 })
                 .map(|member| LayerSource::Member(member.member_id.clone()))
@@ -338,13 +406,16 @@ impl Planner<'_> {
         let mut tracked = BTreeMap::new();
         for entry in self.current.entries {
             let path = entry_path(entry);
-            let logical = logical_path(&path).to_owned();
+            if !is_content_path(&path) {
+                continue;
+            }
+            let logical = self.logical_spelling(&path);
             tracked.insert(logical, entry.clone());
         }
         let mut candidates = BTreeMap::new();
         for want in old.iter().chain(wanted) {
-            let path = logical_path(&want.path);
-            candidates.entry(path.to_owned()).or_insert(want);
+            let path = self.logical_spelling(&want.path);
+            candidates.entry(path).or_insert(want);
         }
         let paths: BTreeSet<_> = tracked.keys().chain(candidates.keys()).cloned().collect();
         let mut present = Vec::new();
@@ -374,7 +445,10 @@ impl Planner<'_> {
                 let want = candidates[logical];
                 if same_hash(&hash, &want.entry.sha256) {
                     (want.entry.clone(), want.identity.clone())
-                } else if old.iter().any(|old| logical_path(&old.path) == logical) {
+                } else if old
+                    .iter()
+                    .any(|old| self.logical_spelling(&old.path) == logical)
+                {
                     let mut actual = bare_entry(&path, &hash);
                     set_project_identity(&mut actual, &want.identity, None);
                     (actual, want.identity.clone())
@@ -386,6 +460,7 @@ impl Planner<'_> {
                 }
             };
             entry.enabled = !is_disabled(&path);
+            entry.sha256.make_ascii_lowercase();
             present.push(Present {
                 path,
                 entry,
@@ -422,13 +497,21 @@ impl Planner<'_> {
                     .map(|live| (&live.identity, &live.entry)),
             )
         {
-            if let Some(jar_id) = &entry.mod_jar_id {
+            let metadata = self.current.jar_metadata.get(&entry.sha256);
+            if let Some(jar_id) = metadata
+                .and_then(|jar| jar.mod_jar_id.as_ref())
+                .or(entry.mod_jar_id.as_ref())
+            {
                 primary
                     .entry(jar_id.to_ascii_lowercase())
                     .or_default()
                     .insert(id.clone());
             }
-            for jar_id in &entry.provided_mod_ids {
+            for jar_id in entry.provided_mod_ids.iter().chain(
+                metadata
+                    .into_iter()
+                    .flat_map(|jar| jar.provided_mods.iter().map(|provided| &provided.mod_id)),
+            ) {
                 provided
                     .entry(jar_id.to_ascii_lowercase())
                     .or_default()
@@ -525,6 +608,15 @@ impl Planner<'_> {
             .old
             .iter()
             .find(|want| transition.updates_member(&want.member_id));
+        let legacy_no_baseline = transition.incoming.is_some()
+            && transition
+                .previous
+                .is_some_and(|member| member.role == PackRole::Base && member.baseline.is_empty())
+            && live.is_some()
+            && group
+                .wanted
+                .iter()
+                .any(|want| transition.updates_member(&want.member_id));
         let detached = transition.detach
             && live.is_some_and(|live| {
                 matching_old.is_some_and(|old| {
@@ -560,6 +652,19 @@ impl Planner<'_> {
                     .iter()
                     .any(|old| same_hash(&old.entry.sha256, &live.entry.sha256))
         });
+        let saved_player_versions = self
+            .current
+            .pack_state
+            .displaced_player_versions
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| {
+                self.observe(&displaced_path(&entry.sha256))
+                    .is_some_and(|hash| same_hash(hash, &entry.sha256))
+            })
+            .collect::<Vec<_>>();
         let removed_deployed_version = live.is_some_and(|live| {
             transition.incoming.is_none()
                 && !transition.detach
@@ -571,7 +676,7 @@ impl Planner<'_> {
         let deleted = live.is_none()
             && old_owns
             && !group.old.iter().any(|old| {
-                self.current.pack_state.layers.get(logical_path(&old.path))
+                self.current.pack_state.layers.get(&self.logical_spelling(&old.path))
                     .is_some_and(|layers| layers.iter().any(|layer| matches!(&layer.source, LayerSource::Member(id) if id == &old.member_id)))
             })
             && !wanted
@@ -598,13 +703,25 @@ impl Planner<'_> {
                     && !same_hash(&old.entry.sha256, &want.entry.sha256)
             })
         });
+        let saved = previous_override
+            .as_ref()
+            .and_then(|record| {
+                group
+                    .old
+                    .iter()
+                    .find(|want| override_matches(record, &want.entry))
+            })
+            .filter(|want| {
+                self.observe(&displaced_path(&want.entry.sha256))
+                    .is_some_and(|hash| same_hash(hash, &want.entry.sha256))
+            });
         let override_hash = previous_override.as_ref().and_then(|record| {
             live.filter(|live| override_matches(record, &live.entry))
                 .map(|live| live.entry.sha256.clone())
                 .or_else(|| {
                     wanted
                         .iter()
-                        .chain(&group.old)
+                        .chain(saved)
                         .find(|want| override_matches(record, &want.entry))
                         .map(|want| want.entry.sha256.clone())
                 })
@@ -619,9 +736,14 @@ impl Planner<'_> {
                 reason = Some(VersionReason::RemovedVsModified);
             }
         } else if wanted.is_empty() {
-            default = if personal
+            default = if let Some(player) = saved_player_versions.last().filter(|_| {
+                matching_old.is_some()
+                    && live.is_some_and(|live| live.entry.enabled && !local_change)
+            }) {
+                Some(player.sha256.clone())
+            } else if personal
                 || !old_owns
-                || (transition.incoming.is_some()
+                || (matching_old.is_some()
                     && live.is_some_and(|live| local_change || !live.entry.enabled))
             {
                 live_hash.clone()
@@ -630,7 +752,7 @@ impl Planner<'_> {
             };
             if !personal
                 && old_owns
-                && transition.incoming.is_some()
+                && matching_old.is_some()
                 && live.is_some_and(|live| local_change || !live.entry.enabled)
             {
                 reason = Some(VersionReason::ModifiedVsRemoved);
@@ -655,6 +777,7 @@ impl Planner<'_> {
             }
         } else if options.len() > 1
             || removed_deployed_version
+            || legacy_no_baseline && !options.contains(&live_hash)
             || (personal || local_change) && live_hash.is_some() && !options.contains(&live_hash)
         {
             default = live_hash
@@ -681,6 +804,11 @@ impl Planner<'_> {
             options.insert(default.clone());
             if reason == VersionReason::ModifiedVsRemoved {
                 options.insert(None);
+                options.extend(
+                    saved_player_versions
+                        .iter()
+                        .map(|player| Some(player.sha256.clone())),
+                );
             }
             let choice = self
                 .choices
@@ -694,6 +822,19 @@ impl Planner<'_> {
             self.plan.decisions.push(Decision::Version {
                 identity: identity.clone(),
                 reason,
+                installed: live_hash.clone(),
+                incoming: match wanted
+                    .iter()
+                    .map(|want| &want.entry.sha256)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    [] if options.contains(&None) => Some(None),
+                    [hash] => Some(Some((*hash).clone())),
+                    _ => None,
+                },
                 options: options.into_iter().collect(),
                 default,
                 selected: choice.clone(),
@@ -707,7 +848,12 @@ impl Planner<'_> {
         } else {
             default
         };
-        let Some(hash) = choice else { return Ok(None) };
+        let Some(hash) = choice else {
+            if let Some(live) = live.filter(|_| local_change) {
+                self.displace_player_version(&key, live);
+            }
+            return Ok(None);
+        };
         let declined_members: BTreeSet<_> = wanted
             .iter()
             .filter(|want| !same_hash(&want.entry.sha256, &hash))
@@ -719,13 +865,11 @@ impl Planner<'_> {
             .find(|live| same_hash(&live.entry.sha256, &hash));
         let picked_want = wanted
             .iter()
-            .chain(
-                group
-                    .old
-                    .iter()
-                    .filter(|want| override_hash.as_ref() == Some(&want.entry.sha256)),
-            )
+            .chain(saved)
             .find(|want| same_hash(&want.entry.sha256, &hash));
+        let picked_player = saved_player_versions
+            .into_iter()
+            .find(|player| same_hash(&player.sha256, &hash));
         if !declined_members.is_empty() {
             if reason != Some(VersionReason::DifferentVersions) {
                 self.plan.issues.push(Issue::VersionDifference {
@@ -744,6 +888,15 @@ impl Planner<'_> {
         }
         let (mut entry, source) = if let Some(picked) = picked_live {
             (picked.entry.clone(), FileSource::Live(picked.path.clone()))
+        } else if let Some(player) = picked_player {
+            let source = FileSource::Displaced(displaced_path(&player.sha256));
+            if let Some(entries) = self.plan.pack_state.displaced_player_versions.get_mut(&key) {
+                entries.retain(|entry| !same_hash(&entry.sha256, &player.sha256));
+                if entries.is_empty() {
+                    self.plan.pack_state.displaced_player_versions.remove(&key);
+                }
+            }
+            (player, source)
         } else if let Some(picked) = picked_want {
             let displaced = displaced_path(&hash);
             let source = if self
@@ -772,7 +925,11 @@ impl Planner<'_> {
             .iter()
             .filter(|live| !same_hash(&live.entry.sha256, &hash))
         {
-            if wanted
+            if (personal && !wanted.is_empty() || local_change)
+                && live.is_some_and(|live| live.path == dropped.path)
+            {
+                self.displace_player_version(&key, dropped);
+            } else if wanted
                 .iter()
                 .any(|want| same_hash(&want.entry.sha256, &dropped.entry.sha256))
             {
@@ -820,6 +977,24 @@ impl Planner<'_> {
             }
         }
         Ok(Some(Selected { entry, source }))
+    }
+
+    fn displace_player_version(&mut self, key: &str, live: &Present) {
+        let entries = self
+            .plan
+            .pack_state
+            .displaced_player_versions
+            .entry(key.into())
+            .or_default();
+        if !entries
+            .iter()
+            .any(|entry| same_hash(&entry.sha256, &live.entry.sha256))
+        {
+            let mut entry = live.entry.clone();
+            entry.pack_managed = false;
+            entries.push(entry);
+        }
+        self.displace_file(&live.entry.sha256, FileSource::Live(live.path.clone()));
     }
 }
 
@@ -871,7 +1046,12 @@ fn is_hash(id: &ContentIdentity) -> bool {
     matches!(id, ContentIdentity::Sha256(_))
 }
 
-fn wants(member: &PackMember, entries: &[InstalledMod], current: &[InstalledMod]) -> Vec<Want> {
+fn wants(
+    member: &PackMember,
+    entries: &[InstalledMod],
+    current: &[InstalledMod],
+    projects: &BTreeMap<String, BTreeSet<ContentIdentity>>,
+) -> Vec<Want> {
     member
         .baseline
         .iter()
@@ -882,7 +1062,8 @@ fn wants(member: &PackMember, entries: &[InstalledMod], current: &[InstalledMod]
                     && tracked_content_type(&file.path) == Some(entry.content_type.as_str())
             };
             let same_path = |entry: &&InstalledMod| {
-                logical_path(&entry_path(entry)) == logical_path(&file.path)
+                fold_path_case(logical_path(&entry_path(entry)))
+                    == fold_path_case(logical_path(&file.path))
             };
             let found = entries
                 .iter()
@@ -902,34 +1083,35 @@ fn wants(member: &PackMember, entries: &[InstalledMod], current: &[InstalledMod]
                 .unwrap_or_default()
                 .into();
             entry.enabled = !is_disabled(&file.path);
-            let identity =
-                file.project
-                    .as_ref()
-                    .zip(file.provider.as_ref())
-                    .map(|(project, provider)| project_identity(provider, project))
-                    .or_else(|| found.map(content_identity))
-                    .or_else(|| {
-                        file.project.as_ref().and_then(|project| {
-                            let matching = current
-                                .iter()
-                                .chain(entries)
-                                .filter_map(|entry| {
-                                    let identity = content_identity(entry);
-                                    match &identity {
-                                        ContentIdentity::Project(id)
-                                        | ContentIdentity::ProviderProject {
-                                            project: id, ..
-                                        } if id == project => Some(identity),
-                                        _ => None,
-                                    }
-                                })
-                                .collect::<BTreeSet<_>>();
-                            (matching.len() == 1)
-                                .then(|| matching.into_iter().next())
-                                .flatten()
-                        })
+            entry.sha256.make_ascii_lowercase();
+            let identity = file
+                .project
+                .as_ref()
+                .zip(file.provider.as_ref())
+                .map(|(project, provider)| project_identity(provider, project))
+                .or_else(|| found.map(content_identity))
+                .or_else(|| {
+                    // A lazy base has only paths and hashes. Its live
+                    // manifest can still name the project after a local
+                    // edit changes the file's hash.
+                    if member.role != PackRole::Base || file.project.is_some() {
+                        return None;
+                    }
+                    current
+                        .iter()
+                        .filter(same_path)
+                        .map(content_identity)
+                        .find(|identity| !is_hash(identity))
+                })
+                .or_else(|| {
+                    file.project.as_ref().and_then(|project| {
+                        let matching = projects.get(project)?;
+                        (matching.len() == 1)
+                            .then(|| matching.first().cloned())
+                            .flatten()
                     })
-                    .unwrap_or_else(|| ContentIdentity::Sha256(file.sha256.to_ascii_lowercase()));
+                })
+                .unwrap_or_else(|| ContentIdentity::Sha256(file.sha256.to_ascii_lowercase()));
             if found.is_none() {
                 set_project_identity(&mut entry, &identity, file.version_id.as_deref());
             }
@@ -944,11 +1126,11 @@ fn wants(member: &PackMember, entries: &[InstalledMod], current: &[InstalledMod]
         .collect()
 }
 
-pub(super) fn is_content_path(path: &str) -> bool {
+pub(crate) fn is_content_path(path: &str) -> bool {
     let path = logical_path(path);
     path.split_once('/').is_some_and(|(_, name)| {
         !name.contains('/')
-            && match tracked_content_type(path) {
+            && match tracked_content_type(&fold_path_case(path)) {
                 Some("mod") => name.to_ascii_lowercase().ends_with(".jar"),
                 Some("shader") | Some("resourcepack") | Some("datapack") => {
                     name.to_ascii_lowercase().ends_with(".zip")
@@ -978,7 +1160,9 @@ pub(super) fn bare_entry(path: &str, hash: &str) -> InstalledMod {
         mod_jar_id: None,
         provided_mod_ids: Vec::new(),
         enabled: !is_disabled(path),
-        content_type: tracked_content_type(path).unwrap_or("mod").into(),
+        content_type: tracked_content_type(&fold_path_case(path))
+            .unwrap_or("mod")
+            .into(),
         update_pinned: false,
         pack_managed: false,
         installed_as_dependency: false,

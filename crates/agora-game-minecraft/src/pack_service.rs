@@ -48,6 +48,7 @@ pub struct ProviderRelease {
 
 pub struct PackService {
     ctx: Ctx,
+    allow_while_running: bool,
 }
 
 /// Holds the exact resolved artifacts and input fingerprint for one review.
@@ -57,6 +58,8 @@ pub struct ReviewedPackPlan {
     prepared: Prepared,
     fingerprint: Fingerprint,
     alias_digest: String,
+    choices: ReviewChoices,
+    allow_while_running: bool,
     preview: Plan,
 }
 
@@ -79,7 +82,15 @@ pub struct PackApplyOutcome {
 
 impl PackService {
     pub fn new(ctx: Ctx) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            allow_while_running: false,
+        }
+    }
+
+    pub fn with_allow_while_running(mut self, allow: bool) -> Self {
+        self.allow_while_running = allow;
+        self
     }
 
     pub async fn plan_provider_add(
@@ -103,8 +114,10 @@ impl PackService {
     ) -> LauncherResult<ReviewedPackPlan> {
         let instance_id = agora_game_api::path::sanitize_id(instance_id);
         let state = {
-            let _guard = InstanceGuard::for_mutation(&self.ctx, &instance_id, "read pack members")?;
-            let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
+            let conn = self
+                .ctx
+                .db_read_only()
+                .map_err(|_| LauncherError::LocalStateFailed)?;
             let dir = self.ctx.paths.instance_dir(&instance_id)?;
             pack_state::read_instance(&dir, &conn, &instance_id)?
         };
@@ -178,7 +191,7 @@ impl PackService {
         instance_id: &str,
         operation: PackOperation,
     ) -> LauncherResult<ReviewedPackPlan> {
-        let worker = Self::new(self.ctx.clone());
+        let worker = Self::new(self.ctx.clone()).with_allow_while_running(self.allow_while_running);
         let id = instance_id.to_owned();
         tokio::task::spawn_blocking(move || worker.plan(&id, operation))
             .await
@@ -190,29 +203,50 @@ impl PackService {
         instance_id: &str,
         operation: PackOperation,
     ) -> LauncherResult<ReviewedPackPlan> {
+        self.plan_with_fetcher(instance_id, operation, &NetworkFetcher)
+    }
+
+    pub(super) fn plan_with_fetcher(
+        &self,
+        instance_id: &str,
+        operation: PackOperation,
+        fetcher: &impl PackFileFetcher,
+    ) -> LauncherResult<ReviewedPackPlan> {
         let instance_id = agora_game_api::path::sanitize_id(instance_id);
-        let guard = InstanceGuard::for_mutation(&self.ctx, &instance_id, "plan pack change")?;
-        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let dir = self.ctx.paths.instance_dir(&instance_id)?;
+        let conn = self
+            .ctx
+            .db_read_only()
+            .map_err(|_| LauncherError::LocalStateFailed)?;
         let state = pack_state::read_instance(&dir, &conn, &instance_id)?;
+        drop(conn);
         let staging = self
             .ctx
             .paths
             .staging_dir(&format!("pack-review-{}", uuid::Uuid::new_v4()))?;
-        let prepared = Prepared::new(staging, operation, &state, &NetworkFetcher)?;
-        #[cfg(windows)]
-        let prepared =
-            prepared.align_windows_paths(&state, &helpers::read_manifest(&dir.join(MANIFEST))?);
+        let prepared = Prepared::new(staging, operation, &state, fetcher)?;
+        let _guard = pack_guard(
+            &self.ctx,
+            &instance_id,
+            "capture pack review",
+            self.allow_while_running,
+        )?;
+        let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let current = Capture::read(&dir, &conn, &instance_id, &prepared, Some(&self.ctx))?;
-        let preview = current.plan(&prepared, &ReviewChoices::default())?;
+        if current.state != state {
+            return Err(stale_review());
+        }
+        let choices = ReviewChoices::default();
+        let preview = current.plan(&prepared, &choices)?;
         let fingerprint = current.fingerprint()?;
-        drop(guard);
         Ok(ReviewedPackPlan {
             instance_id,
             dir,
             prepared,
             fingerprint,
             alias_digest: current.alias_digest,
+            choices,
+            allow_while_running: self.allow_while_running,
             preview,
         })
     }
@@ -223,8 +257,12 @@ impl PackService {
         reviewed: &ReviewedPackPlan,
         choices: &ReviewChoices,
     ) -> LauncherResult<ReviewedPackPlan> {
-        let _guard =
-            InstanceGuard::for_mutation(&self.ctx, &reviewed.instance_id, "review pack choices")?;
+        let _guard = pack_guard(
+            &self.ctx,
+            &reviewed.instance_id,
+            "review pack choices",
+            reviewed.allow_while_running,
+        )?;
         let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let current = self.checked_capture(&conn, reviewed)?;
         let preview = current.plan(&reviewed.prepared, choices)?;
@@ -234,20 +272,18 @@ impl PackService {
             prepared: reviewed.prepared.clone(),
             fingerprint: reviewed.fingerprint.clone(),
             alias_digest: reviewed.alias_digest.clone(),
+            choices: choices.clone(),
+            allow_while_running: reviewed.allow_while_running,
             preview,
         })
     }
 
-    pub fn apply(
-        &self,
-        reviewed: &ReviewedPackPlan,
-        choices: &ReviewChoices,
-    ) -> LauncherResult<PackApplyOutcome> {
+    pub fn apply(&self, reviewed: &ReviewedPackPlan) -> LauncherResult<PackApplyOutcome> {
         let operation = self
             .ctx
             .operation_manager
             .register_for_instance("Apply pack change", &reviewed.instance_id);
-        let result = self.apply_inner(reviewed, choices);
+        let result = self.apply_inner(reviewed);
         match &result {
             Ok(_) => operation.complete(),
             Err(error) => operation.fail(error.to_string()),
@@ -255,19 +291,16 @@ impl PackService {
         result
     }
 
-    fn apply_inner(
-        &self,
-        reviewed: &ReviewedPackPlan,
-        choices: &ReviewChoices,
-    ) -> LauncherResult<PackApplyOutcome> {
-        let guard = InstanceGuard::for_mutation(
+    fn apply_inner(&self, reviewed: &ReviewedPackPlan) -> LauncherResult<PackApplyOutcome> {
+        let guard = pack_guard(
             &self.ctx,
             &reviewed.instance_id,
             "apply reviewed pack change",
+            reviewed.allow_while_running,
         )?;
         let mut conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let current = self.checked_capture(&conn, reviewed)?;
-        let plan = current.plan(&reviewed.prepared, choices)?;
+        let plan = current.plan(&reviewed.prepared, &reviewed.choices)?;
         apply_desired(
             Some(&self.ctx),
             &guard,
@@ -320,6 +353,26 @@ impl PackService {
     }
 }
 
+fn pack_guard(
+    ctx: &Ctx,
+    id: &str,
+    operation: &str,
+    allow_while_running: bool,
+) -> LauncherResult<InstanceGuard> {
+    if allow_while_running {
+        InstanceGuard::for_mutation_while_running(ctx, id, operation)
+    } else {
+        InstanceGuard::for_mutation(ctx, id, operation)
+    }
+}
+
+fn empty_update() -> LauncherError {
+    LauncherError::Generic {
+        code: "ERR_PACK_UPDATE_EMPTY".into(),
+        message: "The new pack baseline is empty. Use remove or detach to drop a pack.".into(),
+    }
+}
+
 fn error(message: impl Into<String>) -> LauncherError {
     LauncherError::Generic {
         code: "ERR_PACK_UPDATE".into(),
@@ -356,44 +409,6 @@ impl Drop for ArtifactDirectory {
 }
 
 impl Prepared {
-    /// Use the existing spelling as the destination on Windows. Windows can
-    /// open an artifact by either spelling, but staging must claim it once.
-    #[cfg(windows)]
-    fn align_windows_paths(mut self, state: &PackState, manifest: &InstanceManifest) -> Self {
-        let mut spellings = BTreeMap::<String, String>::new();
-        let known = manifest_entries(manifest)
-            .iter()
-            .map(pack_planner::entry_path)
-            .chain(
-                state
-                    .members
-                    .iter()
-                    .flat_map(|member| member.baseline.iter().map(|file| file.path.clone())),
-            )
-            .chain(state.layers.keys().cloned())
-            .collect::<Vec<_>>();
-        for path in known {
-            let logical = logical_path(&path);
-            spellings
-                .entry(logical.to_ascii_lowercase())
-                .or_insert_with(|| logical.to_owned());
-        }
-        for (member, _) in self.change.incoming_mut() {
-            for file in &mut member.baseline {
-                let logical = logical_path(&file.path);
-                let aligned = spellings
-                    .entry(logical.to_ascii_lowercase())
-                    .or_insert_with(|| logical.to_owned());
-                file.path = if file.path.ends_with(DISABLED_SUFFIX) {
-                    format!("{aligned}{DISABLED_SUFFIX}")
-                } else {
-                    aligned.clone()
-                };
-            }
-        }
-        self
-    }
-
     fn new(
         staging: PathBuf,
         operation: PackOperation,
@@ -471,6 +486,19 @@ impl Prepared {
                 Change::Detach(id)
             }
         };
+        for (member, _) in prepared.change.incoming_mut() {
+            if state
+                .members
+                .iter()
+                .any(|prior| prior.member_id == member.member_id)
+                && member.baseline.is_empty()
+            {
+                return Err(empty_update());
+            }
+            if state.members.is_empty() {
+                member.role = PackRole::Base;
+            }
+        }
         Ok(prepared)
     }
 
@@ -716,7 +744,12 @@ impl Capture {
             .iter()
             .chain(prepared.change.incoming_members())
             .flat_map(|member| member.baseline.iter().map(|file| file.path.clone()))
-            .chain(entries.iter().map(pack_planner::entry_path))
+            .chain(
+                entries
+                    .iter()
+                    .map(pack_planner::entry_path)
+                    .filter(|path| pack_planner::is_content_path(path)),
+            )
             .chain(state.layers.keys().cloned())
             .collect();
         for path in paths.clone() {
@@ -727,8 +760,15 @@ impl Capture {
         }
         paths.extend(displaced_paths(dir)?);
         let mut inventory = BTreeMap::new();
+        let mut directory_names = BTreeMap::new();
         let mut metadata = BTreeMap::new();
-        for path in paths {
+        for requested in paths {
+            let Some(path) = installed_spelling(dir, &requested, &mut directory_names)? else {
+                continue;
+            };
+            if inventory.contains_key(&path) {
+                continue;
+            }
             if let Some(hash) = file_hash(dir, &path)? {
                 let parse = logical_path(&path).starts_with("mods/")
                     || path.starts_with(".agora-displaced/");
@@ -877,6 +917,59 @@ impl Capture {
     }
 }
 
+type DirectoryNames = BTreeMap<PathBuf, BTreeMap<String, Option<String>>>;
+
+/// Resolve only the requested paths, retaining the actual spelling on disk.
+fn installed_spelling(
+    root: &Path,
+    relative: &str,
+    directories: &mut DirectoryNames,
+) -> LauncherResult<Option<String>> {
+    use agora_game_api::game::fold_path_case;
+    let relative = strict(relative).map_err(error)?;
+    let mut dir = root.to_owned();
+    let mut spelling = Vec::new();
+    for part in relative.as_str().split('/') {
+        let names = match directories.entry(dir.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if helpers::unsafe_filesystem_entry(&dir) {
+                    return Err(error(format!(
+                        "Cannot read pack paths through {}.",
+                        dir.display()
+                    )));
+                }
+                let entries = fs::read_dir(&dir)
+                    .map_err(|e| error(format!("Cannot list {}: {e}", dir.display())))?;
+                let mut names = BTreeMap::new();
+                for child in entries {
+                    let child = child.map_err(|e| error(e.to_string()))?;
+                    if let Ok(name) = child.file_name().into_string() {
+                        names
+                            .entry(fold_path_case(&name))
+                            .and_modify(|saved| *saved = None)
+                            .or_insert(Some(name));
+                    }
+                }
+                entry.insert(names)
+            }
+        };
+        let name = match names.get(&fold_path_case(part)) {
+            Some(Some(name)) => name,
+            Some(None) => {
+                return Err(error(format!(
+                    "Several files match {} by case.",
+                    relative.as_str()
+                )))
+            }
+            None => return Ok(None),
+        };
+        dir.push(name);
+        spelling.push(name.clone());
+    }
+    Ok(Some(spelling.join("/")))
+}
+
 fn manifest_entries(manifest: &InstanceManifest) -> Vec<InstalledMod> {
     [
         ("mod", &manifest.mods),
@@ -1002,23 +1095,21 @@ fn apply_desired(
     let displaced_prefix = format!("{}/", pack_state::DISPLACED_DIR);
     let referenced: BTreeSet<_> = plan
         .pack_state
-        .layers
-        .values()
-        .flatten()
-        .map(|layer| layer.sha256.as_str())
+        .displaced_hashes()
         .chain(
             plan.pack_state
                 .members
                 .iter()
                 .flat_map(|member| member.baseline.iter().map(|file| file.sha256.as_str())),
         )
+        .map(str::to_ascii_lowercase)
         .collect();
     desired.retain(|path, _| {
         path.strip_prefix(&displaced_prefix)
-            .is_none_or(|hash| referenced.contains(hash))
+            .is_none_or(|hash| referenced.contains(&hash.to_ascii_lowercase()))
     });
     for (hash, source) in plan.displace {
-        if referenced.contains(hash.as_str()) {
+        if referenced.contains(&hash) {
             desired.insert(
                 format!("{displaced_prefix}{hash}"),
                 pack_planner::DesiredFile {
@@ -1077,6 +1168,11 @@ fn apply_desired(
                 .copied()
                 .unwrap_or(usize::MAX)
         });
+        let personal_copies: BTreeSet<_> = entries
+            .iter()
+            .filter(|entry| !entry.pack_managed && entry.object_sha256.is_none())
+            .map(pack_planner::entry_path)
+            .collect();
         for entry in entries {
             let kind = entry.content_type.clone();
             push_pack_entry(&mut manifest, &kind, entry);
@@ -1104,7 +1200,10 @@ fn apply_desired(
             if sha2_256_hex(&bytes) != file.sha256 {
                 return Err(stale_review().into());
             }
+            let restores_personal_copy =
+                matches!(&file.source, FileSource::Displaced(_)) && personal_copies.contains(path);
             if ctx.is_some()
+                && !restores_personal_copy
                 && crate::content_bridge::tracked_content_type(logical_path(path)).is_some()
             {
                 let stored = stage_replace(
@@ -1172,7 +1271,11 @@ fn mirror_base(manifest: &mut InstanceManifest, state: &PackState) {
         return;
     };
     let origin = manifest.pack_origin.get_or_insert_with(|| PackOrigin {
-        platform: PackPlatform::Modrinth,
+        platform: if base.source.provider == "local" || base.source.provider == "modrinth" {
+            PackPlatform::Modrinth
+        } else {
+            PackPlatform::Provider
+        },
         pack_name: String::new(),
         project_id: None,
         version_id: None,
@@ -1184,7 +1287,8 @@ fn mirror_base(manifest: &mut InstanceManifest, state: &PackState) {
         pack_loader_version: None,
         launcher_kind: None,
         installation_key: None,
-        source_key: None,
+        source_key: (base.source.provider != "local" && base.source.provider != "modrinth")
+            .then(|| base.source.provider.clone()),
         cloned_from: None,
         installed_at: String::new(),
     });
@@ -1233,9 +1337,7 @@ pub(super) fn apply_legacy_base(
     let (mut member, entries) =
         prepared.staged_mrpack(staged.to_owned(), theirs, archive_hash, state.base())?;
     if member.baseline.is_empty() {
-        return Err(error(
-            "The staged pack is empty. The base baseline was left intact.",
-        ).into());
+        return Err(empty_update().into());
     }
     member.role = PackRole::Base;
     prepared.change = if state.base().is_some() {
@@ -1243,8 +1345,6 @@ pub(super) fn apply_legacy_base(
     } else {
         Change::Add { member, entries }
     };
-        #[cfg(windows)]
-        let prepared = prepared.align_windows_paths(&state, &helpers::read_manifest(&dir.join(MANIFEST))?);
     let current = Capture::read(dir, conn, instance_id, &prepared, ctx)?;
         let legacy_single = state.members.iter().all(|member| member.role == PackRole::Base);
         let mut choices = ReviewChoices {
@@ -1270,6 +1370,10 @@ pub(super) fn apply_legacy_base(
             }));
     }
     for conflict in &legacy.conflicts {
+        let same_path = |path: &str| {
+            agora_game_api::game::fold_path_case(path)
+                == agora_game_api::game::fold_path_case(&conflict.logical_path)
+        };
         let take = resolutions.get(&conflict.key) == Some(&ConflictResolution::TakeTheirs);
         let selected = if take {
             let path = conflict.theirs_path.as_ref().ok_or_else(|| {
@@ -1284,10 +1388,10 @@ pub(super) fn apply_legacy_base(
         };
         for decision in &initial.decisions {
             match decision {
-                pack_planner::Decision::File { path, options, .. } if path == &conflict.logical_path && options.contains(&selected) => {
+                pack_planner::Decision::File { path, options, .. } if same_path(path) && options.contains(&selected) => {
                     choices.files.insert(path.clone(), selected.clone());
                 }
-                pack_planner::Decision::PathCollision { path, .. } if path == &conflict.logical_path => {
+                pack_planner::Decision::PathCollision { path, .. } if same_path(path) => {
                     choices.files.insert(path.clone(), selected.clone());
                 }
                 pack_planner::Decision::Version { identity, options, .. }

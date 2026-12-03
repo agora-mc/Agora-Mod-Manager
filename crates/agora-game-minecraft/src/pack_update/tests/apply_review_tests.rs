@@ -59,13 +59,17 @@ fn apply_refuses_choices_that_differ_from_reviewed_preview() {
     unreviewed_choices
         .files
         .insert(CONFIG.into(), Some(sha2_256_hex(b"pack config")));
-    let result = service.apply(&reviewed, &unreviewed_choices);
-    assert!(
-        result.is_err(),
-        "apply must refuse choices that were not reviewed via replan"
+    let changed = service.replan(&reviewed, &unreviewed_choices).unwrap();
+    assert_eq!(
+        changed.preview().files[CONFIG].sha256,
+        sha2_256_hex(b"pack config")
     );
+    service.apply(&reviewed).unwrap();
     assert_eq!(fs::read(dir.join(CONFIG)).unwrap(), b"player config");
-    assert!(read_state(&dir).members.is_empty());
+    assert_eq!(
+        service.apply(&changed).unwrap_err().code(),
+        "ERR_PACK_REVIEW_STALE"
+    );
 }
 
 #[test]
@@ -83,13 +87,17 @@ fn apply_refuses_unreviewed_apply_anyway_when_preview_not_applicable() {
         apply_anyway: true,
         ..Default::default()
     };
-    let result = service.apply(&reviewed, &bypass);
+    let result = service.apply(&reviewed);
     assert!(
         result.is_err(),
         "apply must not accept apply_anyway=true against a preview that was not applicable"
     );
     assert!(read_state(&dir).members.is_empty());
     assert!(!dir.join("mods/broken.jar").exists());
+    let accepted = service.replan(&reviewed, &bypass).unwrap();
+    assert!(accepted.preview().applicable);
+    service.apply(&accepted).unwrap();
+    assert!(dir.join("mods/broken.jar").is_file());
 }
 
 #[test]
@@ -140,6 +148,11 @@ fn legacy_adapter_keep_ours_preserves_modified_mod_across_pack_rename() {
     let staged = root.path().join("staged");
     let guard = InstanceGuard::for_mutation(&ctx, "inst", "legacy pack update test").unwrap();
     let resolutions = BTreeMap::from([("mod:project".into(), ConflictResolution::KeepOurs)]);
+    let legacy = preview_pack_update(&conn, "inst", &dir, &mrpack).unwrap();
+    assert!(legacy.plan.conflicts.iter().any(|conflict| {
+        conflict.key == "mod:project"
+            && conflict.kind == crate::pack_merge::ConflictKind::BothModified
+    }));
 
     let outcome = update_pack(
         &guard,
@@ -180,12 +193,15 @@ fn empty_update_archive_does_not_erase_member_files() {
     let empty = archive(root.path(), "empty-v2", &[]);
 
     let outcome = service
-        .plan("inst", PackOperation::UpdateFromFile { member_id, archive: empty })
-        .and_then(|plan| service.apply(&plan, &ReviewChoices::default()));
-    assert!(
-        outcome.is_err(),
-        "updating a pack member from an empty archive must be refused"
-    );
+        .plan(
+            "inst",
+            PackOperation::UpdateFromFile {
+                member_id,
+                archive: empty,
+            },
+        )
+        .and_then(|plan| service.apply(&plan));
+    assert_eq!(outcome.unwrap_err().code(), "ERR_PACK_UPDATE_EMPTY");
     assert_eq!(fs::read(dir.join(CONFIG)).unwrap(), b"v1");
 }
 
@@ -204,7 +220,7 @@ fn displaced_bytes_not_pruned_when_layer_hash_differs_only_in_case() {
     take.files
         .insert(CONFIG.into(), Some(sha2_256_hex(b"kit-a")));
     let reviewed = service.replan(&plan, &take).unwrap();
-    service.apply(&reviewed, &take).unwrap();
+    service.apply(&reviewed).unwrap();
 
     let player_hash = sha2_256_hex(b"player");
     let displaced = dir.join(pack_state::DISPLACED_DIR).join(&player_hash);
@@ -217,6 +233,9 @@ fn displaced_bytes_not_pruned_when_layer_hash_differs_only_in_case() {
         }
     }
     pack_state::write_unpublished(&dir, &state).unwrap();
+    assert!(read_state(&dir).layers[CONFIG]
+        .iter()
+        .any(|layer| layer.sha256 == player_hash));
 
     apply(
         &service,

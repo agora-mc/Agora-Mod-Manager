@@ -2089,6 +2089,7 @@ pub enum PackUpdateOutcome {
 /// instance, and a red result usually means the new pack is broken rather than
 /// that the merge went wrong — reverting a correct merge would throw away the
 /// user's conflict resolutions and could loop forever if the instance was
+#[cfg(test)]
 /// already unhealthy.
 #[allow(clippy::too_many_arguments)]
 pub fn update_pack<F: PackFileFetcher>(
@@ -2103,56 +2104,96 @@ pub fn update_pack<F: PackFileFetcher>(
     fetcher: &F,
     skip_health_scan: bool,
 ) -> PackUpdateOutcome {
-    let failed = |phase: &str, error: String| PackUpdateOutcome::Failed {
-        phase: phase.to_string(),
+    let preview = match legacy_preview(conn, instance_id, instance_dir, mrpack_path, resolutions) {
+        Ok(preview) => preview,
+        Err((phase, error)) => return failed_update(phase, error),
+    };
+    let (theirs, archive_sha256) = match prepare_legacy_archive(mrpack_path, staged_dir, fetcher) {
+        Ok(artifacts) => artifacts,
+        Err(error) => return failed_update("stage", error),
+    };
+    commit_legacy_update(
+        guard,
+        ctx,
+        conn,
+        instance_id,
+        instance_dir,
+        staged_dir,
+        resolutions,
+        preview,
+        theirs,
+        archive_sha256,
+        skip_health_scan,
+    )
+}
+
+fn failed_update(phase: &str, error: String) -> PackUpdateOutcome {
+    PackUpdateOutcome::Failed {
+        phase: phase.into(),
         error,
         rolled_back: false,
         snapshot_id: None,
-    };
-
-    let required_runtime = match read_mrpack_runtime_requirement(mrpack_path) {
-        Ok(requirement) => requirement,
-        Err(error) => return failed("runtime", error),
-    };
-    if let Err(error) = validate_runtime_requirement(conn, instance_id, &required_runtime) {
-        return failed("runtime", error);
     }
+}
 
-    let preview = match preview_pack_update(conn, instance_id, instance_dir, mrpack_path) {
-        Ok(preview) => preview,
-        Err(error) => return failed("preview", error.to_string()),
-    };
-    // Keep this guard in the applying path as well as in preview. It protects
-    // the stage boundary if the instance runtime changes while previewing.
-    if let Err(error) =
-        validate_runtime_requirement(conn, instance_id, &preview.runtime_requirement)
-    {
-        return failed("runtime", error);
-    }
+fn legacy_preview(
+    conn: &rusqlite::Connection,
+    instance_id: &str,
+    instance_dir: &Path,
+    archive: &Path,
+    resolutions: &BTreeMap<String, ConflictResolution>,
+) -> Result<PackUpdatePreview, (&'static str, String)> {
+    let runtime = read_mrpack_runtime_requirement(archive).map_err(|e| ("runtime", e))?;
+    validate_runtime_requirement(conn, instance_id, &runtime).map_err(|e| ("runtime", e))?;
+    let preview = preview_pack_update(conn, instance_id, instance_dir, archive)
+        .map_err(|e| ("preview", e.to_string()))?;
     for conflict in &preview.plan.conflicts {
         if !resolutions.contains_key(&conflict.key) {
-            return failed(
+            return Err((
                 "conflicts",
                 format!(
                     "'{}' is unresolved; every conflict needs an answer before applying",
                     conflict.key
                 ),
-            );
+            ));
         }
     }
+    Ok(preview)
+}
 
-    if let Err(error) = stage_pack(mrpack_path, staged_dir, fetcher) {
-        return failed("stage", error);
+fn prepare_legacy_archive(
+    archive: &Path,
+    staged: &Path,
+    fetcher: &impl PackFileFetcher,
+) -> Result<(MrpackTheirs, String), String> {
+    let hash =
+        helpers::hash_file_sha256(archive).map_err(|e| format!("cannot hash pack archive: {e}"))?;
+    stage_pack(archive, staged, fetcher)?;
+    let theirs = theirs_from_mrpack(archive)?;
+    if helpers::hash_file_sha256(archive).map_err(|e| e.to_string())? != hash {
+        return Err("The pack archive changed during staging. Review the update again.".into());
     }
-    let theirs = match theirs_from_mrpack(mrpack_path) {
-        Ok(theirs) => theirs,
-        Err(error) => return failed("stage", error),
-    };
+    Ok((theirs, hash))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn commit_legacy_update(
+    guard: &InstanceGuard,
+    ctx: Option<&Ctx>,
+    conn: &mut rusqlite::Connection,
+    instance_id: &str,
+    instance_dir: &Path,
+    staged_dir: &Path,
+    resolutions: &BTreeMap<String, ConflictResolution>,
+    preview: PackUpdatePreview,
+    theirs: MrpackTheirs,
+    archive_sha256: String,
+    skip_health_scan: bool,
+) -> PackUpdateOutcome {
     let manifest_path = instance_dir.join("instance_manifest.json");
     let old_manifest = match helpers::read_manifest(&manifest_path) {
         Ok(manifest) => manifest,
-        Err(error) => return failed("manifest", error.to_string()),
+        Err(error) => return failed_update("manifest", error.to_string()),
     };
     let reconciled = match reconcile_manifest(
         &old_manifest,
@@ -2162,13 +2203,9 @@ pub fn update_pack<F: PackFileFetcher>(
         staged_dir,
     ) {
         Ok(manifest) => manifest,
-        Err(error) => return failed("manifest", error),
+        Err(error) => return failed_update("manifest", error),
     };
 
-    let archive_sha256 = match helpers::hash_file_sha256(mrpack_path) {
-        Ok(hash) => hash,
-        Err(error) => return failed("stage", format!("cannot hash pack archive: {error}")),
-    };
     let outcome = match service::apply_legacy_base(
         guard,
         ctx,
@@ -2281,29 +2318,66 @@ pub fn apply_pack_update(
     let sanitized = agora_game_api::path::sanitize_id(instance_id);
     let staged_dir = ctx
         .paths
-        .staging_dir(&format!("pack-update-{sanitized}"))
+        .staging_dir(&format!("pack-update-{}", uuid::Uuid::new_v4()))
         .map_err(|e| e.to_string())?;
-    let guard = if allow_while_running {
-        InstanceGuard::for_mutation_while_running(ctx, &sanitized, "pack-update")
-    } else {
-        InstanceGuard::for_mutation(ctx, &sanitized, "pack-update")
-    }
-    .map_err(|e| e.to_string())?;
-    let mut conn = ctx.db().map_err(|e| e.to_string())?;
-    let outcome = update_pack(
-        &guard,
-        Some(ctx),
-        &mut conn,
-        &sanitized,
-        instance_dir,
-        mrpack_path,
-        &staged_dir,
-        resolutions,
-        &NetworkFetcher,
-        false,
-    );
-    let _ = std::fs::remove_dir_all(&staged_dir);
-    Ok(outcome)
+    let result = (|| {
+        let conn = ctx.db_read_only().map_err(|e| e.to_string())?;
+        let state = pack_state::read_instance(instance_dir, &conn, &sanitized)
+            .map_err(|e| e.to_string())?;
+        let manifest_hash = helpers::hash_file_sha256(&instance_dir.join("instance_manifest.json"))
+            .map_err(|e| e.to_string())?;
+        let archive_hash = helpers::hash_file_sha256(mrpack_path).map_err(|e| e.to_string())?;
+        let before = match legacy_preview(&conn, &sanitized, instance_dir, mrpack_path, resolutions)
+        {
+            Ok(preview) => serde_json::to_vec(&preview).map_err(|e| e.to_string())?,
+            Err((phase, error)) => return Ok(failed_update(phase, error)),
+        };
+        drop(conn);
+        let (theirs, archive_sha256) =
+            match prepare_legacy_archive(mrpack_path, &staged_dir, &NetworkFetcher) {
+                Ok(artifacts) => artifacts,
+                Err(error) => return Ok(failed_update("stage", error)),
+            };
+        let guard = if allow_while_running {
+            InstanceGuard::for_mutation_while_running(ctx, &sanitized, "pack-update")
+        } else {
+            InstanceGuard::for_mutation(ctx, &sanitized, "pack-update")
+        }
+        .map_err(|e| e.to_string())?;
+        let mut conn = ctx.db().map_err(|e| e.to_string())?;
+        let preview =
+            match legacy_preview(&conn, &sanitized, instance_dir, mrpack_path, resolutions) {
+                Ok(preview) => preview,
+                Err((phase, error)) => return Ok(failed_update(phase, error)),
+            };
+        if archive_sha256 != archive_hash
+            || helpers::hash_file_sha256(mrpack_path).map_err(|e| e.to_string())? != archive_hash
+            || helpers::hash_file_sha256(&instance_dir.join("instance_manifest.json"))
+                .map_err(|e| e.to_string())?
+                != manifest_hash
+            || pack_state::read_instance(instance_dir, &conn, &sanitized)
+                .map_err(|e| e.to_string())?
+                != state
+            || serde_json::to_vec(&preview).map_err(|e| e.to_string())? != before
+        {
+            return Ok(failed_update("review", "The instance or archive changed after the pack review. Review the operation again.".into()));
+        }
+        Ok(commit_legacy_update(
+            &guard,
+            Some(ctx),
+            &mut conn,
+            &sanitized,
+            instance_dir,
+            &staged_dir,
+            resolutions,
+            preview,
+            theirs,
+            archive_sha256,
+            false,
+        ))
+    })();
+    let _ = fs::remove_dir_all(&staged_dir);
+    result
 }
 
 /// Real network fetcher, using the project's allowlist and Modpack client

@@ -227,9 +227,11 @@ impl Planner<'_> {
         }
         let platform_version = match id {
             "minecraft" => runtime.minecraft.as_deref(),
-            "fabricloader" | "quilt_loader" | "forge" | "neoforge" => {
-                runtime.loader_version.as_deref()
-            }
+            "fabricloader" | "fabric_loader" | "quilt_loader" | "quilt-loader" | "forge"
+            | "neoforge" => runtime
+                .loader_version
+                .as_deref()
+                .filter(|version| !version.is_empty()),
             _ => None,
         };
         metadata(&self.current, entry)
