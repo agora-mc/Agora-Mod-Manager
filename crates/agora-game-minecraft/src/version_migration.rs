@@ -4100,3 +4100,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+#[path = "version_migration_review_tests.rs"]
+mod review_tests;
