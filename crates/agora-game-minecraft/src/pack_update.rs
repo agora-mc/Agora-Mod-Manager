@@ -5171,9 +5171,17 @@ pub(crate) mod tests {
         init_local_state_db(&ctx.paths.local_state_db()).unwrap();
         let conn = ctx.db().unwrap();
         let source = ctx.paths.instance_dir("inst").unwrap();
-        let (state, _) = pack_update_fixture(&conn, &source, tmp.path());
-        let bytes = serde_json::to_vec(&state).unwrap();
+        let (mut state, _) = pack_update_fixture(&conn, &source, tmp.path());
+        let mut merged = state["members"][0].clone();
+        merged["member_id"] = "merged".into();
+        merged["role"] = "merged".into();
+        state["members"].as_array_mut().unwrap().push(merged);
         let displaced_hash = sha2_256_hex(b"displaced bytes");
+        state["layers"]["config/pack.toml"] = serde_json::json!([
+            {"source": "player", "sha256": displaced_hash},
+            {"source": {"member": "base"}, "sha256": sha2_256_hex(b"packA")},
+        ]);
+        let bytes = serde_json::to_vec(&state).unwrap();
         write(&source, pack_state::FILE_NAME, &bytes);
         write(
             &source,

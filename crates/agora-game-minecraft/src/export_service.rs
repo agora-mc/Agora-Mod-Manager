@@ -3,6 +3,7 @@
 //! Owns: instance manifest loading, JSON and mrpack export format generation,
 //! file bundling with hash verification, and Modrinth file metadata resolution.
 
+use crate::pack_inventory::pack_state::{self, PackState, DISPLACED_DIR, FILE_NAME};
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::helpers::{safe_zip_entry_name, stream_jar_into_zip};
@@ -136,7 +137,7 @@ pub async fn export_instance_pack_with_hosted(
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PackExportOptions {
-    /// Include the Agora pack sidecar and displaced bytes as extra archive entries.
+    /// Include displaced bytes and the restoration records that refer to them.
     pub include_displaced: bool,
 }
 
@@ -153,10 +154,32 @@ pub async fn export_instance_pack_with_options(
         other => return Err(invalid_format_error(other)),
     }
     let tmp_path = tmp_sibling_path(out_path);
+    let mut state = pack_state::read_existing(instance_dir)?;
+    if let Some(state) = &mut state {
+        if !options.include_displaced {
+            // Layer stacks require the displaced store. The baselines still
+            // describe the member files when no displaced objects travel.
+            state.layers.clear();
+            state.displaced_player_entries.clear();
+            state.displaced_player_versions.clear();
+            state
+                .user_wanted
+                .retain(|key| !state.temporary_claims.contains(key));
+            state.temporary_claims.clear();
+        }
+    }
     let written = if format == "json" {
-        write_json_pack(manifest, &tmp_path)
+        write_json_pack(instance_dir, manifest, &tmp_path, state.as_ref(), options)
     } else {
-        write_mrpack_pack(instance_dir, manifest, hosted, &tmp_path, options).await
+        write_mrpack_pack(
+            instance_dir,
+            manifest,
+            hosted,
+            &tmp_path,
+            state.as_ref(),
+            options,
+        )
+        .await
     };
     commit_tmp_file(&tmp_path, out_path, written)?;
     Ok(out_path.to_string_lossy().to_string())
@@ -288,8 +311,16 @@ pub fn commit_tmp_file(
     Ok(())
 }
 
-fn write_json_pack(manifest: &InstanceManifest, tmp_path: &Path) -> LauncherResult<()> {
-    let pack = serde_json::json!({
+fn write_json_pack(
+    instance_dir: &Path,
+    manifest: &InstanceManifest,
+    tmp_path: &Path,
+    state: Option<&PackState>,
+    options: PackExportOptions,
+) -> LauncherResult<()> {
+    use base64::Engine;
+
+    let mut pack = serde_json::json!({
         "format": "agora-pack/v1",
         "instance": {
             "id": manifest.instance_id,
@@ -308,6 +339,27 @@ fn write_json_pack(manifest: &InstanceManifest, tmp_path: &Path) -> LauncherResu
             "enabled": m.enabled,
         })).collect::<Vec<_>>(),
     });
+    if let Some(state) = state {
+        pack[FILE_NAME] =
+            serde_json::to_value(state).map_err(|_| LauncherError::InstanceCreateFailed)?;
+    }
+    if options.include_displaced {
+        let mut objects = serde_json::Map::new();
+        for (hash, path) in displaced_objects(instance_dir)? {
+            let bytes = std::fs::read(&path)
+                .map_err(|_| unbundleable_mod(&hash, "it could not be read"))?;
+            check_displaced_hash(&hash, &crate::hash::sha256_hex(&bytes))?;
+            objects.insert(
+                hash,
+                base64::engine::general_purpose::STANDARD
+                    .encode(bytes)
+                    .into(),
+            );
+        }
+        if !objects.is_empty() {
+            pack[DISPLACED_DIR] = objects.into();
+        }
+    }
     let text =
         serde_json::to_string_pretty(&pack).map_err(|_| LauncherError::InstanceCreateFailed)?;
     std::fs::write(tmp_path, text).map_err(|_| LauncherError::InstanceCreateFailed)
@@ -320,6 +372,54 @@ fn unbundleable_mod(filename: &str, reason: &str) -> LauncherError {
         message: format!(
             "Could not add {filename} to the pack: {reason}. Fix it or remove the mod, then export again."
         ),
+    }
+}
+
+fn displaced_objects(instance_dir: &Path) -> LauncherResult<Vec<(String, PathBuf)>> {
+    let store = instance_dir.join(DISPLACED_DIR);
+    match std::fs::symlink_metadata(&store) {
+        Ok(metadata) if metadata.is_dir() && !agora_game_api::is_a_reparse_point(&metadata) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        _ => {
+            return Err(unbundleable_mod(
+                DISPLACED_DIR,
+                "it is not a readable folder",
+            ))
+        }
+    }
+    let unreadable = || unbundleable_mod(DISPLACED_DIR, "it could not be read");
+    let mut objects = Vec::new();
+    for file in std::fs::read_dir(&store).map_err(|_| unreadable())? {
+        let file = file.map_err(|_| unreadable())?;
+        let filename = file.file_name();
+        let Some(hash) = filename
+            .to_str()
+            .filter(|name| name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let path = file.path();
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| unreadable())?;
+        if !metadata.is_file() || agora_game_api::is_a_reparse_point(&metadata) {
+            return Err(unbundleable_mod(
+                &format!("{DISPLACED_DIR}/{hash}"),
+                "it is not a regular file",
+            ));
+        }
+        objects.push((hash.to_owned(), path));
+    }
+    objects.sort();
+    Ok(objects)
+}
+
+fn check_displaced_hash(expected: &str, actual: &str) -> LauncherResult<()> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(unbundleable_mod(
+            &format!("{DISPLACED_DIR}/{expected}"),
+            "its bytes do not match its SHA-256",
+        ))
     }
 }
 
@@ -370,6 +470,7 @@ async fn write_mrpack_pack(
     manifest: &InstanceManifest,
     hosted: &std::collections::HashMap<String, agora_core::source_identify::HostedFile>,
     tmp_path: &Path,
+    state: Option<&PackState>,
     options: PackExportOptions,
 ) -> LauncherResult<()> {
     let mods_dir = instance_dir.join("mods");
@@ -460,58 +561,17 @@ async fn write_mrpack_pack(
         }
     }
 
+    if let Some(state) = state {
+        zip.start_file(FILE_NAME, opts)
+            .map_err(|_| LauncherError::InstanceCreateFailed)?;
+        serde_json::to_writer(&mut zip, state).map_err(|_| LauncherError::InstanceCreateFailed)?;
+    }
     if options.include_displaced {
-        use crate::pack_inventory::pack_state::{DISPLACED_DIR, FILE_NAME};
-        let sidecar = instance_dir.join(FILE_NAME);
-        match std::fs::symlink_metadata(&sidecar) {
-            Ok(metadata)
-                if metadata.is_file() && !agora_game_api::is_a_reparse_point(&metadata) =>
-            {
-                stream_jar_into_zip(&mut zip, opts, FILE_NAME, &sidecar)
-                    .map_err(|_| unbundleable_mod(FILE_NAME, "it could not be read"))?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(unbundleable_mod(FILE_NAME, "it is not a readable file")),
-        }
-        let store = instance_dir.join(DISPLACED_DIR);
-        match std::fs::symlink_metadata(&store) {
-            Ok(metadata) if metadata.is_dir() && !agora_game_api::is_a_reparse_point(&metadata) => {
-                let unreadable = || unbundleable_mod(DISPLACED_DIR, "it could not be read");
-                let files = std::fs::read_dir(&store).map_err(|_| unreadable())?;
-                let mut files = files
-                    .collect::<std::io::Result<Vec<_>>>()
-                    .map_err(|_| unreadable())?;
-                files.sort_by_key(std::fs::DirEntry::file_name);
-                for file in files {
-                    let filename = file.file_name();
-                    let Some(expected) = filename.to_str().filter(|name| {
-                        name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    }) else {
-                        continue;
-                    };
-                    let name = format!("{DISPLACED_DIR}/{expected}");
-                    let path = file.path();
-                    let metadata = std::fs::symlink_metadata(&path).map_err(|_| unreadable())?;
-                    if !metadata.is_file() || agora_game_api::is_a_reparse_point(&metadata) {
-                        return Err(unbundleable_mod(&name, "it is not a regular file"));
-                    }
-                    let (hash, _) = stream_jar_into_zip(&mut zip, opts, &name, &path)
-                        .map_err(|_| unbundleable_mod(&name, "it could not be read"))?;
-                    if expected != hash {
-                        return Err(unbundleable_mod(
-                            &name,
-                            "its bytes do not match its SHA-256",
-                        ));
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => {
-                return Err(unbundleable_mod(
-                    DISPLACED_DIR,
-                    "it is not a readable folder",
-                ))
-            }
+        for (expected, path) in displaced_objects(instance_dir)? {
+            let name = format!("{DISPLACED_DIR}/{expected}");
+            let (hash, _) = stream_jar_into_zip(&mut zip, opts, &name, &path)
+                .map_err(|_| unbundleable_mod(&name, "it could not be read"))?;
+            check_displaced_hash(&expected, &hash)?;
         }
     }
 

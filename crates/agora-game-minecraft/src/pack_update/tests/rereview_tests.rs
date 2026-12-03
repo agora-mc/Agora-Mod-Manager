@@ -65,6 +65,54 @@ fn mixed_case_mods_dir_parses_jar_metadata_for_dependencies() {
     assert!(reviewed.preview().applicable);
 }
 
+#[test]
+fn removing_a_member_keeps_the_library_required_by_a_personal_mod() {
+    let (root, ctx, dir) = fixture_with_base();
+    let service = PackService::new(ctx);
+    let library = "mods/library.jar";
+    let player = "mods/player.jar";
+    let library_bytes = fabric_jar("library", None);
+    let player_bytes = fabric_jar("player", Some("library"));
+    apply(
+        &service,
+        PackOperation::Add(archive(
+            root.path(),
+            "kit",
+            &[(library, &library_bytes), (CONFIG, b"kit config")],
+        )),
+    );
+    let manifest_path = dir.join("instance_manifest.json");
+    let mut manifest = helpers::read_manifest(&manifest_path).unwrap();
+    assert!(manifest.mods[0].pack_managed);
+    write(&dir, player, &player_bytes);
+    manifest.mods.push(pack_planner::entry_for_artifact(
+        player,
+        &sha2_256_hex(&player_bytes),
+    ));
+    helpers::atomic_write_manifest(&manifest_path, &manifest).unwrap();
+
+    let members = read_state(&dir).members;
+    let plan = service
+        .plan("inst", PackOperation::Remove(members[1].member_id.clone()))
+        .unwrap();
+    assert!(plan.preview().applicable);
+    assert!(!plan.preview().broken);
+    assert!(plan.preview().issues.iter().any(|issue| matches!(issue,
+        Issue::RetainedDependency { path, required_by, dependency }
+            if path == library && required_by == player && dependency == "library")));
+    service.apply(&plan).unwrap();
+    assert_eq!(fs::read(dir.join(library)).unwrap(), library_bytes);
+    assert_eq!(fs::read(dir.join(player)).unwrap(), player_bytes);
+    assert!(!dir.join(CONFIG).exists());
+    assert_eq!(read_state(&dir).members, [members[0].clone()]);
+    let manifest = helpers::read_manifest(&manifest_path).unwrap();
+    assert_eq!(manifest.mods.len(), 2);
+    assert!(manifest
+        .mods
+        .iter()
+        .all(|entry| entry.enabled && !entry.pack_managed));
+}
+
 // ---------------------------------------------------------------------------
 // Risk 2: Stale handles after apply + snapshot restore or delete + restore
 // ---------------------------------------------------------------------------

@@ -292,14 +292,32 @@ fn migrate_and_merge_failure_restores_snapshot_and_crash_recovers_at_startup() {
         PackMigrationInterruption::FailMerge,
         PackMigrationInterruption::Crash,
     ] {
-        let (root, ctx, dir) = fixture();
+        let (root, ctx, dir) = fixture_with_base();
         let offline = Arc::new(OfflineMigration::default());
         let service = offline_service(&ctx, &offline);
-        let manifest = fs::read(dir.join("instance_manifest.json")).unwrap();
-        let state = fs::read(dir.join(pack_state::FILE_NAME)).unwrap();
+        let contested = "config/contested.toml";
+        write(&dir, contested, b"personal config");
+        let plan = service
+            .plan(
+                "inst",
+                PackOperation::Add(archive(root.path(), "kit", &[(contested, b"kit config")])),
+            )
+            .unwrap();
+        let mut take = ReviewChoices::default();
+        take.files
+            .insert(contested.into(), Some(sha2_256_hex(b"kit config")));
+        service
+            .apply(&service.replan(&plan, &take).unwrap())
+            .unwrap();
+        let displaced = dir
+            .join(pack_state::DISPLACED_DIR)
+            .join(sha2_256_hex(b"personal config"));
+        assert_eq!(fs::read(displaced).unwrap(), b"personal config");
+        let contents = InstanceContents::read(&ctx, &dir);
+        let snapshots_before = snapshot::list_snapshots(&dir).unwrap().len();
         let loader_build = target_loader();
         let archive = pinned_archive(root.path(), "newer", &loader_build);
-        let reviewed = migration_review(&service, archive, false);
+        let reviewed = migration_review(&service, archive, true);
         assert!(
             reviewed.preview().applicable,
             "{:?}",
@@ -308,20 +326,22 @@ fn migrate_and_merge_failure_restores_snapshot_and_crash_recovers_at_startup() {
         ctx.test_seams.set_pack_migration_interruption(interruption);
         assert!(service.apply(&reviewed).is_err());
         assert_eq!(ctx.test_seams.pack_migration_interruptions(), 1);
+        drop(reviewed);
+        drop(service);
         if interruption == PackMigrationInterruption::Crash {
             assert_runtime(&ctx, &dir, TARGET_MC, &loader_build);
-            let reopened = crate::testing_context(root.path().to_owned());
-            let recovery = super::super::super::startup_recovery::run_at_startup(&reopened);
+        }
+        drop(ctx);
+        let reopened = crate::testing_context(root.path().to_owned());
+        if interruption == PackMigrationInterruption::Crash {
+            let recovery = startup_recovery::run_at_startup(&reopened);
             assert!(recovery.warnings.is_empty(), "{:?}", recovery.warnings);
             assert!(!recovery.actions.is_empty());
         }
-        assert_runtime(&ctx, &dir, "1.21", "0.15.0");
+        assert_eq!(InstanceContents::read(&reopened, &dir), contents);
         assert_eq!(
-            fs::read(dir.join("instance_manifest.json")).unwrap(),
-            manifest
+            snapshot::list_snapshots(&dir).unwrap().len(),
+            snapshots_before + 1
         );
-        assert_eq!(fs::read(dir.join(pack_state::FILE_NAME)).unwrap(), state);
-        assert!(!dir.join(CONFIG).exists());
-        assert_eq!(snapshot::list_snapshots(&dir).unwrap().len(), 1);
     }
 }
