@@ -8,16 +8,12 @@ use crate::agora_pack_import::{
 
 pub(super) fn stage(
     (ctx, dir): (&Ctx, &Path),
-    archive: &Path,
+    bytes: &[u8],
     target: &Path,
     hash: &str,
     prior: Option<&PackMember>,
 ) -> LauncherResult<(PackMember, Vec<InstalledMod>, Vec<String>)> {
-    let archive = archive
-        .to_str()
-        .ok_or_else(|| error("The pack path is not valid Unicode."))?;
-    let bytes = crate::pack_file_import::read_agora_pack_bytes(archive)?;
-    let pack = parse_reviewed_agora_pack(&bytes, Some(hash))?;
+    let pack = parse_reviewed_agora_pack(bytes, Some(hash))?;
     let mut member = local_member(prior);
     if prior.is_none() {
         member.source.provider = "local_file".into();

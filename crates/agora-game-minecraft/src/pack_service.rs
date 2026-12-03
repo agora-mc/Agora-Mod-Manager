@@ -16,6 +16,8 @@ use std::sync::{
     Arc,
 };
 
+#[path = "pack_catalog_manifest.rs"]
+pub(crate) mod catalog;
 #[path = "pack_local_manifest.rs"]
 mod local_manifest;
 #[path = "pack_mismatch.rs"]
@@ -23,14 +25,30 @@ mod mismatch;
 
 const SNAPSHOT_SETTING: &str = "snapshot_before_pack_changes";
 const MANIFEST: &str = "instance_manifest.json";
+pub const CATALOG_PROVIDER: &str = "agora-catalog";
+
+#[derive(Debug, Clone)]
+pub enum CatalogSelection {
+    /// Choose the newest locked release, or the flexible recipe if there are none.
+    Latest,
+    /// Choose the newest locked release. A release member requires a release.
+    LatestRelease,
+    Recipe,
+    Release(String),
+}
 
 #[derive(Debug, Clone)]
 pub enum PackOperation {
     Add(PathBuf),
+    AddManifest(PathBuf),
+    AddCatalog {
+        id: String,
+        selection: CatalogSelection,
+    },
     AddProvider(Box<crate::import::ProviderPackImport>),
     /// The releases to apply in one transaction. Include every member to update all.
     Update(Vec<MemberUpdate>),
-    UpdateProviders(Vec<ProviderMemberUpdate>),
+    UpdateSources(Vec<SourceMemberUpdate>),
     UpdateFromFile {
         member_id: String,
         archive: PathBuf,
@@ -49,6 +67,15 @@ pub struct MemberUpdate {
 pub struct ProviderMemberUpdate {
     pub member_id: String,
     pub release: crate::import::ProviderPackImport,
+}
+
+#[derive(Debug, Clone)]
+pub enum SourceMemberUpdate {
+    Provider(Box<ProviderMemberUpdate>),
+    Catalog {
+        member_id: String,
+        release: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +176,24 @@ impl PackService {
         ids: &[String],
         allow_unverified: bool,
     ) -> LauncherResult<ReviewedPackPlan> {
+        self.plan_source_update(instance_id, registry, ids, allow_unverified, None)
+            .await
+    }
+
+    /// Review updates from each member's source. An explicit release selects one catalog member.
+    pub async fn plan_source_update(
+        &self,
+        instance_id: &str,
+        registry: &ProviderRegistry,
+        ids: &[String],
+        allow_unverified: bool,
+        catalog_release: Option<String>,
+    ) -> LauncherResult<ReviewedPackPlan> {
+        if catalog_release.is_some() && ids.len() != 1 {
+            return Err(error(
+                "Choose one catalog member to update with a named release.",
+            ));
+        }
         let instance_id = agora_game_api::path::sanitize_id(instance_id);
         let state = {
             let conn = self
@@ -167,6 +212,16 @@ impl PackService {
         };
         let mut updates = Vec::new();
         for member in members {
+            if member.source.provider == CATALOG_PROVIDER {
+                updates.push(SourceMemberUpdate::Catalog {
+                    member_id: member.member_id.clone(),
+                    release: catalog_release.clone(),
+                });
+                continue;
+            }
+            if catalog_release.is_some() {
+                return Err(error("A named catalog release requires a catalog member."));
+            }
             let project = member.source.project.clone().ok_or_else(|| {
                 error(format!(
                     "Supply an archive to update '{}'.",
@@ -184,12 +239,14 @@ impl PackService {
                     },
                 )
                 .await?;
-            updates.push(ProviderMemberUpdate {
-                member_id: member.member_id.clone(),
-                release,
-            });
+            updates.push(SourceMemberUpdate::Provider(Box::new(
+                ProviderMemberUpdate {
+                    member_id: member.member_id.clone(),
+                    release,
+                },
+            )));
         }
-        self.plan_on_worker(&instance_id, PackOperation::UpdateProviders(updates))
+        self.plan_on_worker(&instance_id, PackOperation::UpdateSources(updates))
             .await
     }
 
@@ -245,6 +302,21 @@ impl PackService {
         operation: PackOperation,
         fetcher: &impl PackFileFetcher,
     ) -> LauncherResult<ReviewedPackPlan> {
+        self.plan_with_sources(
+            instance_id,
+            operation,
+            fetcher,
+            &catalog::LiveSources(&self.ctx),
+        )
+    }
+
+    pub(crate) fn plan_with_sources(
+        &self,
+        instance_id: &str,
+        operation: PackOperation,
+        fetcher: &impl PackFileFetcher,
+        sources: &impl catalog::Sources,
+    ) -> LauncherResult<ReviewedPackPlan> {
         let instance_id = agora_game_api::path::sanitize_id(instance_id);
         let dir = self.ctx.paths.instance_dir(&instance_id)?;
         let conn = self
@@ -253,11 +325,20 @@ impl PackService {
             .map_err(|_| LauncherError::LocalStateFailed)?;
         let state = pack_state::read_instance(&dir, &conn, &instance_id)?;
         drop(conn);
+        let runtime = runtime_pins(&helpers::read_manifest(&dir.join(MANIFEST))?);
         let staging = self
             .ctx
             .paths
             .staging_dir(&format!("pack-review-{}", uuid::Uuid::new_v4()))?;
-        let prepared = Prepared::new(staging, operation, &state, (&self.ctx, &dir), fetcher)?;
+        let prepared = Prepared::new(
+            staging,
+            operation,
+            &state,
+            (&self.ctx, &dir),
+            &runtime,
+            fetcher,
+            sources,
+        )?;
         let guard = pack_guard(
             &self.ctx,
             &instance_id,
@@ -266,27 +347,30 @@ impl PackService {
         )?;
         let conn = self.ctx.db().map_err(|_| LauncherError::LocalStateFailed)?;
         let current = Capture::read(&dir, &conn, &instance_id, &prepared, Some(&self.ctx))?;
-        if current.state != state {
+        if current.state != state || runtime_pins(&current.manifest) != runtime {
             return Err(stale_review());
         }
         let choices = ReviewChoices::default();
-        let mut preview = current.plan(&prepared, &choices)?;
+        let mut effective = prepared.clone();
+        effective.select_pack_mods(&choices)?;
+        let mut preview = current.plan(&effective, &choices)?;
         let local_members = prepared.local_archive_members(&state);
         let question = if preview.already_installed || !local_members.is_empty() {
             None
         } else {
-            mismatch::Question::new(&prepared, runtime_pins(&current.manifest))
+            mismatch::Question::new(&effective, runtime)
         };
         if let Some(question) = &question {
             question.issue_review(&mut preview, None);
         }
         review_local_archive(&mut preview, local_members, None);
+        prepared.review_pack_mods(&mut preview, &choices);
         let fingerprint = current.fingerprint()?;
         let epoch = snapshot::instance_epoch(&dir).map_err(|err| error(err.to_string()))?;
         let review = ReviewedPackPlan {
             instance_id,
             dir,
-            effective: prepared.clone(),
+            effective,
             prepared,
             question,
             migration: None,
@@ -343,6 +427,7 @@ impl PackService {
         let (effective, migration, question) = if !resolve_adapted
             && choices.pin_mismatch == reviewed.choices.pin_mismatch
             && choices.local_archive == reviewed.choices.local_archive
+            && choices.pack_mods == reviewed.choices.pack_mods
         {
             (
                 reviewed.effective.clone(),
@@ -351,6 +436,7 @@ impl PackService {
             )
         } else {
             let mut effective = reviewed.prepared.clone();
+            effective.select_pack_mods(choices)?;
             if let Some(choice) = &choices.local_archive {
                 effective.answer_local_archive(&current.state, &local_members, choice)?;
             }
@@ -432,6 +518,7 @@ impl PackService {
             question.issue_review(&mut preview, choices.pin_mismatch);
         }
         review_local_archive(&mut preview, local_members, choices.local_archive.clone());
+        reviewed.prepared.review_pack_mods(&mut preview, choices);
         let mut live_paths = reviewed.live_paths.clone();
         if let Some(migration) = &migration {
             mismatch::migration_issues(&mut preview, migration, choices);
@@ -756,6 +843,8 @@ struct Prepared {
     adaptation_issues: Vec<pack_planner::Issue>,
     warnings: Vec<String>,
     repeated_archive: bool,
+    // Every staged catalog or tier manifest has an entry, including required-only packs.
+    manifest_options: BTreeMap<String, Vec<catalog::ModOption>>,
 }
 
 struct ArtifactDirectory(PathBuf, bool);
@@ -767,6 +856,15 @@ fn is_local_member(member: &PackMember) -> bool {
             .project
             .as_deref()
             .is_none_or(|id| id.trim().is_empty())
+}
+
+fn is_recipe(member: &PackMember) -> bool {
+    member.revision.version_number.as_deref() == Some("recipe")
+        && member
+            .revision
+            .version_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("recipe:"))
 }
 
 fn local_member(prior: Option<&PackMember>) -> PackMember {
@@ -804,6 +902,61 @@ impl Drop for ArtifactDirectory {
 }
 
 impl Prepared {
+    fn select_pack_mods(&mut self, choices: &ReviewChoices) -> LauncherResult<()> {
+        for key in choices.pack_mods.keys() {
+            if !self
+                .manifest_options
+                .values()
+                .flatten()
+                .any(|option| &option.key == key)
+            {
+                return Err(error(format!(
+                    "No reviewed optional or recommended mod named '{key}'."
+                )));
+            }
+        }
+        for (member, entries) in self.change.incoming_mut() {
+            if let Some(options) = self.manifest_options.get(&member.member_id) {
+                let excluded: BTreeSet<_> = options
+                    .iter()
+                    .filter(|option| {
+                        !choices
+                            .pack_mods
+                            .get(&option.key)
+                            .copied()
+                            .unwrap_or(option.default)
+                    })
+                    .map(|option| option.path.as_str())
+                    .collect();
+                member
+                    .baseline
+                    .retain(|file| !excluded.contains(file.path.as_str()));
+                entries
+                    .retain(|entry| !excluded.contains(pack_planner::entry_path(entry).as_str()));
+            }
+        }
+        Ok(())
+    }
+
+    fn review_pack_mods(&self, preview: &mut Plan, choices: &ReviewChoices) {
+        if !preview.already_installed {
+            preview
+                .decisions
+                .extend(self.manifest_options.values().flatten().map(|option| {
+                    Decision::PackMod {
+                        key: option.key.clone(),
+                        mod_id: option.mod_id.clone(),
+                        default: option.default,
+                        selected: choices
+                            .pack_mods
+                            .get(&option.key)
+                            .copied()
+                            .unwrap_or(option.default),
+                    }
+                }));
+        }
+    }
+
     fn local_archive_members(&self, state: &PackState) -> Vec<LocalArchiveMember> {
         let Change::Add { member, .. } = &self.change else {
             return Vec::new();
@@ -884,7 +1037,9 @@ impl Prepared {
         operation: PackOperation,
         state: &PackState,
         instance: (&Ctx, &Path),
+        runtime: &PackPins,
         fetcher: &impl PackFileFetcher,
+        sources: &impl catalog::Sources,
     ) -> LauncherResult<Self> {
         let mut prepared = Self {
             stage: std::sync::Arc::new(ArtifactDirectory(staging, true)),
@@ -895,10 +1050,13 @@ impl Prepared {
             adaptation_issues: Vec::new(),
             warnings: Vec::new(),
             repeated_archive: false,
+            manifest_options: BTreeMap::new(),
         };
+        let json_only = matches!(operation, PackOperation::AddManifest(_));
         prepared.change = match operation {
-            PackOperation::Add(archive) => {
-                let hash = helpers::hash_file_sha256(&archive).map_err(|e| error(e.to_string()))?;
+            PackOperation::Add(archive) | PackOperation::AddManifest(archive) => {
+                let hash = helpers::hash_file_sha256(&archive)
+                    .map_err(|e| error(format!("Cannot read {}: {e}", archive.display())))?;
                 let prior = state.members.iter().find(|member| {
                     is_local_member(member)
                         && member.revision.archive_sha256.as_ref() == Some(&hash)
@@ -911,7 +1069,8 @@ impl Prepared {
                         entries: Vec::new(),
                     }
                 } else {
-                    let (member, entries) = prepared.local(archive, None, instance, fetcher)?;
+                    let (member, entries) =
+                        prepared.local(archive, None, instance, fetcher, sources, json_only)?;
                     Change::Add { member, entries }
                 }
             }
@@ -923,9 +1082,19 @@ impl Prepared {
                 let (member, entries) = prepared.provider(&release, prior)?;
                 Change::Add { member, entries }
             }
+            PackOperation::AddCatalog { id, selection } => {
+                let prior = state.members.iter().find(|member| {
+                    member.source.provider == CATALOG_PROVIDER
+                        && member.source.project.as_ref() == Some(&id)
+                });
+                let (member, entries) =
+                    prepared.catalog(&id, &selection, prior, runtime, sources)?;
+                Change::Add { member, entries }
+            }
             PackOperation::UpdateFromFile { member_id, archive } => {
                 let prior = lookup(state, &member_id)?;
-                let (member, entries) = prepared.local(archive, Some(prior), instance, fetcher)?;
+                let (member, entries) =
+                    prepared.local(archive, Some(prior), instance, fetcher, sources, false)?;
                 Change::Update { member, entries }
             }
             PackOperation::Update(updates) => {
@@ -938,23 +1107,68 @@ impl Prepared {
                             "A pack member can only be updated once per operation.",
                         ));
                     }
-                    changed.push(prepared.local(update.archive, Some(prior), instance, fetcher)?);
+                    changed.push(prepared.local(
+                        update.archive,
+                        Some(prior),
+                        instance,
+                        fetcher,
+                        sources,
+                        false,
+                    )?);
                 }
                 if changed.is_empty() {
                     return Err(error("Select at least one pack member to update."));
                 }
                 Change::UpdateAll(changed)
             }
-            PackOperation::UpdateProviders(updates) => {
+            PackOperation::UpdateSources(updates) => {
                 let mut changed = Vec::new();
+                let mut ids = BTreeSet::new();
                 for update in updates {
-                    let prior = lookup(state, &update.member_id)?;
-                    if prior.source.provider != update.release.provider_id
-                        || prior.source.project.as_ref() != Some(&update.release.project_id)
-                    {
-                        return Err(stale_review());
+                    let id = match &update {
+                        SourceMemberUpdate::Provider(update) => &update.member_id,
+                        SourceMemberUpdate::Catalog { member_id, .. } => member_id,
+                    };
+                    if !ids.insert(id.clone()) {
+                        return Err(error(
+                            "A pack member can only be updated once per operation.",
+                        ));
                     }
-                    changed.push(prepared.provider(&update.release, Some(prior))?);
+                    match update {
+                        SourceMemberUpdate::Provider(update) => {
+                            let prior = lookup(state, &update.member_id)?;
+                            if prior.source.provider != update.release.provider_id
+                                || prior.source.project.as_ref() != Some(&update.release.project_id)
+                            {
+                                return Err(stale_review());
+                            }
+                            changed.push(prepared.provider(&update.release, Some(prior))?);
+                        }
+                        SourceMemberUpdate::Catalog { member_id, release } => {
+                            let prior = lookup(state, &member_id)?;
+                            let project = prior
+                                .source
+                                .project
+                                .as_deref()
+                                .filter(|_| prior.source.provider == CATALOG_PROVIDER)
+                                .ok_or_else(stale_review)?;
+                            let selection = match release {
+                                Some(release) => CatalogSelection::Release(release),
+                                None if is_recipe(prior) => CatalogSelection::Recipe,
+                                None => CatalogSelection::LatestRelease,
+                            };
+                            changed.push(prepared.catalog(
+                                project,
+                                &selection,
+                                Some(prior),
+                                runtime,
+                                sources,
+                            )?);
+                        }
+                    }
+                }
+                if changed.is_empty() {
+                    return Err(error("Select at least one pack member to update."));
                 }
                 Change::UpdateAll(changed)
             }
@@ -986,7 +1200,10 @@ impl Prepared {
                     },
                 );
             }
-            if state.members.is_empty() {
+            // Manifest and catalog adds are layers, including on pack-free instances.
+            if state.members.is_empty()
+                && !prepared.manifest_options.contains_key(&member.member_id)
+            {
                 member.role = PackRole::Base;
             }
         }
@@ -999,18 +1216,51 @@ impl Prepared {
         prior: Option<&PackMember>,
         instance: (&Ctx, &Path),
         fetcher: &impl PackFileFetcher,
+        sources: &impl catalog::Sources,
+        json_only: bool,
     ) -> LauncherResult<(PackMember, Vec<InstalledMod>)> {
         let hash = helpers::hash_file_sha256(&archive).map_err(|e| error(e.to_string()))?;
-        if archive
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        if json_only
+            || archive
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         {
+            let path = archive
+                .to_str()
+                .ok_or_else(|| error("The pack path is not valid Unicode."))?;
+            let bytes = crate::pack_file_import::read_agora_pack_bytes(path)?;
+            if sha2_256_hex(&bytes) != hash {
+                return Err(stale_review());
+            }
             let target = self.stage.0.join(self.members.len().to_string());
-            let (member, entries, warnings) =
-                local_manifest::stage(instance, &archive, &target, &hash, prior)?;
+            let document = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|err| error(err.to_string()))?;
+            let (member, entries) = if document.get("format").is_some()
+                || document.get("instance").is_some()
+            {
+                let (member, entries, warnings) =
+                    local_manifest::stage(instance, &bytes, &target, &hash, prior)?;
+                self.members.insert(member.member_id.clone(), target);
+                self.warnings.extend(warnings);
+                (member, entries)
+            } else {
+                let text = std::str::from_utf8(&bytes).map_err(|err| error(err.to_string()))?;
+                let manifest = crate::pack_install::parse_pack_manifest(text).map_err(error)?;
+                if let Some(entry) = manifest.mods.iter().find(|entry| entry.source == "agora") {
+                    return Err(error(format!(
+                        "Agora registry source is unsupported in tier-1/2 manifests (mod '{}').",
+                        entry.id
+                    )));
+                }
+                let pack = sources.manifest(manifest)?;
+                let mut member = local_member(prior);
+                if prior.is_none() {
+                    member.source.provider = "local_file".into();
+                }
+                member.revision.archive_sha256 = Some(hash.clone());
+                self.stage_manifest(member, pack, sources)?
+            };
             self.archives.insert(archive, hash);
-            self.members.insert(member.member_id.clone(), target);
-            self.warnings.extend(warnings);
             return Ok((member, entries));
         }
         let (theirs, excluded_files) = read_mrpack_contents(&archive).map_err(error)?;
@@ -1024,6 +1274,49 @@ impl Prepared {
         }
         self.archives.insert(archive, hash.clone());
         self.staged_mrpack(target, theirs, hash, prior)
+    }
+
+    fn catalog(
+        &mut self,
+        id: &str,
+        selection: &CatalogSelection,
+        prior: Option<&PackMember>,
+        runtime: &PackPins,
+        sources: &impl catalog::Sources,
+    ) -> LauncherResult<(PackMember, Vec<InstalledMod>)> {
+        let target = prior
+            .and_then(|member| member.adapted_to.as_ref())
+            .unwrap_or(runtime);
+        let pack = sources.catalog(id, selection, target)?;
+        let mut member = local_member(prior);
+        member.source.provider = CATALOG_PROVIDER.into();
+        member.source.project = Some(id.into());
+        member.kit = pack.kit;
+        member.revision = PackRevision {
+            version_id: Some(
+                pack.release
+                    .clone()
+                    .unwrap_or_else(|| format!("recipe:{}", chrono::Utc::now().to_rfc3339())),
+            ),
+            version_number: Some(pack.release.clone().unwrap_or_else(|| "recipe".into())),
+            archive_sha256: None,
+        };
+        self.stage_manifest(member, pack, sources)
+    }
+
+    fn stage_manifest(
+        &mut self,
+        mut member: PackMember,
+        pack: catalog::ResolvedPack,
+        sources: &impl catalog::Sources,
+    ) -> LauncherResult<(PackMember, Vec<InstalledMod>)> {
+        let root = self.stage.0.join(self.members.len().to_string());
+        let (target, entries, options) =
+            catalog::stage(&root, &mut member, pack, sources, &mut self.warnings)?;
+        self.members.insert(member.member_id.clone(), target);
+        self.manifest_options
+            .insert(member.member_id.clone(), options);
+        Ok((member, entries))
     }
 
     fn staged_mrpack(
@@ -1435,7 +1728,20 @@ impl Capture {
         let mut change = prepared.change.clone();
         for (member, entries) in change.incoming_mut() {
             if let Some(parsed) = self.member_entries.get(&member.member_id) {
-                entries.clone_from(parsed);
+                if entries.len() == parsed.len() {
+                    entries.clone_from(parsed);
+                } else {
+                    let included: BTreeSet<_> = member
+                        .baseline
+                        .iter()
+                        .map(|file| file.path.as_str())
+                        .collect();
+                    *entries = parsed
+                        .iter()
+                        .filter(|entry| included.contains(pack_planner::entry_path(entry).as_str()))
+                        .cloned()
+                        .collect();
+                }
             }
         }
         let mut plan = pack_planner::plan_pack_change(
@@ -1943,6 +2249,7 @@ pub(super) fn apply_legacy_base(
         adaptation_issues: Vec::new(),
         warnings: Vec::new(),
         repeated_archive: false,
+        manifest_options: BTreeMap::new(),
     };
     let (mut member, entries) =
         prepared.staged_mrpack(staged.to_owned(), theirs, archive_hash, state.base())?;

@@ -1444,17 +1444,8 @@ fn pack_update_preview_without_a_base_member_names_the_merge_command() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The kinds `pack install` takes, and which of them the merge can take
-// ---------------------------------------------------------------------------
-
-/// The finding behind the item this run could not finish: `pack install` reads
-/// an Agora pack manifest (Tier 1/2 JSON), and the merge service stages only an
-/// .mrpack archive or a provider pack, so `pack add` refuses that same file.
-/// This test pins both halves so the day the service grows the stager, this
-/// fails and the wrapper can be written.
 #[test]
-fn pack_install_accepts_a_manifest_kind_the_merge_service_cannot_take() {
+fn pack_install_and_add_share_tier_manifest_validation() {
     let (_tmp, data_dir) = temp_data_dir();
     create_instance(
         &data_dir,
@@ -1475,8 +1466,6 @@ fn pack_install_accepts_a_manifest_kind_the_merge_service_cannot_take() {
     )
     .unwrap();
 
-    // `pack install` reads the file as a pack manifest and refuses it for what
-    // it says (no mods), not for what it is: the kind is accepted.
     let install = run_agora(&data_dir, &["pack", "install", &arg(&manifest), "kinds"]);
     assert!(!install.status.success());
     assert!(
@@ -1491,8 +1480,8 @@ fn pack_install_accepts_a_manifest_kind_the_merge_service_cannot_take() {
     );
     assert!(!add.status.success());
     assert!(
-        !stderr_of(&add).contains("must have at least one mod"),
-        "pack add does not read a catalog pack manifest yet:\n{}",
+        stderr_of(&add).contains("must have at least one mod"),
+        "pack add must read the same manifest:\n{}",
         stderr_of(&add)
     );
 }
@@ -1530,4 +1519,71 @@ fn pack_add_refuses_unasked_local_archive_flags() {
         );
         assert_eq!(folder_snapshot(&instance_dir(&data_dir, id)), before);
     }
+}
+
+#[test]
+fn pack_install_reviews_and_applies_through_pack_add() {
+    let (_tmp, data_dir) = temp_data_dir();
+    for id in ["wrapper", "add"] {
+        create_instance(&data_dir, id, &[installed("mods/personal.jar", "personal")]);
+    }
+    let path = data_dir.join("kit.agora-pack.json");
+    std::fs::write(&path, serde_json::json!({
+        "format": "agora-pack/v1",
+        "instance": {"id": "kit", "name": "Kit", "minecraft_version": MINECRAFT,
+                     "loader": LOADER, "loader_version": LOADER_VERSION},
+        "mods": [{"filename": "personal.jar", "sha256": agora_game_minecraft::hash::sha256_hex(b"personal")}]
+    }).to_string()).unwrap();
+    let before = folder_snapshot(&instance_dir(&data_dir, "wrapper"));
+    let dry_run = run_agora_json(
+        &data_dir,
+        &["pack", "install", &arg(&path), "wrapper", "--dry-run"],
+    );
+    assert_success(&dry_run);
+    let review = parse_json(&dry_run);
+    assert_eq!(review["operation"], "add");
+    assert_eq!(folder_snapshot(&instance_dir(&data_dir, "wrapper")), before);
+    let without_yes = run_agora_json(&data_dir, &["pack", "install", &arg(&path), "wrapper"]);
+    assert!(!without_yes.status.success());
+    assert_eq!(parse_json(&without_yes), review);
+    assert_eq!(folder_snapshot(&instance_dir(&data_dir, "wrapper")), before);
+
+    for (id, command) in [
+        (
+            "wrapper",
+            vec![
+                "pack",
+                "install",
+                path.to_str().unwrap(),
+                "wrapper",
+                "--yes",
+            ],
+        ),
+        (
+            "add",
+            vec!["pack", "add", "add", path.to_str().unwrap(), "--yes"],
+        ),
+    ] {
+        assert_success(&run_agora(&data_dir, &command));
+        assert_eq!(
+            std::fs::read(instance_dir(&data_dir, id).join("mods/personal.jar")).unwrap(),
+            b"personal"
+        );
+    }
+    let member = |id| {
+        let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", id]));
+        let mut member = listed["members"][0].clone();
+        let fields = member.as_object_mut().unwrap();
+        fields.remove("member_id");
+        fields.remove("installed_at");
+        member
+    };
+    assert_eq!(member("wrapper"), member("add"));
+    let mods = |id| {
+        let path = instance_dir(&data_dir, id).join("instance_manifest.json");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        manifest["mods"].clone()
+    };
+    assert_eq!(mods("wrapper"), mods("add"));
 }

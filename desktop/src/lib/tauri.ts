@@ -3382,16 +3382,6 @@ export interface OverrideSource {
   sha256?: string;
 }
 
-export interface PackInstallResult {
-  instance_id: string;
-  name: string;
-  mods_installed: number;
-  overrides_extracted: boolean;
-}
-
-export const installPack = (manifestJson: string, instanceId: string) =>
-  invoke<PackInstallResult>('install_pack', { manifestJson, instanceId });
-
 // --- Browse cache (Rust-backed, paginated) ---
 
 export interface ScoreBreakdown {

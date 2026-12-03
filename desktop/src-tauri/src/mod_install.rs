@@ -1285,29 +1285,6 @@ pub mod commands {
         })
     }
 
-    /// Install a pack (Tier 1 or Tier 2) from a JSON manifest.
-    ///
-    /// Delegates to core-owned [`agora_game_minecraft::import_service::ImportService`].
-    #[tauri::command]
-    pub async fn install_pack(
-        app: tauri::AppHandle,
-        _state: tauri::State<'_, LauncherState>,
-        manifest_json: String,
-        instance_id: String,
-    ) -> LauncherResult<agora_game_minecraft::pack_install::PackInstallResult> {
-        let ctx = crate::core_context(&app)?;
-        let import_source = agora_game_minecraft::import_service::ImportSource::PackManifest {
-            manifest_json,
-            target_instance_id: instance_id,
-        };
-        let request = agora_game_minecraft::import_service::ImportRequest {
-            source: import_source,
-            symlink_saves: false,
-        };
-        let svc = agora_game_minecraft::import_service::ImportService::new(ctx);
-        svc.install_pack(request).await
-    }
-
     /// Download a Modrinth .mrpack from a URL and import it as a new locked instance.
     /// Returns the new instance ID.
     #[tauri::command]
