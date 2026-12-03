@@ -227,6 +227,12 @@ accept a broken dependency graph, so ask before using them. Two refusals are not
 the person: a look-alike question (`--same-mod <ID>=same|different`) and a pack pinned to another
 Minecraft or loader version, which no flag answers yet.
 
+`agora pack update-preview <ID> <MRPACK>` is the older name for `agora pack update <ID> <MEMBER>
+--file <MRPACK> --dry-run` and prints the same review; prefer the merge command. `agora pack
+install <MANIFEST> <INSTANCE>` is not that: it installs a tier 1/2 pack manifest's mods with no
+review, no pack member and no snapshot, and it does not check the manifest's Minecraft version or
+loader, so for a pack file to merge use `pack add`.
+
 ## Instance maintenance and templates
 
 ```bash
