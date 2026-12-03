@@ -92,11 +92,8 @@ pub mod service;
 // Disabled-suffix and pack-scope helpers (mirror pack_merge + pack_inventory)
 // ---------------------------------------------------------------------------
 
-const DISABLED_SUFFIX: &str = ".disabled";
-
-fn logical_path(path: &str) -> &str {
-    path.strip_suffix(DISABLED_SUFFIX).unwrap_or(path)
-}
+use crate::import::validate_pack_file;
+use crate::pack_merge::{is_disabled, logical_path};
 
 /// Whether `rel` is a path a pack can contribute, matching
 /// [`crate::pack_inventory::collect_pack_inventory`]'s scope so BASE/OURS/THEIRS
@@ -876,7 +873,7 @@ fn content_type_for_logical(logical: &str) -> Option<&'static str> {
 }
 
 fn filename_from_path(path: &str) -> String {
-    let stripped = path.strip_suffix(DISABLED_SUFFIX).unwrap_or(path);
+    let stripped = logical_path(path);
     stripped.rsplit('/').next().unwrap_or(stripped).to_string()
 }
 
@@ -1439,7 +1436,7 @@ pub fn reconcile_manifest(
                     let new_sha256 = hash_staged_file(staged_dir, theirs_path_str)?;
                     entry.filename = new_filename;
                     entry.sha256 = new_sha256;
-                    entry.enabled = !theirs_path_str.ends_with(DISABLED_SUFFIX);
+                    entry.enabled = !is_disabled(theirs_path_str);
                     if entry.content_type != ct {
                         entry.content_type = ct.to_string();
                     }
@@ -1485,7 +1482,7 @@ pub fn reconcile_manifest(
                             .iter()
                             .map(|pm| pm.mod_id.clone())
                             .collect(),
-                        enabled: !theirs_path_str.ends_with(DISABLED_SUFFIX),
+                        enabled: !is_disabled(theirs_path_str),
                         content_type: ct.to_string(),
                         update_pinned: false,
                         pack_managed: PackOwnership::Pack.pack_managed(),
@@ -1991,7 +1988,7 @@ fn stamp_stored_file(
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(target_path);
-    let logical = filename.strip_suffix(DISABLED_SUFFIX).unwrap_or(filename);
+    let logical = logical_path(filename);
     let content_type = content_type_for_logical(target_path);
     for entry in all_entries_mut(manifest) {
         if entry.filename == logical
@@ -2443,11 +2440,11 @@ pub fn stage_pack<F: PackFileFetcher>(
         else {
             continue;
         };
+        validate_pack_file(Path::new(rel)).map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
         entry
             .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read override {entry_name}: {e}"))?;
-        refuse_pack_file(rel)?;
         write_staged(staged_dir, rel, &bytes)?;
     }
 
@@ -2457,7 +2454,7 @@ pub fn stage_pack<F: PackFileFetcher>(
         if !in_pack_scope(&rel) {
             continue;
         }
-        refuse_pack_file(&rel)?;
+        validate_pack_file(Path::new(&rel)).map_err(|e| e.to_string())?;
         let bytes = if let Ok(mut entry) = archive.by_name(&rel) {
             let mut b = Vec::new();
             entry
@@ -2478,18 +2475,6 @@ pub fn stage_pack<F: PackFileFetcher>(
     }
 
     Ok(())
-}
-
-/// The importer's refusal of executables, scripts and Agora's own files. A
-/// `.jar` under `overrides/mods/` stays allowed, as it always was for a merge:
-/// packs ship mods hosted elsewhere that way.
-fn refuse_pack_file(rel: &str) -> Result<(), String> {
-    crate::import::validate_pack_file(
-        Path::new(rel),
-        crate::override_sanitizer::OverridePolicy::Standard,
-        true,
-    )
-    .map_err(|e| e.to_string())
 }
 
 fn write_staged(staged_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {

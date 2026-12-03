@@ -246,14 +246,11 @@ impl Planner<'_> {
             let Some(Selected { mut entry, source }) = self.choose_path(&path, items)? else {
                 continue;
             };
-            let path = physical_path(&self.logical_spelling(&entry_path(&entry)), entry.enabled);
-            entry.filename = logical_path(&path)
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .into();
+            let logical = self.logical_spelling(&entry_path(&entry));
+            let path = self.content_path(&logical, entry.enabled);
+            entry.filename = logical.rsplit('/').next().unwrap_or_default().into();
             self.observe(&path);
-            self.observe(&physical_path(logical_path(&path), !entry.enabled));
+            self.observe(&self.content_path(&logical, !entry.enabled));
             let file = DesiredFile {
                 sha256: entry.sha256.clone(),
                 source,
@@ -417,7 +414,7 @@ impl Planner<'_> {
         let mut present = Vec::new();
         for path in paths {
             let regular = self.observe(&path).map(str::to_owned);
-            let disabled_path = physical_path(&path, false);
+            let disabled_path = self.content_path(&path, false);
             let disabled = self.observe(&disabled_path).map(str::to_owned);
             let (path, hash) = match (regular, disabled) {
                 (Some(hash), _) => (path, hash),

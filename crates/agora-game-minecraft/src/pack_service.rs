@@ -927,11 +927,6 @@ impl Prepared {
                     .retain(|file| !excluded.contains(file.path.as_str()));
                 entries
                     .retain(|entry| !excluded.contains(pack_planner::entry_path(entry).as_str()));
-                if member.baseline.is_empty() {
-                    self.issues.push(pack_planner::Issue::NothingSelected {
-                        pack_name: member.source.display_name.clone(),
-                    });
-                }
             }
         }
         Ok(())
@@ -1753,11 +1748,15 @@ impl Capture {
         )
         .map_err(error)?;
         if !plan.already_installed {
-            plan.applicable &= !prepared
-                .issues
-                .iter()
-                .any(|issue| matches!(issue, pack_planner::Issue::NothingSelected { .. }));
             plan.issues.extend(prepared.issues.iter().cloned());
+            for member in prepared.change.incoming_members() {
+                if member.baseline.is_empty() {
+                    plan.issues.push(pack_planner::Issue::NothingSelected {
+                        pack_name: member.source.display_name.clone(),
+                    });
+                    plan.applicable = false;
+                }
+            }
         }
         if self.sidecar_sha256.is_none()
             && self.state == PackState::default()

@@ -280,30 +280,45 @@ fn mrpack_override_path(
     Some(relative_archive_path(relative))
 }
 
-/// What a pack-supplied path may not be. Shared by the overrides loop and the
-/// index's `files` loop so the two cannot disagree; that disagreement is what
-/// let a `.bat` be refused under `overrides/` and written through `files`.
-///
-/// `carries_mods` is true for the `files` list, which is where a pack's `.jar`
-/// payload belongs. An overrides archive never carries mods, so it applies the
-/// stricter rule (`.jar` and `.class` included).
-pub(crate) fn validate_pack_file(
-    path: &Path,
-    policy: OverridePolicy,
-    carries_mods: bool,
-) -> LauncherResult<()> {
-    let key = manifest_path_key(path);
-    let refused = policy.refuses_pack_file(&key) || (!carries_mods && policy.forbids(&key));
+/// The name policy for pack files, regardless of where their bytes come from.
+pub(crate) fn validate_pack_file(path: &Path) -> LauncherResult<()> {
+    let path_without_dots: PathBuf = path
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .collect();
+    let key = manifest_path_key(&path_without_dots);
+    let mut name = key.as_str();
+    loop {
+        let logical = crate::pack_merge::logical_path(name.trim_end_matches(['.', ' ']));
+        if name == logical {
+            break;
+        }
+        name = logical;
+    }
+    let lower = name.to_ascii_lowercase();
+    // A .jar is a mod, and mods belong in mods/ only.
+    let under_mods = lower
+        .split_once('/')
+        .is_some_and(|(root, _)| root == "mods");
+    let refused = crate::override_sanitizer::is_agora_owned(name)
+        || (lower.ends_with(".jar") && !under_mods)
+        || agora_plugin_api::provider::BANNED_EXTENSIONS
+            .iter()
+            .any(|ext| lower.ends_with(ext));
     if refused {
-        return Err(import_error(
-            "ERR_SECURITY_VIOLATION",
-            format!(
-                "A pack cannot place executable files, mods, or Agora's own files here: '{}'.",
-                path.display()
-            ),
-        ));
+        return Err(refused_pack_file(path));
     }
     Ok(())
+}
+
+fn refused_pack_file(path: &Path) -> LauncherError {
+    import_error(
+        "ERR_SECURITY_VIOLATION",
+        format!(
+            "A pack cannot place executable files, mods, or Agora's own files here: '{}'.",
+            path.display()
+        ),
+    )
 }
 
 fn inventory_pack_content(
@@ -471,20 +486,7 @@ fn pack_supplied_keys<R: Read + Seek>(archive: &ZipArchive<R>, index: &MrpackInd
     keys
 }
 
-/// The logical name of a file that is switched off (`x.jar.disabled` gives
-/// `x.jar`), or `None` for a file that is on. Case-insensitive, because Windows
-/// treats `X.JAR.DISABLED` and `x.jar.disabled` as the same file.
-pub(crate) fn split_disabled_suffix(physical_name: &str) -> Option<&str> {
-    let suffix = crate::pack_merge::DISABLED_SUFFIX;
-    let cut = physical_name.len().checked_sub(suffix.len())?;
-    let tail = physical_name.get(cut..)?;
-    if tail.eq_ignore_ascii_case(suffix) {
-        let logical = &physical_name[..cut];
-        (!logical.is_empty()).then_some(logical)
-    } else {
-        None
-    }
-}
+pub(crate) use crate::pack_merge::strip_disabled_suffix as split_disabled_suffix;
 
 /// A freshly allocated destination for an import.  Every importer writes into
 /// `staging_dir` first and only exposes the instance after a successful rename.
@@ -1054,7 +1056,7 @@ pub fn import_mrpack_inner(
                 );
             }
             let relative_path = relative_archive_path(&file_entry.path);
-            validate_pack_file(&relative_path, override_policy, true)?;
+            validate_pack_file(&relative_path)?;
             assert_safe_path(target_dir, &relative_path)?;
             let dest = target_dir.join(&relative_path);
             if let Some(parent) = dest.parent() {
@@ -1152,7 +1154,7 @@ pub fn import_mrpack_inner(
             if entry.is_dir() || superseded.contains(&manifest_path_key(&relative_path)) {
                 continue;
             }
-            validate_pack_file(&relative_path, override_policy, false)?;
+            validate_pack_file(&relative_path)?;
             assert_safe_path(target_dir, &relative_path)?;
 
             override_files += 1;
@@ -1533,6 +1535,9 @@ pub fn plan_mrpack(
         if !safe {
             reason = Some("Its path would leave the instance folder.".to_string());
             hard = true;
+        } else if let Err(error) = validate_pack_file(&relative_archive_path(&key)) {
+            reason = Some(error.to_string());
+            hard = true;
         } else if unfetchable {
             // Keeps the reason set above.
         } else if embedded_size.is_some_and(|size| size > MAX_MRPACK_FILE_BYTES as u64)
@@ -1641,10 +1646,8 @@ pub fn plan_mrpack(
             continue;
         };
         let key = manifest_path_key(&path);
-        if override_policy.forbids(&key) {
-            problems.push(format!(
-                "The pack contains {key}, which Agora does not allow among a pack's extra files (programs, scripts and mods). The import would stop."
-            ));
+        if let Err(error) = validate_pack_file(&path) {
+            problems.push(error.to_string());
             continue;
         }
         override_files += 1;
@@ -2915,7 +2918,9 @@ fn extract_technic_extra_entry<R: Read>(
     if key.is_empty() || !policy.admits(&key) {
         return Ok(());
     }
-    validate_pack_file(&relative, policy, false)?;
+    if policy.forbids(&key) {
+        return Err(refused_pack_file(&relative));
+    }
     assert_safe_path(instance_dir, &relative)?;
     let dest = instance_dir.join(&relative);
     if let Some(parent) = dest.parent() {
@@ -3136,7 +3141,9 @@ mod tests {
         let options = zip::write::SimpleFileOptions::default();
         writer.start_file("modrinth.index.json", options).unwrap();
         writer
-            .write_all(br#"{"name":"configured-pack","dependencies":{},"files":[]}"#)
+            .write_all(
+                br#"{"name":"configured-pack","dependencies":{"minecraft":"1.21","fabric-loader":"0.15.11"},"files":[]}"#,
+            )
             .unwrap();
         writer
             .start_file(
@@ -3149,6 +3156,10 @@ mod tests {
             .start_file("client-overrides/config/client-only.toml", options)
             .unwrap();
         writer.write_all(b"client=true").unwrap();
+        writer
+            .start_file("overrides/mods/bundled.jar", options)
+            .unwrap();
+        writer.write_all(b"bundled mod").unwrap();
         writer.finish().unwrap();
 
         let instances_root = tmp.path().join("instances");
@@ -3164,6 +3175,38 @@ mod tests {
             fs::read(instance.join("config/client-only.toml")).unwrap(),
             b"client=true"
         );
+        assert!(
+            !instance.join("mods/bundled.jar").exists(),
+            "a loose jar in overrides has no published hash; Standard policy leaves it out"
+        );
+    }
+
+    #[test]
+    fn pack_filename_policy_uses_the_logical_destination() {
+        for path in [
+            "mods/x.jar",
+            "mods/x.JAR.DISABLED.disabled",
+            "resourcepacks/x.zip",
+        ] {
+            validate_pack_file(Path::new(path)).unwrap();
+        }
+        for path in [
+            "mods/x.BAT.DISABLED",
+            "config/x.bat.disabled.disabled. ",
+            "config/x.bat .disabled",
+            "mods/x.class",
+            "config/x.jar",
+            "resourcepacks/x.jar.disabled",
+            "./instance_manifest.json",
+            "agora-packs.json.DISABLED",
+            "config/.agora/state.json",
+        ] {
+            assert_eq!(
+                validate_pack_file(Path::new(path)).unwrap_err().code(),
+                "ERR_SECURITY_VIOLATION",
+                "{path}"
+            );
+        }
     }
 
     #[test]

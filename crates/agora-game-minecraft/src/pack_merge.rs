@@ -198,21 +198,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// `installed_content.rs:234`, `lockfile.rs:297`).
 pub const DISABLED_SUFFIX: &str = ".disabled";
 
-/// Logical path — the identity after stripping a trailing `.disabled` if present.
-///
-/// Pack inventories never contain `.disabled`, but both sides are normalised
-/// symmetrically so a weird pack is handled deterministically.
+/// Logical path after stripping all trailing `.disabled` suffixes, ignoring case.
 pub fn logical_path(path: &str) -> &str {
-    if let Some(stripped) = path.strip_suffix(DISABLED_SUFFIX) {
-        stripped
-    } else {
-        path
+    strip_disabled_suffix(path).unwrap_or(path)
+}
+
+pub(crate) fn strip_disabled_suffix(path: &str) -> Option<&str> {
+    let mut logical = path;
+    while let Some(cut) = logical.len().checked_sub(DISABLED_SUFFIX.len()) {
+        let Some(suffix) = logical.get(cut..) else {
+            break;
+        };
+        if !suffix.eq_ignore_ascii_case(DISABLED_SUFFIX) {
+            break;
+        }
+        logical = &logical[..cut];
     }
+    (!logical.is_empty() && logical != path).then_some(logical)
 }
 
 /// Whether the *physical* path is the disabled form.
 pub fn is_disabled(path: &str) -> bool {
-    path.ends_with(DISABLED_SUFFIX)
+    strip_disabled_suffix(path).is_some()
 }
 
 /// Physical path for a given logical path and enabled state.

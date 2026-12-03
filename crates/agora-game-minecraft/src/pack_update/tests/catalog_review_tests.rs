@@ -429,6 +429,10 @@ fn adapting_to_all_unavailable_mods_must_not_apply_empty_member_or_wipe_update()
         !adapted.preview().applicable,
         "an update whose only selected mods dropped during adaptation must not be applicable"
     );
+    assert!(adapted.preview().issues.iter().any(|issue| matches!(
+        issue,
+        Issue::NothingSelected { pack_name } if pack_name == "Test Kit"
+    )));
     assert!(
         service.apply(&adapted).is_err(),
         "applying an adapted update with zero surviving files must not wipe the member"
@@ -482,13 +486,13 @@ fn stage_pack_must_refuse_disabled_executables_and_jars_outside_mods_overrides()
         super::super::sha512_hex(&payload),
     );
     let url = "https://cdn.modrinth.com/x/run.bat.disabled";
-    let cases: Vec<(&str, Vec<(&str, &str, &str, &str)>, Vec<(&str, &[u8])>)> = vec![
+    let cases = [
         (
             "indexed disabled batch",
             vec![(
                 "mods/run.bat.disabled",
-                &sha1,
-                &sha512,
+                sha1.as_str(),
+                sha512.as_str(),
                 r#"["https://cdn.modrinth.com/x/run.bat.disabled"]"#,
             )],
             vec![],
@@ -496,12 +500,12 @@ fn stage_pack_must_refuse_disabled_executables_and_jars_outside_mods_overrides()
         (
             "override disabled ps1",
             vec![],
-            vec![("overrides/config/run.ps1.disabled", b"x")],
+            vec![("overrides/config/run.ps1.disabled", b"x".as_slice())],
         ),
         (
             "override jar outside mods",
             vec![],
-            vec![("overrides/config/evil.jar", b"jar")],
+            vec![("overrides/config/evil.jar", b"jar".as_slice())],
         ),
     ];
     let fetcher = MapFetcher(HashMap::from([(url.to_string(), payload)]));
@@ -584,8 +588,10 @@ fn catalog_stager_must_reject_disabled_twin_between_manifest_item_and_overrides(
         &NetworkFetcher,
         &sources,
     );
-    assert!(
-        result.is_err(),
-        "stager must reject enabled/disabled twins split across pack mods and overrides"
-    );
+    let error = result
+        .err()
+        .expect("stager must reject a twin split across pack items and overrides");
+    assert!(error
+        .to_string()
+        .contains("resourcepacks/pack.zip' more than once"));
 }

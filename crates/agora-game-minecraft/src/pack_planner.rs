@@ -522,6 +522,7 @@ struct Planner<'a> {
     choices: &'a ReviewChoices,
     plan: Plan,
     spellings: BTreeMap<String, String>,
+    disabled_paths: BTreeMap<&'a str, &'a str>,
 }
 
 /// Plan from caller-owned data only. Decisions with defaults populate the preview
@@ -549,8 +550,12 @@ pub fn plan_pack_change(
         Cow::Borrowed(current.inventory)
     };
     let mut disk_logical = BTreeMap::<String, Vec<String>>::new();
+    let mut disabled_paths = BTreeMap::new();
     for path in current.inventory.keys() {
         let logical = layered_path(path);
+        if logical != path {
+            disabled_paths.entry(logical).or_insert(path.as_str());
+        }
         let entry = disk_logical.entry(fold_path_case(logical)).or_default();
         if !entry.iter().any(|existing| existing == logical) {
             entry.push(logical.to_owned());
@@ -713,6 +718,7 @@ pub fn plan_pack_change(
         current,
         choices: &choices,
         spellings,
+        disabled_paths,
     };
     if transition.already_installed {
         return Ok(planner.plan);
@@ -758,6 +764,16 @@ pub fn plan_pack_change(
 }
 
 impl Planner<'_> {
+    fn content_path(&self, logical: &str, enabled: bool) -> String {
+        let path = physical_path(logical, enabled);
+        if !enabled && !self.current.inventory.contains_key(&path) {
+            if let Some(installed) = self.disabled_paths.get(logical) {
+                return (*installed).to_owned();
+            }
+        }
+        path
+    }
+
     fn logical_spelling(&self, path: &str) -> String {
         let logical = layered_path(path);
         self.spellings

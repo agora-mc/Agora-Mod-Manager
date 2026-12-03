@@ -3,20 +3,22 @@
 
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 
 use tempfile::TempDir;
 
+use crate::import::validate_pack_file;
 use crate::override_sanitizer::{extract_overrides_with, OverridePolicy};
 use crate::pack_inventory::pack_state;
 
 #[test]
 fn override_sanitizer_blocks_pack_state_file_in_permissive_mode() {
     assert!(
-        OverridePolicy::Permissive.refuses_pack_file(pack_state::FILE_NAME),
+        validate_pack_file(Path::new(pack_state::FILE_NAME)).is_err(),
         "agora-packs.json is Agora-owned and must be refused in pack files"
     );
     assert!(
-        OverridePolicy::Permissive.refuses_pack_file("agora-packs.json."),
+        validate_pack_file(Path::new("agora-packs.json.")).is_err(),
         "Windows trailing-dot variant of agora-packs.json must be refused too"
     );
     assert!(
@@ -25,7 +27,7 @@ fn override_sanitizer_blocks_pack_state_file_in_permissive_mode() {
     );
     let displaced_sample = format!("{}/{}", pack_state::DISPLACED_DIR, "a".repeat(64));
     assert!(
-        OverridePolicy::Permissive.refuses_pack_file(&displaced_sample),
+        validate_pack_file(Path::new(&displaced_sample)).is_err(),
         ".agora-displaced/ is Agora-owned and must be refused in pack files"
     );
     assert!(
