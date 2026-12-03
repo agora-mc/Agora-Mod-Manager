@@ -157,6 +157,12 @@ impl PackService {
         self
     }
 
+    /// Whether this service was told to allow changes while the game runs
+    /// (`--while-running`), the answer every operation it plans carries.
+    pub fn allows_running(&self) -> bool {
+        self.allow_while_running
+    }
+
     pub async fn plan_provider_add(
         &self,
         instance_id: &str,
@@ -165,18 +171,6 @@ impl PackService {
     ) -> LauncherResult<ReviewedPackPlan> {
         let pack = self.resolve_provider(registry, release).await?;
         self.plan_on_worker(instance_id, PackOperation::AddProvider(Box::new(pack)))
-            .await
-    }
-
-    /// With no IDs, resolve every member. A local member needs an explicit archive.
-    pub async fn plan_provider_update(
-        &self,
-        instance_id: &str,
-        registry: &ProviderRegistry,
-        ids: &[String],
-        allow_unverified: bool,
-    ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_source_update(instance_id, registry, ids, allow_unverified, None)
             .await
     }
 

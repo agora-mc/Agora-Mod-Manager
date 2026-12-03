@@ -942,7 +942,6 @@ async fn pack_update_preview(
         members: Vec::new(),
         file: None,
         allow_unverified: false,
-        while_running: false,
         change: crate::cli_pack_merge::ChangeFlags {
             dry_run: true,
             ..Default::default()

@@ -1003,6 +1003,7 @@ agora pack detach <INSTANCE> <MEMBER> --yes
 | `--keep-mine` | Keep your own file wherever the pack ships a different one (the default) |
 | `--take-pack-files` | Take the pack's file wherever it ships a different one |
 | `--allow-broken` | Apply even though a required dependency or one of the pack's own pins does not hold. Never implied by the other flags |
+| `--while-running` | Allow this change while the game is running, on every changing command (`pack add`, `pack update`, `pack remove`, `pack detach`, `pack install <MANIFEST> <INSTANCE>`, `pack curated`). The running game keeps the files it already opened, and the instance lock is still taken |
 | `--migrate` | Move the instance to the incoming pack's exact Minecraft version and loader build, then merge. Takes an undo snapshot even when pack snapshots are disabled |
 | `--adapt` | Resolve the incoming pack's mods for the instance's runtime. The review lists unavailable mods and content whose compatibility could not be checked |
 | `--same-mod <ID>=same\|different` | Answer one look-alike question (repeatable) |
@@ -1017,7 +1018,7 @@ Without `--yes` a changing command prints the review and writes nothing. Look-al
 
 `pack remove` drops a merged member: content no other member wants goes, and a path that two sources wrote gets its next layer back, from the bytes kept in the instance's `.agora-displaced/` folder. The base pack cannot be removed; `pack detach` is how its content stays as the player's own — the member is dropped and everything it installed is kept.
 
-`--while-running` is accepted for the older form and refused: a pack merge takes the instance lock, and a running game holds it. Stop the game and run the command again without the flag.
+`--while-running` is the explicit override for the running-game check, and every changing pack command takes it: `pack add`, `pack update`, `pack remove`, `pack detach`, `pack install <MANIFEST> <INSTANCE>` and `pack curated`. Without it, a change to an instance whose game is running is refused, the refusal names the game's process, and the instance is left as it was. The flag still takes the instance lock, so two Agora operations never change one instance at once. The running game keeps the files it already opened and may overwrite them when it next writes or exits. A change that migrates the instance to the incoming pack's Minecraft version and loader (`--migrate`) is the exception: `--while-running` plans and reviews it, and the apply is then refused with the running game named, because a migration replaces the instance's loader and Java setup under it. Stop the game and run the command again.
 
 Each operation is one journaled staged change (MASTER_SPEC 34.5): files, manifest, `agora-packs.json` and the displaced bytes commit together, and a snapshot is taken as the undo point. `--json` prints one object: `status` (`planned` or `applied`), `instance`, `operation`, `source`, `applicable`, `broken`, `alreadyInstalled`, `decisions`, `issues`, `blockers`, and `outcome` (`snapshotId`, `keptAside`, `cleanupPending`) once it is applied.
 

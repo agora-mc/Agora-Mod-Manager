@@ -219,9 +219,30 @@ pub type PackReviews = Arc<ReviewStore<ReviewedPackPlan>>;
 // What the frontend asks for
 // ---------------------------------------------------------------------------
 
-/// Every `PackOperation` the CLI can build, plus the two flags it has for them
-/// (§34.7). `--while-running` is on the update operations only, as in the CLI:
-/// an add, remove or detach while the game runs still needs the game closed.
+/// What `pack_plan` takes: the operation, plus the one answer that is not part
+/// of any operation.
+///
+/// `--while-running` is the player's override for the running-game check, and
+/// every operation takes it (§34.7). Off unless asked: an add, remove or detach
+/// while the game runs needs the game closed by default.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackPlanRequest {
+    pub operation: PackOperationRequest,
+    #[serde(default)]
+    pub allow_while_running: bool,
+}
+
+impl PackPlanRequest {
+    /// The service this request plans through. The override is applied here, so
+    /// every operation reaches the service with it the same way.
+    fn service(&self, ctx: &Ctx) -> PackService {
+        PackService::new(ctx.clone()).with_allow_while_running(self.allow_while_running)
+    }
+}
+
+/// Every `PackOperation` the CLI can build, plus the flags it has for them
+/// (§34.7).
 #[derive(Debug, Deserialize)]
 #[serde(
     tag = "kind",
@@ -255,8 +276,6 @@ pub enum PackOperationRequest {
     UpdateAll {
         #[serde(default)]
         allow_unverified: bool,
-        #[serde(default)]
-        while_running: bool,
     },
     /// Update these members from their sources. A `release` names one locked
     /// release of one catalog member (`pack update <member> --release`); the
@@ -268,17 +287,10 @@ pub enum PackOperationRequest {
         #[serde(default)]
         allow_unverified: bool,
         #[serde(default)]
-        while_running: bool,
-        #[serde(default)]
         release: Option<String>,
     },
     /// Update one member from a local archive instead of its source.
-    UpdateFromFile {
-        member_id: String,
-        archive: PathBuf,
-        #[serde(default)]
-        while_running: bool,
-    },
+    UpdateFromFile { member_id: String, archive: PathBuf },
     /// Drop a merged member and put back the files it displaced.
     Remove { member_id: String },
     /// Stop tracking a member and keep what it installed.
@@ -300,17 +312,13 @@ fn nonempty_members<'de, D: serde::Deserializer<'de>>(
 /// The request after it is routed: the two provider operations go through the
 /// service's resolving entry points, everything else straight to `plan`.
 enum PlanRequest {
-    Operation {
-        operation: PackOperation,
-        while_running: bool,
-    },
+    Operation(PackOperation),
     ProviderAdd(ProviderRelease),
     /// `plan_source_update`: one member per source — a content provider, or a
     /// catalog pack, which is the only source a named release means anything for.
     SourceUpdate {
         members: Vec<String>,
         allow_unverified: bool,
-        while_running: bool,
         release: Option<String>,
     },
 }
@@ -318,10 +326,7 @@ enum PlanRequest {
 impl PackOperationRequest {
     fn into_plan_request(self) -> PlanRequest {
         match self {
-            Self::Add { archive } => PlanRequest::Operation {
-                operation: PackOperation::Add(archive),
-                while_running: false,
-            },
+            Self::Add { archive } => PlanRequest::Operation(PackOperation::Add(archive)),
             Self::AddProvider {
                 provider,
                 project,
@@ -333,53 +338,34 @@ impl PackOperationRequest {
                 version,
                 allow_unverified,
             }),
-            Self::AddCatalog { catalog, release } => PlanRequest::Operation {
-                operation: PackOperation::AddCatalog {
+            Self::AddCatalog { catalog, release } => {
+                PlanRequest::Operation(PackOperation::AddCatalog {
                     id: catalog,
                     selection: release.map_or(CatalogSelection::Latest, CatalogSelection::Release),
-                },
-                while_running: false,
-            },
-            Self::AddManifest { manifest } => PlanRequest::Operation {
-                operation: PackOperation::AddManifest(manifest),
-                while_running: false,
-            },
-            Self::UpdateAll {
-                allow_unverified,
-                while_running,
-            } => PlanRequest::SourceUpdate {
+                })
+            }
+            Self::AddManifest { manifest } => {
+                PlanRequest::Operation(PackOperation::AddManifest(manifest))
+            }
+            Self::UpdateAll { allow_unverified } => PlanRequest::SourceUpdate {
                 members: Vec::new(),
                 allow_unverified,
-                while_running,
                 release: None,
             },
             Self::UpdateMembers {
                 members,
                 allow_unverified,
-                while_running,
                 release,
             } => PlanRequest::SourceUpdate {
                 members,
                 allow_unverified,
-                while_running,
                 release,
             },
-            Self::UpdateFromFile {
-                member_id,
-                archive,
-                while_running,
-            } => PlanRequest::Operation {
-                operation: PackOperation::UpdateFromFile { member_id, archive },
-                while_running,
-            },
-            Self::Remove { member_id } => PlanRequest::Operation {
-                operation: PackOperation::Remove(member_id),
-                while_running: false,
-            },
-            Self::Detach { member_id } => PlanRequest::Operation {
-                operation: PackOperation::Detach(member_id),
-                while_running: false,
-            },
+            Self::UpdateFromFile { member_id, archive } => {
+                PlanRequest::Operation(PackOperation::UpdateFromFile { member_id, archive })
+            }
+            Self::Remove { member_id } => PlanRequest::Operation(PackOperation::Remove(member_id)),
+            Self::Detach { member_id } => PlanRequest::Operation(PackOperation::Detach(member_id)),
         }
     }
 }
@@ -703,6 +689,11 @@ pub struct PackPathVersion {
     rename_all_fields = "camelCase"
 )]
 pub enum PackIssue {
+    /// The selection left the pack with nothing to install, so the review is
+    /// not applicable until some content is chosen.
+    NothingSelected {
+        pack_name: String,
+    },
     VersionDifference {
         identity: ContentIdentity,
     },
@@ -737,11 +728,6 @@ pub enum PackIssue {
     /// `migrate_unavailable` on the pack-pin question reports.
     MigrationUnavailable {
         reason: String,
-    },
-    /// The player's choices leave nothing to add or update from this pack; the
-    /// plan is not applicable until they include something.
-    NothingSelected {
-        pack_name: String,
     },
     RequiredDependency {
         path: String,
@@ -924,6 +910,9 @@ fn decision_view(decision: &Decision) -> PackDecision {
 
 fn issue_view(issue: &Issue) -> PackIssue {
     match issue {
+        Issue::NothingSelected { pack_name } => PackIssue::NothingSelected {
+            pack_name: pack_name.clone(),
+        },
         Issue::VersionDifference { identity } => PackIssue::VersionDifference {
             identity: identity.clone(),
         },
@@ -962,9 +951,6 @@ fn issue_view(issue: &Issue) -> PackIssue {
         },
         Issue::MigrationUnavailable { reason } => PackIssue::MigrationUnavailable {
             reason: reason.clone(),
-        },
-        Issue::NothingSelected { pack_name } => PackIssue::NothingSelected {
-            pack_name: pack_name.clone(),
         },
         Issue::RequiredDependency {
             path,
@@ -1121,30 +1107,29 @@ pub async fn pack_plan(
     app: tauri::AppHandle,
     reviews: tauri::State<'_, PackReviews>,
     instance_id: String,
-    operation: PackOperationRequest,
+    request: PackPlanRequest,
 ) -> LauncherResult<PackReview> {
     let ctx = crate::core_context(&app)?;
     let instance_id = crate::paths::sanitize_id(&instance_id);
-    let reviewed = match operation.into_plan_request() {
-        PlanRequest::Operation {
-            operation,
-            while_running,
-        } => plan_operation(&ctx, instance_id.clone(), operation, while_running).await?,
+    let allow_while_running = request.allow_while_running;
+    let service = request.service(&ctx);
+    let reviewed = match request.operation.into_plan_request() {
+        PlanRequest::Operation(operation) => {
+            plan_operation(&ctx, instance_id.clone(), operation, allow_while_running).await?
+        }
         PlanRequest::ProviderAdd(release) => {
             let registry = crate::providers::registry(&app)?;
-            PackService::new(ctx.clone())
+            service
                 .plan_provider_add(&instance_id, &registry, release)
                 .await?
         }
         PlanRequest::SourceUpdate {
             members,
             allow_unverified,
-            while_running,
             release,
         } => {
             let registry = crate::providers::registry(&app)?;
-            PackService::new(ctx.clone())
-                .with_allow_while_running(while_running)
+            service
                 .plan_source_update(&instance_id, &registry, &members, allow_unverified, release)
                 .await?
         }
@@ -1287,6 +1272,9 @@ mod tests {
     fn open<T>(store: &ReviewStore<T>, plan: T) -> (String, u32) {
         store.open(INSTANCE.into(), plan).expect("open")
     }
+
+    /// Names each test's own data root, so two tests never share one.
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
     /// A clock the test moves by hand. The store's TTL is half an hour; a test
     /// that waited for it would not be a unit test.
@@ -1681,7 +1669,6 @@ mod tests {
             "kind": "updateMembers",
             "members": ["member-2"],
             "allowUnverified": true,
-            "whileRunning": true,
             "release": "release-2",
         }))
         .expect("the frontend's shape");
@@ -1689,7 +1676,6 @@ mod tests {
             request.into_plan_request(),
             PlanRequest::SourceUpdate {
                 allow_unverified: true,
-                while_running: true,
                 release: Some(release),
                 ..
             } if release == "release-2"
@@ -1699,6 +1685,53 @@ mod tests {
             serde_json::json!({ "kind": "installEverything" })
         )
         .is_err());
+    }
+
+    /// `--while-running` is the player's override for the running-game check,
+    /// and every changing operation takes it: the plan request carries it, and
+    /// the service the plan runs through is built with it, so an add, remove or
+    /// detach while the game runs is the same question as an update (§34.7).
+    #[test]
+    fn every_operation_takes_allow_while_running() {
+        let root = std::env::temp_dir().join(format!(
+            "agora-pack-plan-request-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let ctx = agora_core::ctx::CoreContext::for_testing(root.clone());
+        for operation in [
+            serde_json::json!({ "kind": "add", "archive": "pack.mrpack" }),
+            serde_json::json!({ "kind": "addProvider", "provider": "modrinth", "project": "p" }),
+            serde_json::json!({ "kind": "addCatalog", "catalog": "catalog-pack" }),
+            serde_json::json!({ "kind": "addManifest", "manifest": "pack.json" }),
+            serde_json::json!({ "kind": "updateAll" }),
+            serde_json::json!({ "kind": "updateMembers", "members": ["member-2"] }),
+            serde_json::json!({ "kind": "updateFromFile", "memberId": "member-2", "archive": "p.mrpack" }),
+            serde_json::json!({ "kind": "remove", "memberId": "member-2" }),
+            serde_json::json!({ "kind": "detach", "memberId": "member-2" }),
+        ] {
+            let off: PackPlanRequest =
+                serde_json::from_value(serde_json::json!({ "operation": operation }))
+                    .expect("the frontend's shape without the flag");
+            assert!(
+                !off.allow_while_running,
+                "the override is off unless the player asks: {operation}"
+            );
+            assert!(!off.service(&ctx).allows_running(), "{operation}");
+
+            let on: PackPlanRequest = serde_json::from_value(serde_json::json!({
+                "operation": operation,
+                "allowWhileRunning": true,
+            }))
+            .expect("the frontend's shape with the flag");
+            assert!(on.allow_while_running, "{operation}");
+            assert!(
+                on.service(&ctx).allows_running(),
+                "every operation reaches the service with the flag: {operation}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The three questions the service added for catalog packs, manifests and

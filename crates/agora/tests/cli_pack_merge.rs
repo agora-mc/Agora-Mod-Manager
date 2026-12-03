@@ -1022,6 +1022,192 @@ fn pack_remove_of_the_base_member_refuses_and_detach_keeps_the_files() {
 }
 
 // ---------------------------------------------------------------------------
+// --while-running
+// ---------------------------------------------------------------------------
+
+/// A game running in an instance, as the launcher records it: a runtime lease
+/// naming a live process. Dropping it closes the game.
+///
+/// The lease is only busy while the process it names is alive, so this holds a
+/// sleeper open instead of writing a lease by hand.
+struct RunningGame {
+    game: std::process::Child,
+}
+
+impl RunningGame {
+    fn start(data_dir: &Path, instance: &str) -> Self {
+        let game = if cfg!(windows) {
+            Command::new("cmd.exe")
+                .args(["/c", "more"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("sleeper")
+        } else {
+            Command::new("sleep")
+                .arg("120")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("sleeper")
+        };
+        let ctx = agora_core::ctx::CoreContext::for_testing(data_dir.to_path_buf());
+        let identity =
+            agora_core::process_identity::capture(game.id()).expect("capture the game's process");
+        let generation = agora_core::instance_runtime::publish_starting(&ctx.paths, instance)
+            .expect("publish the starting lease");
+        agora_core::instance_runtime::publish_running(&ctx.paths, instance, &generation, identity)
+            .expect("publish the running lease");
+        assert_eq!(
+            agora_core::instance_runtime::game_activity(&ctx, instance),
+            agora_core::instance_runtime::GameActivity::Running,
+            "the instance must read as running before the test relies on it"
+        );
+        Self { game }
+    }
+}
+
+impl Drop for RunningGame {
+    fn drop(&mut self) {
+        let _ = self.game.kill();
+        let _ = self.game.wait();
+    }
+}
+
+/// An instance with one merged member, made of a pack that ships `file`, and the
+/// member's id.
+fn instance_with_a_merged_member(data_dir: &Path, id: &str, file: &str) -> String {
+    create_instance(data_dir, id, &[installed("mods/sodium.jar", "sodium")]);
+    as_legacy_pack(data_dir, id, &["mods/sodium.jar"]);
+    let pack = build_mrpack(
+        data_dir,
+        &format!("{id}-member"),
+        &[pack_file(file, b"merged = true", None)],
+    );
+    assert_success(&run_agora(
+        data_dir,
+        &["pack", "add", id, &arg(&pack), "--yes"],
+    ));
+    assert!(
+        instance_dir(data_dir, id).join(file).exists(),
+        "the fixture's member must have installed {file}"
+    );
+    last_member(&parse_json(&run_agora_json(
+        data_dir,
+        &["pack", "list", id],
+    )))
+}
+
+#[test]
+fn pack_add_while_the_game_runs_needs_the_flag() {
+    const ID: &str = "run-add";
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, ID, &[installed("mods/sodium.jar", "sodium")]);
+    as_legacy_pack(&data_dir, ID, &["mods/sodium.jar"]);
+    let pack = build_mrpack(
+        &data_dir,
+        "run-add-pack",
+        &[pack_file("config/run.toml", b"run = true", None)],
+    );
+    let before = folder_snapshot(&instance_dir(&data_dir, ID));
+
+    let game = RunningGame::start(&data_dir, ID);
+    let refused = run_agora(&data_dir, &["pack", "add", ID, &arg(&pack), "--yes"]);
+    assert!(
+        !refused.status.success(),
+        "an add while the game runs must be refused: {}",
+        stdout_of(&refused)
+    );
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("still running"), "{stderr}");
+    assert!(stderr.contains(ID), "{stderr}");
+    assert_eq!(
+        before,
+        folder_snapshot(&instance_dir(&data_dir, ID)),
+        "a refused add must change nothing"
+    );
+
+    let added = run_agora(
+        &data_dir,
+        &["pack", "add", ID, &arg(&pack), "--while-running", "--yes"],
+    );
+    assert_success(&added);
+    assert_eq!(
+        std::fs::read(instance_dir(&data_dir, ID).join("config/run.toml")).unwrap(),
+        b"run = true"
+    );
+    drop(game);
+}
+
+#[test]
+fn pack_remove_while_the_game_runs_needs_the_flag() {
+    const ID: &str = "run-rm";
+    let (_tmp, data_dir) = temp_data_dir();
+    let member = instance_with_a_merged_member(&data_dir, ID, "config/rm.toml");
+    let dir = instance_dir(&data_dir, ID);
+
+    let game = RunningGame::start(&data_dir, ID);
+    let refused = run_agora(&data_dir, &["pack", "remove", ID, &member, "--yes"]);
+    assert!(
+        !refused.status.success(),
+        "a remove while the game runs must be refused: {}",
+        stdout_of(&refused)
+    );
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("still running"), "{stderr}");
+    assert!(
+        dir.join("config/rm.toml").exists(),
+        "a refused remove must leave the member's files"
+    );
+
+    let removed = run_agora(
+        &data_dir,
+        &["pack", "remove", ID, &member, "--while-running", "--yes"],
+    );
+    assert_success(&removed);
+    assert!(!dir.join("config/rm.toml").exists());
+    drop(game);
+}
+
+#[test]
+fn pack_detach_while_the_game_runs_needs_the_flag() {
+    const ID: &str = "run-det";
+    let (_tmp, data_dir) = temp_data_dir();
+    let member = instance_with_a_merged_member(&data_dir, ID, "config/det.toml");
+    let dir = instance_dir(&data_dir, ID);
+
+    let game = RunningGame::start(&data_dir, ID);
+    let refused = run_agora(&data_dir, &["pack", "detach", ID, &member, "--yes"]);
+    assert!(
+        !refused.status.success(),
+        "a detach while the game runs must be refused: {}",
+        stdout_of(&refused)
+    );
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("still running"), "{stderr}");
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", ID]));
+    assert_eq!(
+        listed["members"].as_array().unwrap().len(),
+        2,
+        "a refused detach must keep the member: {listed}"
+    );
+
+    let detached = run_agora(
+        &data_dir,
+        &["pack", "detach", ID, &member, "--while-running", "--yes"],
+    );
+    assert_success(&detached);
+    assert!(
+        dir.join("config/det.toml").exists(),
+        "detach keeps what the member installed"
+    );
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", ID]));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 1, "{listed}");
+    drop(game);
+}
+
+// ---------------------------------------------------------------------------
 // update
 // ---------------------------------------------------------------------------
 
