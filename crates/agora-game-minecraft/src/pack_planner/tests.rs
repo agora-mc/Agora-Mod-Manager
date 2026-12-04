@@ -741,6 +741,17 @@ fn declared_incompatibilities_are_evaluated_against_the_installed_version() {
             })
             .collect::<Vec<_>>()
     };
+    let unverifiable = |plan: &Plan| {
+        plan.issues
+            .iter()
+            .filter_map(|issue| match issue {
+                Issue::UnverifiableIncompatibility { incompatible, .. } => {
+                    Some(incompatible.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     let unknown = |plan: &Plan| {
         plan.issues
             .iter()
@@ -772,10 +783,18 @@ fn declared_incompatibilities_are_evaluated_against_the_installed_version() {
         );
     }
 
-    // A declaration Agora cannot interpret is "could not tell", never broken.
+    // A declaration Agora cannot interpret says so in its own words: a warning
+    // about a break, not a missing dependency, and never broken.
     let plan = add(vec![decl("iris", ">1.x")], vec![], "1.8.0-beta.3+mc1.21.1");
     assert!(broken(&plan).is_empty(), "{:?}", broken(&plan));
-    assert_eq!(unknown(&plan), ["iris".to_string()]);
+    assert!(!plan.broken && plan.applicable);
+    assert!(unknown(&plan).is_empty(), "{:?}", unknown(&plan));
+    assert_eq!(
+        unverifiable(&plan),
+        ["iris".to_string()],
+        "{:?}",
+        plan.issues
+    );
 
     // An older parse carries only the flat list: no ranges to evaluate, so it is
     // health's soft warning, not a review blocker.

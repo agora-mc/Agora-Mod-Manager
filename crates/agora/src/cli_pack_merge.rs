@@ -1375,6 +1375,9 @@ fn issue_line(issue: &Issue) -> String {
         Issue::DeclaredIncompatibility { path, incompatible } => {
             format!("[BROKEN] {path} declares itself incompatible with '{incompatible}'.")
         }
+        Issue::UnverifiableIncompatibility { path, incompatible } => format!(
+            "[UNKNOWN] {path} says it breaks some versions of '{incompatible}', and Agora cannot tell whether the installed one is among them."
+        ),
         Issue::CannotVerify { path, dependency } => match dependency {
             Some(dependency) => format!(
                 "[UNKNOWN] {path} requires '{dependency}' and its version cannot be checked."
@@ -1745,6 +1748,11 @@ fn issue_json(issue: &Issue) -> serde_json::Value {
         }),
         Issue::DeclaredIncompatibility { path, incompatible } => serde_json::json!({
             "kind": "declared_incompatibility",
+            "path": path,
+            "incompatible": incompatible,
+        }),
+        Issue::UnverifiableIncompatibility { path, incompatible } => serde_json::json!({
+            "kind": "unverifiable_incompatibility",
             "path": path,
             "incompatible": incompatible,
         }),

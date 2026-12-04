@@ -191,6 +191,7 @@ export function issueSeverity(issue: PackIssue): IssueSeverity {
     case 'migrationUnavailable':
       return 'blocks';
     case 'adaptationUnavailable':
+    case 'unverifiableIncompatibility':
       return 'warning';
     case 'versionDifference':
     case 'cannotVerify':
@@ -226,6 +227,8 @@ export function issueText(issue: PackIssue): string {
         : `${fileName(issue.path)} needs ${issue.dependency}, which would not be installed.`;
     case 'declaredIncompatibility':
       return `${fileName(issue.path)} says it does not work with ${issue.incompatible}.`;
+    case 'unverifiableIncompatibility':
+      return `${fileName(issue.path)} says it breaks some versions of ${issue.incompatible}. Agora can't tell whether yours is one of them.`;
     case 'cannotVerify':
       return issue.dependency
         ? `Agora cannot check whether ${fileName(issue.path)} gets the ${issue.dependency} it needs.`

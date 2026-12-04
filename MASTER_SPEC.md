@@ -6079,7 +6079,11 @@ collisions and do not block the plan. Files: each path's top layer, or the revie
 (default: the player's file). The planner then resolves dependencies for
 the whole desired instance and classifies each item: fine, version difference, pack pin not met,
 required dependency missing or wrong, declared incompatibility, or can't verify. A choice that breaks a
-required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`). The
+required dependency is shown as broken and needs an explicit "apply anyway" (CLI `--allow-broken`), and
+so is a declared incompatibility whose range holds for an installed or incoming version: the loader
+refuses to start the game for it (owner decision 2026-12-04). Soft declarations (Fabric `conflicts`, the
+legacy flat list) are warnings that never block, and a break Agora cannot evaluate is "can't verify" in
+its own words, never broken. The
 review holds the resolved artifacts, the answers used to plan them, and a fingerprint of the manifest,
 pack state, and relevant files. Resolve, download, and verify the artifacts before taking the instance
 lock. Apply re-checks the fingerprint and the instance epoch under the lock. A successful apply

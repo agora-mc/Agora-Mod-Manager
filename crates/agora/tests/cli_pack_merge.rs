@@ -983,11 +983,7 @@ fn pack_add_refuses_a_broken_plan_without_allow_broken() {
 fn pack_add_refuses_a_break_that_holds_without_allow_broken() {
     for (iris, blocked) in [("1.7.0", true), ("1.8.0-beta.3+mc1.21.1", false)] {
         let (_tmp, data_dir) = temp_data_dir();
-        create_instance(
-            &data_dir,
-            "breaks",
-            &[installed("mods/base.jar", "base")],
-        );
+        create_instance(&data_dir, "breaks", &[installed("mods/base.jar", "base")]);
         let sodium = fabric_jar_breaking("sodium", "0.6.0-beta.1", &[("iris", "<=1.7.3")]);
         let iris = fabric_jar("iris", iris);
         let pack = build_mrpack(
@@ -999,10 +995,7 @@ fn pack_add_refuses_a_break_that_holds_without_allow_broken() {
             ],
         );
 
-        let output = run_agora(
-            &data_dir,
-            &["pack", "add", "breaks", &arg(&pack), "--yes"],
-        );
+        let output = run_agora(&data_dir, &["pack", "add", "breaks", &arg(&pack), "--yes"]);
         let dir = instance_dir(&data_dir, "breaks");
         if blocked {
             assert!(
@@ -1035,6 +1028,47 @@ fn pack_add_refuses_a_break_that_holds_without_allow_broken() {
             assert!(dir.join("mods/iris.jar").exists());
         }
     }
+}
+
+/// A break Agora cannot evaluate says so in its own words and never blocks: the
+/// text names the break, not a missing dependency (owner decision 2026-12-04).
+#[test]
+fn pack_add_reports_a_break_it_cannot_check_without_blocking() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "unknown-break",
+        &[installed("mods/base.jar", "base")],
+    );
+    let sodium = fabric_jar_breaking("sodium", "0.6.0-beta.1", &[("iris", ">1.x")]);
+    let iris = fabric_jar("iris", "1.8.0-beta.3+mc1.21.1");
+    let pack = build_mrpack(
+        &data_dir,
+        "unknown-break-pack",
+        &[
+            pack_file("mods/sodium.jar", &sodium, None),
+            pack_file("mods/iris.jar", &iris, None),
+        ],
+    );
+
+    let output = run_agora_json(
+        &data_dir,
+        &["pack", "add", "unknown-break", &arg(&pack), "--yes"],
+    );
+    assert_success(&output);
+    let review = parse_json(&output);
+    let issue = review["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .find(|issue| issue["kind"] == "unverifiable_incompatibility")
+        .unwrap_or_else(|| panic!("no unverifiable break in {review}"));
+    assert_eq!(issue["incompatible"], "iris");
+    assert_eq!(issue["path"], "mods/sodium.jar");
+    assert_eq!(review["status"], "applied", "{review}");
+    assert!(instance_dir(&data_dir, "unknown-break")
+        .join("mods/iris.jar")
+        .exists());
 }
 
 #[test]
