@@ -234,6 +234,43 @@ fn create_instance(data_dir: &Path, id: &str, files: &[Installed]) {
     .unwrap();
 }
 
+/// Make an instance look like one a pack created: the import path records the
+/// pack as its Base member in the sidecar, with its own member id, and it is the
+/// only way a base comes about (MASTER_SPEC 34.4, owner decision 2026-12-04).
+fn as_pack_created_instance(data_dir: &Path, id: &str, pack_name: &str, file: &str) {
+    let instance_dir = instance_dir(data_dir, id);
+    let manifest_path = instance_dir.join("instance_manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let origin: agora_core::models::PackOrigin = serde_json::from_value(serde_json::json!({
+        "platform": "modrinth",
+        "pack_name": pack_name,
+        "pack_minecraft_version": MINECRAFT,
+        "pack_loader": LOADER,
+        "pack_loader_version": LOADER_VERSION,
+        "installed_at": "2024-01-01T00:00:00Z",
+    }))
+    .unwrap();
+    manifest["pack_origin"] = serde_json::to_value(&origin).unwrap();
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let bytes = std::fs::read(instance_dir.join(file)).unwrap();
+    let mut state = agora_core::pack_state::PackState::default();
+    state.set_base(
+        &origin,
+        vec![agora_core::pack_state::BaselineFile {
+            path: file.into(),
+            sha256: agora_game_minecraft::hash::sha256_hex(&bytes),
+            size: bytes.len() as u64,
+            project: None,
+            provider: None,
+            version_id: None,
+        }],
+        None,
+    );
+    agora_core::pack_state::write_unpublished(&instance_dir, &state).unwrap();
+}
+
 /// Make an instance look like one a pack made before `agora-packs.json`
 /// existed: a `pack_origin` in the manifest and a baseline in the database, and
 /// no sidecar file.
@@ -1535,17 +1572,9 @@ fn pack_update_preview_follows_a_base_member_that_is_not_legacy() {
     create_instance(
         &data_dir,
         "prev-uuid",
-        &[installed("mods/sodium.jar", "sodium")],
+        &[installed("config/a.toml", "one = 1")],
     );
-    let first = build_mrpack(
-        &data_dir,
-        "prev-uuid-first",
-        &[pack_file("config/a.toml", b"one = 1", None)],
-    );
-    assert_success(&run_agora(
-        &data_dir,
-        &["pack", "add", "prev-uuid", &arg(&first), "--yes"],
-    ));
+    as_pack_created_instance(&data_dir, "prev-uuid", "prev-uuid-first", "config/a.toml");
     assert!(sidecar_path(&data_dir, "prev-uuid").exists());
     let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "prev-uuid"]));
     let base = listed["members"].as_array().expect("members array")[0]["member_id"]
