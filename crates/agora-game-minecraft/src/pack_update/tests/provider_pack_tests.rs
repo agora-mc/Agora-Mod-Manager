@@ -1,0 +1,526 @@
+use super::service_tests::{fixture, fixture_with_base, read_state};
+use super::*;
+use crate::hash::{md5_hex, sha1_hex, sha512_hex};
+use crate::import::{TechnicSolderMod, TechnicSolderPack};
+use crate::pack_service::{PackService, ProviderRelease};
+use crate::providers::install::{ProviderRegistry, ResolveRequest};
+use crate::providers::technic::plan_from_solder;
+use agora_core::providers::{ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage};
+use agora_plugin_api::provider::{
+    FileHashes, InstallPlan, PackArchivePlan, PlannedDownload, ProjectDetail, ProviderSort,
+    SearchRequest, VersionsRequest, VersionsResponse,
+};
+use async_trait::async_trait;
+use std::sync::{Arc, Mutex};
+
+struct FakeFetcher(BTreeMap<String, Vec<u8>>);
+
+impl PackFileFetcher for FakeFetcher {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.0
+            .get(url)
+            .cloned()
+            .ok_or_else(|| format!("unexpected fetch URL: {url}"))
+    }
+}
+
+struct FakeArchiveProvider {
+    id: &'static str,
+    title: &'static str,
+    hosts: Vec<String>,
+    plan: Mutex<InstallPlan>,
+}
+
+impl FakeArchiveProvider {
+    fn modrinth(plan: InstallPlan) -> Arc<Self> {
+        Arc::new(Self {
+            id: "modrinth",
+            title: "Modrinth",
+            hosts: vec!["cdn.modrinth.com".into()],
+            plan: Mutex::new(plan),
+        })
+    }
+
+    fn technic(plan: InstallPlan) -> Arc<Self> {
+        Arc::new(Self {
+            id: "technic",
+            title: "Technic",
+            hosts: Vec::new(),
+            plan: Mutex::new(plan),
+        })
+    }
+
+    fn set_plan(&self, plan: InstallPlan) {
+        *self.plan.lock().unwrap() = plan;
+    }
+}
+
+#[async_trait]
+impl ContentProvider for FakeArchiveProvider {
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderDescriptor {
+            id: self.id.into(),
+            title: self.title.into(),
+            description: None,
+            origin: ProviderOrigin::Official,
+            content_types: vec!["pack".into()],
+            filters: vec![],
+            sorts: vec![ProviderSort::Relevance],
+            paginates: false,
+            ranking: Default::default(),
+            download_hosts: self.hosts.clone(),
+            enabled: true,
+            unavailable_reason: None,
+        }
+    }
+
+    async fn search(&self, _: SearchRequest) -> LauncherResult<ProviderPage> {
+        unimplemented!()
+    }
+
+    async fn project(&self, _: &str) -> LauncherResult<ProjectDetail> {
+        unimplemented!()
+    }
+
+    async fn versions(&self, _: VersionsRequest) -> LauncherResult<VersionsResponse> {
+        unimplemented!()
+    }
+
+    async fn resolve(&self, _: ResolveRequest) -> LauncherResult<InstallPlan> {
+        Ok(self.plan.lock().unwrap().clone())
+    }
+}
+
+fn mrpack_bytes(
+    name: &str,
+    index_version_id: &str,
+    files: Vec<(&str, &str, &str, &str)>,
+    overrides: Vec<(&str, &[u8])>,
+) -> Vec<u8> {
+    let temp = TempDir::new().unwrap();
+    let path = build_mrpack(temp.path(), name, files, overrides);
+    let raw = fs::read(&path).unwrap();
+    // Re-encode with the requested index versionId when needed.
+    if index_version_id == "2.0.0" {
+        return raw;
+    }
+    let mut zip_in = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
+    let mut index: serde_json::Value =
+        serde_json::from_reader(zip_in.by_name("modrinth.index.json").unwrap()).unwrap();
+    index["versionId"] = serde_json::Value::String(index_version_id.into());
+    let mut out = Vec::new();
+    {
+        let mut zip_out = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+        let opts = zip::write::SimpleFileOptions::default();
+        zip_out.start_file("modrinth.index.json", opts).unwrap();
+        zip_out
+            .write_all(serde_json::to_string_pretty(&index).unwrap().as_bytes())
+            .unwrap();
+        for i in 0..zip_in.len() {
+            let mut entry = zip_in.by_index(i).unwrap();
+            let entry_name = entry.name().unwrap().to_string();
+            if entry_name == "modrinth.index.json" {
+                continue;
+            }
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).unwrap();
+            zip_out.start_file(&entry_name, opts).unwrap();
+            zip_out.write_all(&buf).unwrap();
+        }
+        zip_out.finish().unwrap();
+    }
+    out
+}
+
+fn archive_plan(version_id: &str, version_number: &str, url: &str, bytes: &[u8]) -> InstallPlan {
+    InstallPlan::PackArchive(PackArchivePlan {
+        name: Some(format!("Pack {version_number}")),
+        version_id: version_id.into(),
+        version_number: Some(version_number.into()),
+        format: "mrpack".into(),
+        archive: PlannedDownload {
+            url: url.into(),
+            filename: format!("pack-{version_number}.mrpack"),
+            size: Some(bytes.len() as u64),
+            hashes: FileHashes {
+                sha512: Some(sha512_hex(bytes)),
+                sha1: Some(sha1_hex(bytes)),
+                ..Default::default()
+            },
+        },
+    })
+}
+
+fn registry_with(provider: Arc<dyn ContentProvider>) -> ProviderRegistry {
+    ProviderRegistry::from_providers(vec![provider])
+}
+
+#[tokio::test]
+async fn adding_modrinth_modpack_by_provider_plans_and_applies_with_provider_source() {
+    let (_root, ctx, dir) = fixture_with_base();
+    let jar_bytes = b"sodium jar v1";
+    let jar_url = "https://cdn.modrinth.com/data/AANobbMI/versions/v1/sodium.jar";
+    let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/pack.mrpack";
+    let mrpack = mrpack_bytes(
+        "Fabulously Optimized",
+        "mrpack-internal-v1",
+        vec![(
+            "mods/sodium.jar",
+            &sha1_hex(jar_bytes),
+            &sha512_hex(jar_bytes),
+            r#"["https://cdn.modrinth.com/data/AANobbMI/versions/v1/sodium.jar"]"#,
+        )],
+        vec![("overrides/config/pack.toml", b"fo = 1")],
+    );
+    let fetcher = Arc::new(FakeFetcher(BTreeMap::from([
+        (pack_url.into(), mrpack),
+        (jar_url.into(), jar_bytes.to_vec()),
+    ])));
+    let provider = FakeArchiveProvider::modrinth(archive_plan(
+        "39RuHh5P",
+        "6.0.0",
+        pack_url,
+        fetcher.0.get(pack_url).unwrap(),
+    ));
+    let service = PackService::new(ctx);
+    let review = service
+        .plan_provider_add_with_fetcher(
+            "inst",
+            &registry_with(provider),
+            ProviderRelease {
+                provider: "modrinth".into(),
+                project: "8Z8Pq6jV".into(),
+                version: Some("39RuHh5P".into()),
+                allow_unverified: false,
+            },
+            fetcher,
+        )
+        .await
+        .expect("provider add plans");
+
+    assert!(review.preview().applicable);
+    service.apply(&review).expect("apply succeeds");
+
+    assert_eq!(fs::read(dir.join("mods/sodium.jar")).unwrap(), jar_bytes);
+    assert_eq!(fs::read(dir.join("config/pack.toml")).unwrap(), b"fo = 1");
+
+    let state = read_state(&dir);
+    assert_eq!(state.members.len(), 2);
+    let added = &state.members[1];
+    assert_eq!(added.role, pack_state::PackRole::Merged);
+    assert_eq!(added.source.provider, "modrinth");
+    assert_eq!(added.source.project.as_deref(), Some("8Z8Pq6jV"));
+    assert_eq!(added.source.display_name, "Fabulously Optimized");
+    assert_eq!(added.revision.version_id.as_deref(), Some("39RuHh5P"));
+    assert_eq!(added.revision.version_number.as_deref(), Some("6.0.0"));
+}
+
+#[tokio::test]
+async fn hash_mismatch_on_downloaded_provider_archive_is_refused_before_writing() {
+    let (_root, ctx, dir) = fixture();
+    let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/pack.mrpack";
+    let mrpack = mrpack_bytes(
+        "Fabulously Optimized",
+        "1.0.0",
+        vec![],
+        vec![("overrides/config/pack.toml", b"bad = 1")],
+    );
+    let fetcher = Arc::new(FakeFetcher(BTreeMap::from([(
+        pack_url.into(),
+        mrpack.clone(),
+    )])));
+    let mut plan = archive_plan("39RuHh5P", "1.0.0", pack_url, &mrpack);
+    if let InstallPlan::PackArchive(ref mut archive) = plan {
+        archive.archive.hashes.sha512 = Some("0".repeat(128));
+    }
+    let provider = FakeArchiveProvider::modrinth(plan);
+    let service = PackService::new(ctx);
+    let error = service
+        .plan_provider_add_with_fetcher(
+            "inst",
+            &registry_with(provider),
+            ProviderRelease {
+                provider: "modrinth".into(),
+                project: "8Z8Pq6jV".into(),
+                version: None,
+                allow_unverified: false,
+            },
+            fetcher,
+        )
+        .await
+        .err()
+        .expect("hash mismatch must refuse");
+    assert_eq!(error.code(), "ERR_HASH_MISMATCH", "{error:?}");
+    assert!(!dir.join("config/pack.toml").exists());
+    assert!(read_state(&dir).members.is_empty());
+}
+
+#[tokio::test]
+async fn unverified_provider_archive_requires_allow_unverified_override() {
+    let (_root, ctx, dir) = fixture();
+    let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/pack.mrpack";
+    let mrpack = mrpack_bytes(
+        "Unverified Pack",
+        "1.0.0",
+        vec![],
+        vec![("overrides/config/pack.toml", b"u = 1")],
+    );
+    let fetcher = Arc::new(FakeFetcher(BTreeMap::from([(
+        pack_url.into(),
+        mrpack.clone(),
+    )])));
+    let mut plan = archive_plan("39RuHh5P", "1.0.0", pack_url, &mrpack);
+    if let InstallPlan::PackArchive(ref mut archive) = plan {
+        archive.archive.hashes = FileHashes::default();
+    }
+    let provider = FakeArchiveProvider::modrinth(plan);
+    let service = PackService::new(ctx);
+    let registry = registry_with(provider);
+
+    let refused = service
+        .plan_provider_add_with_fetcher(
+            "inst",
+            &registry,
+            ProviderRelease {
+                provider: "modrinth".into(),
+                project: "8Z8Pq6jV".into(),
+                version: None,
+                allow_unverified: false,
+            },
+            fetcher.clone(),
+        )
+        .await
+        .err()
+        .expect("unverified archive must refuse by default");
+    assert_eq!(refused.code(), "ERR_LOW_SECURITY_DISABLED", "{refused:?}");
+
+    let reviewed = service
+        .plan_provider_add_with_fetcher(
+            "inst",
+            &registry,
+            ProviderRelease {
+                provider: "modrinth".into(),
+                project: "8Z8Pq6jV".into(),
+                version: None,
+                allow_unverified: true,
+            },
+            fetcher,
+        )
+        .await
+        .expect("allow_unverified permits");
+    assert!(
+        reviewed
+            .warnings()
+            .iter()
+            .any(|w| w.contains("no published hash")),
+        "{:?}",
+        reviewed.warnings()
+    );
+    service.apply(&reviewed).unwrap();
+    assert_eq!(fs::read(dir.join("config/pack.toml")).unwrap(), b"u = 1");
+}
+
+#[tokio::test]
+async fn updating_modrinth_member_fetches_newer_release_and_same_release_says_already_installed() {
+    let (_root, ctx, dir) = fixture();
+    let jar_v1 = b"sodium jar v1";
+    let jar_v2 = b"sodium jar v2";
+    let jar_v1_url = "https://cdn.modrinth.com/data/AANobbMI/versions/v1/sodium.jar";
+    let jar_v2_url = "https://cdn.modrinth.com/data/AANobbMI/versions/v2/sodium.jar";
+    let pack_v1_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/v1/pack.mrpack";
+    let pack_v2_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/v2/pack.mrpack";
+
+    let mrpack_v1 = mrpack_bytes(
+        "Fabulously Optimized",
+        "1.0.0",
+        vec![(
+            "mods/sodium.jar",
+            &sha1_hex(jar_v1),
+            &sha512_hex(jar_v1),
+            r#"["https://cdn.modrinth.com/data/AANobbMI/versions/v1/sodium.jar"]"#,
+        )],
+        vec![("overrides/config/pack.toml", b"v = 1")],
+    );
+    let mrpack_v2 = mrpack_bytes(
+        "Fabulously Optimized",
+        "2.0.0",
+        vec![(
+            "mods/sodium.jar",
+            &sha1_hex(jar_v2),
+            &sha512_hex(jar_v2),
+            r#"["https://cdn.modrinth.com/data/AANobbMI/versions/v2/sodium.jar"]"#,
+        )],
+        vec![("overrides/config/pack.toml", b"v = 2")],
+    );
+
+    let fetcher = Arc::new(FakeFetcher(BTreeMap::from([
+        (pack_v1_url.into(), mrpack_v1.clone()),
+        (pack_v2_url.into(), mrpack_v2.clone()),
+        (jar_v1_url.into(), jar_v1.to_vec()),
+        (jar_v2_url.into(), jar_v2.to_vec()),
+    ])));
+    let provider =
+        FakeArchiveProvider::modrinth(archive_plan("v1", "1.0.0", pack_v1_url, &mrpack_v1));
+    let registry = registry_with(provider.clone());
+    let service = PackService::new(ctx);
+
+    let add_review = service
+        .plan_provider_add_with_fetcher(
+            "inst",
+            &registry,
+            ProviderRelease {
+                provider: "modrinth".into(),
+                project: "8Z8Pq6jV".into(),
+                version: None,
+                allow_unverified: false,
+            },
+            fetcher.clone(),
+        )
+        .await
+        .expect("initial add");
+    service.apply(&add_review).unwrap();
+    let member_id = read_state(&dir).members[0].member_id.clone();
+
+    let same_review = service
+        .plan_source_update_with_fetcher(
+            "inst",
+            &registry,
+            std::slice::from_ref(&member_id),
+            false,
+            None,
+            fetcher.clone(),
+        )
+        .await
+        .expect("same-release update check");
+    assert!(
+        same_review.preview().already_installed,
+        "updating to the already-installed release must report already_installed"
+    );
+    service.apply(&same_review).unwrap();
+
+    provider.set_plan(archive_plan("v2", "2.0.0", pack_v2_url, &mrpack_v2));
+    let update_review = service
+        .plan_source_update_with_fetcher(
+            "inst",
+            &registry,
+            std::slice::from_ref(&member_id),
+            false,
+            None,
+            fetcher,
+        )
+        .await
+        .expect("newer-release update");
+    assert!(!update_review.preview().already_installed);
+    service.apply(&update_review).unwrap();
+
+    assert_eq!(fs::read(dir.join("mods/sodium.jar")).unwrap(), jar_v2);
+    assert_eq!(fs::read(dir.join("config/pack.toml")).unwrap(), b"v = 2");
+    let updated = &read_state(&dir).members[0];
+    assert_eq!(updated.member_id, member_id);
+    assert_eq!(updated.source.provider, "modrinth");
+    assert_eq!(updated.source.project.as_deref(), Some("8Z8Pq6jV"));
+    assert_eq!(updated.revision.version_id.as_deref(), Some("v2"));
+    assert_eq!(updated.revision.version_number.as_deref(), Some("2.0.0"));
+}
+
+#[tokio::test]
+async fn real_network_fetcher_refuses_without_network_gate_and_does_no_io() {
+    let (_root, ctx, _dir) = fixture();
+    let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/v1/pack.mrpack";
+    let mrpack = mrpack_bytes(
+        "Offline Pack",
+        "1.0.0",
+        vec![],
+        vec![("overrides/config/a.toml", b"a")],
+    );
+    let provider = FakeArchiveProvider::modrinth(archive_plan("v1", "1.0.0", pack_url, &mrpack));
+    let service = PackService::new(ctx);
+    let err = service
+        .plan_provider_add(
+            "inst",
+            &registry_with(provider),
+            ProviderRelease {
+                provider: "modrinth".into(),
+                project: "8Z8Pq6jV".into(),
+                version: None,
+                allow_unverified: false,
+            },
+        )
+        .await
+        .err()
+        .expect("real network fetch must refuse when no network gate is installed");
+    assert_eq!(err.code(), "ERR_NETWORK_GATE_MISSING", "{err:?}");
+}
+
+#[tokio::test]
+async fn technic_solder_pack_via_add_provider_works_with_fake() {
+    let (_root, ctx, dir) = fixture();
+    let mod_bytes = b"buildcraft zip bytes";
+    let mod_url = "http://mirror.example.net/mods/buildcraft-7.99.zip";
+    let md5 = md5_hex(mod_bytes);
+    let solder_plan = plan_from_solder(&TechnicSolderPack {
+        display_name: "Tekkit".into(),
+        minecraft_version: "1.21".into(),
+        loader: "fabric".into(),
+        loader_version: "0.15.0".into(),
+        mods: vec![TechnicSolderMod {
+            name: "buildcraft".into(),
+            url: mod_url.into(),
+            md5: Some(md5),
+        }],
+        slug: "tekkit".into(),
+        solder_url: "http://solder.example.net".into(),
+        build: "1.2.3".into(),
+    })
+    .unwrap();
+
+    let fetcher = Arc::new(FakeFetcher(BTreeMap::from([(
+        mod_url.into(),
+        mod_bytes.to_vec(),
+    )])));
+    let provider = FakeArchiveProvider::technic(solder_plan);
+    let registry = registry_with(provider);
+    let service = PackService::new(ctx);
+
+    let review = service
+        .plan_provider_add_with_fetcher(
+            "inst",
+            &registry,
+            ProviderRelease {
+                provider: "technic".into(),
+                project: "tekkit".into(),
+                version: None,
+                allow_unverified: false,
+            },
+            fetcher,
+        )
+        .await
+        .expect("technic solder add plans");
+    service.apply(&review).unwrap();
+    assert_eq!(
+        fs::read(dir.join("mods/buildcraft-7.99.zip")).unwrap(),
+        mod_bytes
+    );
+    let member = &read_state(&dir).members[0];
+    assert_eq!(member.source.provider, "technic");
+    assert_eq!(member.source.project.as_deref(), Some("tekkit"));
+    assert_eq!(member.source.display_name, "Tekkit");
+    assert_eq!(member.revision.version_id.as_deref(), Some("1.2.3"));
+
+    // With the real NetworkFetcher and no network gate, it also stops at ERR_NETWORK_GATE_MISSING.
+    let gated = service
+        .plan_provider_add(
+            "inst",
+            &registry,
+            ProviderRelease {
+                provider: "technic".into(),
+                project: "tekkit".into(),
+                version: None,
+                allow_unverified: false,
+            },
+        )
+        .await
+        .err()
+        .expect("real network fetch must refuse when no network gate is installed");
+    assert_eq!(gated.code(), "ERR_NETWORK_GATE_MISSING", "{gated:?}");
+}

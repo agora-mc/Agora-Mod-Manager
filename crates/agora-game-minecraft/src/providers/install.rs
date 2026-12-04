@@ -17,8 +17,8 @@ use agora_core::dependency_ops::{DepSource, Requirement};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::models::{InstalledMod, InstanceManifest};
 pub(crate) use agora_core::providers::{
-    authorize_plan, judge_plan, parse_item_id, PlanAuthorization, ProviderRegistry, ResolveRequest,
-    SecurityNote,
+    authorize_plan, judge_plan, parse_item_id, verify_planned, PlanAuthorization, ProviderRegistry,
+    ResolveRequest, SecurityNote,
 };
 use agora_core::registry::{RegistryItem, RegistryService};
 use agora_game_api::GameHost;
@@ -421,14 +421,18 @@ pub(crate) fn authorize_pack_import(
 ) -> LauncherResult<crate::import::ProviderPackImport> {
     let descriptor = registry.usable(provider_id)?.descriptor();
     let authorization = authorize_plan(ctx, &plan, &descriptor.download_hosts, allow_unverified)?;
-    let InstallPlan::Pack(pack) = plan else {
-        return Err(LauncherError::Generic {
-            code: "ERR_NOT_A_PACK".into(),
-            message: format!(
-                "{} describes this as a single file; install it into an instance.",
-                descriptor.title
-            ),
-        });
+    let plan = match plan {
+        InstallPlan::Pack(pack) => crate::import::ProviderPackPlan::Pack(pack),
+        InstallPlan::PackArchive(archive) => crate::import::ProviderPackPlan::Archive(archive),
+        InstallPlan::File(_) => {
+            return Err(LauncherError::Generic {
+                code: "ERR_NOT_A_PACK".into(),
+                message: format!(
+                    "{} describes this as a single file; install it into an instance.",
+                    descriptor.title
+                ),
+            });
+        }
     };
     Ok(crate::import::ProviderPackImport {
         provider_id: provider_id.to_string(),
@@ -719,6 +723,16 @@ pub async fn preview(
                 .clone()
                 .unwrap_or_else(|| pack.version_id.clone()),
             pack.files.len() + usize::from(pack.overrides.is_some()),
+        ),
+        InstallPlan::PackArchive(pack) => (
+            "pack",
+            pack.name
+                .clone()
+                .unwrap_or_else(|| pack.archive.filename.clone()),
+            pack.version_number
+                .clone()
+                .unwrap_or_else(|| pack.version_id.clone()),
+            1,
         ),
     };
     Ok(PlanPreview {

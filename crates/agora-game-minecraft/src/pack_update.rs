@@ -379,7 +379,18 @@ pub fn theirs_from_mrpack(mrpack_path: &Path) -> Result<MrpackTheirs, String> {
 fn read_mrpack_contents(mrpack_path: &Path) -> Result<(MrpackTheirs, bool), String> {
     let file = fs::File::open(mrpack_path)
         .map_err(|e| format!("cannot open mrpack {}: {e}", mrpack_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("invalid mrpack zip: {e}"))?;
+    read_mrpack_contents_from(file)
+}
+
+pub(crate) fn read_mrpack_bytes(bytes: &[u8]) -> Result<(MrpackTheirs, bool), String> {
+    read_mrpack_contents_from(std::io::Cursor::new(bytes))
+}
+
+fn read_mrpack_contents_from<R: Read + std::io::Seek>(
+    reader: R,
+) -> Result<(MrpackTheirs, bool), String> {
+    let mut archive =
+        zip::ZipArchive::new(reader).map_err(|e| format!("invalid mrpack zip: {e}"))?;
 
     let index = {
         let mut entry = archive
@@ -2280,6 +2291,34 @@ fn commit_legacy_update(
 
 pub trait PackFileFetcher: Send + Sync {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
+
+    fn fetch_launcher(&self, url: &str) -> LauncherResult<Vec<u8>> {
+        self.fetch(url).map_err(|message| LauncherError::Generic {
+            code: "ERR_PACK_UPDATE".into(),
+            message,
+        })
+    }
+
+    fn fetch_provider_pack_file(
+        &self,
+        download: &agora_plugin_api::provider::PlannedDownload,
+        pack: &crate::import::ProviderPackImport,
+    ) -> LauncherResult<Vec<u8>> {
+        if download.hashes.integrity() == agora_plugin_api::provider::Integrity::None
+            && !pack.low_security_accepted
+        {
+            return Err(LauncherError::Generic {
+                code: "ERR_LOW_SECURITY_DISABLED".into(),
+                message: format!(
+                    "{} from {} has no integrity information; low security downloads are off.",
+                    download.filename, pack.provider_title
+                ),
+            });
+        }
+        let bytes = self.fetch_launcher(&download.url)?;
+        crate::providers::install::verify_planned(&bytes, download)?;
+        Ok(bytes)
+    }
 }
 
 const MRPACK_DOWNLOAD_ALLOWLIST: &[&str] = &[
@@ -2388,27 +2427,62 @@ pub struct NetworkFetcher;
 
 impl PackFileFetcher for NetworkFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
-        validate_download_url(url)?;
-        let clients = agora_core::game_host::standalone_http().map_err(|e| e.message)?;
+        self.fetch_launcher(url).map_err(|e| e.to_string())
+    }
+
+    fn fetch_launcher(&self, url: &str) -> LauncherResult<Vec<u8>> {
+        validate_download_url(url).map_err(|message| LauncherError::Generic {
+            code: "ERR_UNTRUSTED_SOURCE".into(),
+            message,
+        })?;
+        let clients =
+            agora_core::game_host::standalone_http().map_err(|e| LauncherError::Generic {
+                code: "ERR_HTTP_CLIENT_INIT".into(),
+                message: format!("Failed to initialize HTTP clients: {}", e.message),
+            })?;
         crate::host_http::blocking_checked_get_bytes(
             &clients,
             crate::host_http::ClientCategory::Modpack,
             url,
         )
-        .map_err(|e| e.to_string())
+    }
+
+    fn fetch_provider_pack_file(
+        &self,
+        download: &agora_plugin_api::provider::PlannedDownload,
+        pack: &crate::import::ProviderPackImport,
+    ) -> LauncherResult<Vec<u8>> {
+        crate::import::fetch_provider_file_for_pack(download, pack)
     }
 }
 
 /// Stage a `.mrpack` into `staged_dir`: extract the embedded override tree and
 /// every index-listed file, downloading non-embedded jars through `fetcher`,
 /// verifying each against its index hash.
-pub fn stage_pack<F: PackFileFetcher>(
+pub fn stage_pack<F: PackFileFetcher + ?Sized>(
     mrpack_path: &Path,
     staged_dir: &Path,
     fetcher: &F,
 ) -> Result<(), String> {
     let file = fs::File::open(mrpack_path).map_err(|e| format!("cannot open mrpack: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("invalid mrpack zip: {e}"))?;
+    stage_pack_from(file, staged_dir, fetcher)
+}
+
+pub(crate) fn stage_pack_bytes<F: PackFileFetcher + ?Sized>(
+    bytes: &[u8],
+    staged_dir: &Path,
+    fetcher: &F,
+) -> Result<(), String> {
+    stage_pack_from(std::io::Cursor::new(bytes), staged_dir, fetcher)
+}
+
+fn stage_pack_from<R: Read + std::io::Seek, F: PackFileFetcher + ?Sized>(
+    reader: R,
+    staged_dir: &Path,
+    fetcher: &F,
+) -> Result<(), String> {
+    let mut archive =
+        zip::ZipArchive::new(reader).map_err(|e| format!("invalid mrpack zip: {e}"))?;
     let index = {
         let mut entry = archive
             .by_name("modrinth.index.json")
@@ -2508,6 +2582,7 @@ pub(crate) mod tests {
 
     mod apply_review_tests;
     mod export_review_tests;
+    mod provider_pack_tests;
     mod rereview_tests;
     mod service_tests;
 

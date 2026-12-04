@@ -1984,4 +1984,127 @@ mod tests {
         );
         assert_eq!(choices.pack_mods.get("sodium-extra"), Some(&true));
     }
+
+    #[tokio::test]
+    async fn an_add_provider_modrinth_request_reaches_the_pack_archive_path() {
+        use agora_core::providers::{
+            ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage, ProviderRegistry,
+        };
+        use agora_game_api::GameHost;
+        use agora_plugin_api::provider::{
+            FileHashes, InstallPlan, PackArchivePlan, PlannedDownload, ProjectDetail, ProviderSort,
+            ResolveRequest, SearchRequest, VersionsRequest, VersionsResponse,
+        };
+
+        struct FakeModrinthPack;
+
+        #[async_trait::async_trait]
+        impl ContentProvider for FakeModrinthPack {
+            fn descriptor(&self) -> ProviderDescriptor {
+                ProviderDescriptor {
+                    id: "modrinth".into(),
+                    title: "Modrinth".into(),
+                    description: None,
+                    origin: ProviderOrigin::Official,
+                    content_types: vec!["pack".into()],
+                    filters: vec![],
+                    sorts: vec![ProviderSort::Relevance],
+                    paginates: true,
+                    ranking: Default::default(),
+                    download_hosts: vec!["cdn.modrinth.com".into()],
+                    enabled: true,
+                    unavailable_reason: None,
+                }
+            }
+
+            async fn search(&self, _: SearchRequest) -> LauncherResult<ProviderPage> {
+                unimplemented!()
+            }
+
+            async fn project(&self, _: &str) -> LauncherResult<ProjectDetail> {
+                unimplemented!()
+            }
+
+            async fn versions(&self, _: VersionsRequest) -> LauncherResult<VersionsResponse> {
+                unimplemented!()
+            }
+
+            async fn resolve(&self, _: ResolveRequest) -> LauncherResult<InstallPlan> {
+                Ok(InstallPlan::PackArchive(PackArchivePlan {
+                    name: Some("Fabulously Optimized".into()),
+                    version_id: "39RuHh5P".into(),
+                    version_number: Some("6.0.0".into()),
+                    format: "mrpack".into(),
+                    archive: PlannedDownload {
+                        url: "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/fo.mrpack"
+                            .into(),
+                        filename: "fo.mrpack".into(),
+                        size: Some(128),
+                        hashes: FileHashes {
+                            sha512: Some("a".repeat(128)),
+                            ..Default::default()
+                        },
+                    },
+                }))
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "agora-pack-provider-modrinth-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let ctx = agora_game_minecraft::testing_context(root.clone());
+        agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let dir = ctx.paths.instance_dir("inst").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("instance_manifest.json"),
+            serde_json::to_vec(&agora_core::models::InstanceManifest {
+                manifest_version: agora_core::models::CURRENT_MANIFEST_VERSION,
+                game_data: Default::default(),
+                instance_id: "inst".into(),
+                name: "inst".into(),
+                created_from_pack: None,
+                pack_origin: None,
+                minecraft_version: "1.21".into(),
+                loader: "fabric".into(),
+                loader_version: "0.15.0".into(),
+                is_locked: false,
+                mods: vec![],
+                resourcepacks: vec![],
+                shaders: vec![],
+                datapacks: vec![],
+                worlds: vec![],
+                user_preferences: serde_json::json!({}),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let request: PackPlanRequest = serde_json::from_value(serde_json::json!({
+            "operation": {
+                "kind": "addProvider",
+                "provider": "modrinth",
+                "project": "8Z8Pq6jV",
+                "version": "39RuHh5P"
+            }
+        }))
+        .expect("frontend addProvider shape");
+        let service = request.service(&ctx);
+        let PlanRequest::ProviderAdd(release) = request.operation.into_plan_request() else {
+            panic!("expected ProviderAdd");
+        };
+        let registry = ProviderRegistry::from_providers(vec![
+            Arc::new(FakeModrinthPack) as Arc<dyn ContentProvider>
+        ]);
+        let err = service
+            .plan_provider_add("inst", &registry, release)
+            .await
+            .err()
+            .expect("stops at network gate without a test policy");
+        assert_eq!(err.code(), "ERR_NETWORK_GATE_MISSING", "{err:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
