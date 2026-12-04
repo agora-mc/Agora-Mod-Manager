@@ -500,12 +500,22 @@ impl ImportService {
             ImportSource::TechnicZip(pack) => {
                 format!("Installing Technic pack '{}'…", pack.display_name)
             }
-            ImportSource::ProviderPack(pack) => format!(
-                "Installing '{}' from {}, downloading {} files…",
-                pack.plan.name,
-                pack.provider_title,
-                pack.plan.files.len()
-            ),
+            ImportSource::ProviderPack(pack) => match &pack.plan {
+                crate::import::ProviderPackPlan::Pack(plan) => format!(
+                    "Installing '{}' from {}, downloading {} files…",
+                    plan.name,
+                    pack.provider_title,
+                    plan.files.len()
+                ),
+                crate::import::ProviderPackPlan::Archive(plan) => format!(
+                    "Installing '{}' from {}…",
+                    plan.name
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or(&plan.archive.filename),
+                    pack.provider_title
+                ),
+            },
         };
         sink.report(ProgressEvent::new(
             op_id.clone(),

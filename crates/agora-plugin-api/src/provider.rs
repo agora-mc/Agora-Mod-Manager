@@ -603,6 +603,9 @@ pub enum InstallPlan {
     File(FilePlan),
     /// A whole modpack, which becomes a new instance.
     Pack(PackPlan),
+    /// A modpack distributed as an archive (e.g. a Modrinth `.mrpack`), which
+    /// Agora downloads, verifies, and extracts or merges itself.
+    PackArchive(PackArchivePlan),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,6 +640,19 @@ pub struct PackPlan {
     /// the same [`PACK_FILE_ROOTS`] rule as individual files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<PlannedDownload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackArchivePlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_number: Option<String>,
+    /// Archive format, currently `"mrpack"`.
+    pub format: String,
+    pub archive: PlannedDownload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -731,6 +747,7 @@ impl InstallPlan {
                 .chain(plan.overrides.iter().map(|o| o.hashes.integrity()))
                 .min()
                 .unwrap_or(Integrity::Strong),
+            InstallPlan::PackArchive(plan) => plan.archive.hashes.integrity(),
         }
     }
 
@@ -744,6 +761,7 @@ impl InstallPlan {
                 .map(|file| file.download.url.as_str())
                 .chain(plan.overrides.iter().map(|o| o.url.as_str()))
                 .collect(),
+            InstallPlan::PackArchive(plan) => vec![plan.archive.url.as_str()],
         }
     }
 
@@ -800,6 +818,33 @@ impl InstallPlan {
                 }
                 if let Some(overrides) = &plan.overrides {
                     overrides.validate("overrides")?;
+                }
+                Ok(())
+            }
+            InstallPlan::PackArchive(plan) => {
+                if let Some(name) = &plan.name {
+                    short("pack name", name)?;
+                }
+                short("versionId", &plan.version_id)?;
+                if let Some(version_number) = &plan.version_number {
+                    short("versionNumber", version_number)?;
+                }
+                if plan.format != "mrpack" {
+                    return Err(invalid_response(format!(
+                        "unsupported pack archive format `{}`; expected `mrpack`",
+                        plan.format
+                    )));
+                }
+                plan.archive.validate("archive")?;
+                if !plan
+                    .archive
+                    .filename
+                    .to_ascii_lowercase()
+                    .ends_with(".mrpack")
+                {
+                    return Err(invalid_response(
+                        "a `mrpack` archive plan must name a `.mrpack` file",
+                    ));
                 }
                 Ok(())
             }
@@ -1297,5 +1342,41 @@ mod tests {
         let plan: InstallPlan = serde_json::from_value(json).unwrap();
         plan.validate().unwrap();
         assert_eq!(plan.integrity(), Integrity::Strong);
+    }
+
+    #[test]
+    fn pack_archive_plans_round_trip_and_validate_format_and_extension() {
+        let json = json!({
+            "kind": "pack-archive",
+            "name": "Example Pack",
+            "versionId": "v1",
+            "versionNumber": "1.0.0",
+            "format": "mrpack",
+            "archive": {
+                "url": "https://cdn.modrinth.com/data/x/versions/v1/example.mrpack",
+                "filename": "example.mrpack",
+                "size": 42,
+                "hashes": { "sha512": "c".repeat(128) }
+            }
+        });
+        let plan: InstallPlan = serde_json::from_value(json).unwrap();
+        plan.validate().unwrap();
+        assert_eq!(plan.integrity(), Integrity::Strong);
+        assert_eq!(
+            plan.urls(),
+            vec!["https://cdn.modrinth.com/data/x/versions/v1/example.mrpack"]
+        );
+
+        let mut bad_ext = plan.clone();
+        if let InstallPlan::PackArchive(ref mut archive) = bad_ext {
+            archive.archive.filename = "example.zip".into();
+        }
+        assert!(bad_ext.validate().is_err());
+
+        let mut bad_format = plan;
+        if let InstallPlan::PackArchive(ref mut archive) = bad_format {
+            archive.format = "zip".into();
+        }
+        assert!(bad_format.validate().is_err());
     }
 }

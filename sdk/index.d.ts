@@ -564,4 +564,13 @@ export type InstallPlan =
       files: { path: string; download: PlannedDownload }[];
       /** A zip laid over the instance, through the same sanitiser as mrpack overrides. */
       overrides?: PlannedDownload;
+    }
+  | {
+      kind: 'pack-archive';
+      name?: string;
+      versionId: string;
+      versionNumber?: string;
+      /** Archive format, currently `'mrpack'`. */
+      format: 'mrpack';
+      archive: PlannedDownload;
     };

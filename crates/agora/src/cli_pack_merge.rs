@@ -421,7 +421,8 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
                 PackService::new(ctx.clone())
                     .with_allow_while_running(args.change.while_running)
                     .plan_provider_add(&args.instance, &registry, release)
-                    .await?,
+                    .await
+                    .map_err(crate::cli_govniche::low_security_hint)?,
             )
         }
         None => anyhow::bail!("Give a local pack file, --catalog, or --provider with --project."),
@@ -615,7 +616,8 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
             args.allow_unverified,
             args.release,
         )
-        .await?;
+        .await
+        .map_err(crate::cli_govniche::low_security_hint)?;
     finish_reviewed(
         ctx,
         &args.instance,
