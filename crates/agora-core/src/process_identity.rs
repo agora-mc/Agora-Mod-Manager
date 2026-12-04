@@ -480,9 +480,15 @@ pub(crate) fn signal_verified<T>(
         ProcessCheck::CantTell(error) => Err(error),
     }
 }
-/// End every verified process and every descendant it started, children after parents. Returns
-/// how many processes were actually signalled.
+/// End every verified process and every descendant it started. Returns how many processes were
+/// actually signalled.
 pub(crate) fn terminate_tree(roots: &[&ProcessIdentity]) -> usize {
+    end_tree(roots).len()
+}
+
+/// [`terminate_tree`], returning each process it signalled. Signalling is not exiting: a caller
+/// that goes on to touch what the tree used waits for every one of them, the descendants included.
+pub(crate) fn end_tree(roots: &[&ProcessIdentity]) -> Vec<ProcessIdentity> {
     let mut system = System::new();
     system.refresh_processes();
 
@@ -526,7 +532,7 @@ pub(crate) fn terminate_tree(roots: &[&ProcessIdentity]) -> usize {
         }
     }
 
-    let mut ended = 0;
+    let mut ended = Vec::new();
     for identity in targets {
         let pid = Pid::from_u32(identity.pid);
         if let Some(process) = system.process(pid) {
@@ -534,7 +540,7 @@ pub(crate) fn terminate_tree(roots: &[&ProcessIdentity]) -> usize {
                 crate::process_job::terminate_process_for_stop(identity.pid) || process.kill()
             }) == Ok(true)
             {
-                ended += 1;
+                ended.push(identity);
             }
         }
     }
