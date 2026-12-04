@@ -1,0 +1,144 @@
+import { describe, expect, it } from 'vitest';
+import type { PackDecision, PackPlanPreview } from '@/lib/tauri';
+import {
+  groupChanges,
+  groupOf,
+  issueBlocks,
+  openQuestions,
+  optionLabel,
+  summaryLine,
+  withAllFiles,
+  withAllVersions,
+  withSameMod,
+  withVersion,
+} from './packReview';
+
+const A = 'a'.repeat(64);
+const B = 'b'.repeat(64);
+
+function preview(overrides: Partial<PackPlanPreview> = {}): PackPlanPreview {
+  return { applicable: true, broken: false, alreadyInstalled: false, decisions: [], issues: [], changes: [], ...overrides };
+}
+
+describe('groupOf', () => {
+  it('sorts paths into the game folders, case-insensitively', () => {
+    expect(groupOf('mods/sodium.jar')).toBe('mods');
+    expect(groupOf('Mods/Sodium.jar.disabled')).toBe('mods');
+    expect(groupOf('resourcepacks/faithful.zip')).toBe('resourcepacks');
+    expect(groupOf('shaderpacks/bsl.zip')).toBe('shaders');
+    expect(groupOf('saves/World 1/datapacks/terralith.zip')).toBe('datapacks');
+    expect(groupOf('datapacks/global.zip')).toBe('datapacks');
+    expect(groupOf('config/sodium-options.json')).toBe('files');
+    expect(groupOf('modsextra/notamod.jar')).toBe('files');
+  });
+
+  it('keeps a fixed group order and leaves empty groups out', () => {
+    const groups = groupChanges([
+      { path: 'config/a.toml', change: 'updated' },
+      { path: 'mods/b.jar', change: 'added' },
+    ]);
+    expect(groups.map((group) => group.id)).toEqual(['mods', 'files']);
+  });
+
+  it('has no groups for no changes', () => {
+    expect(groupChanges([])).toEqual([]);
+  });
+});
+
+describe('summaryLine', () => {
+  it('counts mods by kind, other files, and open questions', () => {
+    const plan = preview({
+      changes: [
+        { path: 'mods/a.jar', change: 'added' },
+        { path: 'mods/b.jar', change: 'added' },
+        { path: 'mods/c.jar', change: 'updated' },
+        { path: 'mods/d.jar', change: 'removed' },
+        { path: 'config/e.toml', change: 'added' },
+      ],
+      decisions: [{ kind: 'sameMod', primaryId: 'jei', first: { project: 'jei' }, second: { sha256: A } }],
+    });
+    expect(summaryLine(plan, {})).toBe('Adds 2 mods, updates 1, removes 1 · 1 other file · 1 question');
+  });
+
+  it('drops the question once it is answered', () => {
+    const decision: PackDecision = { kind: 'sameMod', primaryId: 'jei', first: { project: 'jei' }, second: { sha256: A } };
+    const plan = preview({ decisions: [decision] });
+    const answered = withSameMod({}, decision.first, decision.second, false);
+    expect(openQuestions(plan, answered)).toEqual([]);
+    expect(summaryLine(plan, answered)).toBe('No files change');
+  });
+
+  it('says so when the pack is already installed', () => {
+    expect(summaryLine(preview({ alreadyInstalled: true }), {})).toMatch(/already installed/);
+  });
+
+  it('names files without mods plainly', () => {
+    expect(summaryLine(preview({ changes: [{ path: 'config/a.toml', change: 'updated' }] }), {})).toBe('1 file');
+  });
+});
+
+describe('questions with no default', () => {
+  it('counts an unanswered local archive and pin mismatch, not a version choice with a default', () => {
+    const plan = preview({
+      decisions: [
+        { kind: 'localArchive', members: [{ memberId: 'm1', name: 'One' }], selected: null },
+        {
+          kind: 'packPinMismatch',
+          members: [],
+          instance: { minecraft: '1.20.4', loader: 'fabric', loader_version: null },
+          options: ['adapt'],
+          migrateUnavailable: 'different loader',
+          selected: null,
+        },
+        {
+          kind: 'version', identity: { project: 'sodium' }, reason: 'different_versions',
+          installed: A, incoming: B, incomingAvailable: true, options: [A, B], default: A, selected: A,
+        },
+      ],
+    });
+    expect(openQuestions(plan, {}).map((decision) => decision.kind)).toEqual(['localArchive', 'packPinMismatch']);
+  });
+});
+
+describe('bulk answers', () => {
+  const version = (project: string, incomingAvailable: boolean): Extract<PackDecision, { kind: 'version' }> => ({
+    kind: 'version', identity: { project }, reason: 'different_versions',
+    installed: A, incoming: incomingAvailable ? B : null, incomingAvailable,
+    options: incomingAvailable ? [A, B] : [A, null], default: A, selected: A,
+  });
+
+  it("takes the pack's side only where the pack offers one", () => {
+    const choices = withAllVersions({}, [version('sodium', true), version('lithium', false)], 'incoming');
+    expect(choices.versions).toEqual([{ identity: { project: 'sodium' }, sha256: B }]);
+  });
+
+  it('replaces an earlier answer to the same question rather than adding a second', () => {
+    const once = withVersion({}, { project: 'sodium' }, A);
+    const twice = withVersion(once, { project: 'sodium' }, B);
+    expect(twice.versions).toEqual([{ identity: { project: 'sodium' }, sha256: B }]);
+  });
+
+  it('keeps the player files for every file question', () => {
+    const file: Extract<PackDecision, { kind: 'file' }> = {
+      kind: 'file', path: 'config/a.toml', reason: 'both_modified',
+      installed: A, incoming: B, incomingAvailable: true, options: [A, B], default: A, selected: B,
+    };
+    expect(withAllFiles({}, [file], 'installed').files).toEqual([{ path: 'config/a.toml', sha256: A }]);
+  });
+});
+
+describe('labels', () => {
+  it('names each option by where it comes from and marks the current choice', () => {
+    const decision = { installed: A, incoming: B, default: A };
+    expect(optionLabel(A, decision, 'file')).toBe('Keep mine (current choice)');
+    expect(optionLabel(B, decision, 'file')).toBe("Use the pack's");
+    expect(optionLabel(null, decision, 'version')).toBe('Remove it');
+    expect(optionLabel(null, { installed: null, incoming: B, default: B }, 'version')).toBe('Leave it out');
+  });
+
+  it('treats unverifiable dependencies as notes and broken ones as problems', () => {
+    expect(issueBlocks({ kind: 'cannotVerify', path: 'mods/a.jar', dependency: null })).toBe(false);
+    expect(issueBlocks({ kind: 'requiredDependency', path: 'mods/a.jar', dependency: 'sodium', wrongVersion: false })).toBe(true);
+    expect(issueBlocks({ kind: 'nothingSelected', packName: 'Kit' })).toBe(true);
+  });
+});
