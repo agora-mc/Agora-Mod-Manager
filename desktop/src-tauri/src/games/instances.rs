@@ -461,9 +461,10 @@ pub async fn games_instance_set_deployment(
 }
 
 /// The Steam launch-options status the Linux instance page shows: whether the Agora wrapper is
-/// in the game's launch options, and the exact text to paste when it is not. On other platforms
-/// `supported` is false and the page shows nothing.
-#[derive(Debug, Clone, Serialize)]
+/// in the game's launch options, and the exact text to paste when it is not. On other platforms,
+/// and for an instance that Steam did not install, `supported` is false and the page shows nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SteamLaunchInfo {
     pub supported: bool,
     pub app_id: Option<String>,
@@ -475,6 +476,40 @@ pub struct SteamLaunchInfo {
     pub note: String,
 }
 
+/// There are no Steam launch options to read: not Linux, or an install Steam did not make.
+fn no_steam_launch_options() -> SteamLaunchInfo {
+    SteamLaunchInfo {
+        supported: false,
+        app_id: None,
+        expected: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
+        configured: None,
+        wrapper_present: false,
+        files: Vec::new(),
+        problems: Vec::new(),
+        note: String::new(),
+    }
+}
+
+/// What Steam's launch options say for a Steam install, as the page reads it.
+fn steam_launch_info(
+    status: &agora_core::game_discovery::steam::SteamLaunchStatus,
+) -> SteamLaunchInfo {
+    SteamLaunchInfo {
+        supported: true,
+        app_id: Some(status.app_id.clone()),
+        expected: status.expected.clone(),
+        configured: status.configured.clone(),
+        wrapper_present: status.wrapper_present,
+        files: status
+            .files
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect(),
+        problems: status.problems.clone(),
+        note: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
+    }
+}
+
 #[tauri::command]
 pub async fn games_instance_steam_status(
     app: tauri::AppHandle,
@@ -482,34 +517,16 @@ pub async fn games_instance_steam_status(
 ) -> Result<SteamLaunchInfo, GamesError> {
     blocking(move || {
         if !cfg!(target_os = "linux") {
-            return Ok(SteamLaunchInfo {
-                supported: false,
-                app_id: None,
-                expected: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
-                configured: None,
-                wrapper_present: false,
-                files: Vec::new(),
-                problems: Vec::new(),
-                note: String::new(),
-            });
+            return Ok(no_steam_launch_options());
         }
         let ctx = crate::core_context(&app)?;
-        let status = agora_core::game_wrap::launch_status(&ctx, &instance_id)
-            .map_err(|error| GamesError::new(CORE_FAILED, error.to_string()))?;
-        Ok(SteamLaunchInfo {
-            supported: true,
-            app_id: Some(status.app_id),
-            expected: status.expected,
-            configured: status.configured,
-            wrapper_present: status.wrapper_present,
-            files: status
-                .files
-                .iter()
-                .map(|file| file.display().to_string())
-                .collect(),
-            problems: status.problems,
-            note: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
-        })
+        match agora_core::game_wrap::launch_status(&ctx, &instance_id) {
+            Ok(status) => Ok(steam_launch_info(&status)),
+            // A folder install Agora added itself is not in Steam, so there are no launch options
+            // to read: the page shows nothing rather than an error about something it cannot fix.
+            Err(agora_core::game_wrap::WrapError::NotSteam(_)) => Ok(no_steam_launch_options()),
+            Err(error) => Err(GamesError::new(CORE_FAILED, error.to_string())),
+        }
     })
     .await
 }
@@ -1918,6 +1935,83 @@ mod tests {
         assert_eq!(finding.kind, "setting");
         assert!(!finding.blocks);
         assert!(finding.detail.contains("uGridsToLoad is 11"));
+    }
+
+    /// The reply fixtures the Instances page's own tests parse, so the two ends cannot drift.
+    fn reply_fixture(name: &str) -> serde_json::Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/games/instances/fixtures")
+            .join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display()));
+        serde_json::from_str(&text).expect("the fixture is a JSON object")
+    }
+
+    /// A Steam install is the case that reads launch options and lists findings, including a
+    /// setting warning, which is a kind of its own.
+    #[test]
+    fn a_steam_install_replies_in_the_shape_the_instances_page_parses() {
+        let status = agora_core::game_discovery::steam::SteamLaunchStatus {
+            app_id: "489830".into(),
+            expected: agora_core::game_discovery::steam::WRAPPER_TEXT.into(),
+            configured: None,
+            wrapper_present: false,
+            files: vec![std::path::PathBuf::from(
+                "/home/player/.steam/steam/userdata/12345678/config/localconfig.vdf",
+            )],
+            problems: Vec::new(),
+            launcher: String::new(),
+        };
+        let findings = vec![diagnostic_finding(&agora_game_api::Diagnostic {
+            code: "INI_SETTING".into(),
+            message: "uGridsToLoad is 11, but this game version expects 5.".into(),
+            severity: agora_game_api::DiagnosticSeverity::Warning,
+            repairs: Vec::new(),
+        })];
+        let check = InstanceCheck {
+            instance_id: "skyrim-se-1".into(),
+            checked: true,
+            status: status_for(&findings),
+            findings,
+            passed: vec![agora_core::game_instance::PassedCheck {
+                kind: "framework",
+                title: "Script extender".into(),
+                detail: "Found skse64_1_5_97.dll, which matches this game version.".into(),
+            }],
+        };
+
+        let fixture = reply_fixture("steam-install.json");
+        assert_eq!(
+            serde_json::to_value(steam_launch_info(&status)).expect("the reply serializes"),
+            fixture["steamStatus"],
+        );
+        assert_eq!(
+            serde_json::to_value(check).expect("the reply serializes"),
+            fixture["check"],
+        );
+    }
+
+    /// A `games folder add` install is not in Steam and has nothing pinned, so there are no launch
+    /// options to read and no check to run.
+    #[test]
+    fn a_folder_install_replies_in_the_shape_the_instances_page_parses() {
+        let check = InstanceCheck {
+            instance_id: "skyrim-se-2".into(),
+            checked: false,
+            status: status_for(&[]),
+            findings: Vec::new(),
+            passed: Vec::new(),
+        };
+
+        let fixture = reply_fixture("folder-install.json");
+        assert_eq!(
+            serde_json::to_value(no_steam_launch_options()).expect("the reply serializes"),
+            fixture["steamStatus"],
+        );
+        assert_eq!(
+            serde_json::to_value(check).expect("the reply serializes"),
+            fixture["check"],
+        );
     }
 
     fn wrong_version(found: Vec<&str>) -> RuntimeFileFinding {
