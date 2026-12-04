@@ -41,11 +41,14 @@ import {
   openQuestions,
   optionLabel,
   pathVersionLabel,
+  CHANGED_REFUSAL,
+  NO_OVERRIDES,
   pinsText,
   RUNNING_REFUSAL,
   sameIdentity,
   sameModAnswer,
   summaryLine,
+  takesAcceptChanged,
   takesUnverified,
   UNVERIFIED_REFUSAL,
   withAllFiles,
@@ -101,7 +104,7 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
   // A refusal the player may override (files with no hash, a running game), and the overrides
   // they have given for this dialog. The ref is what `plan` sends; the state is what renders.
   const [refusal, setRefusal] = useState<string | null>(null);
-  const [overrides, setOverrides] = useState<PackOverrides>({ allowUnverified: false, allowWhileRunning: false });
+  const [overrides, setOverrides] = useState<PackOverrides>(NO_OVERRIDES);
   const overridesRef = useRef(overrides);
 
   const forget = () => {
@@ -299,6 +302,16 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
                 ones the pack's author published. Use them only if you trust where this pack comes from.
               </p>
               <Button variant="outline" size="sm" onClick={() => override('allowUnverified')}>Use them without a check</Button>
+            </div>
+          )}
+          {!preview && busy === null && error && refusal === CHANGED_REFUSAL
+            && takesAcceptChanged(request) && !overrides.acceptChanged && (
+            <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm space-y-2">
+              <p>
+                Agora's curators reviewed an earlier set of files for this pack. You can still add what its
+                source serves now, but it is no longer curated content.
+              </p>
+              <Button variant="outline" size="sm" onClick={() => override('acceptChanged')}>Add it as uncurated content</Button>
             </div>
           )}
           {!preview && busy === null && error && refusal === RUNNING_REFUSAL && !overrides.allowWhileRunning && (

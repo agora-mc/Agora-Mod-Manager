@@ -61,6 +61,7 @@ import {
 } from '../lib/tauri';
 import { InstallFlow } from '../components/InstallFlow';
 import { AddToInstanceDialog } from '../components/packs/AddToInstanceDialog';
+import { packAddRequest } from '../components/packs/packAddRequest';
 import { showToast } from '../components/Toast';
 import { useConfirm } from '../components/ui/confirm';
 import { withUnverifiedConsent } from '../lib/unverifiedConsent';
@@ -1569,7 +1570,7 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
                 : 'Install to Instance'}
             </button>
           )}
-          {item.content_type === 'pack' && (
+          {item.content_type === 'pack' && packAddRequest(item) && (
             <button
               onClick={() => setShowAddToInstance(true)}
               className="rounded-lg border border-input bg-background px-4 py-2 text-sm font-medium hover:bg-accent"

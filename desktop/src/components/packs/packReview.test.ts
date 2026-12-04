@@ -131,7 +131,7 @@ describe('bulk answers', () => {
 
 describe('overrides', () => {
   it('adds allow-unverified only to operations that download from a source', () => {
-    const both = { allowUnverified: true, allowWhileRunning: true };
+    const both = { allowUnverified: true, allowWhileRunning: true, acceptChanged: false };
     expect(withOverrides({ operation: { kind: 'updateMembers', members: ['k'] } }, both)).toEqual({
       operation: { kind: 'updateMembers', members: ['k'], allowUnverified: true },
       allowWhileRunning: true,
@@ -144,7 +144,15 @@ describe('overrides', () => {
 
   it('changes nothing without an override', () => {
     const request = { operation: { kind: 'updateAll' as const } };
-    expect(withOverrides(request, { allowUnverified: false, allowWhileRunning: false })).toEqual(request);
+    expect(withOverrides(request, { allowUnverified: false, allowWhileRunning: false, acceptChanged: false })).toEqual(request);
+  });
+
+  it('accepts a changed source only for a catalog add', () => {
+    const accept = { allowUnverified: false, allowWhileRunning: false, acceptChanged: true };
+    expect(withOverrides({ operation: { kind: 'addCatalog', catalog: 'cozy' } }, accept)).toEqual({
+      operation: { kind: 'addCatalog', catalog: 'cozy', acceptChanged: true },
+    });
+    expect(withOverrides({ operation: { kind: 'updateAll' } }, accept)).toEqual({ operation: { kind: 'updateAll' } });
   });
 });
 

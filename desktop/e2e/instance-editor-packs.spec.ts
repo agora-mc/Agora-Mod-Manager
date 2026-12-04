@@ -116,7 +116,7 @@ interface MockOptions {
   /** Every instance, as the Instances page lists them. */
   instances?: unknown[];
   /** Refuse every plan that has not been given this override, as the core does. */
-  refuse?: 'unverified' | 'running';
+  refuse?: 'unverified' | 'running' | 'changed';
   /** A catalog pack's locked releases, newest first. */
   versions?: unknown[];
 }
@@ -183,7 +183,16 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
           }
           if (command === 'pick_open_file') return Promise.resolve('C:/packs/new.mrpack');
           if (command === 'pack_plan') {
-            const request = args.request as { operation: { allowUnverified?: boolean }; allowWhileRunning?: boolean };
+            const request = args.request as {
+              operation: { kind: string; allowUnverified?: boolean; acceptChanged?: boolean };
+              allowWhileRunning?: boolean;
+            };
+            if (params.refuse === 'changed' && request.operation.kind === 'addCatalog' && !request.operation.acceptChanged) {
+              return Promise.reject({
+                code: 'ERR_PROVIDER_PACK_CHANGED',
+                message: 'The source now serves something different for version v1 than the curators reviewed.',
+              });
+            }
             if (params.refuse === 'unverified' && !request.operation.allowUnverified) {
               return Promise.reject({
                 code: 'ERR_LOW_SECURITY_DISABLED',
@@ -547,7 +556,8 @@ test.describe('more ways to update', () => {
 
 // ── Adding a pack from the catalog ───────────────────────────────────────────
 
-/** The catalog as Browse lists it: an ordinary pack first, a Kit after it. */
+/** The catalog as Browse lists it: an ordinary pack first, a Kit after it, and a pack whose
+ *  source the merge cannot take, which is not offered. */
 const CATALOG_PACKS = [
   {
     id: 'fabulously-optimized',
@@ -562,10 +572,19 @@ const CATALOG_PACKS = [
     id: 'better-combat-kit',
     name: 'Better Combat Kit',
     content_type: 'pack',
-    download_strategy: 'modrinth_id',
+    download_strategy: 'curated_pack',
     source_identifier: 'better-combat-kit',
     description: 'Combat mods for an instance you already have.',
     pack_role: 'kit',
+  },
+  {
+    id: 'manual-pack',
+    name: 'Manual Pack',
+    content_type: 'pack',
+    download_strategy: 'manual_link',
+    source_identifier: 'https://example.org/pack',
+    description: 'Downloaded by hand.',
+    pack_role: null,
   },
 ];
 
@@ -688,6 +707,37 @@ test.describe('Add a pack…', () => {
     expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
       instanceId: 'test-instance',
       request: { operation: { kind: 'addCatalog', catalog: 'better-combat-kit' } },
+    });
+  });
+
+  test('a Modrinth pack is added from its source, not as a catalog recipe', async ({ page }) => {
+    await installPacksMock(page, { catalog: CATALOG_PACKS });
+    await openPacks(page);
+    await page.getByRole('button', { name: 'Add a pack…' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add a pack' });
+    await expect(dialog).not.toContainText('Manual Pack');
+    await dialog.getByRole('button', { name: /Fabulously Optimized/ }).click();
+    expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'addProvider', provider: 'modrinth', project: 'fabulously-optimized' } },
+    });
+  });
+
+  test('a catalog pack its source changed is added only as uncurated content, when the player says so', async ({ page }) => {
+    await installPacksMock(page, { catalog: CATALOG_PACKS, refuse: 'changed' });
+    await openPacks(page);
+    await page.getByRole('button', { name: 'Add a pack…' }).click();
+    await page.getByRole('dialog', { name: 'Add a pack' }).getByRole('button', { name: /Better Combat Kit/ }).click();
+    const review = page.getByRole('dialog');
+    await expect(review).toContainText('than the curators reviewed');
+    await expect(review).toContainText('no longer curated content');
+    await expect(review.getByTestId('pack-review-apply')).toBeDisabled();
+    await review.getByRole('button', { name: 'Add it as uncurated content' }).click();
+    await expect(review.getByTestId('pack-review-summary')).toHaveText('Updates 1 · 1 other file · 1 question');
+    const plans = await callsOf(page, 'pack_plan');
+    expect(plans[plans.length - 1]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'addCatalog', catalog: 'better-combat-kit', acceptChanged: true } },
     });
   });
 
@@ -875,7 +925,7 @@ const APPLIABLE_REVIEW = {
   warnings: [],
 };
 
-async function installPackPageMock(page: Page, options: { item: unknown }) {
+async function installPackPageMock(page: Page, options: { item: unknown; instances?: unknown[]; offersAdd?: boolean }) {
   await page.addInitScript((params: { item: unknown; instances: unknown; review: unknown }) => {
     const calls: { command: string; args: Record<string, unknown> }[] = [];
     const internals = {
@@ -912,8 +962,12 @@ async function installPackPageMock(page: Page, options: { item: unknown }) {
       __calls: calls,
     });
     window.history.replaceState({ __agora: { type: 'mod-detail', itemId: 'optimized-survival' } }, '');
-  }, { item: options.item, instances: INSTANCES, review: APPLIABLE_REVIEW });
+  }, { item: options.item, instances: options.instances ?? INSTANCES, review: APPLIABLE_REVIEW });
   await page.goto('/');
+  if (options.offersAdd === false) {
+    await expect(page.getByRole('button', { name: /Create Instance from Pack/ })).toBeVisible();
+    return;
+  }
   await expect(page.getByRole('button', { name: 'Add to an instance' })).toBeVisible();
 }
 
@@ -935,12 +989,40 @@ test.describe('Browse: add to an instance', () => {
       request: { operation: { kind: 'addCatalog', catalog: 'optimized-survival' } },
     });
 
+    // The instance's editor may be open behind Browse; it is told to read the instance again.
+    await page.evaluate(() => {
+      const seen: unknown[] = [];
+      (window as unknown as { __changed: unknown[] }).__changed = seen;
+      window.addEventListener('agora-instance-content-changed', (event) => seen.push((event as CustomEvent).detail));
+    });
     await page.getByTestId('pack-review-apply').click();
     await expect(page.getByRole('dialog')).toContainText('Added to Optimized World.');
     await expect(page.getByRole('button', { name: 'Open the instance' })).toBeVisible();
+    expect(await page.evaluate(() => (window as unknown as { __changed: unknown[] }).__changed))
+      .toEqual([{ instanceId: 'optimized-world' }]);
   });
 
-  test('asks for a content-source pack by its provider, project and the curator version', async ({ page }) => {
+  test('a locked instance is listed but cannot be chosen', async ({ page }) => {
+    await installPackPageMock(page, {
+      item: PACK_ITEM,
+      instances: INSTANCES.map((instance) => instance.instance_id === 'old-survival' ? { ...instance, is_locked: true } : instance),
+    });
+    await page.getByRole('button', { name: 'Add to an instance' }).click();
+    const locked = page.getByTestId('add-pack-instance-old-survival');
+    await expect(locked).toBeDisabled();
+    await expect(locked).toContainText('Locked. Unlock it on its page to add packs.');
+    await expect(page.getByTestId('add-pack-instance-optimized-world')).toBeEnabled();
+  });
+
+  test('a pack whose source the merge cannot take offers no Add to an instance', async ({ page }) => {
+    await installPackPageMock(page, {
+      item: { ...PACK_ITEM, download_strategy: 'github_release', source_identifier: 'owner/repo' },
+      offersAdd: false,
+    });
+    await expect(page.getByRole('button', { name: 'Add to an instance' })).toHaveCount(0);
+  });
+
+  test('asks for a content-source pack through the catalog, so the curator check runs', async ({ page }) => {
     await installPackPageMock(page, {
       item: {
         ...PACK_ITEM,
@@ -955,8 +1037,8 @@ test.describe('Browse: add to an instance', () => {
     await dialog.getByRole('button', { name: /Optimized World/ }).click();
     expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
       instanceId: 'optimized-world',
-      // The version the curator reviewed, never the provider's newest.
-      request: { operation: { kind: 'addProvider', provider: 'modrinth', project: 'provider-kit', version: 'v3' } },
+      // The core resolves the version the curators pinned and checks it is still what they reviewed.
+      request: { operation: { kind: 'addCatalog', catalog: 'provider-kit' } },
     });
   });
 });

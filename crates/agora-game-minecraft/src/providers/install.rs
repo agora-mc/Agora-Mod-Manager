@@ -17,8 +17,10 @@ use agora_core::dependency_ops::{DepSource, Requirement};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::models::{InstalledMod, InstanceManifest};
 pub(crate) use agora_core::providers::{
-    authorize_plan, parse_item_id, ProviderRegistry, ResolveRequest,
+    authorize_plan, judge_plan, parse_item_id, PlanAuthorization, ProviderRegistry, ResolveRequest,
+    SecurityNote,
 };
+use agora_core::registry::{RegistryItem, RegistryService};
 use agora_game_api::GameHost;
 use agora_plugin_api::provider::{DependencyKind, FilePlan, InstallPlan};
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,7 +65,7 @@ fn artifact_from(
     project_id: &str,
     plan: &FilePlan,
     download_hosts: &[String],
-    authorization: &agora_core::providers::PlanAuthorization,
+    authorization: &PlanAuthorization,
 ) -> LauncherResult<ResolvedArtifact> {
     let hashes = &plan.file.hashes;
     let values: Vec<HashedValue> = [
@@ -511,12 +513,45 @@ pub async fn install_catalog_pack(
     name_override: Option<&str>,
     allow_unverified: bool,
 ) -> LauncherResult<crate::import::ImportResult> {
-    let item = agora_core::registry::RegistryService::new(ctx.clone())
+    let item = RegistryService::new(ctx.clone())
         .get_item_by_id(item_id)?
         .ok_or_else(|| LauncherError::Generic {
             code: "ERR_ITEM_NOT_FOUND".into(),
             message: format!("Registry item '{item_id}' not found."),
         })?;
+    let (pin, plan) = resolve_catalog_provider_pack(ctx, registry, &item, accept_changed).await?;
+    install_resolved_pack(
+        ctx,
+        registry,
+        &pin.provider_id,
+        &pin.project_id,
+        plan,
+        name_override,
+        allow_unverified,
+    )
+    .await
+}
+
+/// The catalog entry `id` when its source is `provider_pack`; `None` for any other entry, or when
+/// the catalog cannot be read (the caller then treats `id` as a curated recipe).
+pub(crate) fn catalog_provider_pack_entry(ctx: &Ctx, id: &str) -> Option<RegistryItem> {
+    RegistryService::new(ctx.clone())
+        .get_item_by_id(id)
+        .ok()
+        .flatten()
+        .filter(|item| item.download_strategy == "provider_pack")
+}
+
+/// A catalog `provider_pack` entry, resolved at the version the curators pinned and checked the
+/// way every use of it is checked: its source switched on in Settings, a pinned plan digest, and
+/// the plan the source serves now still matching that digest unless the player accepted the
+/// change. Creating an instance from the entry and merging it into one both go through this.
+pub async fn resolve_catalog_provider_pack(
+    ctx: &Ctx,
+    registry: &ProviderRegistry,
+    item: &RegistryItem,
+    accept_changed: bool,
+) -> LauncherResult<(CuratedProviderPack, InstallPlan)> {
     if item.download_strategy != "provider_pack" {
         return Err(LauncherError::Generic {
             code: "ERR_UNSUPPORTED_STRATEGY".into(),
@@ -532,21 +567,14 @@ pub async fn install_catalog_pack(
             message: "Curated packs from content sources are turned off in Settings.".into(),
         });
     }
-    install_curated_pack(
-        ctx,
-        registry,
-        &item.source_identifier,
-        item.sha256
-            .as_deref()
-            .ok_or_else(|| LauncherError::Generic {
-                code: "ERR_PINNED_MANIFEST".into(),
-                message: format!("'{}' is a content provider with no plan hash.", item.name),
-            })?,
-        accept_changed,
-        name_override,
-        allow_unverified,
-    )
-    .await
+    let pinned = item
+        .sha256
+        .as_deref()
+        .ok_or_else(|| LauncherError::Generic {
+            code: "ERR_PINNED_MANIFEST".into(),
+            message: format!("'{}' is a content provider with no plan hash.", item.name),
+        })?;
+    resolve_curated(registry, &item.source_identifier, pinned, accept_changed).await
 }
 
 /// Install a curated `provider_pack` entry.
@@ -565,6 +593,27 @@ pub async fn install_curated_pack(
     name_override: Option<&str>,
     allow_unverified: bool,
 ) -> LauncherResult<crate::import::ImportResult> {
+    let (pin, plan) = resolve_curated(registry, identifier, pinned_digest, accept_changed).await?;
+    install_resolved_pack(
+        ctx,
+        registry,
+        &pin.provider_id,
+        &pin.project_id,
+        plan,
+        name_override,
+        allow_unverified,
+    )
+    .await
+}
+
+/// Resolve a curated provider pack at its pinned version, refusing a plan that is no longer the
+/// one the curators reviewed (`ERR_PROVIDER_PACK_CHANGED`) unless `accept_changed`.
+async fn resolve_curated(
+    registry: &ProviderRegistry,
+    identifier: &str,
+    pinned_digest: &str,
+    accept_changed: bool,
+) -> LauncherResult<(CuratedProviderPack, InstallPlan)> {
     let pin = parse_curated(identifier)?;
     let plan = resolve_pack_plan(
         registry,
@@ -591,16 +640,7 @@ pub async fn install_curated_pack(
             },
         });
     }
-    install_resolved_pack(
-        ctx,
-        registry,
-        &pin.provider_id,
-        &pin.project_id,
-        plan,
-        name_override,
-        allow_unverified,
-    )
-    .await
+    Ok((pin, plan))
 }
 
 /// A dry run of what installing an item would involve, for the review
@@ -616,10 +656,10 @@ pub struct PlanPreview {
     pub version: String,
     pub file_count: usize,
     /// Reduced assurance: shown as a warning the user can continue past.
-    pub warnings: Vec<agora_core::providers::SecurityNote>,
+    pub warnings: Vec<SecurityNote>,
     /// No integrity information at all: installs once the user confirms them
     /// for this install, or always when low security downloads is on.
-    pub low_security: Vec<agora_core::providers::SecurityNote>,
+    pub low_security: Vec<SecurityNote>,
     /// Whether the user currently allows low security downloads.
     pub low_security_allowed: bool,
     /// Pack files outside the usual content folders: need reduced security mode.
@@ -655,7 +695,7 @@ pub async fn preview(
         code: "ERR_PROVIDER_PLAN_INVALID".into(),
         message: e.message,
     })?;
-    let verdict = agora_core::providers::judge_plan(&plan, &descriptor.download_hosts);
+    let verdict = judge_plan(&plan, &descriptor.download_hosts);
     let low_security_allowed = agora_core::providers::low_security_allowed(ctx);
     let mut hosts = BTreeMap::new();
     for url in plan.urls() {
