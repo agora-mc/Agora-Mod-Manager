@@ -3,7 +3,10 @@ use super::*;
 use crate::hash::{md5_hex, sha1_hex, sha512_hex};
 use crate::import::{TechnicSolderMod, TechnicSolderPack};
 use crate::pack_service::{PackService, ProviderRelease};
-use crate::providers::install::{ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage, ProviderRegistry, ResolveRequest};
+use crate::providers::install::{
+    ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage, ProviderRegistry,
+    ResolveRequest,
+};
 use crate::providers::technic::plan_from_solder;
 use agora_plugin_api::provider::{
     FileHashes, InstallPlan, PackArchivePlan, PlannedDownload, ProjectDetail, ProviderSort,
@@ -220,7 +223,10 @@ async fn hash_mismatch_on_downloaded_provider_archive_is_refused_before_writing(
         .expect("hash mismatch must refuse");
     assert_eq!(error.code(), "ERR_HASH_MISMATCH", "{error:?}");
     assert!(!staging_root.exists() || fs::read_dir(staging_root).unwrap().next().is_none());
-    assert_eq!(fs::read(dir.join("instance_manifest.json")).unwrap(), manifest_before);
+    assert_eq!(
+        fs::read(dir.join("instance_manifest.json")).unwrap(),
+        manifest_before
+    );
     assert!(!dir.join("config/pack.toml").exists());
     assert!(read_state(&dir).members.is_empty());
 }
@@ -229,7 +235,11 @@ async fn hash_mismatch_on_downloaded_provider_archive_is_refused_before_writing(
 fn fresh_archive_import_keeps_community_provider_identity() {
     let (root, ctx, _) = fixture();
     let url = "https://files.example.org/releases/pack.mrpack";
-    let bytes = mrpack_bytes("Forest Pack", vec![], vec![("overrides/config/pack.toml", b"forest")]);
+    let bytes = mrpack_bytes(
+        "Forest Pack",
+        vec![],
+        vec![("overrides/config/pack.toml", b"forest")],
+    );
     let mut plan = archive_plan("release-7", "1.0.0", url, &bytes);
     if let InstallPlan::PackArchive(ref mut archive) = plan {
         archive.archive.hashes.sha512 = None;
@@ -241,13 +251,24 @@ fn fresh_archive_import_keeps_community_provider_identity() {
         plan: Mutex::new(plan.clone()),
     };
     let pack = crate::providers::install::authorize_pack_import(
-        &ctx, &registry_with(Arc::new(provider)), "community/forest", "forest", plan, false
-    ).unwrap();
+        &ctx,
+        &registry_with(Arc::new(provider)),
+        "community/forest",
+        "forest",
+        plan,
+        false,
+    )
+    .unwrap();
     let fetcher = FakeFetcher(BTreeMap::from([(url.into(), bytes)]));
     let instances = root.path().join("fresh");
-    let result = crate::import::import_provider_pack_using(&pack, &instances, None, None, |download, pack| {
-        fetcher.fetch_provider_pack_file(download, pack)
-    }).unwrap();
+    let result = crate::import::import_provider_pack_using(
+        &pack,
+        &instances,
+        None,
+        None,
+        |download, pack| fetcher.fetch_provider_pack_file(download, pack),
+    )
+    .unwrap();
     let dir = instances.join(result.instance_id);
     assert_eq!(fs::read(dir.join("config/pack.toml")).unwrap(), b"forest");
     let state = read_state(&dir);
@@ -256,8 +277,14 @@ fn fresh_archive_import_keeps_community_provider_identity() {
     assert_eq!(base.source.project.as_deref(), Some("forest"));
     assert_eq!(base.revision.version_id.as_deref(), Some("release-7"));
     assert_eq!(result.warnings.len(), 2);
-    assert!(result.warnings.iter().any(|warning| warning.contains("not an HTTPS host this provider declared")));
-    assert!(result.warnings.iter().any(|warning| warning.contains("only an MD5 or SHA-1 digest")));
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("not an HTTPS host this provider declared")));
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("only an MD5 or SHA-1 digest")));
 }
 
 #[tokio::test]
