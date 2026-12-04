@@ -6092,8 +6092,10 @@ Operations differ only in the change they feed the planner:
   was created from is its base (owner decision 2026-12-04): the import path that creates an instance
   from a pack records that base (`pack_state::set_base`), and a pack the player adds later — local
   archive, provider, catalog or manifest — stays removable. Removing it puts back what it displaced.
-  The legacy `pack update <INSTANCE> <MRPACK>` form still records a base for an instance whose base
-  predates pack state, and still makes the first pack on a pack-free instance.
+  The legacy `pack update <INSTANCE> <MRPACK>` form behaves exactly as `pack add` does when the
+  instance has no base, same-name question and `--update-member`/`--new-member` included, and
+  `pack update-preview` previews that same add. An instance whose base predates pack state keeps
+  that base, and the older adapter that updates it is unchanged.
   Catalog packs use the `agora-catalog` provider and the catalog ID as the project. A source identity the
   instance already has is an update of that member, or "already installed" for the same revision.
   For local packs, a declared name (the ID if an Agora manifest has no name) matches local members

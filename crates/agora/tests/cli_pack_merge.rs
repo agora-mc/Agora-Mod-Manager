@@ -1465,6 +1465,108 @@ fn pack_update_with_an_archive_positional_still_updates_the_base_pack() {
         .exists());
 }
 
+/// Owner decision 2026-12-04: the older `pack update <INSTANCE> <MRPACK>` form on
+/// an instance with no base adds the archive exactly as `pack add` does, so the
+/// member it makes is a merged one the player can remove.
+#[test]
+fn pack_update_of_a_pack_free_instance_adds_a_removable_merged_member() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "legacy-add",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let archive = build_mrpack(
+        &data_dir,
+        "legacy-first",
+        &[pack_file("config/first.toml", b"first = true", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "update", "legacy-add", &arg(&archive), "--yes"],
+    ));
+
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "legacy-add"]));
+    let members = listed["members"].as_array().expect("members array");
+    assert_eq!(members.len(), 1, "{listed}");
+    assert_eq!(members[0]["role"], "merged", "{listed}");
+    assert_success(&run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "remove",
+            "legacy-add",
+            &last_member(&listed),
+            "--yes",
+        ],
+    ));
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "legacy-add"]));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 0, "{listed}");
+}
+
+/// The same form one run later: a local member already has the archive's declared
+/// name, so `pack add`'s update-or-separate question applies and its flags answer it.
+#[test]
+fn pack_update_of_a_pack_free_instance_matches_a_local_member_by_name() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "legacy-named",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let first = build_mrpack(
+        &data_dir,
+        "Example Kit",
+        &[pack_file("config/kit.toml", b"first", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "update", "legacy-named", &arg(&first), "--yes"],
+    ));
+    let member = last_member(&parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "list", "legacy-named"],
+    )));
+    let second = build_mrpack(
+        &data_dir,
+        "Example Kit",
+        &[pack_file("config/kit.toml", b"second", None)],
+    );
+
+    let asked = run_agora(
+        &data_dir,
+        &["pack", "update", "legacy-named", &arg(&second), "--yes"],
+    );
+    assert!(!asked.status.success(), "the question has no default");
+    assert!(
+        stderr_of(&asked).contains("--update-member"),
+        "{}",
+        stderr_of(&asked)
+    );
+
+    assert_success(&run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "legacy-named",
+            &arg(&second),
+            "--update-member",
+            "--yes",
+        ],
+    ));
+    let listed = parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "list", "legacy-named"],
+    ));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(last_member(&listed), member, "the same member was updated");
+    assert_eq!(
+        std::fs::read(instance_dir(&data_dir, "legacy-named").join("config/kit.toml")).unwrap(),
+        b"second"
+    );
+}
+
 #[test]
 fn pack_update_with_file_needs_exactly_one_member() {
     let (_tmp, data_dir) = temp_data_dir();
@@ -1659,10 +1761,11 @@ fn pack_update_preview_of_an_instance_without_a_pack_previews_the_first_merge() 
     );
 }
 
-/// Pack members exist but the base pack was detached: there is no base pack
-/// whose update to preview, and the refusal names the command to use instead.
+/// Pack members exist but no base: the older update form adds the archive as
+/// `pack add` does there, and the preview is that same review (owner decision
+/// 2026-12-04: only the pack an instance was created from is its base).
 #[test]
-fn pack_update_preview_without_a_base_member_names_the_merge_command() {
+fn pack_update_preview_without_a_base_member_previews_the_add() {
     let (_tmp, data_dir) = temp_data_dir();
     create_instance(
         &data_dir,
@@ -1697,20 +1800,23 @@ fn pack_update_preview_without_a_base_member_names_the_merge_command() {
     );
     let before = folder_snapshot(&instance_dir(&data_dir, "prev-detached"));
 
-    let output = run_agora(
+    let preview = run_agora(
         &data_dir,
         &["pack", "update-preview", "prev-detached", &arg(&newer)],
     );
-    assert!(!output.status.success());
-    assert!(
-        stderr_of(&output).contains("pack update"),
-        "the refusal should name the command to use instead:\n{}",
-        stderr_of(&output)
+    assert_success(&preview);
+    assert_eq!(
+        stdout_of(&preview),
+        stdout_of(&run_agora(
+            &data_dir,
+            &["pack", "update", "prev-detached", &arg(&newer), "--dry-run"]
+        )),
+        "with no base, the preview is the same add `pack update` makes"
     );
     assert_eq!(
         before,
         folder_snapshot(&instance_dir(&data_dir, "prev-detached")),
-        "a refusal must write nothing"
+        "a preview must write nothing"
     );
 }
 
