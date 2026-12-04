@@ -671,7 +671,7 @@ test.describe('Browse: add to an instance', () => {
     await expect(page.getByRole('button', { name: 'Open the instance' })).toBeVisible();
   });
 
-  test('asks for a content-source pack by its provider and project', async ({ page }) => {
+  test('asks for a content-source pack by its provider, project and the curator version', async ({ page }) => {
     await installPackPageMock(page, {
       item: {
         ...PACK_ITEM,
@@ -686,7 +686,8 @@ test.describe('Browse: add to an instance', () => {
     await dialog.getByRole('button', { name: /Optimized World/ }).click();
     expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
       instanceId: 'optimized-world',
-      request: { operation: { kind: 'addProvider', provider: 'modrinth', project: 'provider-kit' } },
+      // The version the curator reviewed, never the provider's newest.
+      request: { operation: { kind: 'addProvider', provider: 'modrinth', project: 'provider-kit', version: 'v3' } },
     });
   });
 });
