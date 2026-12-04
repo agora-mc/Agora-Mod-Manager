@@ -29,12 +29,53 @@ pub(super) fn fixture() -> (TempDir, Ctx, PathBuf) {
 
 pub(super) fn fixture_with_base() -> (TempDir, Ctx, PathBuf) {
     let (root, ctx, dir) = fixture();
-    let base = archive(
-        root.path(),
-        "fixture-base",
-        &[("config/base.toml", b"base")],
+    // An instance created from a pack records its base through the import path
+    // (`pack_state::set_base`, `import::finalize_import`), never through
+    // `pack add`: a pack added to an existing instance is a merged member.
+    let path = "config/base.toml";
+    write(&dir, path, b"base");
+    let baseline = pack_state::BaselineFile {
+        path: path.into(),
+        sha256: sha2_256_hex(b"base"),
+        size: b"base".len() as u64,
+        project: None,
+        provider: None,
+        version_id: None,
+    };
+    let manifest_path = dir.join("instance_manifest.json");
+    let mut manifest = helpers::read_manifest(&manifest_path).unwrap();
+    manifest.pack_origin = Some(agora_core::models::PackOrigin {
+        platform: agora_core::models::PackPlatform::Modrinth,
+        pack_name: "fixture-base".into(),
+        project_id: None,
+        version_id: None,
+        version_number: None,
+        origin_url: None,
+        pack_content_hash: Some(crate::pack_inventory::pack_content_hash(&[
+            agora_core::db::InstancePackFile {
+                relative_path: path.into(),
+                sha256: baseline.sha256.clone(),
+                size: baseline.size,
+            },
+        ])),
+        pack_minecraft_version: Some("1.21".into()),
+        pack_loader: Some("fabric".into()),
+        pack_loader_version: Some("0.15.0".into()),
+        launcher_kind: None,
+        installation_key: None,
+        source_key: None,
+        cloned_from: None,
+        installed_at: String::new(),
+    });
+    helpers::atomic_write_manifest(&manifest_path, &manifest).unwrap();
+    let mut state = read_state(&dir);
+    state.set_base(
+        manifest.pack_origin.as_ref().expect("origin was set"),
+        vec![baseline],
+        None,
     );
-    apply(&PackService::new(ctx.clone()), PackOperation::Add(base));
+    pack_state::write_unpublished(&dir, &state).unwrap();
+    let _ = root;
     (root, ctx, dir)
 }
 
@@ -985,24 +1026,63 @@ fn update_all_replaces_deployed_and_shadowed_member_files_together() {
 }
 
 #[test]
-fn first_add_registers_a_base_and_requires_detach() {
+fn a_pack_added_to_a_memberless_instance_is_merged_and_remove_takes_it_back() {
     let (root, ctx, dir) = fixture();
-    fs::remove_file(dir.join(pack_state::FILE_NAME)).unwrap();
+    install_personal_mod(&dir, JAR, b"player jar");
     let service = PackService::new(ctx);
-    apply(
-        &service,
-        PackOperation::Add(archive(root.path(), "a", &[(CONFIG, b"a")])),
+    let source = archive(root.path(), "kit", &[(JAR, b"pack jar")]);
+    let operation = PackOperation::Add(source);
+
+    // Only the pack an instance was created from is its base, so a first
+    // `pack add` is a merged member the player can remove.
+    let plan = service.plan("inst", operation.clone()).unwrap();
+    let member = plan.preview().pack_state.members[0].clone();
+    assert_eq!(member.role, pack_state::PackRole::Merged);
+    assert!(
+        helpers::read_manifest(&dir.join("instance_manifest.json"))
+            .unwrap()
+            .pack_origin
+            .is_none(),
+        "no base member means no pack_origin to mirror"
     );
-    let member = read_state(&dir).members.remove(0);
-    assert_eq!(member.role, pack_state::PackRole::Base);
-    let manifest = helpers::read_manifest(&dir.join("instance_manifest.json")).unwrap();
-    assert_eq!(manifest.pack_origin.unwrap().pack_name, "a");
-    assert!(service
+    assert!(
+        plan.preview().decisions.iter().any(
+            |decision| matches!(decision, Decision::PathCollision { path, .. } if path == JAR)
+        ),
+        "the pack's jar and the player's are one path"
+    );
+
+    let mut choices = ReviewChoices::default();
+    choices
+        .files
+        .insert(JAR.into(), Some(sha2_256_hex(b"pack jar")));
+    let reviewed = service.replan(&plan, &choices).unwrap();
+    service.apply(&reviewed).unwrap();
+    assert_eq!(fs::read(dir.join(JAR)).unwrap(), b"pack jar");
+    assert_eq!(
+        fs::read(
+            dir.join(pack_state::DISPLACED_DIR)
+                .join(sha2_256_hex(b"player jar"))
+        )
+        .unwrap(),
+        b"player jar"
+    );
+
+    let removed = service
         .plan("inst", PackOperation::Remove(member.member_id.clone()))
-        .is_err());
-    apply(&service, PackOperation::Detach(member.member_id));
+        .unwrap();
+    service.apply(&removed).unwrap();
     assert!(read_state(&dir).members.is_empty());
-    assert_eq!(fs::read(dir.join(CONFIG)).unwrap(), b"a");
+    assert_eq!(
+        fs::read(dir.join(JAR)).unwrap(),
+        b"player jar",
+        "removing the pack puts back the mod it displaced"
+    );
+    assert!(helpers::read_manifest(&dir.join("instance_manifest.json"))
+        .unwrap()
+        .mods
+        .iter()
+        .any(|entry| entry.filename == "personal.jar" && !entry.pack_managed));
 }
 
 #[test]
