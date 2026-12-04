@@ -2151,6 +2151,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn health_mod_requiring_minecraft_at_least_1_21_minus_is_green() {
+        // Real mods declare `"depends": {"minecraft": ">=1.21-"}` (Cloth Config
+        // 15.0.130, Placeholder API 2.4.1). The trailing `-` is Fabric's empty
+        // prerelease, the lowest possible 1.21, so a 1.21.1 instance meets the
+        // requirement and the health check must report nothing about it.
+        let dir = fresh_instance("minecraft_empty_prerelease");
+        let mods_dir = dir.join("mods");
+        write_jar(
+            &mods_dir,
+            "cloth-config.jar",
+            &[(
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"cloth-config","version":"15.0.130","depends":{"minecraft":">=1.21-"}}"#,
+            )],
+        );
+        let mut manifest = tracked_manifest(&[("cloth-config.jar", "cloth-config")]);
+        manifest.minecraft_version = "1.21.1".into();
+        let report = health(&dir, &manifest, None);
+        assert!(
+            report.blockers.is_empty(),
+            "a met minecraft requirement must not block: {:?}",
+            report.blockers
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.mod_id.as_deref() == Some("cloth-config")),
+            "a met minecraft requirement must not warn: {:?}",
+            report.warnings
+        );
+        assert_eq!(report.score, HealthScore::Green);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // -------------------------------------------------------------------
     // Incompatibility policy tests (Fabric breaks/conflicts + Forge).
     //
