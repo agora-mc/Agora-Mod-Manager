@@ -67,7 +67,6 @@ mod tests {
         use agora_core::providers::{
             ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage,
         };
-        use agora_game_api::GameHost;
         use agora_game_minecraft::pack_update::PackFileFetcher;
         use agora_plugin_api::provider::{
             FileHashes, InstallPlan, PackArchivePlan, PlannedDownload, ProjectDetail, ProviderSort,
