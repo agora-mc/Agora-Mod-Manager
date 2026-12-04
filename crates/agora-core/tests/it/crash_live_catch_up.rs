@@ -539,7 +539,7 @@ fn a_facts_only_artifact_contributes_without_being_copied() {
         }
         assert_eq!(
             count, 0,
-            "facts-only raw file must not be copied: {session_dir:?}"
+            "facts-only raw file must not be copied to the evidence store"
         );
     }
 }
