@@ -5,8 +5,6 @@
 //! the cases where the launched process is the game run everywhere, and the loader-first case on
 //! other platforms asserts the honest answer: the exit could not be observed.
 
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -240,7 +238,7 @@ fn an_empty_image_list_watches_nothing_and_claims_nothing() {
 #[test]
 fn the_games_process_names_come_from_data_then_the_recipe() {
     use agora_game_api::{GamePath, LaunchRecipe, RelPath};
-    let mut def = common::skyrim_definition();
+    let mut def = crate::common::skyrim_definition();
     let loader = Path::new("skse64_loader.exe");
     // No recipe, nothing declared: the launched program is all there is.
     assert_eq!(session_images(&def, loader), vec!["skse64_loader.exe"]);

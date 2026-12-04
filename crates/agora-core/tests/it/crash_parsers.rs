@@ -418,10 +418,10 @@ fn a_script_cannot_reach_require_fetch_or_the_file_system() {
 /// The worked Skyrim example, produced by a real script from a log we wrote.
 #[test]
 fn the_skyrim_example_is_reproduced_by_a_script() {
-    let script = include_str!("crash_fixtures/skyrim_parser.js");
-    let log = include_str!("crash_fixtures/skyrim_crash.txt").as_bytes();
+    let script = include_str!("../crash_fixtures/skyrim_parser.js");
+    let log = include_str!("../crash_fixtures/skyrim_crash.txt").as_bytes();
     let expected: ParserOutput = serde_json::from_str(include_str!(
-        "../../agora-game-api/tests/crash_examples/skyrim.output.json"
+        "../../../agora-game-api/tests/crash_examples/skyrim.output.json"
     ))
     .unwrap();
 

@@ -5,8 +5,7 @@
 //! truncated file, a non-PE file, an old data version, and a header that tries to make the reader
 //! read far outside the file.
 
-#[path = "common/dll.rs"]
-mod dll_fixture;
+use crate::dll as dll_fixture;
 
 use agora_core::crash_packs::{
     artifact_handle, load_plugin_packs, parser_request, run_inspector, InspectorDispatch,

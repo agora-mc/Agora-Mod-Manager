@@ -2,8 +2,6 @@
 //! instances that use it, with nothing guessed. Also the per-item details the Library shows for a
 //! game with a plugin list (plugin files, an installer).
 
-mod common;
-
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -53,7 +51,7 @@ fn plugin_rule() -> LoadOrderDefinition {
 /// A context whose registry knows Skyrim SE with a plugin list.
 fn test_ctx() -> (TempDir, Ctx) {
     let tmp = tempfile::tempdir().unwrap();
-    let mut game = common::skyrim_definition();
+    let mut game = crate::common::skyrim_definition();
     game.load_orders = vec![plugin_rule()];
     let package = PackageDefinition {
         id: "test.skyrim".into(),

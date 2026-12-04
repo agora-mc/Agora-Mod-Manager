@@ -59,19 +59,19 @@ fn the_four_worked_example_packs_pass_validation() {
     let examples = [
         (
             "minecraft",
-            include_str!("../../agora-game-api/tests/crash_examples/minecraft.pack.json"),
+            include_str!("../../../agora-game-api/tests/crash_examples/minecraft.pack.json"),
         ),
         (
             "skyrim",
-            include_str!("../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
+            include_str!("../../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
         ),
         (
             "cyberpunk",
-            include_str!("../../agora-game-api/tests/crash_examples/cyberpunk.pack.json"),
+            include_str!("../../../agora-game-api/tests/crash_examples/cyberpunk.pack.json"),
         ),
         (
             "ironfen",
-            include_str!("../../agora-game-api/tests/crash_examples/ironfen.pack.json"),
+            include_str!("../../../agora-game-api/tests/crash_examples/ironfen.pack.json"),
         ),
     ];
     for (name, json) in examples {
@@ -90,7 +90,7 @@ fn a_pack_without_the_capability_is_refused() {
     write(
         dir.path(),
         "crash/pack.json",
-        include_str!("../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
+        include_str!("../../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
     );
     let mut manifest = manifest_without_packs();
     manifest
@@ -271,7 +271,7 @@ fn two_packs_with_one_broken_keeps_the_good_one() {
     write(
         dir.path(),
         "crash/good.json",
-        include_str!("../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
+        include_str!("../../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
     );
     write(
         dir.path(),
@@ -290,7 +290,7 @@ fn one_broken_plugin_does_not_stop_another() {
     write(
         good.path(),
         "crash/pack.json",
-        include_str!("../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
+        include_str!("../../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
     );
     let bad = tempfile::tempdir().unwrap();
     write(bad.path(), "crash/pack.json", r#"{ "contract": 42 }"#);
@@ -338,7 +338,7 @@ fn validate_plugin_folder_reads_the_manifest_and_the_packs() {
     write(
         dir.path(),
         "crash/pack.json",
-        include_str!("../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
+        include_str!("../../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
     );
     let report = validate_plugin_folder(dir.path()).unwrap();
     assert!(report.is_clean(), "{:#?}", report.problems);

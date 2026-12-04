@@ -1,8 +1,6 @@
 //! Download watching (MASTER_SPEC §26.7): recognition by contents, partial files, the baseline,
 //! ignoring, and adding without touching the player's file.
 
-mod common;
-
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -36,10 +34,10 @@ fn skyrim_layout() -> ContentLayout {
     }
 }
 
-use common::data_root::DataRoot;
+use crate::common::data_root::DataRoot;
 fn test_ctx() -> (DataRoot, Ctx) {
     let tmp = DataRoot::new();
-    let mut game = common::skyrim_definition();
+    let mut game = crate::common::skyrim_definition();
     game.content_layout = Some(skyrim_layout());
     let package = PackageDefinition {
         id: "test.skyrim".into(),

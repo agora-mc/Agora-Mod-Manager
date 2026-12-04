@@ -12,9 +12,6 @@
 //! (default 400), `AGORA_BENCH_BASE_FILES` base files (default 3000).
 
 // This bench uses only the data root of the shared fixtures.
-#[allow(dead_code)]
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,7 +31,7 @@ use agora_game_api::{
     StoreIdentifier,
 };
 
-use common::data_root::DataRoot;
+use crate::common::data_root::DataRoot;
 
 struct BenchPackage(PackageDefinition);
 

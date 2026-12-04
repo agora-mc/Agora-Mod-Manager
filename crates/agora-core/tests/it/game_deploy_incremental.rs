@@ -3,13 +3,11 @@
 //! to two instances of the same base and layers. `X` is deployed in place; `Y` is undeployed and
 //! deployed again, which is the full rebuild. The two farms must then match file for file.
 
-#[allow(dead_code)]
-mod common;
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::common::data_root::DataRoot;
 use agora_core::ctx::CoreContext;
 use agora_core::game_base::{get_file_identity, BaseManifest, BaseMode, FileIdentity};
 use agora_core::game_deploy::{
@@ -28,7 +26,6 @@ use agora_game_api::{
     LayerSource, LayerStack, PackageDefinition, RelPath, RuntimeIdentity, StoreId, StoreIdentifier,
     ToolId,
 };
-use common::data_root::DataRoot;
 
 struct TestPackage(PackageDefinition);
 

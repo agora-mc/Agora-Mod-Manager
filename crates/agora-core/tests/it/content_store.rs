@@ -11,9 +11,7 @@ use agora_core::content_store::{
 use agora_core::ctx::Ctx;
 use agora_game_api::NamePolicy;
 
-#[allow(dead_code)]
-#[path = "common/data_root.rs"]
-mod data_root;
+use crate::common::data_root;
 use data_root::DataRoot;
 fn test_ctx() -> (DataRoot, Ctx) {
     let tmp = DataRoot::new();

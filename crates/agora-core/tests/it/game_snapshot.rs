@@ -29,9 +29,7 @@ use agora_game_api::{
 use async_trait::async_trait;
 use tempfile::TempDir;
 
-mod common;
-
-use common::skyrim_definition;
+use crate::common::skyrim_definition;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
