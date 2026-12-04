@@ -904,15 +904,15 @@ fn plan_inner(
     // 9. Determine placement & compute fingerprint
     let detector = VolumeDetector::new();
     let deploy_vol = detector.get_volume_info(&game_dir);
+    let base_vol = detector.get_volume_info(&base_manifest.location);
+    let base_links_here =
+        crate::game_base::evaluate_link_support(deploy_vol.as_ref(), base_vol.as_ref()).is_ok();
     // Every content object lives under the store's objects folder, so its volume is asked once:
     // asking per file (GetVolumePathNameW walks each path component) cost ~90 s per plan for a
     // 200,000-file MO2 import.
     let store_vol = detector.get_volume_info(&ctx.paths.content_objects_dir());
-    let store_links_here = matches!(
-        (&store_vol, &deploy_vol),
-        (Some(ov), Some(dv))
-            if ov.id.eq_ignore_ascii_case(&dv.id) && ov.supports_hardlinks && dv.supports_hardlinks
-    );
+    let store_links_here =
+        crate::game_base::evaluate_link_support(deploy_vol.as_ref(), store_vol.as_ref()).is_ok();
 
     let mut planned_files = Vec::with_capacity(candidates.len());
     let mut overrides = Vec::new();
@@ -964,9 +964,9 @@ fn plan_inner(
                         FileSource::Writable { .. }
                         | FileSource::Override { .. }
                         | FileSource::Generated { .. } => Placement::Copy,
-                        FileSource::Base { .. } => Placement::Link,
+                        FileSource::Base { .. } if base_links_here => Placement::Link,
                         FileSource::Content { .. } if store_links_here => Placement::Link,
-                        FileSource::Content { .. } => Placement::Copy,
+                        FileSource::Base { .. } | FileSource::Content { .. } => Placement::Copy,
                     }
                 }
             }
@@ -981,9 +981,9 @@ fn plan_inner(
                         FileSource::Writable { .. }
                         | FileSource::Override { .. }
                         | FileSource::Generated { .. } => Placement::Copy,
-                        FileSource::Base { .. } => Placement::Link,
+                        FileSource::Base { .. } if base_links_here => Placement::Link,
                         FileSource::Content { .. } if store_links_here => Placement::Link,
-                        FileSource::Content { .. } => Placement::Copy,
+                        FileSource::Base { .. } | FileSource::Content { .. } => Placement::Copy,
                     }
                 }
             }
