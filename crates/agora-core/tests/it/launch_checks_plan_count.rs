@@ -4,8 +4,7 @@
 //! The framework check plans in the instance's own mode, and the plugin load order and every tool's
 //! output judge one Links plan. That plan is made once for the whole check: before, each generated
 //! layer planned again, so an instance with N tool outputs planned 2 + N times. The planner's
-//! call counter is process-wide, so this file holds one test only: nothing else in the binary runs
-//! beside it.
+//! call counter lives on the test's own context, so other tests in the binary cannot move it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
