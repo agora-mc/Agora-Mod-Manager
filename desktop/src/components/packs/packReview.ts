@@ -304,20 +304,30 @@ export function withAllFiles(choices: PackChoices, decisions: readonly FileDecis
 
 // ── Overrides a refused review can be retried with ──────────────────────────
 
-/** The two refusals a player may override for one review (`--allow-unverified`, `--while-running`). */
+/** The refusals a player may override for one review (`--allow-unverified`, `--while-running`,
+ *  `--accept-changed`). */
 export interface PackOverrides {
   allowUnverified: boolean;
   allowWhileRunning: boolean;
+  acceptChanged: boolean;
 }
+
+export const NO_OVERRIDES: PackOverrides = { allowUnverified: false, allowWhileRunning: false, acceptChanged: false };
 
 /** The refusal codes the review offers an override for. */
 export const UNVERIFIED_REFUSAL = 'ERR_LOW_SECURITY_DISABLED';
 export const RUNNING_REFUSAL = 'ERR_INSTANCE_RUNNING';
+export const CHANGED_REFUSAL = 'ERR_PROVIDER_PACK_CHANGED';
 
 /** Whether this operation downloads from a content source, so it can take files with no hash. */
 export function takesUnverified(request: PackPlanRequest): boolean {
   const kind = request.operation.kind;
-  return kind === 'addProvider' || kind === 'updateAll' || kind === 'updateMembers';
+  return kind === 'addProvider' || kind === 'addCatalog' || kind === 'updateAll' || kind === 'updateMembers';
+}
+
+/** Whether this operation can merge a catalog pack its source has changed since it was reviewed. */
+export function takesAcceptChanged(request: PackPlanRequest): boolean {
+  return request.operation.kind === 'addCatalog';
 }
 
 /** The request with the player's overrides added. An override the operation cannot take is left out. */
@@ -325,6 +335,9 @@ export function withOverrides(request: PackPlanRequest, overrides: PackOverrides
   let next = request;
   if (overrides.allowUnverified && takesUnverified(request)) {
     next = { ...next, operation: { ...next.operation, allowUnverified: true } as PackPlanRequest['operation'] };
+  }
+  if (overrides.acceptChanged && takesAcceptChanged(request)) {
+    next = { ...next, operation: { ...next.operation, acceptChanged: true } as PackPlanRequest['operation'] };
   }
   if (overrides.allowWhileRunning) next = { ...next, allowWhileRunning: true };
   return next;

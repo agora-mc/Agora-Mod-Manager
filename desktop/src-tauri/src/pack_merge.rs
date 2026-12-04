@@ -264,11 +264,20 @@ pub enum PackOperationRequest {
         allow_unverified: bool,
     },
     /// Merge a catalog pack (`pack add --catalog`, §34.1 item 5). A `release`
-    /// takes that locked release; without one the newest is chosen.
+    /// takes that locked release; without one the newest is chosen. A catalog
+    /// pack from a content source is checked against the plan its curators
+    /// pinned (`PackService::plan_catalog_add`).
     AddCatalog {
         catalog: String,
         #[serde(default)]
         release: Option<String>,
+        /// `--accept-changed`: merge a content-source pack whose source no
+        /// longer serves what the curators reviewed, as uncurated content.
+        #[serde(default)]
+        accept_changed: bool,
+        /// `--allow-unverified`, for a catalog pack from a content source.
+        #[serde(default)]
+        allow_unverified: bool,
     },
     /// Merge a pack manifest (`pack add <manifest.json>`), not an .mrpack.
     AddManifest { manifest: PathBuf },
@@ -314,6 +323,14 @@ fn nonempty_members<'de, D: serde::Deserializer<'de>>(
 enum PlanRequest {
     Operation(PackOperation),
     ProviderAdd(ProviderRelease),
+    /// `plan_catalog_add`: a curated recipe, or a catalog pack from a content
+    /// source checked against its pinned plan.
+    CatalogAdd {
+        id: String,
+        selection: CatalogSelection,
+        accept_changed: bool,
+        allow_unverified: bool,
+    },
     /// `plan_source_update`: one member per source — a content provider, or a
     /// catalog pack, which is the only source a named release means anything for.
     SourceUpdate {
@@ -338,12 +355,17 @@ impl PackOperationRequest {
                 version,
                 allow_unverified,
             }),
-            Self::AddCatalog { catalog, release } => {
-                PlanRequest::Operation(PackOperation::AddCatalog {
-                    id: catalog,
-                    selection: release.map_or(CatalogSelection::Latest, CatalogSelection::Release),
-                })
-            }
+            Self::AddCatalog {
+                catalog,
+                release,
+                accept_changed,
+                allow_unverified,
+            } => PlanRequest::CatalogAdd {
+                id: catalog,
+                selection: release.map_or(CatalogSelection::Latest, CatalogSelection::Release),
+                accept_changed,
+                allow_unverified,
+            },
             Self::AddManifest { manifest } => {
                 PlanRequest::Operation(PackOperation::AddManifest(manifest))
             }
@@ -1142,6 +1164,24 @@ pub async fn pack_plan(
                 .plan_provider_add(&instance_id, &registry, release)
                 .await?
         }
+        PlanRequest::CatalogAdd {
+            id,
+            selection,
+            accept_changed,
+            allow_unverified,
+        } => {
+            let registry = crate::providers::registry(&app)?;
+            service
+                .plan_catalog_add(
+                    &instance_id,
+                    &registry,
+                    &id,
+                    selection,
+                    accept_changed,
+                    allow_unverified,
+                )
+                .await?
+        }
         PlanRequest::SourceUpdate {
             members,
             allow_unverified,
@@ -1652,6 +1692,37 @@ mod tests {
                 "the service treats an empty source-update list as every member"
             );
         }
+    }
+
+    /// A catalog add goes through `plan_catalog_add`, which checks a catalog pack
+    /// from a content source against its pinned plan, with the player's answers.
+    #[test]
+    fn a_catalog_add_carries_its_answers_to_the_curator_check() {
+        let request = serde_json::from_value::<PackOperationRequest>(serde_json::json!({
+            "kind": "addCatalog",
+            "catalog": "cozy",
+            "acceptChanged": true,
+            "allowUnverified": true,
+        }))
+        .expect("the frontend's shape");
+        assert!(matches!(
+            request.into_plan_request(),
+            PlanRequest::CatalogAdd { id, accept_changed: true, allow_unverified: true, .. }
+                if id == "cozy"
+        ));
+        let plain = serde_json::from_value::<PackOperationRequest>(serde_json::json!({
+            "kind": "addCatalog",
+            "catalog": "cozy",
+        }))
+        .expect("both answers are optional");
+        assert!(matches!(
+            plain.into_plan_request(),
+            PlanRequest::CatalogAdd {
+                accept_changed: false,
+                allow_unverified: false,
+                ..
+            }
+        ));
     }
 
     /// The wrappers in `desktop/src/lib/tauri.ts` read these names, so a change

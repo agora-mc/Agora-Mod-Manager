@@ -78,9 +78,14 @@ pub struct AddArgs {
     /// Version ID on that provider (with --provider; omit to let the provider choose).
     #[arg(long, requires = "provider")]
     pub version: Option<String>,
-    /// Merge provider files that publish no integrity information, for this command only.
-    #[arg(long, requires = "provider")]
+    /// Merge provider files that publish no integrity information, for this command only
+    /// (with --provider, or --catalog for a catalog pack from a content source).
+    #[arg(long)]
     pub allow_unverified: bool,
+    /// Merge a catalog pack from a content source even though the source now serves something
+    /// other than the version the curators reviewed; it merges as uncurated content.
+    #[arg(long, requires = "catalog")]
+    pub accept_changed: bool,
     #[command(flatten)]
     pub local: LocalArchiveFlags,
     #[command(flatten)]
@@ -376,11 +381,27 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
     if args.local != LocalArchiveFlags::default() {
         anyhow::bail!("--update-member and --new-member require a local pack file.");
     }
+    if args.allow_unverified && args.provider.is_none() && args.catalog.is_none() {
+        anyhow::bail!("--allow-unverified needs --provider or --catalog.");
+    }
     if let Some(id) = args.catalog {
         let selection = args
             .release
             .map_or(CatalogSelection::Latest, CatalogSelection::Release);
-        return add_catalog(ctx, &args.instance, id, selection, &args.change, json).await;
+        let source = CatalogSource {
+            accept_changed: args.accept_changed,
+            allow_unverified: args.allow_unverified,
+        };
+        return add_catalog(
+            ctx,
+            &args.instance,
+            id,
+            selection,
+            source,
+            &args.change,
+            json,
+        )
+        .await;
     }
     let (target, reviewed) = match &args.provider {
         Some(provider) => {
@@ -417,20 +438,53 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
     .await
 }
 
+/// The answers a catalog pack from a content source can take (`--accept-changed`,
+/// `--allow-unverified`); a curated recipe ignores them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CatalogSource {
+    pub accept_changed: bool,
+    pub allow_unverified: bool,
+}
+
+/// Merge a catalog pack. One from a content source is checked against the plan the curators
+/// pinned, as creating an instance from it is (`PackService::plan_catalog_add`).
 pub(crate) async fn add_catalog(
     ctx: &Ctx,
     instance: &str,
     id: String,
     selection: CatalogSelection,
+    source: CatalogSource,
     flags: &ChangeFlags,
     json: bool,
 ) -> anyhow::Result<()> {
-    finish(
+    // A curated recipe needs no content provider, so a plugin that fails to load must not stop
+    // it: fall back to Agora's own providers.
+    let registry = provider_registry(ctx)
+        .unwrap_or_else(|_| agora_core::providers::ProviderRegistry::new(ctx, None));
+    let reviewed = PackService::new(ctx.clone())
+        .with_allow_while_running(flags.while_running)
+        .plan_catalog_add(
+            instance,
+            &registry,
+            &id,
+            selection,
+            source.accept_changed,
+            source.allow_unverified,
+        )
+        .await
+        .map_err(|error| {
+            if error.code() == "ERR_PROVIDER_PACK_CHANGED" {
+                anyhow::anyhow!("{error} Re-run with --accept-changed to merge it as it is now.")
+            } else {
+                crate::cli_govniche::low_security_hint(error)
+            }
+        })?;
+    finish_reviewed(
         ctx,
         instance,
         Change::Add,
         format!("catalog pack {id}"),
-        PackOperation::AddCatalog { id, selection },
+        reviewed,
         flags,
         json,
     )
