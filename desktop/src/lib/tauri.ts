@@ -3204,6 +3204,7 @@ export interface PackPlanPreview {
   applicable: boolean;
   broken: boolean;
   alreadyInstalled: boolean;
+  packs?: { name: string; version: string | null }[];
   decisions: PackDecision[];
   issues: PackIssue[];
   /** Each file the plan, as answered so far, writes or removes, sorted by path. */

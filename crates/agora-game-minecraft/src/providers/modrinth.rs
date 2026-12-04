@@ -443,10 +443,16 @@ pub(crate) fn plan_from_version(version: &ModrinthVersion) -> LauncherResult<Ins
             code: "ERR_NO_FILE".into(),
             message: "That Modrinth version has no downloadable file.".into(),
         })?;
-    // Modrinth modpacks are `.mrpack` archives whose file list is inside the
-    // archive, so the provider returns a `PackArchive` plan naming the archive
-    // to fetch and verify before planning or importing.
-    let loaders = version.loaders.clone().unwrap_or_default();
+    let download = PlannedDownload {
+        url: file.url.clone(),
+        filename: file.filename.clone(),
+        size: file.size,
+        hashes: FileHashes {
+            sha512: file.hashes.as_ref().and_then(|h| h.sha512.clone()),
+            sha1: file.hashes.as_ref().and_then(|h| h.sha1.clone()),
+            ..Default::default()
+        },
+    };
     if file.filename.to_ascii_lowercase().ends_with(".mrpack") {
         return Ok(InstallPlan::PackArchive(PackArchivePlan {
             name: version.name.clone().filter(|name| !name.trim().is_empty()),
@@ -454,18 +460,10 @@ pub(crate) fn plan_from_version(version: &ModrinthVersion) -> LauncherResult<Ins
             version_number: (!version.version_number.trim().is_empty())
                 .then(|| version.version_number.clone()),
             format: "mrpack".into(),
-            archive: PlannedDownload {
-                url: file.url.clone(),
-                filename: file.filename.clone(),
-                size: file.size,
-                hashes: FileHashes {
-                    sha512: file.hashes.as_ref().and_then(|h| h.sha512.clone()),
-                    sha1: file.hashes.as_ref().and_then(|h| h.sha1.clone()),
-                    ..Default::default()
-                },
-            },
+            archive: download,
         }));
     }
+    let loaders = version.loaders.as_deref().unwrap_or_default();
     let content_type = if loaders.iter().any(|l| l == "iris" || l == "optifine") {
         "shader"
     } else if loaders.iter().any(|l| l == "minecraft") {
@@ -479,16 +477,7 @@ pub(crate) fn plan_from_version(version: &ModrinthVersion) -> LauncherResult<Ins
         version_id: version.id.clone(),
         version_number: version.version_number.clone(),
         content_type: content_type.into(),
-        file: PlannedDownload {
-            url: file.url.clone(),
-            filename: file.filename.clone(),
-            size: file.size,
-            hashes: FileHashes {
-                sha512: file.hashes.as_ref().and_then(|h| h.sha512.clone()),
-                sha1: file.hashes.as_ref().and_then(|h| h.sha1.clone()),
-                ..Default::default()
-            },
-        },
+        file: download,
         dependencies: to_version(version).dependencies,
     }))
 }
@@ -572,22 +561,18 @@ mod tests {
         let plan = plan_from_version(&mrpack_version).expect("mrpack resolves to PackArchive");
         plan.validate().expect("PackArchive validates");
         assert_eq!(
-            plan,
-            InstallPlan::PackArchive(PackArchivePlan {
-                name: Some("Fabulously Optimized 6.0.0".into()),
-                version_id: "39RuHh5P".into(),
-                version_number: Some("6.0.0".into()),
-                format: "mrpack".into(),
-                archive: PlannedDownload {
-                    url: "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/FO-6.0.0.mrpack"
-                        .into(),
-                    filename: "FO-6.0.0.mrpack".into(),
-                    size: Some(12345),
-                    hashes: FileHashes {
-                        sha512: Some("a".repeat(128)),
-                        sha1: Some("b".repeat(40)),
-                        ..Default::default()
-                    },
+            serde_json::to_value(plan).unwrap(),
+            serde_json::json!({
+                "kind": "pack-archive",
+                "name": "Fabulously Optimized 6.0.0",
+                "versionId": "39RuHh5P",
+                "versionNumber": "6.0.0",
+                "format": "mrpack",
+                "archive": {
+                    "url": "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/FO-6.0.0.mrpack",
+                    "filename": "FO-6.0.0.mrpack",
+                    "size": 12345,
+                    "hashes": { "sha512": "a".repeat(128), "sha1": "b".repeat(40) }
                 },
             })
         );

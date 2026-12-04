@@ -17,9 +17,11 @@ use agora_core::dependency_ops::{DepSource, Requirement};
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::models::{InstalledMod, InstanceManifest};
 pub(crate) use agora_core::providers::{
-    authorize_plan, judge_plan, parse_item_id, verify_planned, PlanAuthorization, ProviderRegistry,
-    ResolveRequest, SecurityNote,
+    authorize_plan, judge_plan, parse_item_id, PlanAuthorization, ProviderRegistry, ResolveRequest,
+    SecurityNote,
 };
+#[cfg(test)]
+pub(crate) use agora_core::providers::{ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage};
 use agora_core::registry::{RegistryItem, RegistryService};
 use agora_game_api::GameHost;
 use agora_plugin_api::provider::{DependencyKind, FilePlan, InstallPlan};
@@ -438,9 +440,17 @@ pub(crate) fn authorize_pack_import(
         provider_id: provider_id.to_string(),
         provider_title: descriptor.title,
         project_id: project_id.to_string(),
-        plan: pack,
+        plan,
         download_hosts: descriptor.download_hosts,
         low_security_accepted: authorization.is_low_security(),
+        archive_warnings: authorization
+            .warnings
+            .into_iter()
+            .map(|note| format!("{}: {}.", note.url_host, note.reason))
+            .chain(authorization.low_security.into_iter().map(|note| {
+                format!("{} has no published hash.", note.url_host)
+            }))
+            .collect(),
         override_policy: crate::override_sanitizer::OverridePolicy::from_settings(ctx),
     })
 }

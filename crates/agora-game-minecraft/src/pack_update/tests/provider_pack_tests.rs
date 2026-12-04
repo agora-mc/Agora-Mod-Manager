@@ -3,9 +3,8 @@ use super::*;
 use crate::hash::{md5_hex, sha1_hex, sha512_hex};
 use crate::import::{TechnicSolderMod, TechnicSolderPack};
 use crate::pack_service::{PackService, ProviderRelease};
-use crate::providers::install::{ProviderRegistry, ResolveRequest};
+use crate::providers::install::{ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage, ProviderRegistry, ResolveRequest};
 use crate::providers::technic::plan_from_solder;
-use agora_core::providers::{ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage};
 use agora_plugin_api::provider::{
     FileHashes, InstallPlan, PackArchivePlan, PlannedDownload, ProjectDetail, ProviderSort,
     SearchRequest, VersionsRequest, VersionsResponse,
@@ -93,43 +92,11 @@ impl ContentProvider for FakeArchiveProvider {
 
 fn mrpack_bytes(
     name: &str,
-    index_version_id: &str,
     files: Vec<(&str, &str, &str, &str)>,
     overrides: Vec<(&str, &[u8])>,
 ) -> Vec<u8> {
     let temp = TempDir::new().unwrap();
-    let path = build_mrpack(temp.path(), name, files, overrides);
-    let raw = fs::read(&path).unwrap();
-    // Re-encode with the requested index versionId when needed.
-    if index_version_id == "2.0.0" {
-        return raw;
-    }
-    let mut zip_in = zip::ZipArchive::new(std::io::Cursor::new(&raw)).unwrap();
-    let mut index: serde_json::Value =
-        serde_json::from_reader(zip_in.by_name("modrinth.index.json").unwrap()).unwrap();
-    index["versionId"] = serde_json::Value::String(index_version_id.into());
-    let mut out = Vec::new();
-    {
-        let mut zip_out = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
-        let opts = zip::write::SimpleFileOptions::default();
-        zip_out.start_file("modrinth.index.json", opts).unwrap();
-        zip_out
-            .write_all(serde_json::to_string_pretty(&index).unwrap().as_bytes())
-            .unwrap();
-        for i in 0..zip_in.len() {
-            let mut entry = zip_in.by_index(i).unwrap();
-            let entry_name = entry.name().unwrap().to_string();
-            if entry_name == "modrinth.index.json" {
-                continue;
-            }
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).unwrap();
-            zip_out.start_file(&entry_name, opts).unwrap();
-            zip_out.write_all(&buf).unwrap();
-        }
-        zip_out.finish().unwrap();
-    }
-    out
+    fs::read(build_mrpack(temp.path(), name, files, overrides)).unwrap()
 }
 
 fn archive_plan(version_id: &str, version_number: &str, url: &str, bytes: &[u8]) -> InstallPlan {
@@ -163,7 +130,6 @@ async fn adding_modrinth_modpack_by_provider_plans_and_applies_with_provider_sou
     let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/pack.mrpack";
     let mrpack = mrpack_bytes(
         "Fabulously Optimized",
-        "mrpack-internal-v1",
         vec![(
             "mods/sodium.jar",
             &sha1_hex(jar_bytes),
@@ -182,9 +148,9 @@ async fn adding_modrinth_modpack_by_provider_plans_and_applies_with_provider_sou
         pack_url,
         fetcher.0.get(pack_url).unwrap(),
     ));
-    let service = PackService::new(ctx);
+    let service = PackService::new(ctx).with_file_fetcher(fetcher);
     let review = service
-        .plan_provider_add_with_fetcher(
+        .plan_provider_add(
             "inst",
             &registry_with(provider),
             ProviderRelease {
@@ -193,12 +159,14 @@ async fn adding_modrinth_modpack_by_provider_plans_and_applies_with_provider_sou
                 version: Some("39RuHh5P".into()),
                 allow_unverified: false,
             },
-            fetcher,
         )
         .await
         .expect("provider add plans");
 
     assert!(review.preview().applicable);
+    let packs = review.incoming_packs();
+    assert_eq!(packs[0].name, "Fabulously Optimized");
+    assert_eq!(packs[0].version.as_deref(), Some("6.0.0"));
     service.apply(&review).expect("apply succeeds");
 
     assert_eq!(fs::read(dir.join("mods/sodium.jar")).unwrap(), jar_bytes);
@@ -218,10 +186,11 @@ async fn adding_modrinth_modpack_by_provider_plans_and_applies_with_provider_sou
 #[tokio::test]
 async fn hash_mismatch_on_downloaded_provider_archive_is_refused_before_writing() {
     let (_root, ctx, dir) = fixture();
+    let staging_root = ctx.paths.staging_root();
+    let manifest_before = fs::read(dir.join("instance_manifest.json")).unwrap();
     let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/pack.mrpack";
     let mrpack = mrpack_bytes(
         "Fabulously Optimized",
-        "1.0.0",
         vec![],
         vec![("overrides/config/pack.toml", b"bad = 1")],
     );
@@ -234,25 +203,61 @@ async fn hash_mismatch_on_downloaded_provider_archive_is_refused_before_writing(
         archive.archive.hashes.sha512 = Some("0".repeat(128));
     }
     let provider = FakeArchiveProvider::modrinth(plan);
-    let service = PackService::new(ctx);
+    let service = PackService::new(ctx).with_file_fetcher(fetcher);
     let error = service
-        .plan_provider_add_with_fetcher(
+        .plan_provider_add(
             "inst",
             &registry_with(provider),
             ProviderRelease {
                 provider: "modrinth".into(),
                 project: "8Z8Pq6jV".into(),
                 version: None,
-                allow_unverified: false,
+                allow_unverified: true,
             },
-            fetcher,
         )
         .await
         .err()
         .expect("hash mismatch must refuse");
     assert_eq!(error.code(), "ERR_HASH_MISMATCH", "{error:?}");
+    assert!(!staging_root.exists() || fs::read_dir(staging_root).unwrap().next().is_none());
+    assert_eq!(fs::read(dir.join("instance_manifest.json")).unwrap(), manifest_before);
     assert!(!dir.join("config/pack.toml").exists());
     assert!(read_state(&dir).members.is_empty());
+}
+
+#[test]
+fn fresh_archive_import_keeps_community_provider_identity() {
+    let (root, ctx, _) = fixture();
+    let url = "https://files.example.org/releases/pack.mrpack";
+    let bytes = mrpack_bytes("Forest Pack", vec![], vec![("overrides/config/pack.toml", b"forest")]);
+    let mut plan = archive_plan("release-7", "1.0.0", url, &bytes);
+    if let InstallPlan::PackArchive(ref mut archive) = plan {
+        archive.archive.hashes.sha512 = None;
+    }
+    let provider = FakeArchiveProvider {
+        id: "community/forest",
+        title: "Community Packs",
+        hosts: vec!["cdn.example.org".into()],
+        plan: Mutex::new(plan.clone()),
+    };
+    let pack = crate::providers::install::authorize_pack_import(
+        &ctx, &registry_with(Arc::new(provider)), "community/forest", "forest", plan, false
+    ).unwrap();
+    let fetcher = FakeFetcher(BTreeMap::from([(url.into(), bytes)]));
+    let instances = root.path().join("fresh");
+    let result = crate::import::import_provider_pack_using(&pack, &instances, None, None, |download, pack| {
+        fetcher.fetch_provider_pack_file(download, pack)
+    }).unwrap();
+    let dir = instances.join(result.instance_id);
+    assert_eq!(fs::read(dir.join("config/pack.toml")).unwrap(), b"forest");
+    let state = read_state(&dir);
+    let base = state.base().unwrap();
+    assert_eq!(base.source.provider, "community/forest");
+    assert_eq!(base.source.project.as_deref(), Some("forest"));
+    assert_eq!(base.revision.version_id.as_deref(), Some("release-7"));
+    assert_eq!(result.warnings.len(), 2);
+    assert!(result.warnings.iter().any(|warning| warning.contains("not an HTTPS host this provider declared")));
+    assert!(result.warnings.iter().any(|warning| warning.contains("only an MD5 or SHA-1 digest")));
 }
 
 #[tokio::test]
@@ -261,7 +266,6 @@ async fn unverified_provider_archive_requires_allow_unverified_override() {
     let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/39RuHh5P/pack.mrpack";
     let mrpack = mrpack_bytes(
         "Unverified Pack",
-        "1.0.0",
         vec![],
         vec![("overrides/config/pack.toml", b"u = 1")],
     );
@@ -274,11 +278,11 @@ async fn unverified_provider_archive_requires_allow_unverified_override() {
         archive.archive.hashes = FileHashes::default();
     }
     let provider = FakeArchiveProvider::modrinth(plan);
-    let service = PackService::new(ctx);
+    let service = PackService::new(ctx).with_file_fetcher(fetcher);
     let registry = registry_with(provider);
 
     let refused = service
-        .plan_provider_add_with_fetcher(
+        .plan_provider_add(
             "inst",
             &registry,
             ProviderRelease {
@@ -287,7 +291,6 @@ async fn unverified_provider_archive_requires_allow_unverified_override() {
                 version: None,
                 allow_unverified: false,
             },
-            fetcher.clone(),
         )
         .await
         .err()
@@ -295,7 +298,7 @@ async fn unverified_provider_archive_requires_allow_unverified_override() {
     assert_eq!(refused.code(), "ERR_LOW_SECURITY_DISABLED", "{refused:?}");
 
     let reviewed = service
-        .plan_provider_add_with_fetcher(
+        .plan_provider_add(
             "inst",
             &registry,
             ProviderRelease {
@@ -304,7 +307,6 @@ async fn unverified_provider_archive_requires_allow_unverified_override() {
                 version: None,
                 allow_unverified: true,
             },
-            fetcher,
         )
         .await
         .expect("allow_unverified permits");
@@ -332,7 +334,6 @@ async fn updating_modrinth_member_fetches_newer_release_and_same_release_says_al
 
     let mrpack_v1 = mrpack_bytes(
         "Fabulously Optimized",
-        "1.0.0",
         vec![(
             "mods/sodium.jar",
             &sha1_hex(jar_v1),
@@ -343,7 +344,6 @@ async fn updating_modrinth_member_fetches_newer_release_and_same_release_says_al
     );
     let mrpack_v2 = mrpack_bytes(
         "Fabulously Optimized",
-        "2.0.0",
         vec![(
             "mods/sodium.jar",
             &sha1_hex(jar_v2),
@@ -362,10 +362,10 @@ async fn updating_modrinth_member_fetches_newer_release_and_same_release_says_al
     let provider =
         FakeArchiveProvider::modrinth(archive_plan("v1", "1.0.0", pack_v1_url, &mrpack_v1));
     let registry = registry_with(provider.clone());
-    let service = PackService::new(ctx);
+    let service = PackService::new(ctx).with_file_fetcher(fetcher);
 
     let add_review = service
-        .plan_provider_add_with_fetcher(
+        .plan_provider_add(
             "inst",
             &registry,
             ProviderRelease {
@@ -374,7 +374,6 @@ async fn updating_modrinth_member_fetches_newer_release_and_same_release_says_al
                 version: None,
                 allow_unverified: false,
             },
-            fetcher.clone(),
         )
         .await
         .expect("initial add");
@@ -382,13 +381,12 @@ async fn updating_modrinth_member_fetches_newer_release_and_same_release_says_al
     let member_id = read_state(&dir).members[0].member_id.clone();
 
     let same_review = service
-        .plan_source_update_with_fetcher(
+        .plan_source_update(
             "inst",
             &registry,
             std::slice::from_ref(&member_id),
             false,
             None,
-            fetcher.clone(),
         )
         .await
         .expect("same-release update check");
@@ -400,13 +398,12 @@ async fn updating_modrinth_member_fetches_newer_release_and_same_release_says_al
 
     provider.set_plan(archive_plan("v2", "2.0.0", pack_v2_url, &mrpack_v2));
     let update_review = service
-        .plan_source_update_with_fetcher(
+        .plan_source_update(
             "inst",
             &registry,
             std::slice::from_ref(&member_id),
             false,
             None,
-            fetcher,
         )
         .await
         .expect("newer-release update");
@@ -429,7 +426,6 @@ async fn real_network_fetcher_refuses_without_network_gate_and_does_no_io() {
     let pack_url = "https://cdn.modrinth.com/data/8Z8Pq6jV/versions/v1/pack.mrpack";
     let mrpack = mrpack_bytes(
         "Offline Pack",
-        "1.0.0",
         vec![],
         vec![("overrides/config/a.toml", b"a")],
     );
@@ -480,10 +476,10 @@ async fn technic_solder_pack_via_add_provider_works_with_fake() {
     )])));
     let provider = FakeArchiveProvider::technic(solder_plan);
     let registry = registry_with(provider);
-    let service = PackService::new(ctx);
+    let service = PackService::new(ctx.clone()).with_file_fetcher(fetcher);
 
     let review = service
-        .plan_provider_add_with_fetcher(
+        .plan_provider_add(
             "inst",
             &registry,
             ProviderRelease {
@@ -492,7 +488,6 @@ async fn technic_solder_pack_via_add_provider_works_with_fake() {
                 version: None,
                 allow_unverified: false,
             },
-            fetcher,
         )
         .await
         .expect("technic solder add plans");
@@ -508,7 +503,7 @@ async fn technic_solder_pack_via_add_provider_works_with_fake() {
     assert_eq!(member.revision.version_id.as_deref(), Some("1.2.3"));
 
     // With the real NetworkFetcher and no network gate, it also stops at ERR_NETWORK_GATE_MISSING.
-    let gated = service
+    let gated = PackService::new(ctx)
         .plan_provider_add(
             "inst",
             &registry,

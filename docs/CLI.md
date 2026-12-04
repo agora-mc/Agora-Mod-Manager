@@ -710,6 +710,8 @@ The installer commands are the installers' own documented CLI. Fabric: `server -
 
 `pack add --catalog` with an entry that pins a provider's modpack makes the same check as `pack install-catalog`: it merges the version the curators pinned, refuses when the provider now serves something else, and `--accept-changed` merges it as it is now, as uncurated content. Such an entry has one version, so `--release` is refused for it. `--allow-unverified` works as it does for `pack add --provider`.
 
+`pack add --provider modrinth --project <ID> [--version <V>]` downloads the release's `.mrpack` and checks its published digests before planning the merge. The review shows the pack name and release version, including in the `packs` field of the JSON review. Agora records the provider, project and release so `pack update` can look up a new release. An unchanged archive release reports that it is already installed. For provider packs, both `pack add` and `pack update` accept `--allow-unverified` when the source publishes no digest. A published digest mismatch always stops the operation.
+
 `pack curated` uses the same review and apply as `pack add --catalog`. With no `--release`, it resolves the flexible recipe for the instance. A missing required mod blocks the review. The review lists recommended and optional mods that have no build for the target.
 
 `--symlink-saves` makes imported saves depend on the original path. It is not a copy or backup.
