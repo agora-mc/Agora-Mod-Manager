@@ -21,7 +21,9 @@ pub(crate) use agora_core::providers::{
     SecurityNote,
 };
 #[cfg(test)]
-pub(crate) use agora_core::providers::{ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage};
+pub(crate) use agora_core::providers::{
+    ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage,
+};
 use agora_core::registry::{RegistryItem, RegistryService};
 use agora_game_api::GameHost;
 use agora_plugin_api::provider::{DependencyKind, FilePlan, InstallPlan};
@@ -447,9 +449,12 @@ pub(crate) fn authorize_pack_import(
             .warnings
             .into_iter()
             .map(|note| format!("{}: {}.", note.url_host, note.reason))
-            .chain(authorization.low_security.into_iter().map(|note| {
-                format!("{} has no published hash.", note.url_host)
-            }))
+            .chain(
+                authorization
+                    .low_security
+                    .into_iter()
+                    .map(|note| format!("{} has no published hash.", note.url_host)),
+            )
             .collect(),
         override_policy: crate::override_sanitizer::OverridePolicy::from_settings(ctx),
     })

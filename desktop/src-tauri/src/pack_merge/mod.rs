@@ -23,8 +23,7 @@ use serde::{Deserialize, Serialize};
 use agora_core::ctx::Ctx;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::pack_state::{self, ContentIdentity, PackMember, PackPins, SameModAnswer};
-mod request;
-use request::plan_request;
+pub mod request;
 use agora_core::task_scheduler::BlockingPriority;
 use agora_game_api::{PresentKind, Probe};
 use agora_game_minecraft::pack_planner::{
@@ -32,9 +31,10 @@ use agora_game_minecraft::pack_planner::{
     VersionReason,
 };
 use agora_game_minecraft::pack_service::{
-    CatalogSelection, PackApplyOutcome, PackOperation, PackReleasePreview, PackService, ProviderRelease,
-    ReviewedPackPlan,
+    CatalogSelection, PackApplyOutcome, PackOperation, PackReleasePreview, PackService,
+    ProviderRelease, ReviewedPackPlan,
 };
+use request::plan_request;
 
 /// How long an open review stays usable. It holds staged downloads in the data
 /// directory, so the store drops what nothing came back for; a review that
@@ -1177,7 +1177,6 @@ pub async fn pack_plan(
     .await
 }
 
-
 /// Answer an open review again. Only a successful replan advances its revision.
 #[tauri::command]
 pub async fn pack_replan(
@@ -1954,5 +1953,4 @@ mod tests {
         );
         assert_eq!(choices.pack_mods.get("sodium-extra"), Some(&true));
     }
-
 }

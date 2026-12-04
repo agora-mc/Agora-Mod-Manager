@@ -73,10 +73,11 @@ use agora_core::{
     db::InstancePackFile,
     error::{LauncherError, LauncherResult},
     helpers,
-    providers::verify_planned,
     instance_runtime::InstanceGuard,
     models::{InstalledMod, InstanceManifest, PackOrigin, PackOwnership, PackPlatform},
-    pack_state, snapshot,
+    pack_state,
+    providers::verify_planned,
+    snapshot,
     staged_apply::{self, Expect, NotApplied, Stage},
     test_seams,
 };
@@ -2309,10 +2310,12 @@ pub trait PackFileFetcher: Send + Sync {
                 ),
             });
         }
-        let bytes = self.fetch(&download.url).map_err(|message| LauncherError::Generic {
-            code: "ERR_PACK_UPDATE".into(),
-            message,
-        })?;
+        let bytes = self
+            .fetch(&download.url)
+            .map_err(|message| LauncherError::Generic {
+                code: "ERR_PACK_UPDATE".into(),
+                message,
+            })?;
         verify_planned(&bytes, download)?;
         Ok(bytes)
     }
