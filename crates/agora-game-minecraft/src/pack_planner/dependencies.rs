@@ -2,6 +2,9 @@ use crate::health::dependency_ops::{
     installed_mod_ids, is_platform_dependency, DependencyImportance, ProvidedModSource,
 };
 use crate::health::version_match::{evaluate_requirement, RequirementEvaluation};
+use crate::health::{
+    effective_incompatibility_decls, incompatibility_verdict, IncompatibilityVerdict,
+};
 
 use super::content::{derive_pack_managed, Present};
 use super::*;
@@ -102,26 +105,45 @@ impl Planner<'_> {
                     },
                 });
             }
-            for incompatible in entry
-                .incompatible_deps
-                .iter()
-                .chain(
-                    metadata
-                        .into_iter()
-                        .flat_map(|metadata| metadata.incompatible_deps.iter()),
-                )
-                .map(|id| self.normalize_id(id))
-                .collect::<BTreeSet<_>>()
-            {
-                if capabilities.get(&incompatible).is_some_and(|providers| {
-                    providers
+            // A declaration only applies inside its own version range, and a
+            // range Agora cannot interpret is "could not tell", not broken.
+            // Soft declarations (Fabric `conflicts`, the legacy flat list) never
+            // block a review; the health check warns about those.
+            if let Some(jar) = metadata {
+                for declaration in effective_incompatibility_decls(jar) {
+                    if !declaration.source.is_hard() {
+                        continue;
+                    }
+                    let incompatible = self.normalize_id(&declaration.mod_id);
+                    let providers = capabilities
+                        .get(&incompatible)
+                        .map_or(&[][..], Vec::as_slice)
                         .iter()
-                        .any(|provider| provider.filename != entry.filename)
-                }) {
-                    issues.push(Issue::DeclaredIncompatibility {
-                        path: path.clone(),
-                        incompatible,
-                    });
+                        .filter(|provider| provider.filename != entry.filename)
+                        .collect::<Vec<_>>();
+                    if providers.is_empty() {
+                        continue;
+                    }
+                    let mut cannot_tell = false;
+                    let mut applies = false;
+                    for provider in providers {
+                        match incompatibility_verdict(&declaration, provider.version) {
+                            IncompatibilityVerdict::Applies => applies = true,
+                            IncompatibilityVerdict::CannotTell => cannot_tell = true,
+                            IncompatibilityVerdict::DoesNotApply => {}
+                        }
+                    }
+                    if applies {
+                        issues.push(Issue::DeclaredIncompatibility {
+                            path: path.clone(),
+                            incompatible,
+                        });
+                    } else if cannot_tell {
+                        issues.push(Issue::CannotVerify {
+                            path: path.clone(),
+                            dependency: Some(incompatible),
+                        });
+                    }
                 }
             }
         }

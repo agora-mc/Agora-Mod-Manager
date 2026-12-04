@@ -6061,6 +6061,16 @@ Desired state, per content identity (project id when known, else exact file hash
    conflict defaulting to what is installed;
 4. `user_wanted` with no member -> stays.
 
+A mod is not replaced without the player being asked (owner decision 2026-12-04): any installed
+mod whose version differs from what the incoming member ships is a version difference in the
+review, defaulting to the installed file. That holds whether a member shipped the installed file
+before or not, and a mod installed as a dependency counts the same as one the player chose. In the
+merge that prompted the rule, a real pack replaced Fabric API 0.116.18 with its own 0.104.0 and
+Placeholder API 2.4.2 with 2.4.1 without asking, because both had been installed as dependencies.
+It applies to **Add** and to **Update**; a mod only the leaving member wanted on **Remove** is
+unchanged. The installed bytes are kept in `.agora-displaced/` whichever side the player picks, so
+removing the member can put them back.
+
 Look-alikes with different identities and the same primary jar id (`mod_jar_id`) are a review
 question with no default. The plan cannot apply until the player answers (§34.1 item 6).
 When distinct identities target one path, the review offers each candidate and absence, defaulting to the file currently installed or absence when the path is empty.
@@ -6078,8 +6088,12 @@ even if the files match. Changed answers need a new preview before they can be a
 fold path case and preserve the installed spelling.
 
 Operations differ only in the change they feed the planner:
-- **Add:** a new member, with the base role if the instance has no members. Catalog packs and tier
-  1/2 manifest files added to an existing instance get the merged role, including the first member.
+- **Add:** a new member, always a merged member, including the first one. Only the pack an instance
+  was created from is its base (owner decision 2026-12-04): the import path that creates an instance
+  from a pack records that base (`pack_state::set_base`), and a pack the player adds later — local
+  archive, provider, catalog or manifest — stays removable. Removing it puts back what it displaced.
+  The legacy `pack update <INSTANCE> <MRPACK>` form still records a base for an instance whose base
+  predates pack state, and still makes the first pack on a pack-free instance.
   Catalog packs use the `agora-catalog` provider and the catalog ID as the project. A source identity the
   instance already has is an update of that member, or "already installed" for the same revision.
   For local packs, a declared name (the ID if an Agora manifest has no name) matches local members

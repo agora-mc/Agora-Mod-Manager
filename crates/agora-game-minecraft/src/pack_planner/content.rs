@@ -606,6 +606,12 @@ impl Planner<'_> {
             || live.is_some_and(|live| {
                 !old_owns && !live.entry.pack_managed && !live.entry.installed_as_dependency
             });
+        // An installed file no member ships is the instance's, whoever put it
+        // there: a dependency-installed mod is still a mod decision against the
+        // pack's version, and its bytes stay restorable (owner decision
+        // 2026-12-04). Unlike `personal` this does not claim the project for the
+        // player, so a dependency the pack supplied can still go with it.
+        let installed_only = !old_owns && live.is_some();
         let matching_old = group
             .old
             .iter()
@@ -783,7 +789,9 @@ impl Planner<'_> {
         } else if options.len() > 1
             || removed_deployed_version
             || legacy_no_baseline && !options.contains(&live_hash)
-            || (personal || local_change) && live_hash.is_some() && !options.contains(&live_hash)
+            || (personal || local_change || installed_only)
+                && live_hash.is_some()
+                && !options.contains(&live_hash)
         {
             default = live_hash
                 .clone()
@@ -791,6 +799,7 @@ impl Planner<'_> {
             if !local_change
                 || changed_upstream
                 || personal
+                || installed_only
                 || removed_deployed_version
                 || options.len() > 1
             {
@@ -933,7 +942,7 @@ impl Planner<'_> {
             .iter()
             .filter(|live| !same_hash(&live.entry.sha256, &hash))
         {
-            if (personal && !wanted.is_empty() || local_change)
+            if (personal && !wanted.is_empty() || local_change || installed_only)
                 && live.is_some_and(|live| live.path == dropped.path)
             {
                 self.displace_player_version(&key, dropped);
