@@ -169,7 +169,7 @@ describe('labels', () => {
     expect(issueSeverity({ kind: 'cannotVerify', path: 'mods/a.jar', dependency: null })).toBe('note');
     expect(issueSeverity({ kind: 'requiredDependency', path: 'mods/a.jar', dependency: 'sodium', wrongVersion: false })).toBe('blocks');
     expect(issueSeverity({ kind: 'nothingSelected', packName: 'Kit' })).toBe('blocks');
-    expect(issueSeverity({ kind: 'declaredIncompatibility', path: 'mods/a.jar', incompatible: 'optifine' })).toBe('warning');
+    expect(issueSeverity({ kind: 'declaredIncompatibility', path: 'mods/a.jar', incompatible: 'optifine' })).toBe('blocks');
   });
 
   it('tells two mods with the same project name apart by where they come from', () => {

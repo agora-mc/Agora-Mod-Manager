@@ -813,19 +813,24 @@ pub fn plan_pack_change(
         matches!(issue, Issue::PackPinNotMet { member_id, path: None, .. }
             if transition.artifacts(member_id).is_some())
     };
-    planner.plan.broken = planner.plan.issues.iter().any(|issue| {
+    // A break whose range holds stops the loader from starting the game, so it
+    // blocks like a broken dependency and needs the same explicit apply anyway
+    // (owner decision 2026-12-04). A break Agora cannot evaluate does not.
+    let blocks = |issue: &Issue| {
         matches!(
             issue,
-            Issue::RequiredDependency { .. } | Issue::PackPinNotMet { .. }
+            Issue::RequiredDependency { .. }
+                | Issue::PackPinNotMet { .. }
+                | Issue::DeclaredIncompatibility { .. }
         )
-    });
-    if planner.plan.issues.iter().any(|issue| {
-        !incoming_pin(issue)
-            && matches!(
-                issue,
-                Issue::RequiredDependency { .. } | Issue::PackPinNotMet { .. }
-            )
-    }) {
+    };
+    planner.plan.broken = planner.plan.issues.iter().any(blocks);
+    if planner
+        .plan
+        .issues
+        .iter()
+        .any(|issue| !incoming_pin(issue) && blocks(issue))
+    {
         planner.plan.decisions.push(Decision::ApplyAnyway {
             selected: choices.apply_anyway,
         });
