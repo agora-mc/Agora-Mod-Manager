@@ -744,6 +744,83 @@ fn user_snapshot_delete_waits_for_a_lock_released_within_the_wait() {
     assert!(snapshot::list_snapshots(&instance_dir).unwrap().is_empty());
 }
 
+/// A library page can list twice, and a trash move or another scan holds instance-locations for a
+/// moment. Reading is not destructive, so the listing follows the user-delete convention and waits
+/// the short bound instead of failing the page.
+#[test]
+fn a_library_listing_waits_for_a_lock_released_within_the_wait() {
+    let (dir, ctx) = fixture();
+    let (item, _object) = add_item(&ctx, dir.path());
+    instance(&ctx, "first", Some(item.as_str()));
+    let held = contend(&ctx);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+    let listing = crate::library::list(&ctx)
+        .expect("a listing waits briefly instead of failing on a passing collision");
+    releaser.join().unwrap();
+    assert_eq!(listing.items.len(), 1);
+    assert_eq!(
+        listing.items[0].instances.len(),
+        1,
+        "the item is still reported as used by the instance"
+    );
+}
+
+/// The same page loading twice is two listings, not a conflict: neither may fail the other while
+/// both read the same instance manifests.
+#[test]
+fn two_library_listings_do_not_fail_each_other() {
+    let (dir, ctx) = fixture();
+    let (item, _object) = add_item(&ctx, dir.path());
+    instance(&ctx, "first", Some(item.as_str()));
+    let held = contend(&ctx);
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let mut listers = Vec::new();
+    for _ in 0..2 {
+        let listing_ctx = Ctx::for_testing(dir.path().to_path_buf());
+        let reached = reached_tx.clone();
+        listers.push(std::thread::spawn(move || {
+            reached.send(()).unwrap();
+            crate::library::list(&listing_ctx)
+                .map(|listing| listing.items.len())
+                .map_err(|error| error.to_string())
+        }));
+    }
+    drop(reached_tx);
+    for _ in 0..2 {
+        reached_rx.recv().expect("both listings reached the lock");
+    }
+    // The listings ask for the lock while it is held: an immediate refusal fails them here.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    for lister in listers {
+        let answer = lister.join().unwrap();
+        assert_eq!(
+            answer,
+            Ok(1),
+            "one listing failed while the other was reading"
+        );
+    }
+}
+
+/// The wait is bounded: a lock held past it is still reported, naming the lock and the bound,
+/// never read as an empty library.
+#[test]
+fn a_library_listing_gives_up_with_the_usual_message_when_the_lock_stays_held() {
+    let (dir, ctx) = fixture();
+    let (item, _object) = add_item(&ctx, dir.path());
+    instance(&ctx, "first", Some(item.as_str()));
+    let _held = contend(&ctx);
+    let refusal =
+        crate::library::list(&ctx).expect_err("a lock held past the wait is still reported");
+    let said = refusal.to_string();
+    assert!(said.contains("instance-locations"), "{said}");
+    assert!(said.contains("test contender"), "{said}");
+    assert!(said.contains("within 3s"), "{said}");
+}
+
 /// MASTER_SPEC §32.8: instance-locations is the last lock taken, and nothing is taken while it is
 /// held. A thread that holds it and asks for another lock is refused with an error naming both
 /// locks — in every build, because the operation it would otherwise wait for is the one waiting
