@@ -107,6 +107,12 @@ interface MockOptions {
   planDelayMs?: number;
   /** The plan also asks how to take a pack made for another version. */
   pinQuestion?: boolean;
+  /** The rows the Mods list shows. */
+  content?: unknown[];
+  /** The catalog's packs, as Browse lists them. */
+  catalog?: unknown[];
+  /** Every instance, as the Instances page lists them. */
+  instances?: unknown[];
 }
 
 async function installPacksMock(page: Page, options: MockOptions = {}) {
@@ -114,6 +120,7 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
     (params: {
       detail: unknown; members: unknown; reviews: { open: unknown; answered: unknown };
       staleFirstApply: boolean; failFirstApply: boolean; settingDelayMs: number; planDelayMs: number; pinQuestion: boolean;
+      content: unknown[]; catalog: unknown[]; instances: unknown[];
     }) => {
       const later = <T,>(ms: number, value: T) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
       const pinDecision = (selected: string | null) => ({
@@ -188,7 +195,12 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
             return Promise.resolve({ snapshotId: args.snapshot === false ? null : 'snap-1', keptAside: [], cleanupPending: false });
           }
           if (command === 'pack_discard') return Promise.resolve(null);
-          if (command === 'list_instances') return Promise.resolve([]);
+          if (command === 'browse_items') return Promise.resolve(params.catalog);
+          if (command === 'list_instance_content') return Promise.resolve(params.content);
+          if (command === 'enrich_instance_content') return Promise.resolve([]);
+          if (command === 'get_cached_instance_updates') return Promise.resolve([]);
+          if (command === 'check_instance_updates') return Promise.resolve([]);
+          if (command === 'list_instances') return Promise.resolve(params.instances);
           if (command === 'list_categories') return Promise.resolve([]);
           if (command === 'list_manifest_loaders') return Promise.resolve([]);
           if (command === 'list_manifest_mc_versions') return Promise.resolve([]);
@@ -212,6 +224,9 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
       settingDelayMs: options.settingDelayMs ?? 0,
       planDelayMs: options.planDelayMs ?? 0,
       pinQuestion: !!options.pinQuestion,
+      content: options.content ?? [],
+      catalog: options.catalog ?? [],
+      instances: options.instances ?? [],
     },
   );
   await page.goto('/');
@@ -254,7 +269,7 @@ test.describe('Packs sub-tab', () => {
     await openPacks(page);
     const empty = page.getByTestId('packs-empty');
     await expect(empty).toContainText('No packs in this instance yet');
-    await expect(empty.getByRole('button', { name: 'Add a pack file…' })).toBeVisible();
+    await expect(empty.getByRole('button', { name: 'Add a pack…' })).toBeVisible();
     await expect(empty.getByRole('button', { name: 'Find Kits in Browse' })).toBeVisible();
   });
 
@@ -368,5 +383,310 @@ test.describe('Packs sub-tab', () => {
     await expect(adapt).toHaveAttribute('aria-checked', 'true');
     const replans = await callsOf(page, 'pack_replan');
     expect(replans[replans.length - 1].choices).toMatchObject({ pinMismatch: 'adapt' });
+  });
+});
+
+// ── Adding a pack from the catalog ───────────────────────────────────────────
+
+/** The catalog as Browse lists it: an ordinary pack first, a Kit after it. */
+const CATALOG_PACKS = [
+  {
+    id: 'fabulously-optimized',
+    name: 'Fabulously Optimized',
+    content_type: 'pack',
+    download_strategy: 'modrinth_id',
+    source_identifier: 'fabulously-optimized',
+    description: 'A fast, familiar setup.',
+    pack_role: null,
+  },
+  {
+    id: 'better-combat-kit',
+    name: 'Better Combat Kit',
+    content_type: 'pack',
+    download_strategy: 'modrinth_id',
+    source_identifier: 'better-combat-kit',
+    description: 'Combat mods for an instance you already have.',
+    pack_role: 'kit',
+  },
+];
+
+function modRow(filename: string, displayName: string, packManaged: boolean) {
+  return {
+    key: `mod:${filename}:abc`,
+    filename,
+    display_name: displayName,
+    version: '1.0.0',
+    content_type: 'mod',
+    enabled: true,
+    installed_at: '2026-10-01T10:00:00Z',
+    source: 'modrinth',
+    source_label: 'Modrinth',
+    pack_managed: packManaged,
+    installed_as_dependency: false,
+    update_pinned: false,
+    source_url: null,
+    registry_id: null,
+    modrinth_id: `p-${filename}`,
+    mod_jar_id: null,
+    loader_mod_id: null,
+    size_bytes: 2048,
+    file_present: true,
+    file_state: 'ok',
+    resolved_path: `C:/instances/test-instance/mods/${filename}`,
+    author: 'Author',
+    categories: ['Optimization'],
+    icon_url: null,
+    curation_status: 'curated',
+    agora_score: null,
+    modrinth_downloads: null,
+    metadata_status: 'unavailable',
+  };
+}
+
+const MOD_ROWS = [
+  modRow('sodium.jar', 'Sodium', true),
+  modRow('journeymap.jar', 'JourneyMap', false),
+];
+
+test.describe('Add a pack…', () => {
+  test('offers the catalog with Kits first and adds the chosen one through the review', async ({ page }) => {
+    await installPacksMock(page, { catalog: CATALOG_PACKS });
+    await openPacks(page);
+    await page.getByRole('button', { name: 'Add a pack…' }).click();
+
+    const dialog = page.getByRole('dialog', { name: 'Add a pack' });
+    await expect(dialog).toBeVisible();
+    const rows = dialog.locator('[data-testid="add-pack-catalog"] li button');
+    await expect(rows).toHaveCount(2);
+    // The Kit comes first even though the catalog lists it second.
+    await expect(rows.nth(0)).toContainText('Better Combat Kit');
+    await expect(rows.nth(0)).toContainText('Kit');
+    await expect(rows.nth(0)).toContainText('Combat mods for an instance you already have.');
+    await expect(rows.nth(1)).toContainText('Fabulously Optimized');
+
+    await rows.nth(0).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole('dialog')).toContainText('Add Better Combat Kit');
+    expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'addCatalog', catalog: 'better-combat-kit' } },
+    });
+  });
+
+  test('From a file… still adds a pack file', async ({ page }) => {
+    await installPacksMock(page, { catalog: CATALOG_PACKS });
+    await openPacks(page);
+    await page.getByRole('button', { name: 'Add a pack…' }).click();
+    await page.getByRole('dialog', { name: 'Add a pack' }).getByRole('button', { name: 'From a file…' }).click();
+
+    await expect(page.getByRole('dialog')).toContainText('Add a pack');
+    expect((await callsOf(page, 'pick_open_file'))[0]).toBeTruthy();
+    expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'add', archive: 'C:/packs/new.mrpack' } },
+    });
+  });
+
+  test('an empty catalog still offers a file', async ({ page }) => {
+    await installPacksMock(page, { catalog: [] });
+    await openPacks(page);
+    await page.getByRole('button', { name: 'Add a pack…' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add a pack' });
+    await expect(dialog).toContainText('No packs in the catalog yet. You can still add a pack file.');
+    await expect(dialog.getByRole('button', { name: 'From a file…' })).toBeVisible();
+  });
+
+  test('the More menu opens the same dialog on the Packs tab', async ({ page }) => {
+    await installPacksMock(page, { catalog: CATALOG_PACKS });
+    await page.getByRole('button', { name: 'More' }).click();
+    await page.getByRole('menuitem', { name: 'Add a pack…' }).click();
+    await expect(page.getByTestId('packs-panel')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Add a pack' })).toBeVisible();
+  });
+});
+
+// ── The mod list knows which pack owns a row ─────────────────────────────────
+
+/** A mod's row in the scrolling table: the Actions table repeats it, so scope to the first. */
+function modTableRow(page: Page, name: string) {
+  return page.locator('table').first().getByRole('row', { name: new RegExp(name) });
+}
+
+test.describe('the mod list and packs', () => {
+  test('shows a chip on a mod a pack installed and nothing on the player’s own', async ({ page }) => {
+    await installPacksMock(page, { content: MOD_ROWS });
+    const chips = page.getByTestId('pack-owner-chip');
+    await expect(chips).toHaveCount(1);
+    await expect(chips).toHaveText('Fabulously Optimized');
+    await expect(chips).toHaveAttribute('title', 'Installed by Fabulously Optimized. Removing that pack removes this unless you keep it.');
+    await expect(modTableRow(page, 'Sodium')).toContainText('Fabulously Optimized');
+    await expect(modTableRow(page, 'JourneyMap')).not.toContainText('Fabulously Optimized');
+  });
+
+  test('the Pack filter narrows to one pack, then to what is yours', async ({ page }) => {
+    await installPacksMock(page, { content: MOD_ROWS });
+    const filter = page.getByLabel('Pack filter');
+    await expect(filter).toBeVisible();
+
+    await filter.selectOption('Fabulously Optimized');
+    await expect(modTableRow(page, 'Sodium')).toHaveCount(1);
+    await expect(modTableRow(page, 'JourneyMap')).toHaveCount(0);
+
+    await filter.selectOption('yours');
+    await expect(modTableRow(page, 'JourneyMap')).toHaveCount(1);
+    await expect(modTableRow(page, 'Sodium')).toHaveCount(0);
+
+    // It combines with the text filter.
+    await filter.selectOption('Fabulously Optimized');
+    await page.getByLabel('Search installed content').fill('journey');
+    await expect(page.getByText('No installed content matches your search and filters.')).toBeVisible();
+  });
+
+  test('Show its mods opens the Mods tab filtered to that pack', async ({ page }) => {
+    await installPacksMock(page, { content: MOD_ROWS });
+    await openPacks(page);
+    await page.getByTestId('pack-member-base-1').getByRole('button', { name: 'Show its mods' }).click();
+
+    await expect(page.getByRole('button', { name: /^Mods \(/ })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByLabel('Pack filter')).toHaveValue('Fabulously Optimized');
+    await expect(modTableRow(page, 'Sodium')).toHaveCount(1);
+    await expect(modTableRow(page, 'JourneyMap')).toHaveCount(0);
+  });
+
+  test('an instance with no pack shows no Pack filter', async ({ page }) => {
+    await installPacksMock(page, {
+      members: { instance: 'test-instance', legacy: false, members: [] },
+      content: MOD_ROWS,
+    });
+    await expect(modTableRow(page, 'Sodium')).toHaveCount(1);
+    await expect(page.getByLabel('Pack filter')).toHaveCount(0);
+    await expect(page.getByTestId('pack-owner-chip')).toHaveCount(0);
+  });
+});
+
+// ── Browse: add a pack to an instance ────────────────────────────────────────
+
+const PACK_ITEM = {
+  id: 'optimized-survival',
+  name: 'Community Optimized Survival',
+  content_type: 'pack',
+  download_strategy: 'curated_pack',
+  source_identifier: 'optimized-survival',
+  sha256: 'a'.repeat(64),
+  upvotes: 0, downvotes: 0, net_score: 0, velocity: 0,
+  status: 'active', is_immune: false, immunity_reason: null, allow_comments: true,
+  icon_url: null, gallery_urls_json: null, date_added: null,
+  compatible_versions_json: JSON.stringify([{ mc_version: '1.21', loader: 'fabric', mod_version: '1.0.0' }]),
+  description: 'A test pack.', body_markdown: null, page_url: null, license_id: null,
+  source_updated_at: null, modrinth_id: null,
+};
+
+const INSTANCES = [
+  {
+    instance_id: 'old-survival', name: 'Old Survival', minecraft_version: '1.20.1', loader: 'forge',
+    loader_version: '47.2.0', is_modpack: false, is_locked: false, last_launched_at: null,
+    jvm_memory_mb: 4096, jvm_gc: 'G1GC', jvm_custom_args: '', created_at: '2026-01-01T00:00:00Z',
+  },
+  {
+    instance_id: 'optimized-world', name: 'Optimized World', minecraft_version: '1.21', loader: 'fabric',
+    loader_version: '0.16.9', is_modpack: false, is_locked: false, last_launched_at: null,
+    jvm_memory_mb: 4096, jvm_gc: 'G1GC', jvm_custom_args: '', created_at: '2026-01-01T00:00:00Z',
+  },
+];
+
+const APPLIABLE_REVIEW = {
+  plan: {
+    applicable: true,
+    broken: false,
+    alreadyInstalled: false,
+    changes: [{ path: 'mods/sodium.jar', change: 'added' }],
+    decisions: [],
+    issues: [],
+  },
+  warnings: [],
+};
+
+async function installPackPageMock(page: Page, options: { item: unknown }) {
+  await page.addInitScript((params: { item: unknown; instances: unknown; review: unknown }) => {
+    const calls: { command: string; args: Record<string, unknown> }[] = [];
+    const internals = {
+      transformCallback() { return 1; },
+      unregisterCallback() {},
+      invoke(command: string, args: Record<string, unknown> = {}) {
+        calls.push({ command, args });
+        if (command === 'get_setting') return Promise.resolve(args.key === 'onboarding_complete' ? true : null);
+        if (command === 'get_registry_status') {
+          return Promise.resolve({
+            has_cached_db: true, cached_tag: 'test', cached_schema_version: 9, latest_tag: 'test',
+            update_available: false, checked: true, message: 'Catalog ready.',
+          });
+        }
+        if (command.startsWith('plugin:')) return Promise.resolve(1);
+        if (command === 'get_registry_item') return Promise.resolve(params.item);
+        if (command === 'fetch_modrinth_project') return Promise.resolve(null);
+        if (command === 'get_auth_status') return Promise.resolve(false);
+        if (command === 'is_modrinth_enabled') return Promise.resolve(false);
+        if (command === 'query_launch_state') return Promise.resolve([]);
+        if (command === 'list_manifest_loaders' || command === 'list_manifest_mc_versions') return Promise.resolve([]);
+        if (command === 'list_instances') return Promise.resolve(params.instances);
+        if (command === 'pack_plan') return Promise.resolve({ reviewId: 'review-1', revision: 0, ...(params.review as object) });
+        if (command === 'pack_replan') return Promise.resolve({ reviewId: 'review-1', revision: 1, ...(params.review as object) });
+        if (command === 'pack_apply') return Promise.resolve({ snapshotId: 'snap-1', keptAside: [], cleanupPending: false });
+        if (command === 'pack_discard') return Promise.resolve(null);
+        if (command.startsWith('list_') || command.startsWith('get_')) return Promise.resolve(null);
+        return Promise.resolve(null);
+      },
+    };
+    Object.assign(window as unknown as Record<string, unknown>, {
+      __TAURI_INTERNALS__: internals,
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __calls: calls,
+    });
+    window.history.replaceState({ __agora: { type: 'mod-detail', itemId: 'optimized-survival' } }, '');
+  }, { item: options.item, instances: INSTANCES, review: APPLIABLE_REVIEW });
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Add to an instance' })).toBeVisible();
+}
+
+test.describe('Browse: add to an instance', () => {
+  test('offers the matching instances first and asks for a catalog pack by id', async ({ page }) => {
+    await installPackPageMock(page, { item: PACK_ITEM });
+    await page.getByRole('button', { name: 'Add to an instance' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add Community Optimized Survival to an instance' });
+    const choose = dialog.locator('[data-testid="add-pack-instances"] li button');
+    // The instance already on the pack's version and loader comes first.
+    await expect(choose.nth(0)).toContainText('Optimized World');
+    await expect(choose.nth(1)).toContainText('Old Survival');
+    await expect(choose.nth(1)).toContainText('Minecraft 1.20.1 · forge 47.2.0');
+
+    await choose.nth(0).click();
+    await expect(page.getByRole('dialog')).toContainText('Add Community Optimized Survival');
+    expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
+      instanceId: 'optimized-world',
+      request: { operation: { kind: 'addCatalog', catalog: 'optimized-survival' } },
+    });
+
+    await page.getByTestId('pack-review-apply').click();
+    await expect(page.getByRole('dialog')).toContainText('Added to Optimized World.');
+    await expect(page.getByRole('button', { name: 'Open the instance' })).toBeVisible();
+  });
+
+  test('asks for a content-source pack by its provider and project', async ({ page }) => {
+    await installPackPageMock(page, {
+      item: {
+        ...PACK_ITEM,
+        id: 'provider-kit',
+        name: 'Provider Kit',
+        download_strategy: 'provider_pack',
+        source_identifier: 'modrinth:provider-kit@v3',
+      },
+    });
+    await page.getByRole('button', { name: 'Add to an instance' }).click();
+    const dialog = page.getByRole('dialog', { name: /to an instance/ });
+    await dialog.getByRole('button', { name: /Optimized World/ }).click();
+    expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
+      instanceId: 'optimized-world',
+      request: { operation: { kind: 'addProvider', provider: 'modrinth', project: 'provider-kit' } },
+    });
   });
 });

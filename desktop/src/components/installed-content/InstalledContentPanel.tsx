@@ -187,7 +187,7 @@ function RowActionsMenu({ row, props }: { row: InstalledContentRow; props: Insta
   );
 }
 
-const defaultFilters: ContentFilters = { categories: [], curation: 'all', source: 'all', enabled: 'all' };
+const defaultFilters: ContentFilters = { categories: [], curation: 'all', source: 'all', enabled: 'all', pack: 'all' };
 
 export function InstalledContentPanel(props: InstalledContentPanelProps) {
   const availableColumns = useMemo(() => props.availableColumns ?? allColumns, [props.availableColumns]);
@@ -261,6 +261,13 @@ export function InstalledContentPanel(props: InstalledContentPanelProps) {
     setSelectedKeys(new Set());
   }, [props.rows]);
 
+  // The Pack filter is the one filter the page also sets, so the Packs tab can
+  // open this list narrowed to one pack.
+  useEffect(() => {
+    if (props.packFilter === undefined) return;
+    setFilters((current) => current.pack === props.packFilter ? current : { ...current, pack: props.packFilter! });
+  }, [props.packFilter]);
+
   // Seed from the persisted check so navigating away and back — or restarting
   // the app — does not throw away what we already know. An explicit check
   // overwrites this; it never overwrites an explicit check.
@@ -274,10 +281,10 @@ export function InstalledContentPanel(props: InstalledContentPanelProps) {
   const available = useMemo(() => deriveAvailableFilters(rows), [rows]);
   const positionForRow = props.loadOrder?.positionForRow;
   const visibleRows = useMemo(() => sortInstalledContent(
-    filterInstalledContent(searchInstalledContent(rows, query), filters),
+    filterInstalledContent(searchInstalledContent(rows, query), filters, props.packOwnerForRow),
     sort,
     positionForRow,
-  ), [rows, query, filters, sort, positionForRow]);
+  ), [rows, query, filters, sort, positionForRow, props.packOwnerForRow]);
   const groups = useMemo(() => groupInstalledContent(visibleRows, groupBy, props.modGroups ?? {}), [visibleRows, groupBy, props.modGroups]);
   const toggleGroupCollapsed = (key: string) => setCollapsedGroups((current) => {
     const next = new Set(current);
@@ -288,7 +295,8 @@ export function InstalledContentPanel(props: InstalledContentPanelProps) {
     (features.categories ? filters.categories.length : 0)
     + (features.curation && filters.curation !== 'all' ? 1 : 0)
     + (features.source && filters.source !== 'all' ? 1 : 0)
-    + (features.enabled && filters.enabled !== 'all' ? 1 : 0);
+    + (features.enabled && filters.enabled !== 'all' ? 1 : 0)
+    + (filters.pack !== 'all' ? 1 : 0);
   const narrowed = Boolean(normalizeSearchText(query)) || filterCount > 0;
   // A reorder must always start from the full, true load order. Filtering, searching,
   // sorting another way or grouping all make the visible row order something else.
@@ -534,7 +542,10 @@ export function InstalledContentPanel(props: InstalledContentPanelProps) {
     props.onUpdateAll?.(availableUpdates);
   };
 
-  const clearFilters = () => setFilters(defaultFilters);
+  const clearFilters = () => {
+    setFilters(defaultFilters);
+    props.onPackFilterChange?.('all');
+  };
   const toggleCategory = (category: string) => setFilters((current) => ({
     ...current,
     categories: current.categories.includes(category) ? current.categories.filter((value) => value !== category) : [...current.categories, category],
@@ -580,6 +591,7 @@ export function InstalledContentPanel(props: InstalledContentPanelProps) {
         const detailAvailable = Boolean(row.registry_id || row.modrinth_id || row.mod_jar_id);
         const position = props.loadOrder?.positionForRow(row);
         const subtitle = props.rowSubtitle ? props.rowSubtitle(row) : row.filename;
+        const packOwner = props.packOwnerForRow?.(row) ?? null;
         return <td key={column} className="min-w-[280px] max-w-[520px] px-3 py-2">
           <div className="flex items-start gap-2">
             {position !== undefined ? <span className="mt-0.5 w-7 shrink-0 text-right text-sm tabular-nums text-muted-foreground" data-testid="load-order-number" title={`Load order position ${position}`}>{position}.</span> : null}
@@ -593,7 +605,7 @@ export function InstalledContentPanel(props: InstalledContentPanelProps) {
                 {row.file_state === 'modified' ? <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300" title="This file is not the one Agora installed. Agora left it alone.">Changed by hand</span> : null}
                 {row.file_state === 'unreadable' ? <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300" title="The file is on disk but Agora could not read it right now. It is not missing.">Can&apos;t read file</span> : null}
                 {row.file_state === 'untracked' ? <span className="rounded-full bg-muted px-1.5 py-0.5 text-muted-foreground" title="Added to the content folder outside Agora, so it is not part of this instance's records.">Added by hand</span> : null}
-                {detailsPending(row) && row.metadata_status !== 'complete' ? <span className="animate-pulse text-muted-foreground" data-testid="row-details-loading">Loading details…</span> : null}{row.pack_managed ? <span className="rounded-full bg-muted px-1.5 py-0.5 text-muted-foreground" title="Contributed by the modpack, not added by you">Pack</span> : null}{updateForRow(row) ? <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">Update available</span> : null}
+                {detailsPending(row) && row.metadata_status !== 'complete' ? <span className="animate-pulse text-muted-foreground" data-testid="row-details-loading">Loading details…</span> : null}{packOwner ? <span className="rounded-full bg-muted px-1.5 py-0.5 font-bold uppercase tracking-wide text-muted-foreground" data-testid="pack-owner-chip" title={`Installed by ${packOwner}. Removing that pack removes this unless you keep it.`}>{packOwner}</span> : row.pack_managed ? <span className="rounded-full bg-muted px-1.5 py-0.5 text-muted-foreground" title="Contributed by the modpack, not added by you">Pack</span> : null}{updateForRow(row) ? <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">Update available</span> : null}
               </span>
             </button>
           </div>
@@ -706,11 +718,12 @@ export function InstalledContentPanel(props: InstalledContentPanelProps) {
         {features.curation ? <select value={filters.curation} onChange={(event) => setFilters((current) => ({ ...current, curation: event.target.value }))} className="rounded-lg border border-input bg-background px-3 py-2 text-sm" aria-label="Curation filter"><option value="all">Curation: All</option><option value="curated">Curated</option><option value="under_review">Under review</option><option value="uncurated">Uncurated</option><option value="archived">Archived</option><option value="unknown">Unknown</option></select> : null}
         {features.source ? <select value={filters.source} onChange={(event) => setFilters((current) => ({ ...current, source: event.target.value }))} className="rounded-lg border border-input bg-background px-3 py-2 text-sm" aria-label="Source filter"><option value="all">Source: All</option>{available.sources.map((source) => <option key={source} value={source}>{source}</option>)}</select> : null}
         {features.enabled ? <select value={filters.enabled} onChange={(event) => setFilters((current) => ({ ...current, enabled: event.target.value as ContentFilters['enabled'] }))} className="rounded-lg border border-input bg-background px-3 py-2 text-sm" aria-label="Enabled state filter"><option value="all">State: All</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option>{features.missingFiles ? <option value="missing">Missing file</option> : null}</select> : null}
+        {(props.packNames?.length ?? 0) > 0 ? <select value={filters.pack} onChange={(event) => { const next = event.target.value; setFilters((current) => ({ ...current, pack: next })); props.onPackFilterChange?.(next); }} className="rounded-lg border border-input bg-background px-3 py-2 text-sm" aria-label="Pack filter"><option value="all">Pack: All</option><option value="yours">Pack: Yours</option>{(props.packNames ?? []).map((name) => <option key={name} value={name}>{name}</option>)}</select> : null}
         {features.group ? <select value={groupBy} onChange={(event) => setGroupBy(event.target.value as GroupMode)} className="rounded-lg border border-input bg-background px-3 py-2 text-sm" aria-label="Group installed content"><option value="none">Group: None</option><option value="pack">Group: Modpack vs Added by You</option><option value="category">Group: Category</option><option value="source">Group: Source</option>{props.modGroups && Object.keys(props.modGroups).length > 0 ? <option value="custom">Group: My groups</option> : null}</select> : null}
         <PopoverDetails label="Columns" panelClassName="absolute z-20 mt-1 w-56 rounded-lg border border-border bg-card p-2 shadow-lg">{availableColumns.map((column) => <label key={column} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-accent"><input type="checkbox" checked={columnVisible(column)} onChange={() => toggleColumn(column)} />{labelFor(column)}</label>)}</PopoverDetails>
       </div>
     </div>
-    {(filterCount > 0 || query) ? <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">{query ? <span className="rounded-full bg-muted px-2 py-1">Search: {normalizeSearchText(query)} <button type="button" onClick={() => setQuery('')} aria-label="Clear search">×</button></span> : null}{features.categories ? filters.categories.map((category) => <button type="button" key={category} onClick={() => toggleCategory(category)} className="rounded-full bg-primary/10 px-2 py-1 text-primary">Category: {category} ×</button>) : null}{features.source && filters.source !== 'all' ? <button type="button" onClick={() => setFilters((current) => ({ ...current, source: 'all' }))} className="rounded-full bg-primary/10 px-2 py-1 text-primary">Source: {filters.source} ×</button> : null}{features.curation && filters.curation !== 'all' ? <button type="button" onClick={() => setFilters((current) => ({ ...current, curation: 'all' }))} className="rounded-full bg-primary/10 px-2 py-1 text-primary">Curation: {curationLabel(filters.curation)} ×</button> : null}{features.enabled && filters.enabled !== 'all' ? <button type="button" onClick={() => setFilters((current) => ({ ...current, enabled: 'all' }))} className="rounded-full bg-primary/10 px-2 py-1 text-primary">State: {filters.enabled} ×</button> : null}<button type="button" onClick={clearFilters} className="font-medium text-primary hover:underline">Clear filters</button></div> : null}
+    {(filterCount > 0 || query) ? <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">{query ? <span className="rounded-full bg-muted px-2 py-1">Search: {normalizeSearchText(query)} <button type="button" onClick={() => setQuery('')} aria-label="Clear search">×</button></span> : null}{features.categories ? filters.categories.map((category) => <button type="button" key={category} onClick={() => toggleCategory(category)} className="rounded-full bg-primary/10 px-2 py-1 text-primary">Category: {category} ×</button>) : null}{features.source && filters.source !== 'all' ? <button type="button" onClick={() => setFilters((current) => ({ ...current, source: 'all' }))} className="rounded-full bg-primary/10 px-2 py-1 text-primary">Source: {filters.source} ×</button> : null}{features.curation && filters.curation !== 'all' ? <button type="button" onClick={() => setFilters((current) => ({ ...current, curation: 'all' }))} className="rounded-full bg-primary/10 px-2 py-1 text-primary">Curation: {curationLabel(filters.curation)} ×</button> : null}{features.enabled && filters.enabled !== 'all' ? <button type="button" onClick={() => setFilters((current) => ({ ...current, enabled: 'all' }))} className="rounded-full bg-primary/10 px-2 py-1 text-primary">State: {filters.enabled} ×</button> : null}{filters.pack !== 'all' ? <button type="button" onClick={() => { setFilters((current) => ({ ...current, pack: 'all' })); props.onPackFilterChange?.('all'); }} className="rounded-full bg-primary/10 px-2 py-1 text-primary">Pack: {filters.pack === 'yours' ? 'Yours' : filters.pack} ×</button> : null}<button type="button" onClick={clearFilters} className="font-medium text-primary hover:underline">Clear filters</button></div> : null}
     <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground"><span>Showing {visibleRows.length} of {props.rows.length}</span>{filterCount > 0 && !query ? <button type="button" onClick={clearFilters} className="text-primary hover:underline">Clear filters</button> : null}</div>
     {props.rows.length === 0 ? (props.emptyState ?? <p className="mt-4 text-sm text-muted-foreground">No {contentLabel.toLowerCase()} installed.</p>) : visibleRows.length === 0 ? <div className="mt-4 rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No installed content matches your search and filters.<br /><button type="button" onClick={() => { setQuery(''); clearFilters(); }} className="mt-2 font-medium text-primary hover:underline">Clear filters</button></div> : <div className="mt-3 flex items-start"><div className="min-w-0 flex-1 overflow-x-auto"><table ref={scrollTableRef} className="w-full min-w-[800px] border-collapse text-left"><thead><tr className="border-b border-border"><th scope="col" className="sticky top-0 z-10 w-10 bg-card px-3 py-2"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisibleSelection} disabled={props.locked || visibleRows.length === 0} aria-label={allVisibleSelected ? 'Deselect visible rows' : 'Select visible rows'} /></th>{scrollColumns.map(renderHeader)}</tr></thead>{groups.map((group) => {
       const isCollapsed = collapsedGroups.has(group.key);

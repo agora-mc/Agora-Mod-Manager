@@ -54,6 +54,8 @@ export interface ContentFilters {
   curation: string;
   source: string;
   enabled: 'all' | 'enabled' | 'disabled' | 'missing';
+  /** `all`, `yours` (no pack installed the row), or one pack's name. */
+  pack: string;
 }
 
 /**
@@ -89,6 +91,20 @@ export interface InstalledContentPanelProps {
    * "unlock the instance".
    */
   lockedReason?: string | null;
+  /**
+   * The pack that installed a row, or null when the player owns it. Absent
+   * where packs are not tracked: the rows then show no pack chip and the Pack
+   * filter stays hidden.
+   */
+  packOwnerForRow?: (row: InstalledContentRow) => string | null;
+  /** Every pack of the instance, for the Pack filter's options. */
+  packNames?: string[];
+  /**
+   * The Pack filter, when the page sets it rather than the panel: the Packs
+   * tab's "Show its mods" opens the list already filtered to one pack.
+   */
+  packFilter?: string;
+  onPackFilterChange?: (value: string) => void;
   onAdd?: () => void;
   addLabel?: string;
   /** Columns the caller's data can fill. Defaults to every Minecraft column. */
