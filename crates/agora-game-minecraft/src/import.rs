@@ -3095,6 +3095,35 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// A provider pack's files are held to the contract's content roots, which include `mods/`
+    /// (a pack is mostly mods); the narrower overrides whitelist is for loose override archives.
+    /// Agora's own files stay refused in both modes.
+    #[test]
+    fn a_provider_pack_may_install_mods_in_standard_mode() {
+        for path in [
+            "mods/sodium.jar",
+            "config/sodium.json",
+            "resourcepacks/faithful.zip",
+        ] {
+            provider_pack_path_allowed(path, OverridePolicy::Standard)
+                .unwrap_or_else(|e| panic!("{path} is a content root: {e:?}"));
+        }
+        assert!(provider_pack_path_allowed("options.txt", OverridePolicy::Standard).is_err());
+        assert!(provider_pack_path_allowed("options.txt", OverridePolicy::Permissive).is_ok());
+        for policy in [OverridePolicy::Standard, OverridePolicy::Permissive] {
+            for owned in [
+                "instance_manifest.json",
+                "instance_manifest.json.",
+                "INSTANCE_MANIFEST.JSON",
+            ] {
+                assert!(
+                    provider_pack_path_allowed(owned, policy).is_err(),
+                    "{owned} is Agora's own file under {policy:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_import_mrpack_creates_child_instance_and_preserves_root() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4787,14 +4816,18 @@ fn fetch_provider_file(
 
 /// A provider pack file's path: always a safe, non-executable relative path;
 /// under one of the contract's content roots unless the user turned on
-/// *Reduced security mode*.
+/// *Reduced security mode*; never one of Agora's own files.
+///
+/// The contract's roots include `mods/`, so this is not the overrides whitelist
+/// ([`OverridePolicy::admits`]), which leaves `mods/` out: that one is for loose
+/// override archives, and applied here it refused every pack that ships a mod.
 fn provider_pack_path_allowed(path: &str, policy: OverridePolicy) -> LauncherResult<()> {
     let checked = match policy {
         OverridePolicy::Standard => agora_plugin_api::provider::validate_pack_path(path),
         OverridePolicy::Permissive => agora_plugin_api::provider::validate_pack_path_shape(path),
     };
     checked.map_err(|e| import_error("ERR_PROVIDER_PACK_PATH", e.message))?;
-    if !policy.admits(path) {
+    if crate::override_sanitizer::owned_by_agora(path) {
         return Err(import_error(
             "ERR_PROVIDER_PACK_PATH",
             format!("'{path}' is a file Agora keeps for itself; a pack cannot replace it."),

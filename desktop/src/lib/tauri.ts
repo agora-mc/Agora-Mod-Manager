@@ -3270,7 +3270,16 @@ export type PackOperationRequest =
     }
   /** `pack add --catalog <id>`: a curated catalog pack. `release` takes that
    *  locked release; without it the newest is chosen. */
-  | { kind: 'addCatalog'; catalog: string; release?: string | null }
+  | {
+      kind: 'addCatalog';
+      catalog: string;
+      release?: string | null;
+      /** `--accept-changed`: merge a content-source pack its source has changed since the
+       *  curators reviewed it, as uncurated content. */
+      acceptChanged?: boolean;
+      /** `--allow-unverified`, for a catalog pack from a content source. */
+      allowUnverified?: boolean;
+    }
   /** `pack add <manifest.json>`: a pack manifest, not an .mrpack. */
   | { kind: 'addManifest'; manifest: string }
   | { kind: 'updateAll'; allowUnverified?: boolean }
