@@ -7087,10 +7087,9 @@ fn pack_update_preview_prints_the_merge_review_and_writes_nothing() {
         String::from_utf8_lossy(&output.stderr)
     );
     // MASTER_SPEC 34.7: update-preview prints the merge review (`pack update --dry-run`).
-    assert!(
-        stdout.contains("Pack update for 'pack-preview'"),
-        "{stdout}"
-    );
+    // This instance has no base pack, so the older form adds the archive as `pack add`
+    // does (owner decision 2026-12-04) and the review is an add.
+    assert!(stdout.contains("Pack add for 'pack-preview'"), "{stdout}");
     assert!(
         stdout.contains("Nothing was changed (--dry-run)"),
         "{stdout}"
@@ -7121,7 +7120,8 @@ fn pack_update_with_yes_applies_the_new_config() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("Updated 'pack-apply'"), "{stdout}");
+    // No base pack: the older form adds the archive as a merged member.
+    assert!(stdout.contains("Added 'pack-apply'"), "{stdout}");
     assert_eq!(
         std::fs::read_to_string(data_dir.join("instances/pack-apply/config/updates-test.toml"))
             .unwrap(),
