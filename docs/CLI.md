@@ -373,11 +373,18 @@ Every `agora games ...` command accepts `--while-running`. It is the explicit ov
 | `agora games import vortex --game <id> --profiles <a,b,...\|all> --as merged\|separate [--store DIR] [--name N] [--copy-saves] [--all-mods] [--dry-run] [--json]` | Import several Vortex profiles. In merged mode each loadout restores its own layer order, plugin list, INIs, LOOT `after` rules and save choice. The preflight counts each shared staging mod once per batch, includes disabled mods with `--all-mods`, and includes profile INIs and any saves requested with `--copy-saves`. Separate mode reports each profile's instance ID or error and any saves written outside the instance. If any profile fails, the command prints the report and exits with an error |
 | `agora games import vortex --game <id> --suggest [--store DIR] [--json]` | Print Agora's grouping of the game's Vortex profiles and the overlap numbers, and stop |
 
+**Pinned bases on Linux and macOS.** If the Agora data folder and game install are on different
+filesystems, Agora uses `AgoraBases` at the root of the game's filesystem when it can write there.
+Manifests stay in the data folder, which also records the external roots for removal and cleanup.
+If the external root is unavailable, Agora uses its data folder. For FAT, exFAT, or other installs
+where hard links cannot be made, choose `agora games base build <install-id> --mode copied`.
+
 **Deployment on Linux.** The virtual rung is an overlay mounted over the game folder inside a
 private user and mount namespace, so the install folder is unchanged outside the namespace and the
 game's writes go to the instance's writable layer. The lower layer is the instance's link deployment
-(each mod file a link to the content store, over the pinned base); the upper layer is the instance's
-writable layer. Kernel overlayfs with `userxattr` is chosen by a real probe mount, never by kernel
+over the pinned base. Mod files are copied when the content store is on another filesystem or
+hard links are unavailable. The upper layer is the instance's writable layer. Kernel overlayfs
+with `userxattr` is chosen by a real probe mount, never by kernel
 version; when it cannot mount, `fuse-overlayfs` is used if it is on `PATH`; when neither can mount,
 Agora runs from linked files (and, if links cannot work, copies) and says why, through the same rung
 chain as Windows. Per-user files are bind-mounted from the instance's copies inside the namespace,
@@ -389,6 +396,9 @@ wrapper is missing; Agora only reads `localconfig.vdf`, never edits Steam's file
 `Documents` and `LocalAppData` files, and its crash sources, resolve inside the Proton prefix's
 `drive_c/users/steamuser` folders. Launching through Proton has not been tested on real hardware
 yet, and the CLI says so on every Linux launch (MASTER_SPEC §26.5).
+
+Agora's managed Linux launch requires a Steam store install. If you added a folder copy as a
+non-Steam shortcut, you can start that shortcut directly from your Steam library.
 
 Every `games instance plugins` command takes `--list <id>` to name one of a game's load orders, when its plugin declares more than one. Without it, the game's first list is used.
 

@@ -33,6 +33,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(unix))]
 use agora_game_api::fold_path_case;
 use agora_game_api::{BaseReference, GameDefinition, GameId, StoreId};
 use serde::{Deserialize, Serialize};
@@ -514,15 +515,22 @@ fn count_files(dir: &Path) -> usize {
 }
 
 /// The nearest folder that exists: the path itself, or the first ancestor that does.
+#[cfg(not(unix))]
 fn nearest_existing(path: &Path) -> Option<PathBuf> {
     path.ancestors().find(|p| p.exists()).map(Path::to_path_buf)
 }
 
-/// The mount root of the volume a path is on, lower-cased, or `None` when it cannot be read.
+/// The mount root of the volume a path is on, or `None` when it cannot be read.
+#[cfg(not(unix))]
 fn volume_key(path: &Path) -> Option<String> {
     let probe = nearest_existing(path)?;
     crate::game_discovery::volume::get_volume_mount_root(&probe)
         .map(|root| fold_path_case(&root.to_string_lossy()))
+}
+
+#[cfg(unix)]
+fn volume_key(path: &Path) -> Option<PathBuf> {
+    crate::game_discovery::volume::get_volume_mount_root(path)
 }
 
 /// Whether two paths are on the same volume. An unknown volume is treated as a different one, which

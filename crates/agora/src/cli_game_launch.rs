@@ -1092,10 +1092,8 @@ fn cli_dispatch_outcome(
 }
 
 /// `games instance launch` on Linux: Steam starts the game, so Agora records what it asked for
-/// and hands the request to Steam. The `games wrap` it starts does the rest. A non-Steam instance
-/// returns `None` and the ordinary launch path runs it. A Steam instance that cannot be handed to
-/// Steam is an error, because the ordinary path cannot start it either. The decision is the same
-/// one the desktop uses (`game_wrap::dispatch_launch`).
+/// and hands the request to Steam. The `games wrap` it starts does the rest. Both the CLI and
+/// desktop use `game_wrap::dispatch_launch` to require a Steam install for this hand-off.
 #[cfg(target_os = "linux")]
 fn cli_linux_launch(
     ctx: &agora_core::ctx::Ctx,

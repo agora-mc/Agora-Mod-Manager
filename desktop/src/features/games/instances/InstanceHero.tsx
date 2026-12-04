@@ -342,7 +342,7 @@ export function BeforeLaunchDialog({
   );
 }
 
-function LaunchResult({
+export function LaunchResult({
   reply,
   onChoose,
   onDismiss,
@@ -354,6 +354,13 @@ function LaunchResult({
   // The before-launch question is a dialog of its own; the banner under the header says nothing.
   if (reply.status === 'before_launch_needed' || reply.status === 'before_launch_failed') return null;
   if (reply.status === 'launched') {
+    if (reply.pid === null) {
+      return (
+        <div role="status" className="space-y-2 rounded-lg border border-border p-3 text-sm">
+          <p className="font-medium">{reply.notice ?? 'Steam was asked to start this game through the Agora wrapper.'}</p>
+        </div>
+      );
+    }
     return (
       <div role="status" className="space-y-2 rounded-lg border border-border p-3 text-sm">
         <p className="font-medium">The game is starting (process {reply.pid}). Agora will put your files back when it closes.</p>

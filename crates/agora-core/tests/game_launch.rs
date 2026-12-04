@@ -89,6 +89,88 @@ fn make_test_install(install_dir: &Path, runtime: RuntimeIdentity) -> Identified
     }
 }
 
+#[test]
+fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
+    use agora_core::game_wrap::{self, LaunchPlatform, WrapError};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeSteam(Mutex<Vec<String>>);
+    impl game_wrap::SteamLauncher for FakeSteam {
+        fn start(&self, url: &str) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }
+
+        fn describe(&self) -> String {
+            "fake steam".into()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ctx = agora_core::ctx::CoreContext::for_testing(tmp.path().join("data"));
+    agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+    let def = make_test_definition(Some(LaunchRecipe {
+        executable: GamePath::Runtime {
+            path: RelPath::new("Game.exe").unwrap(),
+        },
+        arguments: Vec::new(),
+        environment: BTreeMap::new(),
+        working_directory: GamePath::Runtime {
+            path: RelPath::default(),
+        },
+    }));
+    let create = |store: &str| {
+        let install_dir = tmp.path().join(store).join("Stock Game");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("Game.exe"), b"game").unwrap();
+        let mut install = make_test_install(
+            &install_dir,
+            RuntimeIdentity {
+                game: def.id.clone(),
+                store: StoreId::new(store).unwrap(),
+                version: "1.0.0".into(),
+                build: None,
+            },
+        );
+        if store == "folder" {
+            install.discovered.product = install_dir.to_string_lossy().into_owned();
+        }
+        agora_core::game_instance::create(
+            &ctx,
+            &install,
+            &def,
+            store,
+            None,
+            BaseMode::Copied,
+            &|_| {},
+        )
+        .unwrap()
+        .instance_id
+    };
+
+    let launcher = FakeSteam::default();
+    let folder = create("folder");
+    assert!(matches!(
+        game_wrap::start_via_steam_with(&ctx, &folder, &launcher, false),
+        Err(WrapError::NotSteam(_))
+    ));
+    assert!(matches!(
+        game_wrap::dispatch_launch_with(&ctx, &folder, LaunchPlatform::Linux, &launcher, false),
+        Err(WrapError::NotSteam(_))
+    ));
+    assert!(!ctx.paths.pending_launch_path().exists());
+    assert!(launcher.0.lock().unwrap().is_empty());
+
+    let steam = create("steam");
+    let status = game_wrap::start_via_steam_with(&ctx, &steam, &launcher, true).unwrap();
+    assert_eq!(status.app_id, "489830");
+    assert_eq!(*launcher.0.lock().unwrap(), ["steam://rungameid/489830"]);
+    let pending = game_wrap::take_pending(&ctx).unwrap();
+    assert_eq!(pending.instance_id, steam);
+    assert!(pending.plain);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Recipe resolution tests
 // ---------------------------------------------------------------------------

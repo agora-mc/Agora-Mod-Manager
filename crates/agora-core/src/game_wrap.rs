@@ -71,7 +71,9 @@ pub enum WrapError {
     Deploy(#[from] crate::game_deploy::DeployError),
     #[error("the game's definition could not be read: {0}")]
     Definition(String),
-    #[error("the instance '{0}' is not a Steam install, so Steam cannot launch it")]
+    #[error(
+        "Agora's managed launch on Linux requires a Steam store install. Instance '{0}' uses a non-Steam copy. If you added it to Steam as a shortcut, start the shortcut directly from your Steam library."
+    )]
     NotSteam(String),
     #[error("the Steam install for '{0}' could not be found")]
     InstallNotFound(String),
@@ -351,8 +353,7 @@ pub fn start_via_steam(
     instance_id: &str,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    let launcher = native_steam_launcher().ok_or(WrapError::SteamMissing)?;
-    start_via_steam_with(ctx, instance_id, &launcher, plain)
+    start_steam_launch(ctx, instance_id, None, plain)
 }
 
 /// [`start_via_steam`] with an injected launcher, so a launch hand-off can be tested without a
@@ -364,7 +365,24 @@ pub fn start_via_steam_with(
     launcher: &dyn SteamLauncher,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
+    start_steam_launch(ctx, instance_id, Some(launcher), plain)
+}
+
+fn start_steam_launch(
+    ctx: &Ctx,
+    instance_id: &str,
+    launcher: Option<&dyn SteamLauncher>,
+    plain: bool,
+) -> Result<steam::SteamLaunchStatus, WrapError> {
     let (_, app_id) = instance_install(ctx, instance_id)?;
+    let native;
+    let launcher = match launcher {
+        Some(launcher) => launcher,
+        None => {
+            native = native_steam_launcher().ok_or(WrapError::SteamMissing)?;
+            &native
+        }
+    };
     let record = game_instance::get(ctx, instance_id)?
         .ok_or_else(|| game_instance::InstanceError::NotFound(instance_id.to_string()))?;
     write_pending(
@@ -399,20 +417,26 @@ pub fn dispatch_launch(
     platform: LaunchPlatform,
     plain: bool,
 ) -> Result<PlatformLaunch, WrapError> {
-    if platform == LaunchPlatform::Native && !cfg!(target_os = "linux") {
-        return Ok(PlatformLaunch::Ordinary);
-    }
-    let launcher = native_steam_launcher().ok_or(WrapError::SteamMissing)?;
-    dispatch_launch_with(ctx, instance_id, platform, &launcher, plain)
+    dispatch_launch_using(ctx, instance_id, platform, None, plain)
 }
 
 /// [`dispatch_launch`] with an injected Steam launcher, for testing the hand-off both surfaces
-/// use. A non-Steam instance still takes the ordinary route, as the CLI has always done.
+/// use.
 pub fn dispatch_launch_with(
     ctx: &Ctx,
     instance_id: &str,
     platform: LaunchPlatform,
     launcher: &dyn SteamLauncher,
+    plain: bool,
+) -> Result<PlatformLaunch, WrapError> {
+    dispatch_launch_using(ctx, instance_id, platform, Some(launcher), plain)
+}
+
+fn dispatch_launch_using(
+    ctx: &Ctx,
+    instance_id: &str,
+    platform: LaunchPlatform,
+    launcher: Option<&dyn SteamLauncher>,
     plain: bool,
 ) -> Result<PlatformLaunch, WrapError> {
     let linux = match platform {
@@ -422,11 +446,7 @@ pub fn dispatch_launch_with(
     if !linux {
         return Ok(PlatformLaunch::Ordinary);
     }
-    match start_via_steam_with(ctx, instance_id, launcher, plain) {
-        Ok(status) => Ok(PlatformLaunch::Steam(status)),
-        Err(WrapError::NotSteam(_)) => Ok(PlatformLaunch::Ordinary),
-        Err(error) => Err(error),
-    }
+    start_steam_launch(ctx, instance_id, launcher, plain).map(PlatformLaunch::Steam)
 }
 
 fn native_steam_launcher() -> Option<StoreSteamLauncher> {
@@ -840,10 +860,16 @@ fn instance_install(ctx: &Ctx, instance_id: &str) -> Result<(PathBuf, String), W
         BaseReference::Pinned { id, .. } => {
             let text = std::fs::read_to_string(ctx.paths.base_manifest_path(id))?;
             let base: crate::game_base::BaseManifest = serde_json::from_str(&text)?;
+            if !base.source_install.as_str().starts_with("steam:") {
+                return Err(WrapError::NotSteam(instance_id.to_string()));
+            }
             let app_id = base
                 .source_product
-                .clone()
-                .ok_or_else(|| WrapError::NotSteam(instance_id.to_string()))?;
+                .filter(|id| {
+                    id.bytes().all(|byte| byte.is_ascii_digit())
+                        && id.parse::<u32>().is_ok_and(|id| id != 0)
+                })
+                .ok_or_else(|| WrapError::InstallNotFound(instance_id.to_string()))?;
             Ok((base.source_location, app_id))
         }
         BaseReference::Unpinned { install, .. } => {
