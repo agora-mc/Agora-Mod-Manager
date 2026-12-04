@@ -285,6 +285,9 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
       >
         <div className="shrink-0 border-b border-border px-6 pt-6 pb-3 space-y-1" data-testid="pack-review-header">
           <DialogTitle className="text-base font-semibold">{title}</DialogTitle>
+          {preview?.packs?.map(({ name, version }, index) => (
+            <p className="text-sm" key={index}>{version ? `${name} (${version})` : name}</p>
+          ))}
           <DialogDescription className="text-sm text-muted-foreground" data-testid="pack-review-summary">
             {preview ? summaryLine(preview, choices) : busy === 'planning' ? 'Reading the pack…' : 'The review could not be made.'}
             {busy === 'replanning' && <span className="ml-2 text-xs">Updating…</span>}

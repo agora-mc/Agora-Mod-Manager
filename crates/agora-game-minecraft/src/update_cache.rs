@@ -1140,7 +1140,10 @@ pub async fn check_single_instance_updates_with(
                 .await;
             let plan = match resolved {
                 Ok(agora_plugin_api::provider::InstallPlan::File(plan)) => plan,
-                Ok(agora_plugin_api::provider::InstallPlan::Pack(_)) => continue,
+                Ok(
+                    agora_plugin_api::provider::InstallPlan::Pack(_)
+                    | agora_plugin_api::provider::InstallPlan::PackArchive(_),
+                ) => continue,
                 Err(err) => match opts.on_item_error {
                     ItemErrorPolicy::Skip => continue,
                     ItemErrorPolicy::Fail => return Err(err),

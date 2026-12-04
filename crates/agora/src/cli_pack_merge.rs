@@ -421,7 +421,8 @@ async fn add(ctx: &Ctx, args: AddArgs, json: bool) -> anyhow::Result<()> {
                 PackService::new(ctx.clone())
                     .with_allow_while_running(args.change.while_running)
                     .plan_provider_add(&args.instance, &registry, release)
-                    .await?,
+                    .await
+                    .map_err(crate::cli_govniche::low_security_hint)?,
             )
         }
         None => anyhow::bail!("Give a local pack file, --catalog, or --provider with --project."),
@@ -615,7 +616,8 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
             args.allow_unverified,
             args.release,
         )
-        .await?;
+        .await
+        .map_err(crate::cli_govniche::low_security_hint)?;
     finish_reviewed(
         ctx,
         &args.instance,
@@ -732,6 +734,7 @@ async fn finish_reviewed(
         replan(ctx, instance, reviewed, choices).await?
     };
     let mut review = review_json(instance, change, &target, reviewed.preview());
+    review["packs"] = serde_json::json!(reviewed.incoming_packs());
     if !reviewed.warnings().is_empty() {
         review["warnings"] = serde_json::json!(reviewed.warnings());
     }
@@ -1073,6 +1076,13 @@ fn print_review(instance: &str, change: Change, target: &str, reviewed: &Reviewe
         count(plan, |decision| matches!(decision, Decision::SameMod { .. })),
         plan.issues.len()
     );
+    for pack in reviewed.incoming_packs() {
+        if let Some(version) = pack.version {
+            println!("  {} ({version})", pack.name);
+        } else {
+            println!("  {}", pack.name);
+        }
+    }
     if plan.already_installed {
         println!("This pack is already installed at this revision; nothing would change.");
         return;

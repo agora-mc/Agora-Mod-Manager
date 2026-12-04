@@ -60,5 +60,8 @@ windows-sys = { version = "0.59", features = [
 png = "0.18"
 
 [dev-dependencies]
+agora-game-minecraft = { path = "../../crates/agora-game-minecraft", features = ["test-support"] }
+async-trait = { workspace = true }
+tempfile = "3"
 # Test helper only: the Skyrim definition ships as an official plugin.
 agora-game-creation = { path = "../../crates/agora-game-creation" }
