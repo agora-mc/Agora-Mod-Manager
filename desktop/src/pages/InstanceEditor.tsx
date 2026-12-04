@@ -142,7 +142,7 @@ import { OrphanCleanupDialog } from '../components/OrphanCleanupDialog';
 import { ModGroupDialog } from '../components/ModGroupDialog';
 import { DatapackWorldsDialog } from '../components/DatapackWorldsDialog';
 import { MigrationReportPanel } from '../components/MigrationReportPanel';
-import { PackUpdatePanel } from '../components/PackUpdatePanel';
+import { PacksPanel } from '../components/packs/PacksPanel';
 import { LaunchHistoryPanel } from '../components/LaunchHistoryPanel';
 import { InstanceIntegrationPanel } from '../components/InstanceIntegrationPanel';
 import { WhyInstalledDialog } from '../components/WhyInstalledDialog';
@@ -312,6 +312,7 @@ function wrapperCommandOf(detail: InstanceDetail): string {
 const LOCK_HELP = 'Locking stops mod changes (installing, updating, removing, or turning mods on and off) until you unlock. Launching still works. Locking also takes a lock snapshot, which Revert returns to.';
 
 type EditorTabId =
+  | 'packs'
   | 'mods'
   | 'resourcepacks'
   | 'shaders'
@@ -338,7 +339,7 @@ type TopTabId =
 
 /** The six top tabs, in order, and the panel each one contains. */
 const TAB_LAYOUT: readonly { id: TopTabId; label: string; tabs: readonly EditorTabId[] }[] = [
-  { id: 'content', label: 'Content', tabs: ['mods', 'resourcepacks', 'shaders', 'datapacks'] },
+  { id: 'content', label: 'Content', tabs: ['packs', 'mods', 'resourcepacks', 'shaders', 'datapacks'] },
   { id: 'worlds', label: 'Worlds', tabs: ['worlds'] },
   { id: 'screenshots-notes', label: 'Screenshots & Notes', tabs: ['screenshots', 'notes'] },
   { id: 'backups-versions', label: 'Backups & Versions', tabs: ['snapshots', 'loadout-profiles', 'templates', 'migrate'] },
@@ -348,6 +349,7 @@ const TAB_LAYOUT: readonly { id: TopTabId; label: string; tabs: readonly EditorT
 
 /** Every panel keeps its own id; this only says which top tab owns it. */
 const TOP_TAB_OF: Record<EditorTabId, TopTabId> = {
+  packs: 'content',
   mods: 'content',
   resourcepacks: 'content',
   shaders: 'content',
@@ -1783,6 +1785,7 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
   }) : null;
   const tabLabel = (tab: EditorTabId): string => {
     switch (tab) {
+      case 'packs': return 'Packs';
       case 'mods': return `Mods (${mods.length})`;
       case 'resourcepacks': return `Resource Packs (${manifest?.resourcepacks?.length ?? 0})`;
       case 'shaders': return `Shaders (${manifest?.shaders?.length ?? 0})`;
@@ -1803,7 +1806,10 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
   const activeTopTab = TAB_LAYOUT.find((top) => top.id === TOP_TAB_OF[activeTab]) ?? TAB_LAYOUT[0];
   const openTopTab = (top: (typeof TAB_LAYOUT)[number]) => {
     const remembered = lastSubTab[top.id];
-    setActiveTab(remembered && top.tabs.includes(remembered) ? remembered : top.tabs[0]);
+    // Packs comes first under Content, but Content still opens on Mods: that is where most
+    // visits are going.
+    const fallback = top.id === 'content' ? 'mods' : top.tabs[0];
+    setActiveTab(remembered && top.tabs.includes(remembered) ? remembered : fallback);
   };
 
   useEffect(() => {
@@ -2424,6 +2430,15 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
         )}
       </div>
 
+      {activeTab === 'packs' && (
+        <PacksPanel
+          instanceId={instanceId}
+          locked={!!row?.is_locked || recoveryBlocked}
+          onChanged={() => { void reloadInstance().catch((cause) => setError(formatError(cause))); }}
+          onFindKits={onOpenBrowseForInstance ? () => onOpenBrowseForInstance(instanceId, 'pack') : undefined}
+        />
+      )}
+
       {activeTab === 'mods' && (
         <div ref={modsRegionRef} tabIndex={-1}>
         <InstalledContentPanel
@@ -2909,9 +2924,6 @@ Restoring while the game runs can be overwritten by the game. Restore anyway?`,
 
       {activeTab === 'migrate' && (
         <div className="space-y-4">
-          {(!!detail?.row.is_modpack || !!detail?.manifest?.created_from_pack) && (
-            <PackUpdatePanel instanceId={instanceId} locked={!!row?.is_locked} />
-          )}
           <MigrationReportPanel
             instanceId={instanceId}
             currentVersion={detail?.row.minecraft_version ?? 'an unknown version'}
