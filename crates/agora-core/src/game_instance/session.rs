@@ -231,12 +231,13 @@ fn stop_ledger_session(
         processes_ended += process_job::terminate(job).map_err(InstanceError::Other)?;
     }
     let roots = [identity];
-    processes_ended += process_identity::terminate_tree(&roots);
+    let tree = process_identity::end_tree(&roots);
+    processes_ended += tree.len();
     if processes_ended == 0 {
         return Err(InstanceError::NotStartedByAgora(instance_id.to_string()));
     }
     crate::session_ledger::record_stop(ctx, instance_id);
-    wait_until_gone(&roots, &jobs, STOP_TIMEOUT)?;
+    wait_until_gone(&with_descendants(&roots, &tree), &jobs, STOP_TIMEOUT)?;
     let ended = end_session_if_journal(ctx, instance_id, definition)?;
     let play_time_ms = if let Some(end) = ended {
         end.play_time_ms
@@ -341,8 +342,9 @@ fn stop_journal_session(
     for job in &jobs {
         processes_ended += process_job::terminate(job).map_err(InstanceError::Other)?;
     }
-    processes_ended += process_identity::terminate_tree(&alive);
-    wait_until_gone(&alive, &jobs, STOP_TIMEOUT)?;
+    let tree = process_identity::end_tree(&alive);
+    processes_ended += tree.len();
+    wait_until_gone(&with_descendants(&alive, &tree), &jobs, STOP_TIMEOUT)?;
 
     let ended = end_session_once_gone(STOP_TIMEOUT, || end_session(ctx, definition, &store))?;
     let play_time_ms = match ended {
@@ -381,6 +383,16 @@ fn end_session_once_gone<T>(
             other => return other,
         }
     }
+}
+
+/// The processes a stop waits on: the game's own, and every descendant it ended. A child that was
+/// signalled can outlive its parent for a moment, and the session end must not run while it still
+/// holds the game's files.
+fn with_descendants<'a>(
+    roots: &[&'a ProcessIdentity],
+    ended: &'a [ProcessIdentity],
+) -> Vec<&'a ProcessIdentity> {
+    roots.iter().copied().chain(ended).collect()
 }
 
 /// Wait until none of the given identities matches a live process, or the timeout expires.
