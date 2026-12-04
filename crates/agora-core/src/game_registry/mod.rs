@@ -804,14 +804,59 @@ pub struct IdentifiedInstall {
 pub enum RuntimeResolution {
     Identified {
         runtime: RuntimeIdentity,
-        source: String, // "executable" | "store_record"
+        source: String,
     },
     Unidentified {
         reasons: Vec<String>,
     },
 }
 
+pub(crate) const PLAYER_VERSION_SOURCE: &str = "player";
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlayerVersionError {
+    #[error("game version must have the form X.Y.Z.W with four numbers from 0 to 65535")]
+    Invalid,
+    #[error("stated game version {stated} disagrees with detected version {detected}")]
+    Mismatch { stated: String, detected: String },
+}
+
 impl IdentifiedInstall {
+    /// Apply a player-stated version to a copy of this install for instance creation.
+    /// A mismatch with a detected version requires explicit consent.
+    pub fn with_player_version(
+        &self,
+        version: &str,
+        allow_mismatch: bool,
+    ) -> Result<Self, PlayerVersionError> {
+        let stated = parse_player_version(version).ok_or(PlayerVersionError::Invalid)?;
+        let mut runtime = match &self.runtime {
+            RuntimeResolution::Identified { runtime, .. } => {
+                if !allow_mismatch && parse_player_version(&runtime.version) != Some(stated) {
+                    return Err(PlayerVersionError::Mismatch {
+                        stated: version.to_string(),
+                        detected: runtime.version.clone(),
+                    });
+                }
+                runtime.clone()
+            }
+            RuntimeResolution::Unidentified { .. } => RuntimeIdentity {
+                game: self.game.clone(),
+                store: self.discovered.store.clone(),
+                version: String::new(),
+                build: self.discovered.store_build.clone(),
+            },
+        };
+        runtime.version = version.to_string();
+        Ok(Self {
+            runtime: RuntimeResolution::Identified {
+                runtime,
+                source: PLAYER_VERSION_SOURCE.to_string(),
+            },
+            ..self.clone()
+        })
+    }
+
     pub fn game_install(&self) -> Option<GameInstall> {
         match &self.runtime {
             RuntimeResolution::Identified { runtime, .. } => Some(GameInstall {
@@ -825,6 +870,19 @@ impl IdentifiedInstall {
             RuntimeResolution::Unidentified { .. } => None,
         }
     }
+}
+
+fn parse_player_version(version: &str) -> Option<[u16; 4]> {
+    let mut parts = version.split('.');
+    let mut numbers = [0; 4];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        if part.len() > 5 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(numbers)
 }
 
 /// `{store}:{product}`, stable across runs, because bases and instances refer
@@ -1076,6 +1134,57 @@ fn resolve_runtime(
     }
 
     RuntimeResolution::Unidentified { reasons }
+}
+
+#[cfg(test)]
+#[test]
+fn game_registry_resolves_runtime_from_pe_without_windows_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = test_support::package("pe-game");
+    let mut definition = package.definition().games[0].clone();
+    definition.version_sources = vec![agora_game_api::VersionSource::Executable {
+        path: RelPath::new("game.exe").unwrap(),
+    }];
+    std::fs::write(
+        dir.path().join("game.exe"),
+        crate::pe_version::fixture::synthetic_pe(0x20b, [1, 6, 1170, 0]),
+    )
+    .unwrap();
+    let discovered = DiscoveredInstall {
+        store: StoreId::direct(),
+        product: "fixture".into(),
+        name: "PE Game".into(),
+        kind: InstallKind::BaseGame,
+        parent_product: None,
+        location: dir.path().to_path_buf(),
+        store_version: None,
+        store_build: None,
+        executables: vec!["game.exe".into()],
+        capabilities: agora_game_api::InstallCapabilities {
+            executables_readable: true,
+            accepts_new_files: true,
+            relocatable: true,
+        },
+        volume: None,
+    };
+
+    assert_eq!(
+        resolve_runtime(
+            &definition,
+            &discovered,
+            &crate::game_discovery::file_version::read_file_version_from_pe,
+            None,
+        ),
+        RuntimeResolution::Identified {
+            runtime: RuntimeIdentity {
+                game: definition.id,
+                store: discovered.store,
+                version: "1.6.1170.0".into(),
+                build: None,
+            },
+            source: "executable".into(),
+        }
+    );
 }
 
 /// A minimal package for tests that need a registered game but not its data.

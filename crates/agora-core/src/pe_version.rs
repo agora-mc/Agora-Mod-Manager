@@ -5,6 +5,15 @@
 //! the same on every platform and never starts what it reads.
 
 use std::fmt;
+use std::fs::File;
+
+use object::endian::LittleEndian as LE;
+use object::pe::{
+    self, ImageNtHeaders32, ImageNtHeaders64, IMAGE_DIRECTORY_ENTRY_RESOURCE,
+    IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+};
+use object::read::pe::{optional_header_magic, ImageNtHeaders, ResourceDirectory};
+use object::read::{ReadCache, ReadRef};
 
 /// Why a file's version could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +25,8 @@ pub enum PeVersionError {
     Truncated,
     /// The PE file has no version resource.
     NoVersionResource,
+    /// The resource directory or version resource exceeds the read limit.
+    ResourceTooLarge,
     /// The version resource has no `VS_FIXEDFILEINFO` block.
     NoFixedFileInfo,
 }
@@ -26,6 +37,7 @@ impl fmt::Display for PeVersionError {
             PeVersionError::NotPe => write!(f, "not a PE file"),
             PeVersionError::Truncated => write!(f, "the PE file is truncated"),
             PeVersionError::NoVersionResource => write!(f, "the PE file has no version resource"),
+            PeVersionError::ResourceTooLarge => write!(f, "the PE resource exceeds the size limit"),
             PeVersionError::NoFixedFileInfo => {
                 write!(f, "the version resource has no fixed file information")
             }
@@ -35,257 +47,164 @@ impl fmt::Display for PeVersionError {
 
 impl std::error::Error for PeVersionError {}
 
-/// `RT_VERSION`, the resource type that holds version information.
 const RT_VERSION: u32 = 16;
-/// `VS_FIXEDFILEINFO.dwSignature`.
 const FIXED_FILE_INFO_SIGNATURE: u32 = 0xFEEF_04BD;
-/// The high bit of a resource entry's offset marks a subdirectory; of its name, a string name.
-const HIGH_BIT: u32 = 0x8000_0000;
-/// The index of the resource table in the optional header's data directories.
-const RESOURCE_DIRECTORY_INDEX: usize = 2;
+const FIXED_FILE_INFO_SIZE: usize = 52;
+const VERSION_INFO_KEY: &[u8] = b"V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0\0\0";
+const MAX_RESOURCE_DIRECTORY_SIZE: u32 = 16 * 1024 * 1024;
+const MAX_VERSION_RESOURCE_SIZE: u32 = 64 * 1024;
 
-/// The `FileVersion` of the PE file in `bytes`, as its four 16-bit components: for `0.2.2.6`,
-/// `[0, 2, 2, 6]`.
+/// The PE file version as four 16-bit components.
 pub fn read_file_version(bytes: &[u8]) -> Result<[u16; 4], PeVersionError> {
-    if bytes.get(0..2) != Some(b"MZ") {
-        return Err(PeVersionError::NotPe);
-    }
-    let pe = u32_at(bytes, 0x3C)? as usize;
-    if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
-        return Err(PeVersionError::NotPe);
-    }
-
-    let coff = pe + 4;
-    let section_count = u16_at(bytes, coff + 2)? as usize;
-    let optional_size = u16_at(bytes, coff + 16)? as usize;
-    let optional = coff + 20;
-    // PE32 and PE32+ differ in where the data directories start.
-    let directories = match u16_at(bytes, optional)? {
-        0x010B => 96,
-        0x020B => 112,
-        _ => return Err(PeVersionError::NotPe),
-    };
-
-    let entry = optional + directories + RESOURCE_DIRECTORY_INDEX * 8;
-    let resource_rva = u32_at(bytes, entry)?;
-    if resource_rva == 0 {
-        return Err(PeVersionError::NoVersionResource);
-    }
-
-    let sections_at = optional + optional_size;
-    let mut sections = Vec::with_capacity(section_count.min(96));
-    for index in 0..section_count {
-        let header = sections_at + index * 40;
-        let virtual_size = u32_at(bytes, header + 8)?;
-        let virtual_address = u32_at(bytes, header + 12)?;
-        let raw_size = u32_at(bytes, header + 16)?;
-        let raw_pointer = u32_at(bytes, header + 20)?;
-        sections.push(Section {
-            virtual_address,
-            span: virtual_size.max(raw_size),
-            raw_pointer,
-        });
-    }
-
-    let resource_base = rva_to_offset(&sections, resource_rva).ok_or(PeVersionError::Truncated)?;
-    let version_block = find_version_data(bytes, &sections, resource_base)?;
-    fixed_file_version(version_block)
+    read_version(bytes)
 }
 
-struct Section {
-    virtual_address: u32,
-    span: u32,
-    raw_pointer: u32,
+/// Read just the headers and bounded resource data from an open PE file.
+pub(crate) fn read_open_file_version(file: File) -> Result<[u16; 4], PeVersionError> {
+    read_version(&ReadCache::new(file))
 }
 
-fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
-    sections.iter().find_map(|section| {
-        let within = rva.checked_sub(section.virtual_address)?;
-        (within < section.span).then(|| section.raw_pointer as usize + within as usize)
-    })
+fn read_version<'data>(data: impl ReadRef<'data>) -> Result<[u16; 4], PeVersionError> {
+    match optional_header_magic(data).map_err(|_| PeVersionError::NotPe)? {
+        IMAGE_NT_OPTIONAL_HDR32_MAGIC => read_pe_version::<ImageNtHeaders32>(data),
+        IMAGE_NT_OPTIONAL_HDR64_MAGIC => read_pe_version::<ImageNtHeaders64>(data),
+        _ => Err(PeVersionError::NotPe),
+    }
 }
 
-/// Follow the resource tree `RT_VERSION` → first name → first language, and return the bytes of
-/// that version resource.
-fn find_version_data<'a>(
-    bytes: &'a [u8],
-    sections: &[Section],
-    resource_base: usize,
-) -> Result<&'a [u8], PeVersionError> {
-    let type_entry = find_entry(bytes, resource_base, |id| id == RT_VERSION)?
+fn read_pe_version<'data, Pe: ImageNtHeaders>(
+    data: impl ReadRef<'data>,
+) -> Result<[u16; 4], PeVersionError> {
+    let dos = pe::ImageDosHeader::parse(data).map_err(|_| PeVersionError::NotPe)?;
+    let mut offset = u64::from(dos.nt_headers_offset());
+    let (headers, directories) =
+        Pe::parse(data, &mut offset).map_err(|_| PeVersionError::Truncated)?;
+    let sections = headers
+        .sections(data, offset)
+        .map_err(|_| PeVersionError::Truncated)?;
+
+    let directory = directories
+        .get(IMAGE_DIRECTORY_ENTRY_RESOURCE)
         .ok_or(PeVersionError::NoVersionResource)?;
-    let (name_dir, is_dir) = type_entry;
-    if !is_dir {
-        return Err(PeVersionError::NoVersionResource);
+    let (offset, size) = directory
+        .file_range(&sections)
+        .map_err(|_| PeVersionError::Truncated)?;
+    let directory = ResourceDirectory::new(read_resource(
+        data,
+        offset,
+        size,
+        MAX_RESOURCE_DIRECTORY_SIZE,
+    )?);
+    let root = directory.root().map_err(|_| PeVersionError::Truncated)?;
+    let version = root
+        .entries
+        .iter()
+        .find(|entry| entry.name_or_id.get(LE) == RT_VERSION)
+        .ok_or(PeVersionError::NoVersionResource)?;
+
+    // The resource tree has exactly three levels: type, name, then language.
+    let names = version
+        .data(directory)
+        .map_err(|_| PeVersionError::Truncated)?
+        .table()
+        .ok_or(PeVersionError::NoVersionResource)?;
+    let name = names
+        .entries
+        .first()
+        .ok_or(PeVersionError::NoVersionResource)?;
+    let languages = name
+        .data(directory)
+        .map_err(|_| PeVersionError::Truncated)?
+        .table()
+        .ok_or(PeVersionError::NoVersionResource)?;
+    let entry = languages
+        .entries
+        .first()
+        .ok_or(PeVersionError::NoVersionResource)?
+        .data(directory)
+        .map_err(|_| PeVersionError::Truncated)?
+        .data()
+        .ok_or(PeVersionError::NoVersionResource)?;
+
+    let (offset, available) = sections
+        .pe_file_range_at(entry.offset_to_data.get(LE))
+        .ok_or(PeVersionError::Truncated)?;
+    let size = entry.size.get(LE);
+    if size > available {
+        return Err(PeVersionError::Truncated);
     }
-    // Type, then name, then language: only the language level holds the data entry.
-    let name_base = resource_base + name_dir;
-    let (language_dir, is_dir) =
-        first_entry(bytes, name_base)?.ok_or(PeVersionError::NoVersionResource)?;
-    if !is_dir {
-        return Err(PeVersionError::NoVersionResource);
-    }
-    let language_base = resource_base + language_dir;
-    let (lang_entry, is_dir) =
-        first_entry(bytes, language_base)?.ok_or(PeVersionError::NoVersionResource)?;
-    if is_dir {
-        return Err(PeVersionError::NoVersionResource);
-    }
-    let data_entry = resource_base + lang_entry;
-    let data_rva = u32_at(bytes, data_entry)?;
-    let data_size = u32_at(bytes, data_entry + 4)? as usize;
-    let data_at = rva_to_offset(sections, data_rva).ok_or(PeVersionError::Truncated)?;
-    bytes
-        .get(
-            data_at
-                ..data_at
-                    .checked_add(data_size)
-                    .ok_or(PeVersionError::Truncated)?,
-        )
-        .ok_or(PeVersionError::Truncated)
+    fixed_file_version(read_resource(
+        data,
+        offset,
+        size,
+        MAX_VERSION_RESOURCE_SIZE,
+    )?)
 }
 
-/// Find the first entry of the resource directory at `dir` whose id satisfies `wanted`. Returns
-/// the entry's offset (relative to the resource base) and whether it is a subdirectory.
-fn find_entry(
-    bytes: &[u8],
-    dir: usize,
-    wanted: impl Fn(u32) -> bool,
-) -> Result<Option<(usize, bool)>, PeVersionError> {
-    let named = u16_at(bytes, dir + 12)? as usize;
-    let ids = u16_at(bytes, dir + 14)? as usize;
-    for index in 0..named + ids {
-        let entry = dir + 16 + index * 8;
-        let name = u32_at(bytes, entry)?;
-        if name & HIGH_BIT != 0 {
-            continue;
-        }
-        if wanted(name) {
-            let offset = u32_at(bytes, entry + 4)?;
-            return Ok(Some((
-                (offset & !HIGH_BIT) as usize,
-                offset & HIGH_BIT != 0,
-            )));
-        }
+fn read_resource<'data>(
+    data: impl ReadRef<'data>,
+    offset: u32,
+    size: u32,
+    limit: u32,
+) -> Result<&'data [u8], PeVersionError> {
+    if size > limit {
+        return Err(PeVersionError::ResourceTooLarge);
     }
-    Ok(None)
+    data.read_bytes_at(u64::from(offset), u64::from(size))
+        .map_err(|_| PeVersionError::Truncated)
 }
 
-/// The first entry of a resource directory, whatever its id.
-fn first_entry(bytes: &[u8], dir: usize) -> Result<Option<(usize, bool)>, PeVersionError> {
-    let count = u16_at(bytes, dir + 12)? as usize + u16_at(bytes, dir + 14)? as usize;
-    if count == 0 {
-        return Ok(None);
-    }
-    let entry = dir + 16;
-    let offset = u32_at(bytes, entry + 4)?;
-    Ok(Some((
-        (offset & !HIGH_BIT) as usize,
-        offset & HIGH_BIT != 0,
-    )))
-}
-
-/// The `VS_FIXEDFILEINFO` block inside a version resource, found by its signature. The block is
-/// 4-byte aligned, so only aligned offsets are tried.
 fn fixed_file_version(block: &[u8]) -> Result<[u16; 4], PeVersionError> {
-    let mut at = 0;
-    while at + 16 <= block.len() {
-        if u32_at(block, at)? == FIXED_FILE_INFO_SIGNATURE {
-            let most = u32_at(block, at + 8)?;
-            let least = u32_at(block, at + 12)?;
-            return Ok([
-                (most >> 16) as u16,
-                (most & 0xFFFF) as u16,
-                (least >> 16) as u16,
-                (least & 0xFFFF) as u16,
-            ]);
-        }
-        at += 4;
+    let &[length_lo, length_hi, value_lo, value_hi, type_lo, type_hi] =
+        block.first_chunk().ok_or(PeVersionError::Truncated)?;
+    let length = usize::from(u16::from_le_bytes([length_lo, length_hi]));
+    let value_length = usize::from(u16::from_le_bytes([value_lo, value_hi]));
+    let value_type = u16::from_le_bytes([type_lo, type_hi]);
+    let block = block.get(..length).ok_or(PeVersionError::Truncated)?;
+    if value_type != 0
+        || value_length != FIXED_FILE_INFO_SIZE
+        || !block
+            .get(6..)
+            .is_some_and(|rest| rest.starts_with(VERSION_INFO_KEY))
+    {
+        return Err(PeVersionError::NoFixedFileInfo);
     }
-    Err(PeVersionError::NoFixedFileInfo)
+
+    // VS_FIXEDFILEINFO begins at the first DWORD boundary after the UTF-16 key.
+    let value_offset = (6 + VERSION_INFO_KEY.len()).next_multiple_of(4);
+    let fixed = block
+        .get(value_offset..value_offset + FIXED_FILE_INFO_SIZE)
+        .ok_or(PeVersionError::Truncated)?;
+    if read_word(fixed, 0)? != FIXED_FILE_INFO_SIGNATURE {
+        return Err(PeVersionError::NoFixedFileInfo);
+    }
+    let most = read_word(fixed, 8)?;
+    let least = read_word(fixed, 12)?;
+    Ok([
+        (most >> 16) as u16,
+        most as u16,
+        (least >> 16) as u16,
+        least as u16,
+    ])
 }
 
-fn u16_at(bytes: &[u8], at: usize) -> Result<u16, PeVersionError> {
-    let raw = bytes.get(at..at + 2).ok_or(PeVersionError::Truncated)?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
+fn read_word(bytes: &[u8], offset: u64) -> Result<u32, PeVersionError> {
+    let word: [u8; 4] = bytes
+        .read_at(offset)
+        .copied()
+        .map_err(|_| PeVersionError::Truncated)?;
+    Ok(u32::from_le_bytes(word))
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> Result<u32, PeVersionError> {
-    let raw = bytes.get(at..at + 4).ok_or(PeVersionError::Truncated)?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
+#[cfg(test)]
+#[path = "../tests/common/pe_version.rs"]
+pub(crate) mod fixture;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A minimal PE file with one `.rsrc` section holding a version resource whose
-    /// `FileVersion` is `components`. `magic` picks PE32 (0x10B) or PE32+ (0x20B).
-    fn synthetic_pe(magic: u16, components: [u16; 4]) -> Vec<u8> {
-        let mut file = vec![0u8; 0x400];
-        file[0..2].copy_from_slice(b"MZ");
-        put_u32(&mut file, 0x3C, 0x40);
-        file[0x40..0x44].copy_from_slice(b"PE\0\0");
-        let coff = 0x44;
-        put_u16(&mut file, coff + 2, 1); // one section
-        let optional_size: usize = if magic == 0x020B { 240 } else { 224 };
-        put_u16(&mut file, coff + 16, optional_size as u16);
-        let optional = coff + 20;
-        put_u16(&mut file, optional, magic);
-        let directories = if magic == 0x020B { 112 } else { 96 };
-        // Resource table: RVA 0x1000, size 0x200.
-        put_u32(&mut file, optional + directories + 16, 0x1000);
-        put_u32(&mut file, optional + directories + 20, 0x200);
-
-        let section = optional + optional_size;
-        file[section..section + 6].copy_from_slice(b".rsrc\0");
-        put_u32(&mut file, section + 8, 0x200); // virtual size
-        put_u32(&mut file, section + 12, 0x1000); // virtual address
-        put_u32(&mut file, section + 16, 0x200); // raw size
-        put_u32(&mut file, section + 20, 0x200); // raw pointer
-
-        // The resource tree, relative to the section start at file offset 0x200.
-        let rsrc = 0x200;
-        put_u16(&mut file, rsrc + 14, 1); // level 1: one id entry
-        put_u32(&mut file, rsrc + 16, RT_VERSION);
-        put_u32(&mut file, rsrc + 20, HIGH_BIT | 0x18);
-        put_u16(&mut file, rsrc + 0x18 + 14, 1); // level 2: one id entry
-        put_u32(&mut file, rsrc + 0x18 + 16, 1);
-        put_u32(&mut file, rsrc + 0x18 + 20, HIGH_BIT | 0x28);
-        put_u16(&mut file, rsrc + 0x28 + 14, 1); // level 3: one language
-        put_u32(&mut file, rsrc + 0x28 + 16, 0x409);
-        put_u32(&mut file, rsrc + 0x28 + 20, 0x48);
-        // Data entry: the version blob sits at RVA 0x1060.
-        put_u32(&mut file, rsrc + 0x48, 0x1060);
-        put_u32(&mut file, rsrc + 0x48 + 4, 188);
-
-        // VS_VERSIONINFO header, then the fixed block 40 bytes in (after the key, aligned).
-        let blob = rsrc + 0x60;
-        put_u16(&mut file, blob, 188);
-        put_u16(&mut file, blob + 2, 52);
-        let fixed = blob + 136;
-        put_u32(&mut file, fixed, FIXED_FILE_INFO_SIGNATURE);
-        put_u32(&mut file, fixed + 4, 0x0001_0000);
-        put_u32(
-            &mut file,
-            fixed + 8,
-            ((components[0] as u32) << 16) | components[1] as u32,
-        );
-        put_u32(
-            &mut file,
-            fixed + 12,
-            ((components[2] as u32) << 16) | components[3] as u32,
-        );
-        file
-    }
-
-    fn put_u16(file: &mut [u8], at: usize, value: u16) {
-        file[at..at + 2].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_u32(file: &mut [u8], at: usize, value: u32) {
-        file[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    use super::fixture::{put_u32, synthetic_pe, FIXED_INFO_OFFSET};
 
     #[test]
     fn reads_the_file_version_of_a_pe32_file() {
@@ -310,7 +229,7 @@ mod tests {
     #[test]
     fn a_truncated_file_is_an_error_not_a_panic() {
         let file = synthetic_pe(0x010B, [0, 2, 2, 6]);
-        for cut in [0, 0x30, 0x80, 0x180, 0x2A0, 0x300] {
+        for cut in [0, 0x30, 0x80, 0x180, 0x280, 0x2BB] {
             assert!(read_file_version(&file[..cut]).is_err(), "cut at {cut:#x}");
         }
     }
@@ -328,10 +247,25 @@ mod tests {
     #[test]
     fn a_version_resource_without_fixed_info_says_so() {
         let mut file = synthetic_pe(0x010B, [0, 2, 2, 6]);
-        put_u32(&mut file, 0x200 + 0x60 + 136, 0);
+        put_u32(&mut file, FIXED_INFO_OFFSET, 0);
         assert_eq!(
             read_file_version(&file),
             Err(PeVersionError::NoFixedFileInfo)
+        );
+    }
+
+    #[test]
+    fn file_version_rejects_an_oversized_resource_directory() {
+        let mut file = synthetic_pe(0x10b, [0, 2, 2, 6]);
+        let optional = 0x58;
+        let section = optional + 224;
+        let size = MAX_RESOURCE_DIRECTORY_SIZE + 1;
+        put_u32(&mut file, optional + 96 + 20, size);
+        put_u32(&mut file, section + 8, size);
+        put_u32(&mut file, section + 16, size);
+        assert_eq!(
+            read_file_version(&file),
+            Err(PeVersionError::ResourceTooLarge)
         );
     }
 

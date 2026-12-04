@@ -177,10 +177,10 @@ fn read_version(
             let Some(path) = path else {
                 return Err("the marker file's bytes could not be located".into());
             };
-            let bytes =
-                std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let file = std::fs::File::open(&path)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
             let components =
-                crate::pe_version::read_file_version(&bytes).map_err(|e| e.to_string())?;
+                crate::pe_version::read_open_file_version(file).map_err(|e| e.to_string())?;
             Ok(display_pe_version(components))
         }
     }

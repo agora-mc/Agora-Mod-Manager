@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 #[path = "../../agora-core/tests/common/dll.rs"]
 mod dll;
 
+#[path = "../../agora-core/tests/common/pe_version.rs"]
+mod pe_version_fixture;
+
 /// Path to the compiled `agora` binary, set by Cargo for integration tests.
 const AGORA_BIN: &str = env!("CARGO_BIN_EXE_agora");
 const TEST_MSA_CREDENTIALS_ENV: &str = "AGORA_TEST_MSA_CREDENTIALS_JSON";
@@ -5775,6 +5778,119 @@ fn install_skyrim_development_plugin_in(data_dir: &Path) {
     paths.create_required_dirs().unwrap();
     agora_core::db::init_local_state_db(&paths.local_state_db()).unwrap();
     install_skyrim_development_plugin(&paths);
+}
+
+#[test]
+fn game_instance_runtime_version_can_be_stated_by_the_player() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("agora");
+    install_skyrim_development_plugin_in(&data);
+    let install = temp.path().join("skyrim");
+    std::fs::create_dir(&install).unwrap();
+    let exe = install.join("SkyrimSE.exe");
+    std::fs::write(&exe, b"no version resource").unwrap();
+
+    let add = run_agora(
+        &data,
+        &["games", "folder", "add", install.to_str().unwrap()],
+    );
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let list = run_agora(&data, &["--json", "games", "list"]);
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let install_id = list["inventory"]["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["game"] == "skyrim-se" && entry["discovered"]["store"] == "direct")
+        .unwrap()["install_id"]
+        .as_str()
+        .unwrap();
+    let paths = agora_core::app_paths::AppPaths::from_root(data.clone());
+    let create = |id, extra: &[&str]| {
+        let mut args = vec![
+            "games", "instance", "create", install_id, "--id", id, "--mode", "copied",
+        ];
+        args.extend_from_slice(extra);
+        run_agora(&data, &args)
+    };
+    let assert_refused = |output: std::process::Output, hint: &str| {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(hint), "{stderr}");
+    };
+    let assert_created = |id, output: std::process::Output, source| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let file = paths
+            .instance_dir(id)
+            .unwrap()
+            .join("instance_manifest.json");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(manifest["runtime_identity"]["version"], "1.6.1170.0");
+        assert_eq!(manifest["runtime_source"], source);
+        assert_eq!(manifest["base"]["kind"], "pinned");
+        let base_id = manifest["base"]["id"].as_str().unwrap();
+        let base: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.base_manifest_path(base_id)).unwrap())
+                .unwrap();
+        if source == "player" {
+            assert_eq!(base["runtime_source"], "player");
+        }
+        base_id.to_string()
+    };
+
+    assert_refused(
+        create("unknown", &[]),
+        "Pass --game-version if you know it.",
+    );
+    assert_refused(
+        create("invalid", &["--game-version", "1.6.65536.0"]),
+        "X.Y.Z.W",
+    );
+    let stated_base = assert_created(
+        "stated",
+        create("stated", &["--game-version", "1.6.1170.0"]),
+        "player",
+    );
+
+    std::fs::write(
+        &exe,
+        pe_version_fixture::synthetic_pe(0x20b, [1, 6, 1179, 0]),
+    )
+    .unwrap();
+    assert_refused(
+        create("conflict", &["--game-version", "1.6.1170.0"]),
+        "--allow-version-mismatch",
+    );
+    assert_created(
+        "confirmed",
+        create(
+            "confirmed",
+            &["--game-version", "1.6.1170.0", "--allow-version-mismatch"],
+        ),
+        "player",
+    );
+
+    std::fs::write(
+        exe,
+        pe_version_fixture::synthetic_pe(0x20b, [1, 6, 1170, 0]),
+    )
+    .unwrap();
+    let detected_base = assert_created("detected", create("detected", &[]), "executable");
+    assert_ne!(detected_base, stated_base);
 }
 
 /// A Skyrim SE instance (no content) whose runtime is `version`. Each of `extra_files`, a path

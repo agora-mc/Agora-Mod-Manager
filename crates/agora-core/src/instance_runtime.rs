@@ -1388,6 +1388,7 @@ mod tests {
             instance_id: id.to_string(),
             name: "Demo".to_string(),
             runtime_identity: None,
+            runtime_source: None,
             base: agora_game_api::BaseReference::Pinned {
                 id: "base-1".to_string(),
                 runtime: agora_game_api::RuntimeIdentity {
