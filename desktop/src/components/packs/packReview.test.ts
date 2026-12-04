@@ -10,6 +10,7 @@ import {
   summaryLine,
   withAllFiles,
   withAllVersions,
+  withOverrides,
   withSameMod,
   withVersion,
 } from './packReview';
@@ -125,6 +126,25 @@ describe('bulk answers', () => {
       installed: A, incoming: B, incomingAvailable: true, options: [A, B], default: A, selected: B,
     };
     expect(withAllFiles({}, [file], 'installed').files).toEqual([{ path: 'config/a.toml', sha256: A }]);
+  });
+});
+
+describe('overrides', () => {
+  it('adds allow-unverified only to operations that download from a source', () => {
+    const both = { allowUnverified: true, allowWhileRunning: true };
+    expect(withOverrides({ operation: { kind: 'updateMembers', members: ['k'] } }, both)).toEqual({
+      operation: { kind: 'updateMembers', members: ['k'], allowUnverified: true },
+      allowWhileRunning: true,
+    });
+    expect(withOverrides({ operation: { kind: 'remove', memberId: 'k' } }, both)).toEqual({
+      operation: { kind: 'remove', memberId: 'k' },
+      allowWhileRunning: true,
+    });
+  });
+
+  it('changes nothing without an override', () => {
+    const request = { operation: { kind: 'updateAll' as const } };
+    expect(withOverrides(request, { allowUnverified: false, allowWhileRunning: false })).toEqual(request);
   });
 });
 

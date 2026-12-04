@@ -42,16 +42,21 @@ import {
   optionLabel,
   pathVersionLabel,
   pinsText,
+  RUNNING_REFUSAL,
   sameIdentity,
   sameModAnswer,
   summaryLine,
+  takesUnverified,
+  UNVERIFIED_REFUSAL,
   withAllFiles,
   withAllVersions,
   withFile,
+  withOverrides,
   withPath,
   withSameMod,
   withVersion,
   type ChangeGroupId,
+  type PackOverrides,
 } from './packReview';
 
 type Busy = 'planning' | 'replanning' | 'applying' | null;
@@ -93,6 +98,11 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
   // so its staged downloads are not left behind.
   const openId = useRef<string | null>(null);
   const generation = useRef(0);
+  // A refusal the player may override (files with no hash, a running game), and the overrides
+  // they have given for this dialog. The ref is what `plan` sends; the state is what renders.
+  const [refusal, setRefusal] = useState<string | null>(null);
+  const [overrides, setOverrides] = useState<PackOverrides>({ allowUnverified: false, allowWhileRunning: false });
+  const overridesRef = useRef(overrides);
 
   const forget = () => {
     if (openId.current) void packDiscard(openId.current).catch(() => undefined);
@@ -104,9 +114,10 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
     forget();
     setBusy('planning');
     setError(null);
+    setRefusal(null);
     setReview(null);
     try {
-      const planned = await packPlan(instanceId, request);
+      const planned = await packPlan(instanceId, withOverrides(request, overridesRef.current));
       if (mine !== generation.current) {
         void packDiscard(planned.reviewId).catch(() => undefined);
         return;
@@ -116,7 +127,10 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
       setChoices({});
       setAsked([]);
     } catch (cause) {
-      if (mine === generation.current) setError(formatError(cause));
+      if (mine === generation.current) {
+        setError(formatError(cause));
+        setRefusal(errorCode(cause));
+      }
     } finally {
       if (mine === generation.current) setBusy(null);
     }
@@ -137,6 +151,15 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plan]);
+
+  /** Plan again with one more override, after the player chose it over a refusal. */
+  const override = (which: keyof PackOverrides) => {
+    const next = { ...overridesRef.current, [which]: true };
+    overridesRef.current = next;
+    setOverrides(next);
+    setNotice(null);
+    void plan();
+  };
 
   /** The review is gone on the server (spent, expired, or the instance changed). */
   const replanAfter = async (message: string) => {
@@ -194,6 +217,7 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
       }
       setReview(null);
       setError(formatError(cause));
+      setRefusal(errorCode(cause));
       setBusy(null);
     }
   };
@@ -267,6 +291,25 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
         <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4 space-y-5" data-testid="pack-review-body">
           {notice && <p className="rounded-md border border-primary/40 bg-primary/10 px-3 py-2 text-sm">{notice}</p>}
           {error && <p className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
+          {!preview && busy === null && error && refusal === UNVERIFIED_REFUSAL
+            && takesUnverified(request) && !overrides.allowUnverified && (
+            <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm space-y-2">
+              <p>
+                Without a hash, Agora cannot check that these files downloaded intact or that they are the
+                ones the pack's author published. Use them only if you trust where this pack comes from.
+              </p>
+              <Button variant="outline" size="sm" onClick={() => override('allowUnverified')}>Use them without a check</Button>
+            </div>
+          )}
+          {!preview && busy === null && error && refusal === RUNNING_REFUSAL && !overrides.allowWhileRunning && (
+            <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm space-y-2">
+              <p>
+                Changing a running game's files can crash it or damage the world it has open. Closing the
+                game first is safer.
+              </p>
+              <Button variant="outline" size="sm" onClick={() => override('allowWhileRunning')}>Change it while the game runs</Button>
+            </div>
+          )}
           {!preview && busy === null && error && (
             <Button variant="outline" size="sm" onClick={() => void plan()}>Review again</Button>
           )}

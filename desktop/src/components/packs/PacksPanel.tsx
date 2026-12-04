@@ -5,8 +5,14 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { Package } from 'lucide-react';
+import { MoreHorizontal, Package } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { useConfirm } from '@/components/ui/confirm';
 import {
   formatError,
@@ -18,6 +24,7 @@ import {
 } from '@/lib/tauri';
 import { PackReviewDialog } from './PackReviewDialog';
 import { AddPackDialog } from './AddPackDialog';
+import { ChooseReleaseDialog } from './ChooseReleaseDialog';
 import { memberTitle, memberVersion, pinsText } from './packReview';
 
 const PACK_FILE_TYPES = ['mrpack', 'json', 'zip'];
@@ -43,6 +50,9 @@ export interface PacksPanelProps {
   addRequest?: number;
 }
 
+/** The provider id of a pack added from Agora's catalog (`pack_service::CATALOG_PROVIDER`). */
+const CATALOG_PROVIDER = 'agora-catalog';
+
 /** A member Agora has no provider for: it updates from a file the player picks. */
 export function isLocalMember(member: PackMember): boolean {
   return member.source.provider === 'local'
@@ -58,6 +68,7 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
   const [status, setStatus] = useState<string | null>(null);
   const [review, setReview] = useState<OpenReview | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [releaseFor, setReleaseFor] = useState<PackMember | null>(null);
 
   useEffect(() => {
     if (addRequest) setAddOpen(true);
@@ -90,14 +101,25 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
     open('Add a pack', { operation: { kind: 'add', archive: picked } });
   };
 
-  const update = async (member: PackMember) => {
+  const updateFromFile = async (member: PackMember) => {
     const name = memberTitle(member);
+    const picked = await pickOpenFile(`Choose the new version of ${name}`, PACK_FILE_TYPES);
+    if (picked) open(`Update ${name}`, { operation: { kind: 'updateFromFile', memberId: member.member_id, archive: picked } });
+  };
+
+  const update = async (member: PackMember) => {
     if (isLocalMember(member)) {
-      const picked = await pickOpenFile(`Choose the new version of ${name}`, PACK_FILE_TYPES);
-      if (picked) open(`Update ${name}`, { operation: { kind: 'updateFromFile', memberId: member.member_id, archive: picked } });
+      await updateFromFile(member);
       return;
     }
-    open(`Update ${name}`, { operation: { kind: 'updateMembers', members: [member.member_id] } });
+    open(`Update ${memberTitle(member)}`, { operation: { kind: 'updateMembers', members: [member.member_id] } });
+  };
+
+  const updateToRelease = (member: PackMember, release: string) => {
+    setReleaseFor(null);
+    open(`Update ${memberTitle(member)} to ${release}`, {
+      operation: { kind: 'updateMembers', members: [member.member_id], release },
+    });
   };
 
   const detach = async (member: PackMember) => {
@@ -159,7 +181,7 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
           <p className="text-sm">No packs in this instance yet. Add a modpack or a Kit, and Agora merges it with what is already here.</p>
           <div className="flex justify-center gap-2">
             <Button size="sm" disabled={locked} onClick={() => setAddOpen(true)}>Add a pack…</Button>
-            {onFindKits && <Button size="sm" variant="outline" onClick={onFindKits}>Find Kits in Browse</Button>}
+            {onFindKits && <Button size="sm" variant="outline" onClick={onFindKits}>Browse packs</Button>}
           </div>
         </div>
       )}
@@ -186,9 +208,39 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" variant="outline" disabled={locked} onClick={() => void update(member)}>
-                      {isLocalMember(member) ? 'Update from a file…' : 'Update'}
-                    </Button>
+                    <div className="flex">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className={isLocalMember(member) ? undefined : 'rounded-r-none'}
+                        disabled={locked}
+                        onClick={() => void update(member)}
+                      >
+                        {isLocalMember(member) ? 'Update from a file…' : 'Update'}
+                      </Button>
+                      {!isLocalMember(member) && (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="rounded-l-none border-l-0 px-2"
+                              disabled={locked}
+                              aria-label={`More for ${memberTitle(member)}`}
+                              title="Other ways to update"
+                            >
+                              <MoreHorizontal className="size-4" aria-hidden />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            {member.source.provider === CATALOG_PROVIDER && (
+                              <DropdownMenuItem onSelect={() => setReleaseFor(member)}>Choose a release…</DropdownMenuItem>
+                            )}
+                            <DropdownMenuItem onSelect={() => void updateFromFile(member)}>Update from a file…</DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      )}
+                    </div>
                     {member.role !== 'base' && (
                       <Button size="sm" variant="outline" disabled={locked} onClick={() => open(`Remove ${memberTitle(member)}`, { operation: { kind: 'remove', memberId: member.member_id } })}>
                         Remove
@@ -214,6 +266,16 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
             open(title, request);
           }}
           onPickFile={() => void addFile()}
+        />
+      )}
+
+      {releaseFor && !locked && (
+        <ChooseReleaseDialog
+          packId={releaseFor.source.project ?? ''}
+          name={memberTitle(releaseFor)}
+          installed={releaseFor.revision.version_id}
+          onClose={() => setReleaseFor(null)}
+          onChoose={(release) => updateToRelease(releaseFor, release)}
         />
       )}
 

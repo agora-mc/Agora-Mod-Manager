@@ -113,6 +113,10 @@ interface MockOptions {
   catalog?: unknown[];
   /** Every instance, as the Instances page lists them. */
   instances?: unknown[];
+  /** Refuse every plan that has not been given this override, as the core does. */
+  refuse?: 'unverified' | 'running';
+  /** A catalog pack's locked releases, newest first. */
+  versions?: unknown[];
 }
 
 async function installPacksMock(page: Page, options: MockOptions = {}) {
@@ -121,6 +125,7 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
       detail: unknown; members: unknown; reviews: { open: unknown; answered: unknown };
       staleFirstApply: boolean; failFirstApply: boolean; settingDelayMs: number; planDelayMs: number; pinQuestion: boolean;
       content: unknown[]; catalog: unknown[]; instances: unknown[];
+      refuse: string | null; versions: unknown[];
     }) => {
       const later = <T,>(ms: number, value: T) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
       const pinDecision = (selected: string | null) => ({
@@ -171,6 +176,19 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
           if (command === 'pack_list') return Promise.resolve(params.members);
           if (command === 'pick_open_file') return Promise.resolve('C:/packs/new.mrpack');
           if (command === 'pack_plan') {
+            const request = args.request as { operation: { allowUnverified?: boolean }; allowWhileRunning?: boolean };
+            if (params.refuse === 'unverified' && !request.operation.allowUnverified) {
+              return Promise.reject({
+                code: 'ERR_LOW_SECURITY_DISABLED',
+                message: 'This provider publishes no hash for 2 files.',
+              });
+            }
+            if (params.refuse === 'running' && !request.allowWhileRunning) {
+              return Promise.reject({
+                code: 'ERR_INSTANCE_RUNNING',
+                message: "The game is running in 'test-instance'; close it before changing this instance.",
+              });
+            }
             const reviewId = `review-${nextReview++}`;
             revisions.set(reviewId, 0);
             return later(params.planDelayMs, { reviewId, revision: 0, ...(withPin(params.reviews.open, null) as object) });
@@ -201,6 +219,7 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
           if (command === 'get_cached_instance_updates') return Promise.resolve([]);
           if (command === 'check_instance_updates') return Promise.resolve([]);
           if (command === 'list_instances') return Promise.resolve(params.instances);
+          if (command === 'list_pack_versions') return Promise.resolve(params.versions);
           if (command === 'list_categories') return Promise.resolve([]);
           if (command === 'list_manifest_loaders') return Promise.resolve([]);
           if (command === 'list_manifest_mc_versions') return Promise.resolve([]);
@@ -227,6 +246,8 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
       content: options.content ?? [],
       catalog: options.catalog ?? [],
       instances: options.instances ?? [],
+      refuse: options.refuse ?? null,
+      versions: options.versions ?? [],
     },
   );
   await page.goto('/');
@@ -264,19 +285,19 @@ test.describe('Packs sub-tab', () => {
     await expect(page.getByRole('button', { name: 'Update all' })).toBeVisible();
   });
 
-  test('an empty instance offers a pack file and Kits in Browse', async ({ page }) => {
+  test('an empty instance offers a pack file and Browse', async ({ page }) => {
     await installPacksMock(page, { members: { instance: 'test-instance', legacy: false, members: [] } });
     await openPacks(page);
     const empty = page.getByTestId('packs-empty');
     await expect(empty).toContainText('No packs in this instance yet');
     await expect(empty.getByRole('button', { name: 'Add a pack…' })).toBeVisible();
-    await expect(empty.getByRole('button', { name: 'Find Kits in Browse' })).toBeVisible();
+    await expect(empty.getByRole('button', { name: 'Browse packs' })).toBeVisible();
   });
 
   test('a question blocks Apply until answered, and Apply sends the shown revision and the snapshot box', async ({ page }) => {
     await installPacksMock(page);
     await openPacks(page);
-    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByTestId('pack-review-summary')).toHaveText('Updates 1 · 1 other file · 1 question');
     const apply = dialog.getByTestId('pack-review-apply');
@@ -311,7 +332,7 @@ test.describe('Packs sub-tab', () => {
     await page.setViewportSize({ width: 1100, height: 700 });
     await installPacksMock(page, { manyChanges: true });
     await openPacks(page);
-    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('button', { name: 'Show all 60 changes' }).click();
     const body = dialog.getByTestId('pack-review-body');
@@ -325,7 +346,7 @@ test.describe('Packs sub-tab', () => {
   test('a stale apply plans again and says why', async ({ page }) => {
     await installPacksMock(page, { staleFirstApply: true });
     await openPacks(page);
-    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('radio', { name: 'Same mod' }).click();
     const plansBefore = (await callsOf(page, 'pack_plan')).length;
@@ -339,7 +360,7 @@ test.describe('Packs sub-tab', () => {
   test('a failed apply leaves nothing to apply and offers a fresh review', async ({ page }) => {
     await installPacksMock(page, { failFirstApply: true });
     await openPacks(page);
-    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('radio', { name: 'Same mod' }).click();
     await dialog.getByTestId('pack-review-apply').click();
@@ -352,7 +373,7 @@ test.describe('Packs sub-tab', () => {
   test('a late setting read never undoes the player unticking the snapshot box', async ({ page }) => {
     await installPacksMock(page, { settingDelayMs: 1500 });
     await openPacks(page);
-    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
     const dialog = page.getByRole('dialog');
     const box = dialog.getByRole('checkbox', { name: 'Take a snapshot first' });
     await box.uncheck();
@@ -363,7 +384,7 @@ test.describe('Packs sub-tab', () => {
   test('closing while the plan is still coming discards it when it arrives', async ({ page }) => {
     await installPacksMock(page, { planDelayMs: 1500 });
     await openPacks(page);
-    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(dialog).toBeHidden();
@@ -374,7 +395,7 @@ test.describe('Packs sub-tab', () => {
   test('an answered move-or-adapt question stays on screen and can change', async ({ page }) => {
     await installPacksMock(page, { pinQuestion: true });
     await openPacks(page);
-    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('radio', { name: /Move this instance to Minecraft 1\.21\.4/ }).click();
     const adapt = dialog.getByRole('radio', { name: /Adapt the pack to Minecraft 1\.21\.1/ });
@@ -383,6 +404,114 @@ test.describe('Packs sub-tab', () => {
     await expect(adapt).toHaveAttribute('aria-checked', 'true');
     const replans = await callsOf(page, 'pack_replan');
     expect(replans[replans.length - 1].choices).toMatchObject({ pinMismatch: 'adapt' });
+  });
+});
+
+// ── Other ways to update, and the two refusals a player can override ─────────
+
+/** A Kit added from Agora's catalog, so it has locked releases to choose from. */
+const CATALOG_MEMBERS = {
+  instance: 'test-instance',
+  legacy: false,
+  members: [{
+    member_id: 'kit-cat',
+    role: 'merged',
+    kit: true,
+    source: { provider: 'agora-catalog', project: 'cozy-kit', display_name: 'Cozy Kit' },
+    revision: { version_id: '1.0.0', version_number: '1.0.0', archive_sha256: null },
+    pins: PINS,
+    adapted_to: null,
+    installed_at: '2026-10-02T10:00:00Z',
+    baseline: [{ path: 'mods/cozy.jar', sha256: 'e'.repeat(64), size: 10 }],
+  }],
+};
+
+const COZY_RELEASES = [
+  { pack_id: 'cozy-kit', version: '1.2.0', minecraft_version: '1.21.1', loader: 'fabric', loader_version: '0.16.9', changelog: null },
+  { pack_id: 'cozy-kit', version: '1.0.0', minecraft_version: '1.21.1', loader: 'fabric', loader_version: '0.16.9', changelog: null },
+];
+
+test.describe('more ways to update', () => {
+  test('a pack from a content source can also update from a file', async ({ page }) => {
+    await installPacksMock(page);
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'More for Better Combat Kit' }).click();
+    await page.getByRole('menuitem', { name: 'Update from a file…' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByTestId('pack-review-summary')).toHaveText('Updates 1 · 1 other file · 1 question');
+    expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'updateFromFile', memberId: 'kit-1', archive: 'C:/packs/new.mrpack' } },
+    });
+  });
+
+  test('a catalog pack updates to the release the player picks', async ({ page }) => {
+    await installPacksMock(page, { members: CATALOG_MEMBERS, versions: COZY_RELEASES });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-cat').getByRole('button', { name: 'More for Cozy Kit' }).click();
+    await page.getByRole('menuitem', { name: 'Choose a release…' }).click();
+    const picker = page.getByRole('dialog', { name: 'Choose a release of Cozy Kit' });
+    await expect(picker.getByTestId('pack-release-1.0.0')).toContainText('Installed');
+    await picker.getByTestId('pack-release-1.2.0').click();
+    const review = page.getByRole('dialog', { name: 'Update Cozy Kit to 1.2.0' });
+    await expect(review.getByTestId('pack-review-summary')).toHaveText('Updates 1 · 1 other file · 1 question');
+    expect(await callsOf(page, 'list_pack_versions')).toContainEqual({ packId: 'cozy-kit' });
+    expect((await callsOf(page, 'pack_plan'))[0]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'updateMembers', members: ['kit-cat'], release: '1.2.0' } },
+    });
+  });
+
+  test('a pack from a content source offers no release list', async ({ page }) => {
+    await installPacksMock(page);
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'More for Better Combat Kit' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Update from a file…' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Choose a release…' })).toHaveCount(0);
+  });
+
+  test('files with no published hash are refused until the player takes them anyway', async ({ page }) => {
+    await installPacksMock(page, { refuse: 'unverified' });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('This provider publishes no hash for 2 files.');
+    await expect(dialog).toContainText('cannot check');
+    await expect(dialog.getByTestId('pack-review-apply')).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Use them without a check' }).click();
+    await expect(dialog.getByTestId('pack-review-summary')).toHaveText('Updates 1 · 1 other file · 1 question');
+    const plans = await callsOf(page, 'pack_plan');
+    expect(plans[plans.length - 1]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'updateMembers', members: ['kit-1'], allowUnverified: true } },
+    });
+    // The override sticks for this dialog: reviewing again does not ask a second time.
+    await expect(dialog.getByRole('button', { name: 'Use them without a check' })).toHaveCount(0);
+  });
+
+  test('a running game is refused until the player chooses to change it anyway', async ({ page }) => {
+    await installPacksMock(page, { refuse: 'running' });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Remove' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('close it before changing this instance');
+    await expect(dialog).toContainText('can crash');
+    await dialog.getByRole('button', { name: 'Change it while the game runs' }).click();
+    await expect(dialog.getByTestId('pack-review-summary')).toHaveText('Updates 1 · 1 other file · 1 question');
+    const plans = await callsOf(page, 'pack_plan');
+    expect(plans[plans.length - 1]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'remove', memberId: 'kit-1' }, allowWhileRunning: true },
+    });
+  });
+
+  test('a removal is never offered the no-hash override, which it cannot use', async ({ page }) => {
+    await installPacksMock(page, { refuse: 'running' });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Remove' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByRole('button', { name: 'Change it while the game runs' })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Use them without a check' })).toHaveCount(0);
   });
 });
 
