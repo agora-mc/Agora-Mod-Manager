@@ -957,7 +957,10 @@ pub(crate) fn installed_message_lines(
     requested_project: &str,
 ) -> Vec<String> {
     let summary = installed_summary(plan, requested_version, requested_project);
-    let mut lines = vec![format!("Installed {} ({})", summary.filename, summary.version)];
+    let mut lines = vec![format!(
+        "Installed {} ({})",
+        summary.filename, summary.version
+    )];
     if !summary.dependencies.is_empty() {
         lines.push(format!(
             "Also installed {} {}: {}",
@@ -1994,8 +1997,13 @@ mod tests {
             "fabric-api-0.116.18+1.21.1.jar",
             true,
         );
-        let (mod_menu, mod_menu_artifact) =
-            planned_download("mOgUt4GM", "xhN1IvHi", "15.0.0", "modmenu-15.0.0.jar", false);
+        let (mod_menu, mod_menu_artifact) = planned_download(
+            "mOgUt4GM",
+            "xhN1IvHi",
+            "15.0.0",
+            "modmenu-15.0.0.jar",
+            false,
+        );
         let (placeholder_api, _) = planned_download(
             "placeholder-project",
             "placeholder-version",
