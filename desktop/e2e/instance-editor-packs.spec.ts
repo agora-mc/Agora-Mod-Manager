@@ -99,11 +99,38 @@ interface MockOptions {
   manyChanges?: boolean;
   /** Reject the first apply as stale, as the core does when the instance changed. */
   staleFirstApply?: boolean;
+  /** Refuse the first apply with an ordinary error (a locked instance, say). */
+  failFirstApply?: boolean;
+  /** Milliseconds before the snapshot setting is answered. */
+  settingDelayMs?: number;
+  /** Milliseconds before each plan is answered. */
+  planDelayMs?: number;
+  /** The plan also asks how to take a pack made for another version. */
+  pinQuestion?: boolean;
 }
 
 async function installPacksMock(page: Page, options: MockOptions = {}) {
   await page.addInitScript(
-    (params: { detail: unknown; members: unknown; reviews: { open: unknown; answered: unknown }; staleFirstApply: boolean }) => {
+    (params: {
+      detail: unknown; members: unknown; reviews: { open: unknown; answered: unknown };
+      staleFirstApply: boolean; failFirstApply: boolean; settingDelayMs: number; planDelayMs: number; pinQuestion: boolean;
+    }) => {
+      const later = <T,>(ms: number, value: T) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+      const pinDecision = (selected: string | null) => ({
+        kind: 'packPinMismatch',
+        members: [{ memberId: 'kit-1', name: 'Better Combat Kit', pins: { minecraft: '1.21.4', loader: 'fabric', loader_version: '0.16.9' } }],
+        instance: { minecraft: '1.21.1', loader: 'fabric', loader_version: '0.16.9' },
+        options: ['migrate', 'adapt'],
+        migrateUnavailable: null,
+        selected,
+      });
+      const withPin = (review: unknown, selected: string | null) => {
+        if (!params.pinQuestion) return review;
+        const copy = JSON.parse(JSON.stringify(review));
+        copy.plan.decisions.push(pinDecision(selected));
+        copy.plan.applicable = copy.plan.applicable && selected !== null;
+        return copy;
+      };
       const callbacks = new Map<number, (...args: unknown[]) => void>();
       let callbackId = 0;
       const calls: { command: string; args: Record<string, unknown> }[] = [];
@@ -123,7 +150,7 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
             const key = args.key as string;
             if (key === 'onboarding_complete') return Promise.resolve(true);
             if (key === 'launch_mode') return Promise.resolve('delegation');
-            if (key === 'snapshot_before_pack_changes') return Promise.resolve(true);
+            if (key === 'snapshot_before_pack_changes') return later(params.settingDelayMs, true);
             return Promise.resolve(null);
           }
           if (command === 'get_registry_status') {
@@ -139,18 +166,22 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
           if (command === 'pack_plan') {
             const reviewId = `review-${nextReview++}`;
             revisions.set(reviewId, 0);
-            return Promise.resolve({ reviewId, revision: 0, ...(params.reviews.open as object) });
+            return later(params.planDelayMs, { reviewId, revision: 0, ...(withPin(params.reviews.open, null) as object) });
           }
           if (command === 'pack_replan') {
             const reviewId = String(args.reviewId);
             const revision = (revisions.get(reviewId) ?? 0) + 1;
             revisions.set(reviewId, revision);
-            const choices = args.choices as { sameMod?: unknown[] };
+            const choices = args.choices as { sameMod?: unknown[]; pinMismatch?: string };
             const answered = (choices.sameMod ?? []).length > 0;
-            return Promise.resolve({ reviewId, revision, ...((answered ? params.reviews.answered : params.reviews.open) as object) });
+            const base = answered ? params.reviews.answered : params.reviews.open;
+            return Promise.resolve({ reviewId, revision, ...(withPin(base, choices.pinMismatch ?? null) as object) });
           }
           if (command === 'pack_apply') {
             applies += 1;
+            if (params.failFirstApply && applies === 1) {
+              return Promise.reject({ code: 'ERR_INSTANCE_LOCKED', message: 'The instance is locked.' });
+            }
             if (params.staleFirstApply && applies === 1) {
               return Promise.reject({ code: 'ERR_PACK_REVIEW_STALE', message: 'This pack review was already applied or its instance or archive changed.' });
             }
@@ -177,6 +208,10 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
       members: options.members ?? MEMBERS,
       reviews: { open: review(!!options.manyChanges, false), answered: review(!!options.manyChanges, true) },
       staleFirstApply: !!options.staleFirstApply,
+      failFirstApply: !!options.failFirstApply,
+      settingDelayMs: options.settingDelayMs ?? 0,
+      planDelayMs: options.planDelayMs ?? 0,
+      pinQuestion: !!options.pinQuestion,
     },
   );
   await page.goto('/');
@@ -284,5 +319,54 @@ test.describe('Packs sub-tab', () => {
     // The new plan asks its question again; nothing was applied.
     await expect(dialog.getByTestId('pack-review-apply')).toHaveText('Answer the question first');
     expect(await callsOf(page, 'pack_plan')).toHaveLength(plansBefore + 1);
+  });
+
+  test('a failed apply leaves nothing to apply and offers a fresh review', async ({ page }) => {
+    await installPacksMock(page, { failFirstApply: true });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('radio', { name: 'Same mod' }).click();
+    await dialog.getByTestId('pack-review-apply').click();
+    await expect(dialog).toContainText('The instance is locked.');
+    await expect(dialog.getByTestId('pack-review-apply')).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Review again' }).click();
+    await expect(dialog.getByTestId('pack-review-apply')).toHaveText('Answer the question first');
+  });
+
+  test('a late setting read never undoes the player unticking the snapshot box', async ({ page }) => {
+    await installPacksMock(page, { settingDelayMs: 1500 });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    const dialog = page.getByRole('dialog');
+    const box = dialog.getByRole('checkbox', { name: 'Take a snapshot first' });
+    await box.uncheck();
+    await page.waitForTimeout(2000);
+    await expect(box).not.toBeChecked();
+  });
+
+  test('closing while the plan is still coming discards it when it arrives', async ({ page }) => {
+    await installPacksMock(page, { planDelayMs: 1500 });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+    await expect.poll(async () => (await callsOf(page, 'pack_discard')).length, { timeout: 5000 })
+      .toBe((await callsOf(page, 'pack_plan')).length);
+  });
+
+  test('an answered move-or-adapt question stays on screen and can change', async ({ page }) => {
+    await installPacksMock(page, { pinQuestion: true });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('radio', { name: /Move this instance to Minecraft 1\.21\.4/ }).click();
+    const adapt = dialog.getByRole('radio', { name: /Adapt the pack to Minecraft 1\.21\.1/ });
+    await expect(adapt).toBeVisible();
+    await adapt.click();
+    await expect(adapt).toHaveAttribute('aria-checked', 'true');
+    const replans = await callsOf(page, 'pack_replan');
+    expect(replans[replans.length - 1].choices).toMatchObject({ pinMismatch: 'adapt' });
   });
 });

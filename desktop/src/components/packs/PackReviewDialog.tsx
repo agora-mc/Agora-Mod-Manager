@@ -36,7 +36,7 @@ import {
   groupLabel,
   groupOf,
   identityName,
-  issueBlocks,
+  issueSeverity,
   issueText,
   openQuestions,
   optionLabel,
@@ -71,6 +71,7 @@ export interface PackReviewDialogProps {
 
 const SNAPSHOT_SETTING = 'snapshot_before_pack_changes';
 const STALE = 'ERR_PACK_REVIEW_STALE';
+const NOT_REVIEWED = 'ERR_PACK_NOT_REVIEWED';
 
 export function PackReviewDialog({ instanceId, title, request, onClose, onApplied }: PackReviewDialogProps) {
   const [review, setReview] = useState<PackReview | null>(null);
@@ -78,39 +79,71 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
   const [busy, setBusy] = useState<Busy>('planning');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState(true);
+  // The setting's answer and the player's own are kept apart, so a setting read that arrives
+  // after the player clicked never overwrites the click.
+  const [snapshotDefault, setSnapshotDefault] = useState(true);
+  const [snapshotAnswer, setSnapshotAnswer] = useState<boolean | null>(null);
+  const snapshot = snapshotAnswer ?? snapshotDefault;
   // The planner drops a look-alike question once it is answered, so the review remembers every
   // one it has asked: the player can still change an answer before applying.
   const [asked, setAsked] = useState<SameModDecision[]>([]);
-  // The open review's id, for discarding it when the dialog closes unapplied.
+  // The review the server holds for this dialog, for discarding it when it is replaced or the
+  // dialog closes unapplied. `generation` ties each plan request to the dialog that is still
+  // waiting for it: a late answer (a closed dialog, a superseded request) is discarded at once,
+  // so its staged downloads are not left behind.
   const openId = useRef<string | null>(null);
+  const generation = useRef(0);
+
+  const forget = () => {
+    if (openId.current) void packDiscard(openId.current).catch(() => undefined);
+    openId.current = null;
+  };
 
   const plan = useCallback(async () => {
+    const mine = ++generation.current;
+    forget();
     setBusy('planning');
     setError(null);
+    setReview(null);
     try {
       const planned = await packPlan(instanceId, request);
+      if (mine !== generation.current) {
+        void packDiscard(planned.reviewId).catch(() => undefined);
+        return;
+      }
       openId.current = planned.reviewId;
       setReview(planned);
       setChoices({});
       setAsked([]);
     } catch (cause) {
-      setError(formatError(cause));
+      if (mine === generation.current) setError(formatError(cause));
     } finally {
-      setBusy(null);
+      if (mine === generation.current) setBusy(null);
     }
+    // `forget` only reads the ref.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instanceId, request]);
 
   useEffect(() => {
     void plan();
+    let live = true;
     void getSetting(SNAPSHOT_SETTING)
-      .then((value) => setSnapshot(value !== false))
-      .catch(() => setSnapshot(true));
+      .then((value) => { if (live) setSnapshotDefault(value !== false); })
+      .catch(() => undefined);
     return () => {
-      if (openId.current) void packDiscard(openId.current).catch(() => undefined);
-      openId.current = null;
+      live = false;
+      generation.current += 1;
+      forget();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plan]);
+
+  /** The review is gone on the server (spent, expired, or the instance changed). */
+  const replanAfter = async (message: string) => {
+    openId.current = null;
+    setNotice(message);
+    await plan();
+  };
 
   const answer = async (next: PackChoices) => {
     if (!review || busy) return;
@@ -121,13 +154,18 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
     try {
       setReview(await packReplan(review.reviewId, next));
     } catch (cause) {
-      // A refused answer keeps the original preview, so the old answers stand.
       setChoices(previous);
-      if (errorCode(cause) === STALE) {
-        setNotice('Something changed in the instance since this review opened. Here is the new plan.');
-        await plan();
+      const code = errorCode(cause);
+      if (code === STALE) {
+        forget();
+        await replanAfter('Something changed in the instance since this review opened. Here is the new plan.');
         return;
       }
+      if (code === NOT_REVIEWED) {
+        await replanAfter('This review was open too long and expired. Here is a fresh plan.');
+        return;
+      }
+      // A refused answer keeps the original preview, so the old answers stand.
       setError(formatError(cause));
     } finally {
       setBusy((current) => (current === 'replanning' ? null : current));
@@ -147,13 +185,14 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
       openId.current = null;
       onApplied(result);
     } catch (cause) {
+      // A confirmation spends the review whether or not the change then succeeds, so there is
+      // nothing left to apply: a stale one plans again, any other failure says why and offers to.
+      openId.current = null;
       if (errorCode(cause) === STALE) {
-        // The confirmation spends the review, so plan again from the start.
-        openId.current = null;
-        setNotice('Files changed since you opened this. Here is the new plan.');
-        await plan();
+        await replanAfter('Files changed since you opened this. Here is the new plan.');
         return;
       }
+      setReview(null);
       setError(formatError(cause));
       setBusy(null);
     }
@@ -171,7 +210,12 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
   const preview = review?.plan ?? null;
   const questions = preview ? openQuestions(preview, choices) : [];
   // Shown: every look-alike question asked so far (answered or not), then the other open ones.
-  const shownQuestions: PackDecision[] = [...asked, ...questions.filter((d) => d.kind !== 'sameMod')];
+  // Shown: every look-alike question asked so far, then the move-or-adapt and update-or-add
+  // questions whether answered or not, so an answer can still change.
+  const shownQuestions: PackDecision[] = [
+    ...asked,
+    ...(preview?.decisions ?? []).filter((d) => d.kind === 'packPinMismatch' || d.kind === 'localArchive'),
+  ];
   const groups = useMemo(() => groupChanges(preview?.changes ?? []), [preview]);
   const versionDecisions = (preview?.decisions ?? []).filter((d): d is VersionDecision => d.kind === 'version');
   const fileDecisions = (preview?.decisions ?? []).filter((d): d is FileDecision => d.kind === 'file');
@@ -182,8 +226,9 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
   const applyAnyway = preview?.decisions.find(
     (d): d is Extract<PackDecision, { kind: 'applyAnyway' }> => d.kind === 'applyAnyway',
   );
-  const problems = (preview?.issues ?? []).filter(issueBlocks);
-  const notes = (preview?.issues ?? []).filter((issue) => !issueBlocks(issue));
+  const problems = (preview?.issues ?? []).filter((issue) => issueSeverity(issue) === 'blocks');
+  const warnings = (preview?.issues ?? []).filter((issue) => issueSeverity(issue) === 'warning');
+  const notes = (preview?.issues ?? []).filter((issue) => issueSeverity(issue) === 'note');
   const decisionGroups = new Set<ChangeGroupId>([
     ...(versionDecisions.length > 0 ? (['mods'] as const) : []),
     ...fileDecisions.map((d) => groupOf(d.path)),
@@ -222,6 +267,9 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
         <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4 space-y-5" data-testid="pack-review-body">
           {notice && <p className="rounded-md border border-primary/40 bg-primary/10 px-3 py-2 text-sm">{notice}</p>}
           {error && <p className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
+          {!preview && busy === null && error && (
+            <Button variant="outline" size="sm" onClick={() => void plan()}>Review again</Button>
+          )}
           {busy === 'planning' && !preview && (
             <p className="text-sm text-muted-foreground">
               Agora is reading the pack and comparing it with this instance. A pack from a provider may need to download first.
@@ -342,6 +390,16 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
                 </section>
               )}
 
+              {warnings.length > 0 && (
+                <section className="space-y-1 rounded-lg border border-amber-500/50 bg-amber-500/5 p-3" data-testid="pack-review-warnings">
+                  <h3 className="text-sm font-semibold">Worth checking</h3>
+                  <p className="text-xs text-muted-foreground">These do not stop the change, but the game may not like them.</p>
+                  <ul className="list-disc space-y-1 pl-5 text-sm">
+                    {warnings.map((issue, index) => <li key={index}>{issueText(issue)}</li>)}
+                  </ul>
+                </section>
+              )}
+
               {(notes.length > 0 || (review?.warnings.length ?? 0) > 0) && (
                 <section className="space-y-1" data-testid="pack-review-notes">
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Good to know</h3>
@@ -365,7 +423,7 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
                 type="checkbox"
                 checked={migrating || snapshot}
                 disabled={migrating || busy === 'applying'}
-                onChange={(event) => setSnapshot(event.target.checked)}
+                onChange={(event) => setSnapshotAnswer(event.target.checked)}
               />
               Take a snapshot first
             </label>
