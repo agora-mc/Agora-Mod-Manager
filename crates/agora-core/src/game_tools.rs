@@ -5650,6 +5650,7 @@ mod tests {
                 version: "1.0.0".into(),
                 build: None,
             },
+            runtime_source: None,
             mode: crate::game_base::BaseMode::Linked,
             source_install: agora_game_api::InstallId::new("steam:1").unwrap(),
             source_product: None,

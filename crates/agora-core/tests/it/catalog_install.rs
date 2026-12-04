@@ -173,54 +173,11 @@ fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-/// A minimal PE32 file whose version resource says `components`, for the framework version reader.
+#[path = "../common/pe_version.rs"]
+mod pe_version_fixture;
+
 fn pe_with_version(components: [u16; 4]) -> Vec<u8> {
-    let mut file = vec![0u8; 0x400];
-    let put_u16 =
-        |file: &mut Vec<u8>, at: usize, v: u16| file[at..at + 2].copy_from_slice(&v.to_le_bytes());
-    let put_u32 =
-        |file: &mut Vec<u8>, at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    file[0..2].copy_from_slice(b"MZ");
-    put_u32(&mut file, 0x3C, 0x40);
-    file[0x40..0x44].copy_from_slice(b"PE\0\0");
-    put_u16(&mut file, 0x46, 1);
-    put_u16(&mut file, 0x44 + 16, 224);
-    let optional = 0x58;
-    put_u16(&mut file, optional, 0x010B);
-    put_u32(&mut file, optional + 96 + 16, 0x1000);
-    put_u32(&mut file, optional + 96 + 20, 0x200);
-    let section = optional + 224;
-    file[section..section + 6].copy_from_slice(b".rsrc\0");
-    put_u32(&mut file, section + 8, 0x200);
-    put_u32(&mut file, section + 12, 0x1000);
-    put_u32(&mut file, section + 16, 0x200);
-    put_u32(&mut file, section + 20, 0x200);
-    let rsrc = 0x200;
-    put_u16(&mut file, rsrc + 14, 1);
-    put_u32(&mut file, rsrc + 16, 16);
-    put_u32(&mut file, rsrc + 20, 0x8000_0000 | 0x18);
-    put_u16(&mut file, rsrc + 0x18 + 14, 1);
-    put_u32(&mut file, rsrc + 0x18 + 16, 1);
-    put_u32(&mut file, rsrc + 0x18 + 20, 0x8000_0000 | 0x28);
-    put_u16(&mut file, rsrc + 0x28 + 14, 1);
-    put_u32(&mut file, rsrc + 0x28 + 16, 0x409);
-    put_u32(&mut file, rsrc + 0x28 + 20, 0x48);
-    put_u32(&mut file, rsrc + 0x48, 0x1060);
-    put_u32(&mut file, rsrc + 0x48 + 4, 188);
-    let fixed = rsrc + 0x60 + 136;
-    put_u32(&mut file, fixed, 0xFEEF_04BD);
-    put_u32(&mut file, fixed + 4, 0x0001_0000);
-    put_u32(
-        &mut file,
-        fixed + 8,
-        ((components[0] as u32) << 16) | components[1] as u32,
-    );
-    put_u32(
-        &mut file,
-        fixed + 12,
-        ((components[2] as u32) << 16) | components[3] as u32,
-    );
-    file
+    pe_version_fixture::synthetic_pe(0x10b, components)
 }
 
 // ---------------------------------------------------------------------------

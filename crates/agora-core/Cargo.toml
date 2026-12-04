@@ -78,6 +78,9 @@ roxmltree = "0.20"
 # MicrosoftGame.config, read by Microsoft Store game discovery.
 quick-xml = "0.39"
 
+# Read PE version resources from Windows game executables on any platform.
+object = { version = "0.40", default-features = false, features = ["pe", "read_core", "std"] }
+
 # A real file identity for staged view files: inode on Unix, volume serial and
 # file index on Windows. Already in the lock through `walkdir`, so this adds no
 # download; it lets a swap between the view walk and the hardlink be refused

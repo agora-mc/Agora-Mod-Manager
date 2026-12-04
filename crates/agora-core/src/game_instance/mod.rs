@@ -35,6 +35,9 @@ pub struct GameInstanceManifest {
     pub instance_id: String,
     pub name: String,
     pub runtime_identity: Option<RuntimeIdentity>,
+    /// Where the runtime version came from when the instance was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_source: Option<String>,
     pub base: BaseReference,
     pub frameworks: Vec<InstalledFramework>,
     pub layers: LayerStack,
@@ -93,6 +96,7 @@ impl GameInstanceManifest {
             instance_id: instance_id.into(),
             name: name.into(),
             runtime_identity,
+            runtime_source: None,
             base,
             frameworks: Vec::new(),
             layers: LayerStack::default(),
@@ -445,8 +449,8 @@ pub fn create_with_options(
     progress: &(dyn Fn(BuildProgress) + Send + Sync),
 ) -> Result<GameInstanceRecord, InstanceError> {
     admit(ctx)?;
-    let runtime = match &install.runtime {
-        RuntimeResolution::Identified { runtime, .. } => runtime.clone(),
+    let (runtime, source) = match &install.runtime {
+        RuntimeResolution::Identified { runtime, source } => (runtime.clone(), source.clone()),
         RuntimeResolution::Unidentified { reasons } => {
             return Err(InstanceError::RuntimeUnidentified(reasons.clone()));
         }
@@ -556,6 +560,7 @@ pub fn create_with_options(
         instance_id: instance_id.clone(),
         name: instance_name.to_string(),
         runtime_identity: Some(runtime),
+        runtime_source: Some(source),
         base: base_ref.clone(),
         frameworks: Vec::new(),
         layers: LayerStack::default(),
