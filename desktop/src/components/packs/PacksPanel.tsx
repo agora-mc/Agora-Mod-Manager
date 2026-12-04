@@ -17,6 +17,7 @@ import {
   type PackPlanRequest,
 } from '@/lib/tauri';
 import { PackReviewDialog } from './PackReviewDialog';
+import { AddPackDialog } from './AddPackDialog';
 import { memberTitle, memberVersion, pinsText } from './packReview';
 
 const PACK_FILE_TYPES = ['mrpack', 'json', 'zip'];
@@ -35,6 +36,11 @@ export interface PacksPanelProps {
   onFindKits?: () => void;
   /** Opens the Mods tab filtered to this member's mods. */
   onShowMods?: (member: PackMember) => void;
+  /**
+   * Changes when the page asks for "Add a pack…" from outside this panel (the
+   * instance's More menu), which opens the same dialog.
+   */
+  addRequest?: number;
 }
 
 /** A member Agora has no provider for: it updates from a file the player picks. */
@@ -44,13 +50,18 @@ export function isLocalMember(member: PackMember): boolean {
     || !member.source.project?.trim();
 }
 
-export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMods }: PacksPanelProps) {
+export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMods, addRequest }: PacksPanelProps) {
   const { confirm } = useConfirm();
   const [members, setMembers] = useState<PackMember[] | null>(null);
   const [legacy, setLegacy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [review, setReview] = useState<OpenReview | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+
+  useEffect(() => {
+    if (addRequest) setAddOpen(true);
+  }, [addRequest]);
 
   const load = useCallback(async () => {
     setError(null);
@@ -74,7 +85,9 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
 
   const addFile = async () => {
     const picked = await pickOpenFile('Choose a pack to add', PACK_FILE_TYPES);
-    if (picked) open('Add a pack', { operation: { kind: 'add', archive: picked } });
+    if (!picked) return;
+    setAddOpen(false);
+    open('Add a pack', { operation: { kind: 'add', archive: picked } });
   };
 
   const update = async (member: PackMember) => {
@@ -125,7 +138,7 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
           </Button>
         )}
         {members && members.length > 0 && (
-          <Button size="sm" disabled={locked} onClick={() => void addFile()}>Add a pack file…</Button>
+          <Button size="sm" disabled={locked} onClick={() => setAddOpen(true)}>Add a pack…</Button>
         )}
       </div>
 
@@ -145,7 +158,7 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
           <Package className="mx-auto size-8 text-muted-foreground" aria-hidden />
           <p className="text-sm">No packs in this instance yet. Add a modpack or a Kit, and Agora merges it with what is already here.</p>
           <div className="flex justify-center gap-2">
-            <Button size="sm" disabled={locked} onClick={() => void addFile()}>Add a pack file…</Button>
+            <Button size="sm" disabled={locked} onClick={() => setAddOpen(true)}>Add a pack…</Button>
             {onFindKits && <Button size="sm" variant="outline" onClick={onFindKits}>Find Kits in Browse</Button>}
           </div>
         </div>
@@ -191,6 +204,17 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
             );
           })}
         </ul>
+      )}
+
+      {addOpen && !locked && (
+        <AddPackDialog
+          onClose={() => setAddOpen(false)}
+          onChoose={(title, request) => {
+            setAddOpen(false);
+            open(title, request);
+          }}
+          onPickFile={() => void addFile()}
+        />
       )}
 
       {review && (

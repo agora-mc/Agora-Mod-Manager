@@ -30,7 +30,7 @@ import {
 import { openBridge } from '../features/interactive/live/operationBridges';
 import type { LiveReviewRoute } from '../features/interactive/live/operationBridges';
 import type { StandardDestination } from '../features/interactive/domain/intents';
-import { describePlanAction, type BatchInstallItem, type InstallIntent } from '../lib/installFlow';
+import { describePlanAction, type InstallIntent } from '../lib/installFlow';
 import {
   getInstanceDetail,
   listInstanceContent,
@@ -66,9 +66,7 @@ import {
   updateInstanceJvm,
   computeGcArgs,
   recommendInstanceMemory,
-  browseItems,
-  listModVersions,
-  listPackMods,
+  packList,
   unlockInstance,
   lockInstance,
   renameInstance,
@@ -115,8 +113,7 @@ import {
   type OrphanedDependency,
   type JavaRuntimeSummary,
   type GcProfile,
-  type RegistryItem,
-  type PackModRow,
+  type PackMember,
   type InstalledMod,
   type InstalledContentRow,
   type DisablePlan,
@@ -143,6 +140,8 @@ import { ModGroupDialog } from '../components/ModGroupDialog';
 import { DatapackWorldsDialog } from '../components/DatapackWorldsDialog';
 import { MigrationReportPanel } from '../components/MigrationReportPanel';
 import { PacksPanel } from '../components/packs/PacksPanel';
+import { packNames, packOwnerByFile, packOwnerOf } from '../components/packs/packOwnership';
+import { memberTitle } from '../components/packs/packReview';
 import { LaunchHistoryPanel } from '../components/LaunchHistoryPanel';
 import { InstanceIntegrationPanel } from '../components/InstanceIntegrationPanel';
 import { WhyInstalledDialog } from '../components/WhyInstalledDialog';
@@ -501,35 +500,20 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
   } | null>(null);
 
   // Pack install state
-  const [packInstallOpen, setPackInstallOpen] = useState(false);
-  const [packIdInput, setPackIdInput] = useState('');
-  const [packProgress, setPackProgress] = useState<
-    { modId: string; status: 'pending' | 'installing' | 'done' | 'failed'; error?: string }[] | null
-  >(null);
-  const [availablePacks, setAvailablePacks] = useState<RegistryItem[]>([]);
-  const [packDropdownOpen, setPackDropdownOpen] = useState(false);
-  const packDropdownRef = useRef<HTMLDivElement>(null);
+  const [packMembers, setPackMembers] = useState<PackMember[]>([]);
+  // Bumped to ask the Packs tab to open its "Add a pack…" dialog.
+  const [packAddRequest, setPackAddRequest] = useState(0);
+  // The pack the Mods tab is filtered to, set by the Packs tab's "Show its mods".
+  const [modsPackFilter, setModsPackFilter] = useState('all');
 
   useEffect(() => {
-    if (!packInstallOpen) return;
     let cancelled = false;
-    browseItems('pack').then((packs) => {
-      if (!cancelled) setAvailablePacks(packs);
-    }).catch(() => {});
+    packList(instanceId)
+      .then((listed) => { if (!cancelled) setPackMembers(listed.members); })
+      // No packs is the same as none recorded: the list simply shows no owners.
+      .catch(() => { if (!cancelled) setPackMembers([]); });
     return () => { cancelled = true; };
-  }, [packInstallOpen]);
-
-  // Close pack dropdown on outside click
-  useEffect(() => {
-    if (!packDropdownOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (packDropdownRef.current && !packDropdownRef.current.contains(e.target as Node)) {
-        setPackDropdownOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [packDropdownOpen]);
+  }, [instanceId]);
 
   /** Copy the persisted Java/launch settings into the Java & Args tab's editable state. */
   const seedJavaSettings = (result: InstanceDetail | null) => {
@@ -1190,82 +1174,6 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
     }
   };
 
-  const handleInstallPackMods = async () => {
-    if (!packIdInput.trim()) return;
-    const packId = packIdInput.trim();
-    setError(null);
-
-    let mods: PackModRow[];
-    try {
-      mods = await listPackMods(packId);
-    } catch (e) {
-      setError(formatError(e));
-      return;
-    }
-    if (mods.length === 0) {
-      setError(`No mods found for pack "${packId}".`);
-      return;
-    }
-
-    setPackProgress(mods.map((mod) => ({ modId: mod.mod_id, status: 'pending' as const })));
-    const items: BatchInstallItem[] = [];
-    let resolutionFailed = false;
-
-    for (let index = 0; index < mods.length; index += 1) {
-      const mod = mods[index];
-      setPackProgress((previous) =>
-        previous?.map((progress, current) =>
-          current === index ? { ...progress, status: 'installing' as const } : progress
-        ) ?? previous
-      );
-      try {
-        const page = await listModVersions(instanceId, mod.mod_id);
-        const candidate =
-          page.items.find((version) => version.version_compat === 'compatible')
-          ?? page.items.find((version) => version.version_compat === 'major_match')
-          ?? page.items[0];
-        if (!candidate) throw new Error('No compatible verified version is available.');
-        items.push({
-          sourceType: 'curated',
-          itemId: mod.mod_id,
-          candidateVersion: candidate.version,
-        });
-        setPackProgress((previous) =>
-          previous?.map((progress, current) =>
-            current === index ? { ...progress, status: 'done' as const } : progress
-          ) ?? previous
-        );
-      } catch (e) {
-        resolutionFailed = true;
-        setPackProgress((previous) =>
-          previous?.map((progress, current) =>
-            current === index
-              ? { ...progress, status: 'failed' as const, error: formatError(e) }
-              : progress
-          ) ?? previous
-        );
-      }
-    }
-
-    if (resolutionFailed) {
-      setError('The pack plan could not be resolved completely. No instance files were changed.');
-      return;
-    }
-
-    setPackProgress(null);
-    setPackInstallOpen(false);
-    beginInstallOperation({ type: 'batch-install', items });
-  };
-
-  const handleDismissPackProgress = () => {
-    setPackProgress(null);
-    setPackInstallOpen(false);
-    setPackIdInput('');
-    setError(null);
-    // Reload manifest
-    void reloadInstance().catch((cause) => setError(formatError(cause)));
-  };
-
   // The single refresh every mutating operation in the editor calls. It
   // re-reads everything the editor shows: header/manifest, installed content
   // for every type, the Java & launch settings the Java tab edits, snapshots
@@ -1288,6 +1196,8 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
     await Promise.all([
       refreshContent(),
       listSnapshots(instanceId).then(setSnapshots).catch(() => undefined),
+      // A pack change rewrites what each row belongs to, so the owners are re-read with everything else.
+      packList(instanceId).then((listed) => setPackMembers(listed.members)).catch(() => undefined),
     ]);
   };
 
@@ -1704,6 +1614,15 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
     }
     return map;
   }, [displayedContentRows]);
+
+  // Which pack installed each row of the content lists (design §4). A disabled
+  // file is the same file, and a path in another folder answers nothing.
+  const packFileOwners = useMemo(() => packOwnerByFile(packMembers), [packMembers]);
+  const packNamesOfInstance = useMemo(() => packNames(packMembers), [packMembers]);
+  const packOwnerForRow = useCallback(
+    (content: InstalledContentRow) => packOwnerOf(packFileOwners, content.content_type, content.filename),
+    [packFileOwners],
+  );
 
   // Owners (installed mods with optional "recommends" edges) and their targets,
   // grouped for the optional-dependencies overlay. Targets are installed by
@@ -2219,13 +2138,11 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
                     <DropdownMenuItem
                       disabled={recoveryBlocked}
                       onSelect={() => {
-                        setPackInstallOpen(true);
-                        setPackIdInput('');
-                        setPackProgress(null);
-                        setError(null);
+                        setActiveTab('packs');
+                        setPackAddRequest((current) => current + 1);
                       }}
                     >
-                      Add mods from a pack…
+                      Add a pack…
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       disabled={recoveryBlocked}
@@ -2436,6 +2353,11 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
           locked={!!row?.is_locked || recoveryBlocked}
           onChanged={() => { void reloadInstance().catch((cause) => setError(formatError(cause))); }}
           onFindKits={onOpenBrowseForInstance ? () => onOpenBrowseForInstance(instanceId, 'pack') : undefined}
+          onShowMods={(member) => {
+            setModsPackFilter(memberTitle(member));
+            setActiveTab('mods');
+          }}
+          addRequest={packAddRequest}
         />
       )}
 
@@ -2444,6 +2366,10 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
         <InstalledContentPanel
           contentType="mod"
           rows={displayedContentRows.filter((content) => content.content_type === 'mod')}
+          packOwnerForRow={packOwnerForRow}
+          packNames={packNamesOfInstance}
+          packFilter={modsPackFilter}
+          onPackFilterChange={setModsPackFilter}
           locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null}
           addLabel="Import Mod"
           onAdd={handleImportMod}
@@ -2477,167 +2403,15 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
       )}
 
       {activeTab === 'resourcepacks' && (
-        <InstalledContentPanel contentType="resourcepack" rows={displayedContentRows.filter((content) => content.content_type === 'resourcepack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Resource Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'resourcepack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} />
+        <InstalledContentPanel contentType="resourcepack" rows={displayedContentRows.filter((content) => content.content_type === 'resourcepack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Resource Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'resourcepack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packOwnerForRow={packOwnerForRow} packNames={packNamesOfInstance} />
       )}
 
       {activeTab === 'shaders' && (
-        <InstalledContentPanel contentType="shader" rows={displayedContentRows.filter((content) => content.content_type === 'shader')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Shader" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'shader')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} />
+        <InstalledContentPanel contentType="shader" rows={displayedContentRows.filter((content) => content.content_type === 'shader')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Shader" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'shader')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packOwnerForRow={packOwnerForRow} packNames={packNamesOfInstance} />
       )}
 
       {activeTab === 'datapacks' && (
-        <InstalledContentPanel contentType="datapack" onChooseWorlds={setWorldsTarget} onSyncWorlds={() => void handleSyncDatapacks()} rows={displayedContentRows.filter((content) => content.content_type === 'datapack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Data Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'datapack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} />
-      )}
-
-      {activeTab === 'mods' && (
-        <>
-      {/* Pack install progress */}
-      {packInstallOpen && (
-        <section className="rounded-xl border border-border bg-card p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="font-semibold text-sm">Install mods from pack</h3>
-            {!packProgress && (
-              <button
-                onClick={() => {
-                  setPackInstallOpen(false);
-                  setPackIdInput('');
-                  setError(null);
-                }}
-                className="text-xs text-muted-foreground hover:text-foreground"
-              >
-                Close
-              </button>
-            )}
-          </div>
-
-          {!packProgress ? (
-            <div className="flex gap-2 relative" ref={packDropdownRef}>
-              <div className="flex-1 relative">
-                <input
-                  type="text"
-                  value={packIdInput}
-                  disabled={recoveryBlocked}
-                  onChange={(e) => {
-                    setPackIdInput(e.target.value);
-                    setPackDropdownOpen(true);
-                  }}
-                  onFocus={() => setPackDropdownOpen(true)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleInstallPackMods();
-                    if (e.key === 'Escape') setPackDropdownOpen(false);
-                  }}
-                  placeholder="Search packs…"
-                  className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm"
-                />
-                {packDropdownOpen && availablePacks.length > 0 && (
-                  <div className="absolute z-50 mt-1 w-full rounded-lg border border-border bg-card shadow-lg max-h-48 overflow-y-auto">
-                    {availablePacks
-                      .filter((p) =>
-                        !packIdInput ||
-                        p.id.toLowerCase().includes(packIdInput.toLowerCase()) ||
-                        p.name.toLowerCase().includes(packIdInput.toLowerCase())
-                      )
-                      .slice(0, 50)
-                      .map((p) => (
-                        <button
-                          key={p.id}
-                          onClick={() => {
-                            setPackIdInput(p.id);
-                            setPackDropdownOpen(false);
-                          }}
-                          disabled={recoveryBlocked}
-                          className="w-full text-left px-3 py-2 text-sm hover:bg-accent border-b border-border last:border-b-0"
-                        >
-                          <span className="font-medium">{p.name}</span>
-                          <span className="text-muted-foreground ml-2 text-xs">({p.id})</span>
-                        </button>
-                      ))}
-                  </div>
-                )}
-              </div>
-              <button
-                onClick={handleInstallPackMods}
-                disabled={!packIdInput.trim() || recoveryBlocked}
-                className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-              >
-                Start
-              </button>
-            </div>
-          ) : (
-            <>
-              <p className="text-xs text-muted-foreground">
-                Installing pack: {packIdInput} ({packProgress.length} mods)
-              </p>
-              <div className="space-y-1">
-                {packProgress.map((p, idx) => {
-                  const icon =
-                    p.status === 'done'
-                      ? '✓'
-                      : p.status === 'failed'
-                        ? '✗'
-                        : p.status === 'installing'
-                          ? '⏳'
-                          : '○';
-                  const statusText =
-                    p.status === 'done'
-                      ? 'installed'
-                      : p.status === 'failed'
-                        ? p.error ?? 'failed'
-                        : p.status === 'installing'
-                          ? 'installing…'
-                          : 'pending';
-                  const lineColor =
-                    p.status === 'done'
-                      ? 'text-green-600 dark:text-green-400'
-                      : p.status === 'failed'
-                        ? 'text-destructive'
-                        : p.status === 'installing'
-                          ? 'text-yellow-600 dark:text-yellow-400'
-                          : 'text-muted-foreground';
-                  return (
-                    <div key={idx} className={`text-sm ${lineColor}`}>
-                      <span className="inline-block w-5 text-center">{icon}</span>{' '}
-                      <span className="font-medium">{p.modId}</span> — {statusText}
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Summary + Done */}
-              {packProgress.every((p) => p.status === 'done' || p.status === 'failed') && (
-                <div className="border-t border-border pt-3">
-                  {(() => {
-                    const done = packProgress.filter((p) => p.status === 'done').length;
-                    const failed = packProgress.filter((p) => p.status === 'failed');
-                    if (failed.length === 0) {
-                      return <p className="text-sm text-green-600 dark:text-green-400">Installed {done} mod{done !== 1 ? 's' : ''} successfully.</p>;
-                    }
-                    return (
-                      <>
-                        <p className="text-sm text-yellow-600 dark:text-yellow-400">
-                          Installed {done} of {packProgress.length} mods. {failed.length} failed:
-                        </p>
-                        <ul className="mt-1 text-xs text-destructive space-y-0.5">
-                          {failed.map((f, idx) => (
-                            <li key={idx}>• {f.modId}: {f.error}</li>
-                          ))}
-                        </ul>
-                      </>
-                    );
-                  })()}
-                  <button
-                    onClick={handleDismissPackProgress}
-                    className="mt-3 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-                  >
-                    Done
-                  </button>
-                </div>
-              )}
-            </>
-          )}
-        </section>
-      )}
-
-        </>
+        <InstalledContentPanel contentType="datapack" onChooseWorlds={setWorldsTarget} onSyncWorlds={() => void handleSyncDatapacks()} rows={displayedContentRows.filter((content) => content.content_type === 'datapack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Data Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'datapack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packOwnerForRow={packOwnerForRow} packNames={packNamesOfInstance} />
       )}
 
       {activeTab === 'snapshots' && (

@@ -100,7 +100,7 @@ describe('instance header controls', () => {
     const menu = await openMore();
     const names = within(menu).getAllByRole('menuitem').map((item) => item.textContent?.trim());
     expect(names).toEqual([
-      'Add mods from a pack…',
+      'Add a pack…',
       'Import pack as new instance',
       'Check readiness',
       'Diagnose a crash',

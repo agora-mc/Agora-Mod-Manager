@@ -21,7 +21,15 @@ export function searchInstalledContent(rows: InstalledContentRow[], query: strin
   ].join(' ')).includes(normalized));
 }
 
-export function filterInstalledContent(rows: InstalledContentRow[], filters: ContentFilters): InstalledContentRow[] {
+/**
+ * The rows the filters keep. `packOwnerOf` answers which pack installed a row:
+ * the Pack filter needs it, and the other filters do not.
+ */
+export function filterInstalledContent(
+  rows: InstalledContentRow[],
+  filters: ContentFilters,
+  packOwnerOf?: (row: InstalledContentRow) => string | null,
+): InstalledContentRow[] {
   return rows.filter((row) => {
     if (filters.categories.length > 0 && !filters.categories.some((category) => row.categories.includes(category))) return false;
     if (filters.curation !== 'all' && row.curation_status !== filters.curation) return false;
@@ -29,6 +37,10 @@ export function filterInstalledContent(rows: InstalledContentRow[], filters: Con
     if (filters.enabled === 'enabled' && !row.enabled) return false;
     if (filters.enabled === 'disabled' && row.enabled) return false;
     if (filters.enabled === 'missing' && row.file_present) return false;
+    if (filters.pack !== 'all') {
+      const owner = packOwnerOf?.(row) ?? null;
+      if (filters.pack === 'yours' ? owner !== null : owner !== filters.pack) return false;
+    }
     return true;
   });
 }

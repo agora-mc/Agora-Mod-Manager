@@ -60,6 +60,7 @@ import {
   type RawModrinthVersionCandidate,
 } from '../lib/tauri';
 import { InstallFlow } from '../components/InstallFlow';
+import { AddToInstanceDialog } from '../components/packs/AddToInstanceDialog';
 import { showToast } from '../components/Toast';
 import { useConfirm } from '../components/ui/confirm';
 import { withUnverifiedConsent } from '../lib/unverifiedConsent';
@@ -266,6 +267,8 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
 
   // Pack-as-instance state
   const [showPackCreate, setShowPackCreate] = useState(false);
+  // "Add to an instance": the pack merges into an instance that already exists.
+  const [showAddToInstance, setShowAddToInstance] = useState(false);
 
   // Install flow state
   const [showInstallFlow, setShowInstallFlow] = useState(false);
@@ -1566,6 +1569,14 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
                 : 'Install to Instance'}
             </button>
           )}
+          {item.content_type === 'pack' && (
+            <button
+              onClick={() => setShowAddToInstance(true)}
+              className="rounded-lg border border-input bg-background px-4 py-2 text-sm font-medium hover:bg-accent"
+            >
+              Add to an instance
+            </button>
+          )}
         </div>
         {showInstallFlow && (
           <section className="order-2 mt-4 rounded-xl border border-border bg-card p-4 space-y-4" data-tour="install-panel">
@@ -2087,6 +2098,16 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
               setShowPackCreate(false);
               onOpenInstanceEditor?.(newInstanceId);
             }}
+          />
+        )}
+
+        {/* Add to an instance: the pack merges into an instance that already exists */}
+        {showAddToInstance && (
+          <AddToInstanceDialog
+            item={item}
+            target={curatedPackTarget(item)}
+            onClose={() => setShowAddToInstance(false)}
+            onOpenInstance={onOpenInstanceEditor}
           />
         )}
       </section>
