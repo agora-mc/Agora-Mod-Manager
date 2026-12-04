@@ -483,6 +483,7 @@ pub fn judge_plan(plan: &InstallPlan, declared_hosts: &[String]) -> PlanAuthoriz
                 judge(overrides);
             }
         }
+        P::PackArchive(pack) => judge(&pack.archive),
     }
     verdict
 }

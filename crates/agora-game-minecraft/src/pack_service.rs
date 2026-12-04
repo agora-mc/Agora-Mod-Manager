@@ -92,6 +92,7 @@ pub struct PackService {
     allow_while_running: bool,
     undo_snapshot: Option<bool>,
     migration_services: mismatch::Services,
+    fetcher: Arc<dyn PackFileFetcher>,
 }
 
 /// Holds the exact resolved artifacts and input fingerprint for one review.
@@ -120,6 +121,23 @@ impl ReviewedPackPlan {
     pub fn warnings(&self) -> &[String] {
         &self.effective.warnings
     }
+
+    pub fn incoming_packs(&self) -> Vec<PackReleasePreview> {
+        self.effective
+            .change
+            .incoming_members()
+            .map(|member| PackReleasePreview {
+                name: member.source.display_name.clone(),
+                version: member.revision.version_number.clone().or_else(|| member.revision.version_id.clone()),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PackReleasePreview {
+    pub name: String,
+    pub version: Option<String>,
 }
 
 #[derive(Debug)]
@@ -136,7 +154,14 @@ impl PackService {
             ctx,
             allow_while_running: false,
             undo_snapshot: None,
+            fetcher: Arc::new(NetworkFetcher),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_file_fetcher(mut self, fetcher: Arc<dyn PackFileFetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
     }
 
     #[cfg(test)]
@@ -348,14 +373,14 @@ impl PackService {
         instance_id: &str,
         operation: PackOperation,
     ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_with_fetcher(instance_id, operation, &NetworkFetcher)
+        self.plan_with_fetcher(instance_id, operation, &*self.fetcher)
     }
 
     pub(super) fn plan_with_fetcher(
         &self,
         instance_id: &str,
         operation: PackOperation,
-        fetcher: &impl PackFileFetcher,
+        fetcher: &(impl PackFileFetcher + ?Sized),
     ) -> LauncherResult<ReviewedPackPlan> {
         self.plan_with_sources(
             instance_id,
@@ -369,7 +394,7 @@ impl PackService {
         &self,
         instance_id: &str,
         operation: PackOperation,
-        fetcher: &impl PackFileFetcher,
+        fetcher: &(impl PackFileFetcher + ?Sized),
         sources: &impl catalog::Sources,
     ) -> LauncherResult<ReviewedPackPlan> {
         let instance_id = agora_game_api::path::sanitize_id(instance_id);
@@ -1106,7 +1131,7 @@ impl Prepared {
         state: &PackState,
         instance: (&Ctx, &Path),
         runtime: &PackPins,
-        fetcher: &impl PackFileFetcher,
+        fetcher: &(impl PackFileFetcher + ?Sized),
         sources: &impl catalog::Sources,
     ) -> LauncherResult<Self> {
         let mut prepared = Self {
@@ -1147,7 +1172,7 @@ impl Prepared {
                     member.source.provider == release.provider_id
                         && member.source.project.as_ref() == Some(&release.project_id)
                 });
-                let (member, entries) = prepared.provider(&release, prior)?;
+                let (member, entries) = prepared.provider(&release, prior, fetcher)?;
                 Change::Add { member, entries }
             }
             PackOperation::AddCatalog { id, selection } => {
@@ -1210,7 +1235,11 @@ impl Prepared {
                             {
                                 return Err(stale_review());
                             }
-                            changed.push(prepared.provider(&update.release, Some(prior))?);
+                            changed.push(prepared.provider(
+                                &update.release,
+                                Some(prior),
+                                fetcher,
+                            )?);
                         }
                         SourceMemberUpdate::Catalog { member_id, release } => {
                             let prior = lookup(state, &member_id)?;
@@ -1281,7 +1310,7 @@ impl Prepared {
         archive: PathBuf,
         prior: Option<&PackMember>,
         instance: (&Ctx, &Path),
-        fetcher: &impl PackFileFetcher,
+        fetcher: &(impl PackFileFetcher + ?Sized),
         sources: &impl catalog::Sources,
         json_only: bool,
     ) -> LauncherResult<(PackMember, Vec<InstalledMod>)> {
@@ -1437,24 +1466,51 @@ impl Prepared {
         &mut self,
         pack: &crate::import::ProviderPackImport,
         prior: Option<&PackMember>,
+        fetcher: &(impl PackFileFetcher + ?Sized),
     ) -> LauncherResult<(PackMember, Vec<InstalledMod>)> {
+        use crate::import::ProviderPackPlan;
         use agora_plugin_api::provider::Integrity;
+        let plan = match &pack.plan {
+            ProviderPackPlan::Pack(plan) => plan,
+            ProviderPackPlan::Archive(archive_plan) => {
+                self.warnings.extend(pack.archive_warnings.iter().cloned());
+                let bytes = fetcher.fetch_provider_pack_file(&archive_plan.archive, pack)?;
+                let hash = sha2_256_hex(&bytes);
+                let (mut theirs, excluded_files) = read_mrpack_bytes(&bytes).map_err(error)?;
+                if theirs.files.is_empty() && excluded_files {
+                    return Err(no_installable_archive_files());
+                }
+                if theirs.pack_name.trim().is_empty() {
+                    theirs.pack_name = archive_plan.name.as_ref().unwrap_or(&pack.project_id).clone();
+                }
+                let target = self.stage.0.join(self.members.len().to_string());
+                stage_pack_bytes(&bytes, &target, fetcher).map_err(error)?;
+                let (mut member, entries) = self.staged_mrpack(target, theirs, hash, prior)?;
+                member.source.provider.clone_from(&pack.provider_id);
+                member.source.project = Some(pack.project_id.clone());
+                member.revision.version_id = Some(archive_plan.version_id.clone());
+                member.revision.version_number.clone_from(&archive_plan.version_number);
+                return Ok((member, entries));
+            }
+        };
         let root = self.stage.0.join(self.members.len().to_string());
         fs::create_dir_all(&root).map_err(|e| error(e.to_string()))?;
-        let result = crate::import::import_provider_pack(pack, &root, None, None)?;
+        let result = crate::import::import_provider_pack_with(
+            pack,
+            plan,
+            &root,
+            None,
+            None,
+            |download, pack| fetcher.fetch_provider_pack_file(download, pack),
+        )?;
         let target = root.join(result.instance_id);
         let inventory = crate::pack_inventory::collect_pack_inventory(&target).map_err(error)?;
-        let downloads: BTreeMap<_, _> = pack
-            .plan
+        let downloads: BTreeMap<_, _> = plan
             .files
             .iter()
             .map(|file| (file.path.as_str(), &file.download))
             .collect();
-        for download in downloads
-            .values()
-            .copied()
-            .chain(pack.plan.overrides.iter())
-        {
+        for download in downloads.values().copied().chain(plan.overrides.iter()) {
             if download.hashes.integrity() == Integrity::None {
                 self.warnings.push(format!(
                     "{} from {} has no published hash.",
@@ -1481,7 +1537,6 @@ impl Prepared {
             }
             baseline.push(file);
         }
-        let plan = &pack.plan;
         let member = PackMember {
             member_id: prior.map_or_else(
                 || uuid::Uuid::new_v4().to_string(),

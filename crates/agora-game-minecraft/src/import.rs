@@ -8,7 +8,10 @@ use agora_core::models::{
     InstalledMod, InstanceManifest, PackOrigin, PackOwnership, PackPlatform,
     CURRENT_MANIFEST_VERSION,
 };
-use agora_core::{ctx::Ctx, staged_apply::new_instance};
+use agora_core::{
+    ctx::Ctx, game_host::standalone_http, helpers::hash_file_sha256, staged_apply::new_instance,
+};
+use agora_plugin_api::provider::{PackArchivePlan, PackPlan, PlannedDownload};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -673,6 +676,22 @@ fn cleanup_staging(target: &ImportTarget) {
 /// Publish a completed staged import.  `rename` is atomic because both paths
 /// are direct children of the same instances root.
 fn finalize_import(target: &ImportTarget, archive: Option<&Path>) -> LauncherResult<()> {
+    let archive_sha256 = archive
+        .map(hash_file_sha256)
+        .transpose()
+        .map_err(|error| {
+            import_error(
+                "ERR_PACK_STATE_WRITE",
+                format!("Cannot hash the imported pack archive: {error}"),
+            )
+        })?;
+    finalize_import_with_hash(target, archive_sha256)
+}
+
+fn finalize_import_with_hash(
+    target: &ImportTarget,
+    archive_sha256: Option<String>,
+) -> LauncherResult<()> {
     if target.final_dir.exists() {
         return Err(import_error(
             "ERR_INSTANCE_EXISTS",
@@ -689,15 +708,6 @@ fn finalize_import(target: &ImportTarget, archive: Option<&Path>) -> LauncherRes
             .map_err(|error| import_error("ERR_PACK_STATE_WRITE", error))?;
         origin.pack_content_hash =
             (!files.is_empty()).then(|| pack_inventory::pack_content_hash(&files));
-        let archive_sha256 = archive
-            .map(agora_core::helpers::hash_file_sha256)
-            .transpose()
-            .map_err(|error| {
-                import_error(
-                    "ERR_PACK_STATE_WRITE",
-                    format!("Cannot hash the imported pack archive: {error}"),
-                )
-            })?;
         let mut state = pack_state::PackState::default();
         let baseline = pack_inventory::baseline_files(files, &manifest);
         state.set_base(
@@ -967,7 +977,53 @@ pub fn import_mrpack_inner(
         code: "ERR_IMPORT_OPEN".into(),
         message: format!("Cannot open mrpack: {e}"),
     })?;
-    let mut archive = ZipArchive::new(file).map_err(|e| LauncherError::Generic {
+    let archive_sha256 = hash_file_sha256(mrpack_path).map_err(|error| {
+        import_error(
+            "ERR_PACK_STATE_WRITE",
+            format!("Cannot hash the imported pack archive: {error}"),
+        )
+    })?;
+    let fallback_name = mrpack_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    import_mrpack_reader(
+        file,
+        &fallback_name,
+        Some(archive_sha256),
+        None,
+        instances_root,
+        progress_sink,
+        operation_id,
+        origin_url,
+        override_policy,
+        name_override,
+        skip_unfetchable,
+        install_anyway,
+        ctx,
+        metadata_source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_mrpack_reader<R: Read + Seek>(
+    reader: R,
+    fallback_name: &str,
+    archive_sha256: Option<String>,
+    provider_origin: Option<(&ProviderPackImport, &PackArchivePlan)>,
+    instances_root: &Path,
+    progress_sink: Option<std::sync::Arc<dyn ProgressSink>>,
+    operation_id: Option<OperationId>,
+    origin_url: Option<String>,
+    override_policy: OverridePolicy,
+    name_override: Option<&str>,
+    skip_unfetchable: bool,
+    install_anyway: bool,
+    ctx: Option<&Ctx>,
+    metadata_source: Option<&dyn MetadataSource>,
+) -> LauncherResult<ImportResult> {
+    let mut archive = ZipArchive::new(reader).map_err(|e| LauncherError::Generic {
         code: "ERR_IMPORT_ZIP".into(),
         message: format!("Invalid zip: {e}"),
     })?;
@@ -986,11 +1042,7 @@ pub fn import_mrpack_inner(
         })?;
 
     let name = if index.name.is_empty() {
-        mrpack_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
+        fallback_name.to_string()
     } else {
         index.name.clone()
     };
@@ -1288,10 +1340,8 @@ pub fn import_mrpack_inner(
             &stored_content,
         )?;
         let imported_mods = mods.len();
-        // Build PackOrigin for the Modrinth pack. `versionId` from the index is
-        // treated as the opaque `version_id`; human `version_number` stays None.
-        // No `project_id` is present in the mrpack itself — that stays None and
-        // can be resolved later via the API if needed.
+        // A local archive carries its own opaque version id. A provider
+        // import uses the release identity from the authorized plan.
         let version_id = index
             .version_id
             .as_deref()
@@ -1303,11 +1353,17 @@ pub fn import_mrpack_inner(
             .map(strip_origin_url)
             .filter(|s| !s.trim().is_empty());
         let mut pack_origin = PackOrigin {
-            platform: PackPlatform::Modrinth,
+            platform: if provider_origin.is_some_and(|(pack, _)| pack.provider_id != "modrinth") {
+                PackPlatform::Provider
+            } else {
+                PackPlatform::Modrinth
+            },
             pack_name: name.clone(),
-            project_id: None,
-            version_id,
-            version_number: None,
+            project_id: provider_origin.map(|(pack, _)| pack.project_id.clone()),
+            version_id: provider_origin
+                .map(|(_, plan)| plan.version_id.clone())
+                .or(version_id),
+            version_number: provider_origin.and_then(|(_, plan)| plan.version_number.clone()),
             origin_url: origin_url_stripped,
             pack_content_hash: None,
             pack_minecraft_version: if minecraft_version.is_empty() {
@@ -1327,7 +1383,7 @@ pub fn import_mrpack_inner(
             },
             launcher_kind: None,
             installation_key: None,
-            source_key: None,
+            source_key: provider_origin.map(|(pack, _)| pack.provider_id.clone()),
             cloned_from: None,
             installed_at: chrono::Utc::now().to_rfc3339(),
         };
@@ -1377,7 +1433,7 @@ pub fn import_mrpack_inner(
             return Err(error);
         }
     };
-    if let Err(error) = finalize_import(&target, Some(mrpack_path)) {
+    if let Err(error) = finalize_import_with_hash(&target, archive_sha256) {
         cleanup_staging(&target);
         return Err(error);
     }
@@ -4767,6 +4823,12 @@ mod tests {
 // Content-provider packs
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+pub enum ProviderPackPlan {
+    Pack(PackPlan),
+    Archive(PackArchivePlan),
+}
+
 /// A provider's pack plan, validated and authorized, ready to import.
 ///
 /// Built only by `crate::providers::install`, never deserialised from a
@@ -4777,15 +4839,27 @@ pub struct ProviderPackImport {
     pub provider_id: String,
     pub provider_title: String,
     pub project_id: String,
-    pub plan: agora_plugin_api::provider::PackPlan,
+    pub plan: ProviderPackPlan,
     /// Hosts in the provider's declared download scope.
     pub download_hosts: Vec<String>,
     /// Whether core accepted files with no integrity information under the
     /// user's *Allow low security downloads* setting.
     pub low_security_accepted: bool,
+    pub(crate) archive_warnings: Vec<String>,
     /// Permissive under *Reduced security mode*: files outside the usual pack
     /// folders, and the overrides archive, are then accepted.
     pub override_policy: OverridePolicy,
+}
+
+pub(crate) fn fetch_provider_file_for_pack(
+    download: &PlannedDownload,
+    pack: &ProviderPackImport,
+) -> LauncherResult<Vec<u8>> {
+    let clients = standalone_http().map_err(|e| LauncherError::Generic {
+        code: "ERR_HTTP_CLIENT_INIT".into(),
+        message: format!("Failed to initialize HTTP clients: {}", e.message),
+    })?;
+    fetch_provider_file(&clients, download, pack)
 }
 
 /// Fetch one planned file on a blocking worker and verify it.
@@ -4796,7 +4870,7 @@ pub struct ProviderPackImport {
 /// refuses private and loopback addresses.
 fn fetch_provider_file(
     clients: &dyn agora_game_api::GameHttp,
-    download: &agora_plugin_api::provider::PlannedDownload,
+    download: &PlannedDownload,
     pack: &ProviderPackImport,
 ) -> LauncherResult<Vec<u8>> {
     use agora_game_api::{HostClientCategory as ClientCategory, HostRequestPolicy as HostPolicy};
@@ -4862,19 +4936,77 @@ pub fn import_provider_pack(
     name_override: Option<&str>,
     ctx: Option<&Ctx>,
 ) -> LauncherResult<ImportResult> {
-    let plan = &pack.plan;
-    let instance_name = apply_name_override(plan.name.clone(), name_override);
-    let clients = agora_core::game_host::standalone_http().map_err(|e| LauncherError::Generic {
+    let clients = standalone_http().map_err(|e| LauncherError::Generic {
         code: "ERR_HTTP_CLIENT_INIT".into(),
         message: format!("Failed to initialize HTTP clients: {}", e.message),
     })?;
+    import_provider_pack_using(pack, instances_root, name_override, ctx, |download, pack| {
+        fetch_provider_file(&clients, download, pack)
+    })
+}
+
+pub(crate) fn import_provider_pack_using(
+    pack: &ProviderPackImport,
+    instances_root: &Path,
+    name_override: Option<&str>,
+    ctx: Option<&Ctx>,
+    fetch_file: impl Fn(&PlannedDownload, &ProviderPackImport) -> LauncherResult<Vec<u8>>,
+) -> LauncherResult<ImportResult> {
+    match &pack.plan {
+        ProviderPackPlan::Pack(plan) => import_provider_pack_with(
+            pack,
+            plan,
+            instances_root,
+            name_override,
+            ctx,
+            fetch_file,
+        ),
+        ProviderPackPlan::Archive(archive_plan) => {
+            let bytes = fetch_file(&archive_plan.archive, pack)?;
+            let archive_sha256 = sha256_hex(&bytes);
+            let fallback_name = archive_plan
+                .name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&pack.project_id);
+            let mut result = import_mrpack_reader(
+                std::io::Cursor::new(bytes),
+                fallback_name,
+                Some(archive_sha256),
+                Some((pack, archive_plan)),
+                instances_root,
+                None,
+                None,
+                Some(strip_origin_url(&archive_plan.archive.url)),
+                pack.override_policy,
+                name_override,
+                false,
+                false,
+                ctx,
+                None,
+            )?;
+            result.warnings.extend(pack.archive_warnings.iter().cloned());
+            Ok(result)
+        }
+    }
+}
+
+pub(crate) fn import_provider_pack_with(
+    pack: &ProviderPackImport,
+    plan: &PackPlan,
+    instances_root: &Path,
+    name_override: Option<&str>,
+    ctx: Option<&Ctx>,
+    fetch_file: impl Fn(&PlannedDownload, &ProviderPackImport) -> LauncherResult<Vec<u8>>,
+) -> LauncherResult<ImportResult> {
+    let instance_name = apply_name_override(plan.name.clone(), name_override);
     let target = prepare_import_target(instances_root, &instance_name)?;
 
     let result = (|| -> LauncherResult<usize> {
         let mut imported = 0usize;
         for file in &plan.files {
             provider_pack_path_allowed(&file.path, pack.override_policy)?;
-            let bytes = fetch_provider_file(&clients, &file.download, pack)?;
+            let bytes = fetch_file(&file.download, pack)?;
             let dest = file
                 .path
                 .split('/')
@@ -4907,7 +5039,7 @@ pub fn import_provider_pack(
         }
 
         if let Some(overrides) = &plan.overrides {
-            let bytes = fetch_provider_file(&clients, overrides, pack)?;
+            let bytes = fetch_file(overrides, pack)?;
             let archive = target.staging_dir.join(".agora-provider-overrides.zip");
             fs::write(&archive, &bytes).map_err(|e| {
                 import_error("ERR_IMPORT_WRITE", format!("Cannot stage overrides: {e}"))

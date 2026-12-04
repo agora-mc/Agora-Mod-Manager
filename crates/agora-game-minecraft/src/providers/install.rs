@@ -20,6 +20,8 @@ pub(crate) use agora_core::providers::{
     authorize_plan, judge_plan, parse_item_id, PlanAuthorization, ProviderRegistry, ResolveRequest,
     SecurityNote,
 };
+#[cfg(test)]
+pub(crate) use agora_core::providers::{ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage};
 use agora_core::registry::{RegistryItem, RegistryService};
 use agora_game_api::GameHost;
 use agora_plugin_api::provider::{DependencyKind, FilePlan, InstallPlan};
@@ -421,22 +423,34 @@ pub(crate) fn authorize_pack_import(
 ) -> LauncherResult<crate::import::ProviderPackImport> {
     let descriptor = registry.usable(provider_id)?.descriptor();
     let authorization = authorize_plan(ctx, &plan, &descriptor.download_hosts, allow_unverified)?;
-    let InstallPlan::Pack(pack) = plan else {
-        return Err(LauncherError::Generic {
-            code: "ERR_NOT_A_PACK".into(),
-            message: format!(
-                "{} describes this as a single file; install it into an instance.",
-                descriptor.title
-            ),
-        });
+    let plan = match plan {
+        InstallPlan::Pack(pack) => crate::import::ProviderPackPlan::Pack(pack),
+        InstallPlan::PackArchive(archive) => crate::import::ProviderPackPlan::Archive(archive),
+        InstallPlan::File(_) => {
+            return Err(LauncherError::Generic {
+                code: "ERR_NOT_A_PACK".into(),
+                message: format!(
+                    "{} describes this as a single file; install it into an instance.",
+                    descriptor.title
+                ),
+            });
+        }
     };
     Ok(crate::import::ProviderPackImport {
         provider_id: provider_id.to_string(),
         provider_title: descriptor.title,
         project_id: project_id.to_string(),
-        plan: pack,
+        plan,
         download_hosts: descriptor.download_hosts,
         low_security_accepted: authorization.is_low_security(),
+        archive_warnings: authorization
+            .warnings
+            .into_iter()
+            .map(|note| format!("{}: {}.", note.url_host, note.reason))
+            .chain(authorization.low_security.into_iter().map(|note| {
+                format!("{} has no published hash.", note.url_host)
+            }))
+            .collect(),
         override_policy: crate::override_sanitizer::OverridePolicy::from_settings(ctx),
     })
 }
@@ -719,6 +733,16 @@ pub async fn preview(
                 .clone()
                 .unwrap_or_else(|| pack.version_id.clone()),
             pack.files.len() + usize::from(pack.overrides.is_some()),
+        ),
+        InstallPlan::PackArchive(pack) => (
+            "pack",
+            pack.name
+                .clone()
+                .unwrap_or_else(|| pack.archive.filename.clone()),
+            pack.version_number
+                .clone()
+                .unwrap_or_else(|| pack.version_id.clone()),
+            1,
         ),
     };
     Ok(PlanPreview {
