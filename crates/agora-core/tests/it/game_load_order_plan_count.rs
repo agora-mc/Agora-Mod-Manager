@@ -2,8 +2,8 @@
 //!
 //! The desktop's plugin list, check, move and sort each read the installed plugins from a
 //! deployment plan, which costs 15-30 s on a 368-mod profile. A command that reads the order twice
-//! (a move, then the order it shows) must plan once. The planner's call counter is process-wide,
-//! so this file holds one test only: nothing else in the binary runs beside it.
+//! (a move, then the order it shows) must plan once. The planner's call counter lives on the
+//! test's own context, so other tests in the binary cannot move it.
 
 use std::sync::Arc;
 

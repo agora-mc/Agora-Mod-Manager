@@ -1,7 +1,7 @@
 //! How many times one launch preparation runs the planner (MASTER_SPEC §26.5).
 //!
-//! The planner's call counter is process-wide, so this file holds one test only: nothing else in
-//! the binary runs beside it.
+//! The planner's call counter lives on the test's own context, so other tests in the binary
+//! cannot move it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
