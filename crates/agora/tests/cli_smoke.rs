@@ -104,6 +104,75 @@ fn plugin_restore_reaches_the_committed_journal_before_startup_recovery() {
     );
 }
 
+/// A command that stopped because it needs the person's agreement changed
+/// nothing, and a script has to be able to tell that from "done": the decision
+/// code, 71, plus one JSON envelope on stderr naming what is asked.
+#[test]
+fn a_plugin_consent_stop_exits_with_the_decision_code() {
+    use agora_core::plugins::install::InstallCrashPoint;
+    let (data, conn) = interrupted_plugin_upgrade(InstallCrashPoint::Committed);
+    let journal = || {
+        conn.query_row(
+            "SELECT document FROM plugin_install_journal WHERE plugin_id = 'test.recovery'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    };
+    let before = journal().expect("the interrupted upgrade is journalled");
+
+    let refused = agora(
+        data.path(),
+        &["plugin", "recover", "test.recovery", "--restore"],
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(71),
+        "a consent stop is the decision code, not success: {}\n{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("Nothing was changed"),
+        "the text stays: {}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert_eq!(
+        journal().as_deref(),
+        Some(before.as_str()),
+        "nothing may change without --yes"
+    );
+
+    let refused_json = agora(
+        data.path(),
+        &["--json", "plugin", "recover", "test.recovery", "--restore"],
+    );
+    assert_eq!(refused_json.status.code(), Some(71));
+    assert!(
+        refused_json.stdout.is_empty(),
+        "stdout carries a successful result only: {}",
+        String::from_utf8_lossy(&refused_json.stdout)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&refused_json.stderr).expect("one JSON envelope on stderr");
+    assert_eq!(envelope["status"], "needs_consent");
+    assert_eq!(envelope["exitCode"], 71);
+    assert_eq!(envelope["pluginId"], "test.recovery");
+    assert_eq!(journal().as_deref(), Some(before.as_str()));
+
+    let applied = agora(
+        data.path(),
+        &["plugin", "recover", "test.recovery", "--restore", "--yes"],
+    );
+    assert!(
+        applied.status.success(),
+        "with --yes the recovery runs: {}\n{}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(journal(), None, "the recovery clears the journal");
+}
+
 #[test]
 fn plugin_restore_refuses_without_touching_cleanup_in_progress() {
     use agora_core::plugins::install::InstallCrashPoint;

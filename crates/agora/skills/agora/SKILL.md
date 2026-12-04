@@ -364,7 +364,7 @@ person first, and remind them that worlds are not in automatic snapshots.
 | `20`, `21` | Offline or download failed | Ask whether they are online, or whether Lockdown Mode or Privacy settings block it. |
 | `30`–`34` | Integrity or disk failure | Do not work around it. A hash mismatch means the file is not what its source published. |
 | `40` | Sign-in required | Only matters for direct launch. Have them launch from the app. |
-| `71` | A decision is needed | Read the message: a FOMOD installer, or a file to fetch by hand. Show the next command, and ask first. |
+| `71` | A decision is needed, and nothing was applied | Read the message: a FOMOD installer, a file to fetch by hand, or a plugin asking for permissions (or code) nobody has agreed to yet. Show the next command, and ask the person first. Never pass `--yes` for them, and never report a `71` as done. |
 | `90`–`94` | Blocked by network policy | The person's Privacy settings forbid that host. Tell them rather than looking for a way around. |
 
 Several errors share a range, so read the error text too. For anything else, the full reference
