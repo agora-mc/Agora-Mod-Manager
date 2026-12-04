@@ -3708,7 +3708,7 @@ fn raw_modrinth_artifact(
         .project_id
         .clone()
         .ok_or_else(|| LauncherError::Generic {
-            code: "ERR_PROJECT_ID_MISSING".into(),
+            code: "ERR_MODRINTH_METADATA".into(),
             message: format!(
                 "Modrinth did not say which project {} belongs to, so Agora cannot record what it installed.",
                 candidate.filename
