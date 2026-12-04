@@ -1520,91 +1520,60 @@ fn health_from_inventory(
             }
 
             for target_provider in target_providers {
-                // Version evaluation is shared by hard and soft paths.
-                //
-                // When the target mod's version is known AND the declaration
-                // carries an explicit range, we evaluate whether the installed
-                // version falls inside it:
-                //   - Matched (range covers the installed version):
-                //       hard → blocker; soft → warning.
-                //   - Unconditional (no range at all — e.g. `"*"`):
-                //       hard → blocker; soft → warning.
-                //   - NotMatched (range explicitly excludes the installed version):
-                //       NO finding at all. If a mod says "I break versions <2.0"
-                //       and the installed target is 2.5, the incompatibility simply
-                //       does not apply — surfacing a warning would be noise.
-                //
-                // When the target version is unknown, we can't evaluate: unconditional
-                // declarations still fire (safety default); conditional ones are
-                // dropped (better silence than a possibly-wrong warning).
+                // One evaluation, shared with the pack planner:
+                //   - Applies: hard → blocker; soft → warning;
+                //   - DoesNotApply: NO finding. If a mod says "I break versions
+                //     <2.0" and the installed target is 2.5, the incompatibility
+                //     simply does not apply — surfacing a warning would be noise;
+                //   - CannotTell (unknown target version with a conditional range,
+                //     or a range Agora cannot interpret): dropped here rather than
+                //     risk a possibly-wrong warning.
                 let target_version = target_provider.version.as_deref();
-                let vmatch = match target_version {
-                    Some(ver) => agora_core::version_match::evaluate_version_match(
-                        &decl.version_ranges,
-                        ver,
-                        decl.source.is_fabric_grammar(),
-                    ),
-                    None => {
-                        if is_unconditional(&decl.version_ranges) {
-                            version_match::VersionMatch::Unconditional
-                        } else {
-                            // Unknown version + conditional range: can't confirm, so
-                            // skip rather than risk a false-positive warning.
-                            continue;
-                        }
-                    }
-                };
-
-                match vmatch {
-                    version_match::VersionMatch::NotMatched => {
-                        // Installed version is outside the declared incompatible
-                        // range → the declaration does not apply. No finding.
+                match incompatibility_verdict(decl, target_version) {
+                    IncompatibilityVerdict::Applies => {}
+                    IncompatibilityVerdict::DoesNotApply | IncompatibilityVerdict::CannotTell => {
                         continue;
                     }
-                    version_match::VersionMatch::Matched
-                    | version_match::VersionMatch::Unconditional
-                        if decl.source.is_hard() =>
-                    {
-                        let version_detail =
-                            incompatibility_version_detail(&decl.version_ranges, target_version);
-                        blockers.push(Blocker {
-                        kind: BlockerKind::IncompatibleMod,
-                        mod_id: Some(decl.mod_id.clone()),
-                        filename: Some(source.clone()),
-                        message: format!(
-                            "'{}' declares an incompatibility with '{}' in '{}'{}, and both are installed.",
-                            source, decl.mod_id, target_provider.owner_filename, version_detail
-                        ),
-                        suggested_action: Some(format!(
-                            "Remove '{}' or '{}' to resolve the conflict.",
-                            source, target_provider.owner_filename
-                        )),
-                        loader_compatibility: None,
-                        missing_file: None,
-                    });
-                    }
-                    version_match::VersionMatch::Matched
-                    | version_match::VersionMatch::Unconditional => {
-                        // Soft incompatibility (Fabric `conflicts`, NeoForge
-                        // `discouraged`, or legacy backfilled entries) whose range
-                        // matches or is unconditional: warning, never a blocker.
-                        let version_detail =
-                            incompatibility_version_detail(&decl.version_ranges, target_version);
-                        warnings.push(Warning {
-                        kind: WarningKind::IncompatibleModSoft,
-                        mod_id: Some(decl.mod_id.clone()),
-                        filename: Some(source.clone()),
-                        message: format!(
-                            "'{}' may conflict with '{}' in '{}'{}, (soft incompatibility). The mod may still function; review before launch.",
-                            source, decl.mod_id, target_provider.owner_filename, version_detail
-                        ),
-                        suggested_action: Some(format!(
-                            "If you experience issues, remove '{}' or '{}'.",
-                            source, target_provider.owner_filename
-                        )),
-                        loader_compatibility: None,
-                    });
-                    }
+                }
+
+                if decl.source.is_hard() {
+                    let version_detail =
+                        incompatibility_version_detail(&decl.version_ranges, target_version);
+                    blockers.push(Blocker {
+                    kind: BlockerKind::IncompatibleMod,
+                    mod_id: Some(decl.mod_id.clone()),
+                    filename: Some(source.clone()),
+                    message: format!(
+                        "'{}' declares an incompatibility with '{}' in '{}'{}, and both are installed.",
+                        source, decl.mod_id, target_provider.owner_filename, version_detail
+                    ),
+                    suggested_action: Some(format!(
+                        "Remove '{}' or '{}' to resolve the conflict.",
+                        source, target_provider.owner_filename
+                    )),
+                    loader_compatibility: None,
+                    missing_file: None,
+                });
+                } else {
+                    // Soft incompatibility (Fabric `conflicts`, NeoForge
+                    // `discouraged`, or legacy backfilled entries) whose range
+                    // matches or is unconditional: warning, never a blocker.
+                    let version_detail =
+                        incompatibility_version_detail(&decl.version_ranges, target_version);
+                    warnings.push(Warning {
+                    kind: WarningKind::IncompatibleModSoft,
+                    mod_id: Some(decl.mod_id.clone()),
+                    filename: Some(source.clone()),
+                    message: format!(
+                        "'{}' may conflict with '{}' in '{}'{}, (soft incompatibility). The mod may still function; review before launch.",
+                        source, decl.mod_id, target_provider.owner_filename, version_detail
+                    ),
+                    suggested_action: Some(format!(
+                        "If you experience issues, remove '{}' or '{}'.",
+                        source, target_provider.owner_filename
+                    )),
+                    loader_compatibility: None,
+                });
                 }
             }
         }
