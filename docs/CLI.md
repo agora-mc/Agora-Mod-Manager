@@ -135,6 +135,24 @@ Execute only after reviewing the plan:
 agora mod install sodium <INSTANCE_ID>
 ```
 
+A successful install prints the mod you asked for with its version, then the
+dependencies the same install brought along. The plan may list a dependency's
+file first, so the message never names one dependency and another's version:
+
+```text
+Installed modmenu-15.0.0.jar (15.0.0)
+Also installed 2 dependencies: fabric-api-0.116.18+1.21.1.jar, placeholder-api-2.4.1.jar
+```
+
+`--json` reports the same facts as `filename`, `version` and `dependencies`.
+
+`--source modrinth` accepts a Modrinth project slug or project id, and `-v`
+accepts a version id, a version number or a file name. Agora records the
+identity Modrinth itself returns (the version object's `project_id`), not the
+spelling you typed, so a mod installed this way and the same mod arriving in a
+pack are recognised as one item. An entry installed before Agora did this keeps
+the identity it recorded.
+
 A download whose bytes do not match a curator pin, or the hash Agora recorded when the same release file was installed before, is refused with `ERR_HASH_CONFIRMATION_REQUIRED`. The message names the file, the expected and downloaded SHA-256, and the source of the expectation. Check the file yourself, then install it anyway with `--install-anyway`. A mismatch with the hash the source published cannot be overridden. A file whose source published no checksum installs with a notice, and is recorded as not verified.
 
 ```bash
@@ -645,7 +663,7 @@ Common planning options:
 
 `mod remove` stops when the file is a required dependency of another installed mod. `--remove-anyway` accepts that for the file being removed (and nothing else), prints a warning naming the mods that lose their dependency, and leaves the instance with a health alert until the dependency is restored. It cannot be combined with `--abort-conflicts`.
 
-The default source is Agora's curated strategy. Use `--source modrinth` only when the optional Modrinth integration and its network permissions are enabled.
+The default source is Agora's curated strategy. Use `--source modrinth` only when the optional Modrinth integration and its network permissions are enabled. A raw Modrinth install records the project id Modrinth returns as the item's identity, whichever spelling (`modmenu` or `mOgUt4GM`) the project was named by; a version Agora cannot tie to a project id is refused rather than recorded under the name you typed.
 
 `mod enable` and `mod disable` fail with a clear error and a nonzero exit when the named file does not exist. Confirm the filename with `mod list` if the error is unexpected.
 
