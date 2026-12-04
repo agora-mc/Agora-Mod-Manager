@@ -3,6 +3,7 @@
 
 use agora_core::ctx::Ctx;
 use agora_core::game_discovery::custom_folders;
+use agora_game_api::InstallId;
 use clap::Subcommand;
 
 #[derive(Subcommand)]
@@ -75,11 +76,37 @@ pub fn run_games_folder(action: FolderCmd, ctx: &Ctx, json: bool) -> anyhow::Res
 pub(crate) fn run_discover(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let report = agora_core::game_discovery::discover_with_folders(&ctx.paths);
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&discovery_json(&report)?)?
+        );
     } else {
         print_discovery_report(&report);
     }
     Ok(())
+}
+
+/// The discovery report with each install's id, which is what `games instance create` takes. The
+/// rest is the report itself, so nothing a reader had before is lost.
+fn discovery_json(
+    report: &agora_core::game_discovery::DiscoveryReport,
+) -> anyhow::Result<serde_json::Value> {
+    let mut installs = Vec::new();
+    for install in &report.installs {
+        let mut value = serde_json::to_value(install)?;
+        let id = install_id(install);
+        value["install_id"] = serde_json::json!(id.as_str());
+        installs.push(value);
+    }
+    Ok(serde_json::json!({
+        "installs": installs,
+        "warnings": report.warnings,
+    }))
+}
+
+/// The id `games instance create` and an instance's install refer to.
+fn install_id(install: &agora_core::game_discovery::DiscoveredInstall) -> InstallId {
+    agora_core::game_registry::make_install_id(&install.store, &install.product)
 }
 
 pub(crate) fn run_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
@@ -135,12 +162,19 @@ fn print_discovery_report(report: &agora_core::game_discovery::DiscoveryReport) 
                 })
                 .count();
 
+            // The id is what `games instance create` takes, so it is shown beside the name rather
+            // than left for the reader to find in `games list`.
             if add_on_count == 0 {
-                println!("  - {}", bg.name);
+                println!("  - {} [{}]", bg.name, install_id(bg));
             } else if add_on_count == 1 {
-                println!("  - {} (1 add-on)", bg.name);
+                println!("  - {} [{}] (1 add-on)", bg.name, install_id(bg));
             } else {
-                println!("  - {} ({} add-ons)", bg.name, add_on_count);
+                println!(
+                    "  - {} [{}] ({} add-ons)",
+                    bg.name,
+                    install_id(bg),
+                    add_on_count
+                );
             }
         }
     }
@@ -155,7 +189,7 @@ fn print_discovery_report(report: &agora_core::game_discovery::DiscoveryReport) 
         found_any = true;
         println!("Tools ({}):", tools.len());
         for tool in tools {
-            println!("  - {} ({})", tool.name, tool.store);
+            println!("  - {} ({}) [{}]", tool.name, tool.store, install_id(tool));
         }
     }
 
