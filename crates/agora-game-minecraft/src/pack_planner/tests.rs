@@ -720,6 +720,64 @@ fn declared_incompatibilities_are_evaluated_against_the_installed_version() {
     assert!(unknown(&plan).is_empty(), "{:?}", unknown(&plan));
 }
 
+/// Owner decision 2026-12-04: an installed mod the pack ships at another version
+/// is a mod decision, whichever way the versions differ and whichever
+/// dependency installed it. The default keeps the installed file.
+#[test]
+fn an_installed_mod_at_another_version_is_a_decision_that_keeps_it() {
+    for (installed, shipped) in [("0.116.18", "0.104.0"), ("0.100.0", "0.104.0")] {
+        let mut fixture = Fixture::default();
+        let mut api = entry("fabric-api", installed);
+        api.installed_as_dependency = true;
+        fixture.install(api.clone(), false);
+        let packed = entry("fabric-api", shipped);
+        let change = Change::Add {
+            member: member("a", std::slice::from_ref(&packed), vec![]),
+            entries: vec![packed.clone()],
+        };
+
+        let plan = fixture.plan(change.clone(), &ReviewChoices::default());
+        let Decision::Version {
+            identity,
+            reason: VersionReason::DifferentVersions,
+            default,
+            options,
+            ..
+        } = &plan.decisions[0]
+        else {
+            panic!("expected a version decision, got {:?}", plan.decisions);
+        };
+        assert_eq!(default.as_deref(), Some(api.sha256.as_str()));
+        assert!(options.contains(&Some(packed.sha256.clone())));
+        assert!(plan.applicable);
+        assert!(plan
+            .issues
+            .iter()
+            .any(|issue| matches!(issue, Issue::VersionDifference { .. })));
+        // Applying the review as it stands leaves the installed file in place.
+        assert_eq!(plan.entries[0].sha256, api.sha256);
+        assert!(plan.files.contains_key(&entry_path(&api)));
+        assert!(!plan.files.contains_key(&entry_path(&packed)));
+
+        // Choosing the pack's version replaces it, and keeps the file it
+        // displaces so removing the pack can put it back.
+        let mut choices = ReviewChoices::default();
+        choices
+            .versions
+            .insert(identity.clone(), Some(packed.sha256.clone()));
+        let plan = fixture.plan(change, &choices);
+        assert_eq!(plan.entries[0].sha256, packed.sha256);
+        assert!(plan.files.contains_key(&entry_path(&packed)));
+        assert!(!plan.files.contains_key(&entry_path(&api)));
+        assert!(plan
+            .pack_state
+            .displaced_player_versions
+            .values()
+            .flatten()
+            .any(|entry| entry.sha256 == api.sha256));
+    }
+}
+
 #[test]
 fn declining_a_member_file_preserves_its_bytes_for_local_restore() {
     let mut fixture = Fixture::default();
