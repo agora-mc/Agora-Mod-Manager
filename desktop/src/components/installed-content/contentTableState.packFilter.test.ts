@@ -41,11 +41,12 @@ const COMBAT = row('combat.jar', 'Better Combat');
 const JOURNEYMAP = row('journeymap.jar', 'JourneyMap');
 const ROWS = [SODIUM, COMBAT, JOURNEYMAP];
 
-const OWNER: Record<string, string> = {
-  'sodium.jar': 'Fabulously Optimized',
-  'combat.jar': 'Better Combat Kit',
+/** The members claiming each file, as the page reads them from the packs. */
+const CLAIMANTS: Record<string, string[]> = {
+  'sodium.jar': ['fabulously-optimized'],
+  'combat.jar': ['kit-1'],
 };
-const ownerOf = (entry: InstalledContentRow) => OWNER[entry.filename] ?? null;
+const claimantsOf = (entry: InstalledContentRow) => CLAIMANTS[entry.filename] ?? [];
 
 const filters = (pack: string, overrides: Partial<ContentFilters> = {}): ContentFilters => ({
   categories: [],
@@ -60,31 +61,47 @@ const names = (rows: InstalledContentRow[]) => rows.map((entry) => entry.display
 
 describe('the Pack filter', () => {
   it('shows every row on All', () => {
-    expect(names(filterInstalledContent(ROWS, filters('all'), ownerOf)))
+    expect(names(filterInstalledContent(ROWS, filters('all'), claimantsOf)))
       .toEqual(['Sodium', 'Better Combat', 'JourneyMap']);
   });
 
-  it('shows only the rows no pack owns on Yours', () => {
-    expect(names(filterInstalledContent(ROWS, filters('yours'), ownerOf))).toEqual(['JourneyMap']);
+  it('shows only the rows no pack claims on Yours', () => {
+    expect(names(filterInstalledContent(ROWS, filters('yours'), claimantsOf))).toEqual(['JourneyMap']);
   });
 
-  it('shows only one pack’s rows when a pack is chosen', () => {
-    expect(names(filterInstalledContent(ROWS, filters('Fabulously Optimized'), ownerOf))).toEqual(['Sodium']);
+  it('shows a row whose claimants include the chosen member', () => {
+    expect(names(filterInstalledContent(ROWS, filters('fabulously-optimized'), claimantsOf))).toEqual(['Sodium']);
+    expect(names(filterInstalledContent(ROWS, filters('kit-1'), claimantsOf))).toEqual(['Better Combat']);
+  });
+
+  it('shows a file two packs claim under each of them', () => {
+    const shared = (entry: InstalledContentRow) => entry.filename === 'sodium.jar'
+      ? ['fabulously-optimized', 'kit-1']
+      : claimantsOf(entry);
+    expect(names(filterInstalledContent([SODIUM], filters('fabulously-optimized'), shared))).toEqual(['Sodium']);
+    expect(names(filterInstalledContent([SODIUM], filters('kit-1'), shared))).toEqual(['Sodium']);
+  });
+
+  it('does not treat a pack titled Yours as the player’s own rows', () => {
+    const cozy = row('cozy.jar', 'Cozy');
+    const claimedByYours = () => ['yours-pack'];
+    expect(filterInstalledContent([cozy], filters('yours'), claimedByYours)).toEqual([]);
+    expect(names(filterInstalledContent([cozy], filters('yours-pack'), claimedByYours))).toEqual(['Cozy']);
   });
 
   it('combines with the text filter', () => {
     const searched = searchInstalledContent(ROWS, 'combat');
-    expect(names(filterInstalledContent(searched, filters('all'), ownerOf))).toEqual(['Better Combat']);
-    expect(filterInstalledContent(searched, filters('Fabulously Optimized'), ownerOf)).toEqual([]);
-    expect(names(filterInstalledContent(searched, filters('Better Combat Kit'), ownerOf))).toEqual(['Better Combat']);
+    expect(names(filterInstalledContent(searched, filters('all'), claimantsOf))).toEqual(['Better Combat']);
+    expect(filterInstalledContent(searched, filters('fabulously-optimized'), claimantsOf)).toEqual([]);
+    expect(names(filterInstalledContent(searched, filters('kit-1'), claimantsOf))).toEqual(['Better Combat']);
   });
 
   it('combines with the other filters', () => {
     const disabled = { ...SODIUM, key: 'mod:sodium.jar:off', enabled: false };
     const rows = [disabled, COMBAT];
-    expect(names(filterInstalledContent(rows, filters('Fabulously Optimized', { enabled: 'enabled' }), ownerOf)))
+    expect(names(filterInstalledContent(rows, filters('fabulously-optimized', { enabled: 'enabled' }), claimantsOf)))
       .toEqual([]);
-    expect(names(filterInstalledContent(rows, filters('Fabulously Optimized', { enabled: 'disabled' }), ownerOf)))
+    expect(names(filterInstalledContent(rows, filters('fabulously-optimized', { enabled: 'disabled' }), claimantsOf)))
       .toEqual(['Sodium']);
   });
 });

@@ -324,7 +324,7 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
               {shownQuestions.length > 0 && (
                 <Section title="Questions" hint="These have no default. Answer each one before applying.">
                   {shownQuestions.map((decision, index) => (
-                    <QuestionRow key={index} decision={decision} choices={choices} disabled={working} onAnswer={(next) => void answer(next)} />
+                    <QuestionRow key={index} decision={decision} choices={choices} overrides={overrides} disabled={working} onAnswer={(next) => void answer(next)} />
                   ))}
                 </Section>
               )}
@@ -589,9 +589,11 @@ function ChangeBadge({ change }: { change: PackChange['change'] }) {
   return <span className={cn('w-16 shrink-0 rounded-full border px-2 py-0.5 text-center text-[10px] font-semibold uppercase', style)}>{label}</span>;
 }
 
-function QuestionRow({ decision, choices, disabled, onAnswer }: {
+function QuestionRow({ decision, choices, overrides, disabled, onAnswer }: {
   decision: PackDecision;
   choices: PackChoices;
+  /** The refusals the player has overridden; a running game rules out a migration. */
+  overrides: PackOverrides;
   disabled: boolean;
   onAnswer: (next: PackChoices) => void;
 }) {
@@ -634,8 +636,20 @@ function QuestionRow({ decision, choices, disabled, onAnswer }: {
     case 'packPinMismatch': {
       const target = pinsText(decision.members[0]?.pins ?? { minecraft: null, loader: null, loader_version: null }) ?? 'the pack’s version';
       const here = pinsText(decision.instance) ?? 'this instance’s version';
+      // A migration never runs while the game is open (`pack_service.rs`: apply refuses it), so
+      // once the player chose to change the files of a running game, moving is not possible.
+      // Move cannot already be chosen here: the override only comes from a refused plan, and a
+      // refused plan has no answers yet.
+      const moveBlocked = overrides.allowWhileRunning;
       const options = decision.options.map((value: PinMismatch) => value === 'migrate'
-        ? { value, label: `Move this instance to ${target}`, description: 'Your other packs and mods are checked for the new version first. A snapshot is always taken.' }
+        ? {
+            value,
+            label: `Move this instance to ${target}`,
+            description: moveBlocked
+              ? 'Close the game to move this instance; then review again.'
+              : 'Your other packs and mods are checked for the new version first. A snapshot is always taken.',
+            disabled: moveBlocked,
+          }
         : { value, label: `Adapt the pack to ${here}`, description: 'Each of the pack’s mods is matched to your version. Some may have no match and are left out.' });
       return (
         <div className="space-y-2 rounded-md border border-border px-3 py-2">

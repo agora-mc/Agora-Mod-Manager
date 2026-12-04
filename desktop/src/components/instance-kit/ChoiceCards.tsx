@@ -16,6 +16,8 @@ export interface ChoiceOption<Value extends string> {
   /** What choosing it gives and costs, in a sentence or two. Not shown when `compact`. */
   description?: ReactNode;
   recommended?: boolean;
+  /** This option alone cannot be chosen right now; the others still can. */
+  disabled?: boolean;
 }
 
 /** "Label (recommended)", for a `<select>` option where a badge cannot go. */
@@ -66,7 +68,13 @@ export function ChoiceCards<Value extends string>({
         : 0;
     if (step === 0 || options.length === 0) return;
     event.preventDefault();
-    const next = (index + step + options.length) % options.length;
+    // An option that cannot be chosen is stepped over rather than landed on.
+    let next = index;
+    for (let taken = 0; taken < options.length; taken += 1) {
+      next = (next + step + options.length) % options.length;
+      if (!options[next].disabled) break;
+    }
+    if (options[next].disabled) return;
     onChange(options[next].value);
     refs.current[next]?.focus();
   };
@@ -91,7 +99,7 @@ export function ChoiceCards<Value extends string>({
             role="radio"
             aria-checked={chosen}
             tabIndex={index === tabStop ? 0 : -1}
-            disabled={disabled}
+            disabled={disabled || option.disabled}
             onClick={() => onChange(option.value)}
             onKeyDown={(event) => move(event, index)}
             data-recommended={option.recommended || undefined}

@@ -22,13 +22,13 @@ export function searchInstalledContent(rows: InstalledContentRow[], query: strin
 }
 
 /**
- * The rows the filters keep. `packOwnerOf` answers which pack installed a row:
- * the Pack filter needs it, and the other filters do not.
+ * The rows the filters keep. `packClaimantIdsForRow` answers which packs ship a
+ * row's file: the Pack filter needs it, and the other filters do not.
  */
 export function filterInstalledContent(
   rows: InstalledContentRow[],
   filters: ContentFilters,
-  packOwnerOf?: (row: InstalledContentRow) => string | null,
+  packClaimantIdsForRow?: (row: InstalledContentRow) => readonly string[],
 ): InstalledContentRow[] {
   return rows.filter((row) => {
     if (filters.categories.length > 0 && !filters.categories.some((category) => row.categories.includes(category))) return false;
@@ -38,8 +38,9 @@ export function filterInstalledContent(
     if (filters.enabled === 'disabled' && row.enabled) return false;
     if (filters.enabled === 'missing' && row.file_present) return false;
     if (filters.pack !== 'all') {
-      const owner = packOwnerOf?.(row) ?? null;
-      if (filters.pack === 'yours' ? owner !== null : owner !== filters.pack) return false;
+      // A file two packs ship belongs to both, so either one's filter shows it.
+      const claimants = packClaimantIdsForRow?.(row) ?? [];
+      if (filters.pack === 'yours' ? claimants.length > 0 : !claimants.includes(filters.pack)) return false;
     }
     return true;
   });
