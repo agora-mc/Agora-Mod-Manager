@@ -619,6 +619,108 @@ fn checks_dependency_versions_across_incoming_and_existing_content() {
 }
 
 #[test]
+fn declared_incompatibilities_are_evaluated_against_the_installed_version() {
+    use crate::health::dependency_ops::{IncompatibilityDecl, IncompatibilitySource};
+
+    let decl = |id: &str, range: &str| IncompatibilityDecl {
+        declaring_mod_id: Some("sodium".into()),
+        mod_id: id.into(),
+        version_ranges: vec![range.into()],
+        source: IncompatibilitySource::FabricBreaks,
+    };
+    // Sodium 0.6.0-beta.1's real `breaks` block against the versions the pack
+    // the owner merged on 2026-12-04 ships; none of those ranges holds.
+    let add = |decls: Vec<IncompatibilityDecl>, flat: Vec<&str>, iris: &str| {
+        let mut fixture = Fixture::default();
+        let mut entries = Vec::new();
+        for (id, version) in [
+            ("sodium", "0.6.0-beta.1"),
+            ("iris", iris),
+            ("reeses-sodium-options", "1.8.0+mc1.21.1"),
+        ] {
+            let mut target = entry(id, version);
+            target.sha256 = format!("{id}-jar");
+            entries.push(target);
+        }
+        let sodium = &mut entries[0];
+        sodium.incompatible_deps = flat.iter().map(|id| (*id).into()).collect();
+        fixture.metadata.insert(
+            sodium.sha256.clone(),
+            JarDeps {
+                mod_jar_id: Some("sodium".into()),
+                incompatible_deps: flat.iter().map(|id| (*id).into()).collect(),
+                incompatibility_decls: decls,
+                ..JarDeps::default()
+            },
+        );
+        for target in &entries[1..] {
+            fixture.metadata.insert(
+                target.sha256.clone(),
+                JarDeps {
+                    mod_jar_id: target.mod_jar_id.clone(),
+                    ..JarDeps::default()
+                },
+            );
+        }
+        let change = Change::Add {
+            member: member("pack", &entries, vec![]),
+            entries,
+        };
+        fixture.plan(change, &ReviewChoices::default())
+    };
+    let broken = |plan: &Plan| {
+        plan.issues
+            .iter()
+            .filter_map(|issue| match issue {
+                Issue::DeclaredIncompatibility { incompatible, .. } => Some(incompatible.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let unknown = |plan: &Plan| {
+        plan.issues
+            .iter()
+            .filter_map(|issue| match issue {
+                Issue::CannotVerify {
+                    dependency: Some(dependency),
+                    ..
+                } => Some(dependency.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let real = vec![
+        decl("iris", "<=1.7.3"),
+        decl("reeses-sodium-options", "<=1.7.3"),
+        decl("sodium-extra", "<=0.5.7"),
+    ];
+    for (iris, expected) in [
+        ("1.8.0-beta.3+mc1.21.1", Vec::<String>::new()),
+        ("1.7.3", vec!["iris".to_string()]),
+    ] {
+        let plan = add(real.clone(), vec!["iris"], iris);
+        assert_eq!(broken(&plan), expected, "iris {iris}");
+        assert!(
+            unknown(&plan).is_empty(),
+            "iris {iris}: {:?}",
+            unknown(&plan)
+        );
+    }
+
+    // A declaration Agora cannot interpret is "could not tell", never broken.
+    let plan = add(vec![decl("iris", ">1.x")], vec![], "1.8.0-beta.3+mc1.21.1");
+    assert!(broken(&plan).is_empty(), "{:?}", broken(&plan));
+    assert_eq!(unknown(&plan), ["iris".to_string()]);
+
+    // An older parse carries only the flat list: no ranges to evaluate, so it is
+    // health's soft warning, not a review blocker.
+    let plan = add(vec![], vec!["iris"], "1.8.0-beta.3+mc1.21.1");
+    assert!(broken(&plan).is_empty(), "{:?}", broken(&plan));
+    assert!(unknown(&plan).is_empty(), "{:?}", unknown(&plan));
+}
+
+#[test]
 fn declining_a_member_file_preserves_its_bytes_for_local_restore() {
     let mut fixture = Fixture::default();
     fixture.add_member(member("a", &[], vec![file(CONFIG, "a")]), vec![]);
