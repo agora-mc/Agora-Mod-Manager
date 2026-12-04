@@ -7,8 +7,6 @@
 //! call counter is process-wide, so this file holds one test only: nothing else in the binary runs
 //! beside it.
 
-#![cfg(windows)]
-
 use std::path::PathBuf;
 use std::sync::Arc;
 

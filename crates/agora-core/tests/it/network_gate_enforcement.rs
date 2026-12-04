@@ -97,7 +97,7 @@ async fn the_gate_refuses_requests_carrying_custom_headers() {
 /// production.
 #[test]
 fn every_request_path_in_the_http_module_consults_the_gate() {
-    let source = include_str!("../src/http_client.rs");
+    let source = include_str!("../../src/http_client.rs");
     let gated = source.matches("clients.authorize(category)?").count();
     assert!(
         gated >= 4,

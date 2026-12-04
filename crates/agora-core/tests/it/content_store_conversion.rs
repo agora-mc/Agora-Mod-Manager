@@ -20,9 +20,7 @@ use agora_core::process_session_manager::ProcessSession;
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 
-#[allow(dead_code)]
-#[path = "common/data_root.rs"]
-mod data_root;
+use crate::common::data_root;
 use data_root::DataRoot;
 fn test_ctx() -> (DataRoot, Ctx) {
     let tmp = DataRoot::new();

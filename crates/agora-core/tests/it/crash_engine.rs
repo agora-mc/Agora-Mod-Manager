@@ -354,14 +354,16 @@ fn the_same_finding_in_two_files_appears_once_with_evidence_from_both() {
 fn example(name: &str) -> String {
     let path = match name {
         "minecraft.pack" => {
-            include_str!("../../agora-game-api/tests/crash_examples/minecraft.pack.json")
+            include_str!("../../../agora-game-api/tests/crash_examples/minecraft.pack.json")
         }
         "minecraft.output" => {
-            include_str!("../../agora-game-api/tests/crash_examples/minecraft.output.json")
+            include_str!("../../../agora-game-api/tests/crash_examples/minecraft.output.json")
         }
-        "skyrim.pack" => include_str!("../../agora-game-api/tests/crash_examples/skyrim.pack.json"),
+        "skyrim.pack" => {
+            include_str!("../../../agora-game-api/tests/crash_examples/skyrim.pack.json")
+        }
         "skyrim.output" => {
-            include_str!("../../agora-game-api/tests/crash_examples/skyrim.output.json")
+            include_str!("../../../agora-game-api/tests/crash_examples/skyrim.output.json")
         }
         _ => panic!("unknown example {name}"),
     };

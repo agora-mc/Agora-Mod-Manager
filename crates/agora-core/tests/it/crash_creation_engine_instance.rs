@@ -3,8 +3,7 @@
 //! `very_likely`; without one the same log names nothing new and no inspector runs. Every name here
 //! is invented.
 
-#[path = "common/dll.rs"]
-mod dll_fixture;
+use crate::dll as dll_fixture;
 
 use agora_core::crash_engine::attribution::{InstanceView, LayerOwner, LayerView, Resolver};
 use agora_core::crash_engine::{

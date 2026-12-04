@@ -5,8 +5,6 @@
 //! The package's rules, script format, script rule and classify hook are exercised through the
 //! real QuickJS host, so a hook that never reached it cannot pass.
 
-#![cfg(windows)]
-
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
