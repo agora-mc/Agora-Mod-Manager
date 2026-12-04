@@ -90,6 +90,7 @@ pub struct ProviderRelease {
 pub struct PackService {
     ctx: Ctx,
     allow_while_running: bool,
+    undo_snapshot: Option<bool>,
     migration_services: mismatch::Services,
 }
 
@@ -134,6 +135,7 @@ impl PackService {
             migration_services: mismatch::Services::live(&ctx),
             ctx,
             allow_while_running: false,
+            undo_snapshot: None,
         }
     }
 
@@ -154,6 +156,15 @@ impl PackService {
 
     pub fn with_allow_while_running(mut self, allow: bool) -> Self {
         self.allow_while_running = allow;
+        self
+    }
+
+    /// Whether this change takes an undo snapshot before it writes, answered for this change only
+    /// (the review's "Take a snapshot first" box, CLI `--snapshot` / `--no-snapshot`). `None`
+    /// follows the `snapshot_before_pack_changes` setting. A change that migrates the instance
+    /// always takes one: its rollback restores from it.
+    pub fn with_undo_snapshot(mut self, choice: Option<bool>) -> Self {
+        self.undo_snapshot = choice;
         self
     }
 
@@ -585,7 +596,7 @@ impl PackService {
                 Some(&self.ctx),
             )?;
             apply_desired(
-                MergeMode::Ordinary(Some(&self.ctx)),
+                MergeMode::Ordinary(Some(&self.ctx), self.undo_snapshot),
                 &guard,
                 &mut conn,
                 &reviewed.dir,
@@ -1951,7 +1962,9 @@ impl From<ChangeFailure> for MergeFailed {
 }
 
 enum MergeMode<'a> {
-    Ordinary(Option<&'a Ctx>),
+    /// The context, and the player's answer for this change's undo snapshot (`None` follows the
+    /// setting).
+    Ordinary(Option<&'a Ctx>, Option<bool>),
     AfterMigration {
         ctx: &'a Ctx,
         parent: &'a SnapshotParent,
@@ -1978,13 +1991,13 @@ fn apply_desired(
             cleanup_pending: false,
         });
     }
-    let (ctx, parent, fail_receipt) = match mode {
-        MergeMode::Ordinary(ctx) => (ctx, None, false),
+    let (ctx, snapshot_choice, parent, fail_receipt) = match mode {
+        MergeMode::Ordinary(ctx, choice) => (ctx, choice, None, false),
         MergeMode::AfterMigration {
             ctx,
             parent,
             fail_receipt,
-        } => (Some(ctx), Some(parent), fail_receipt),
+        } => (Some(ctx), None, Some(parent), fail_receipt),
     };
     let mut desired = plan.files;
     let displaced_prefix = format!("{}/", pack_state::DISPLACED_DIR);
@@ -2028,6 +2041,7 @@ fn apply_desired(
     } else {
         take_undo_snapshot(
             ctx,
+            snapshot_choice,
             dir,
             removals
                 .iter()
@@ -2333,19 +2347,24 @@ pub(super) fn apply_legacy_base(
                 }
             }
         }
-    apply_desired(MergeMode::Ordinary(ctx), guard, conn, dir, &current, &prepared, plan)
+    apply_desired(MergeMode::Ordinary(ctx, None), guard, conn, dir, &current, &prepared, plan)
     })().map_err(MergeFailed::from)
 }
 
+/// `choice` is the player's answer for this one change; `None` follows the setting.
 pub(super) fn take_undo_snapshot<'a>(
     ctx: Option<&Ctx>,
+    choice: Option<bool>,
     dir: &Path,
     paths: impl Iterator<Item = &'a str>,
 ) -> LauncherResult<Option<String>> {
-    if let Some(ctx) = ctx {
-        if !ctx.get_bool_setting(SNAPSHOT_SETTING, true)? {
-            return Ok(None);
-        }
+    let wanted = match (choice, ctx) {
+        (Some(choice), _) => choice,
+        (None, Some(ctx)) => ctx.get_bool_setting(SNAPSHOT_SETTING, true)?,
+        (None, None) => true,
+    };
+    if !wanted {
+        return Ok(None);
     }
     let scope =
         snapshot::recovery_scope_for_writes(crate::snapshot_scope::tracked_entries(), paths)

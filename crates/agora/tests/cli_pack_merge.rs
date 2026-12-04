@@ -988,6 +988,61 @@ fn pack_json_reports_decisions_issues_and_the_outcome() {
     );
 }
 
+/// `--no-snapshot` skips the undo point the setting asks for, for this change only; `--snapshot`
+/// takes one the setting turned off. The JSON outcome says which happened.
+#[test]
+fn pack_snapshot_flags_answer_for_one_change() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(&data_dir, "snap", &[installed("config/a.toml", "a = 1")]);
+    let first = build_mrpack(
+        &data_dir,
+        "snap-first",
+        &[pack_file("config/first.toml", b"x = 1", None)],
+    );
+    let skipped = parse_json(&run_agora_json(
+        &data_dir,
+        &[
+            "pack",
+            "add",
+            "snap",
+            &arg(&first),
+            "--yes",
+            "--no-snapshot",
+        ],
+    ));
+    assert_eq!(skipped["status"], "applied", "{skipped}");
+    assert!(skipped["outcome"]["snapshotId"].is_null(), "{skipped}");
+
+    assert_success(&run_agora(
+        &data_dir,
+        &["settings", "set", "snapshot_before_pack_changes", "false"],
+    ));
+    let second = build_mrpack(
+        &data_dir,
+        "snap-second",
+        &[pack_file("config/second.toml", b"y = 1", None)],
+    );
+    let taken = parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "add", "snap", &arg(&second), "--yes", "--snapshot"],
+    ));
+    assert_eq!(taken["status"], "applied", "{taken}");
+    assert!(taken["outcome"]["snapshotId"].is_string(), "{taken}");
+
+    let both = run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "add",
+            "snap",
+            &arg(&second),
+            "--snapshot",
+            "--no-snapshot",
+        ],
+    );
+    assert!(!both.status.success(), "the two flags conflict");
+}
+
 // ---------------------------------------------------------------------------
 // remove / detach
 // ---------------------------------------------------------------------------

@@ -1004,6 +1004,7 @@ agora pack detach <INSTANCE> <MEMBER> --yes
 | `--take-pack-files` | Take the pack's file wherever it ships a different one |
 | `--allow-broken` | Apply even though a required dependency or one of the pack's own pins does not hold. Never implied by the other flags |
 | `--while-running` | Allow this change while the game is running, on every changing command (`pack add`, `pack update`, `pack remove`, `pack detach`, `pack install <MANIFEST> <INSTANCE>`, `pack curated`). The running game keeps the files it already opened, and the instance lock is still taken |
+| `--snapshot` / `--no-snapshot` | Take, or skip, the undo snapshot for this change only. Without either, the setting `snapshot_before_pack_changes` (on by default) decides. A migration always takes one |
 | `--migrate` | Move the instance to the incoming pack's exact Minecraft version and loader build, then merge. Takes an undo snapshot even when pack snapshots are disabled |
 | `--adapt` | Resolve the incoming pack's mods for the instance's runtime. The review lists unavailable mods and content whose compatibility could not be checked |
 | `--same-mod <ID>=same\|different` | Answer one look-alike question (repeatable) |

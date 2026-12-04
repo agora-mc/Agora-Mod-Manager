@@ -14,8 +14,8 @@ use agora_core::pack_state::{
     self, ContentIdentity, PackMember, PackPins, PackRole, SameModAnswer,
 };
 use agora_game_minecraft::pack_planner::{
-    Decision, Issue, LocalArchiveChoice, PathVersion, PinMismatchChoice, Plan, ReviewChoices,
-    VersionReason,
+    ChangeKind, Decision, Issue, LocalArchiveChoice, PathVersion, PinMismatchChoice, Plan,
+    ReviewChoices, VersionReason,
 };
 use agora_game_minecraft::pack_service::{
     CatalogSelection, PackApplyOutcome, PackOperation, PackService, ProviderRelease,
@@ -150,6 +150,14 @@ pub struct ChangeFlags {
     /// Allow this change while the game is running.
     #[arg(long)]
     pub while_running: bool,
+    /// Take an undo snapshot before this change, even if the setting
+    /// `snapshot_before_pack_changes` is off.
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip the undo snapshot for this change, even if the setting asks for one. A change that
+    /// migrates the instance always takes one.
+    #[arg(long)]
+    pub no_snapshot: bool,
     /// Move the instance to the incoming pack's exact runtime pins, then merge.
     #[arg(long, conflicts_with = "adapt")]
     pub migrate: bool,
@@ -171,6 +179,17 @@ pub struct ChangeFlags {
     /// Exclude a mod using the key printed in the review (repeatable).
     #[arg(long, value_name = "KEY")]
     pub exclude_mod: Vec<String>,
+}
+
+impl ChangeFlags {
+    /// The player's answer for this change's undo snapshot; `None` follows the setting.
+    fn undo_snapshot(&self) -> Option<bool> {
+        match (self.snapshot, self.no_snapshot) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) async fn run(
@@ -696,7 +715,7 @@ async fn finish_reviewed(
         );
     }
 
-    let outcome = apply(ctx, instance, reviewed).await?;
+    let outcome = apply(ctx, instance, reviewed, flags.undo_snapshot()).await?;
     if json {
         review["status"] = serde_json::json!("applied");
         review["outcome"] = outcome_value(&outcome);
@@ -726,14 +745,19 @@ async fn apply(
     ctx: &Ctx,
     instance: &str,
     reviewed: ReviewedPackPlan,
+    undo_snapshot: Option<bool>,
 ) -> anyhow::Result<PackApplyOutcome> {
     let ctx = ctx.clone();
     let instance = instance.to_string();
-    tokio::task::spawn_blocking(move || PackService::new(ctx).apply(&reviewed))
-        .await
-        .map_err(|error| anyhow::anyhow!("Pack apply task failed: {error}"))?
-        .map_err(anyhow::Error::from)
-        .map_err(|error| anyhow::anyhow!("{error} (the change to '{instance}' was not applied)"))
+    tokio::task::spawn_blocking(move || {
+        PackService::new(ctx)
+            .with_undo_snapshot(undo_snapshot)
+            .apply(&reviewed)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("Pack apply task failed: {error}"))?
+    .map_err(anyhow::Error::from)
+    .map_err(|error| anyhow::anyhow!("{error} (the change to '{instance}' was not applied)"))
 }
 
 fn instance_dir(ctx: &Ctx, instance: &str) -> anyhow::Result<PathBuf> {
@@ -999,6 +1023,7 @@ fn print_review(instance: &str, change: Change, target: &str, reviewed: &Reviewe
         println!("This pack is already installed at this revision; nothing would change.");
         return;
     }
+    print_changes(plan);
     print_versions(plan);
     print_files(plan);
     print_same_mod(plan);
@@ -1057,6 +1082,20 @@ fn print_review(instance: &str, change: Change, target: &str, reviewed: &Reviewe
             "This change cannot be applied yet: see the questions and problems below."
         }
     );
+}
+
+/// What the plan, as answered so far, adds, updates and removes, one path per line.
+fn print_changes(plan: &Plan) {
+    let counted = |kind: ChangeKind| plan.changes.iter().filter(|c| c.kind == kind).count();
+    println!(
+        "Files: {} added, {} updated, {} removed.",
+        counted(ChangeKind::Added),
+        counted(ChangeKind::Updated),
+        counted(ChangeKind::Removed)
+    );
+    for change in &plan.changes {
+        println!("  {} {}", change.kind.as_str(), change.path);
+    }
 }
 
 fn count(plan: &Plan, wanted: impl Fn(&Decision) -> bool) -> usize {
@@ -1431,6 +1470,11 @@ fn review_json(instance: &str, change: Change, target: &str, plan: &Plan) -> ser
         "decisions": plan.decisions.iter().map(decision_json).collect::<Vec<_>>(),
         "issues": plan.issues.iter().map(issue_json).collect::<Vec<_>>(),
         "blockers": blockers(plan),
+        "changes": plan
+            .changes
+            .iter()
+            .map(|change| serde_json::json!({ "path": change.path, "change": change.kind.as_str() }))
+            .collect::<Vec<_>>(),
     })
 }
 

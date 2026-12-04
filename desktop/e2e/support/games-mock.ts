@@ -99,6 +99,7 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
           applicable: false,
           broken: false,
           alreadyInstalled: false,
+          changes: [{ path: 'mods/sodium.jar', change: 'updated' }],
           decisions: [
             {
               kind: 'version',

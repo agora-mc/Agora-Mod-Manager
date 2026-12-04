@@ -363,6 +363,68 @@ pub struct Plan {
     pub already_installed: bool,
     pub broken: bool,
     pub applicable: bool,
+    /// Each file this plan writes or removes, compared with the instance as it was read, sorted
+    /// by path. What the review shows; apply derives its own writes from `files`.
+    pub changes: Vec<PlannedChange>,
+}
+
+/// One file a plan writes or removes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedChange {
+    pub path: String,
+    pub kind: ChangeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Updated,
+    Removed,
+}
+
+impl ChangeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Updated => "updated",
+            Self::Removed => "removed",
+        }
+    }
+}
+
+/// The files `files` writes or removes compared with `inventory`, the same comparison apply makes.
+/// The kept-aside store (`.agora-displaced/`) is left out: it is Agora's bookkeeping, not content.
+fn planned_changes(
+    inventory: &BTreeMap<String, String>,
+    files: &BTreeMap<String, DesiredFile>,
+) -> Vec<PlannedChange> {
+    let displaced = format!("{DISPLACED_DIR}/");
+    let mut changes: Vec<PlannedChange> = files
+        .iter()
+        .filter_map(|(path, file)| {
+            match inventory.get(path) {
+                None => Some(ChangeKind::Added),
+                Some(sha256) if *sha256 != file.sha256 => Some(ChangeKind::Updated),
+                Some(_) => None,
+            }
+            .map(|kind| PlannedChange {
+                path: path.clone(),
+                kind,
+            })
+        })
+        .chain(
+            inventory
+                .keys()
+                .filter(|path| !files.contains_key(*path))
+                .map(|path| PlannedChange {
+                    path: path.clone(),
+                    kind: ChangeKind::Removed,
+                }),
+        )
+        .filter(|change| !change.path.starts_with(&displaced))
+        .collect();
+    changes.sort_by(|left, right| left.path.cmp(&right.path));
+    changes
 }
 
 struct Transition<'a> {
@@ -714,6 +776,7 @@ pub fn plan_pack_change(
             already_installed: transition.already_installed,
             broken: false,
             applicable: true,
+            changes: Vec::new(),
         },
         current,
         choices: &choices,
@@ -760,6 +823,7 @@ pub fn plan_pack_change(
                     Issue::MissingBytes { .. } | Issue::MissingOverride { .. }
                 )
         });
+    planner.plan.changes = planned_changes(planner.current.inventory, &planner.plan.files);
     Ok(planner.plan)
 }
 

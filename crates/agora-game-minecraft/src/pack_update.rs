@@ -1611,9 +1611,13 @@ pub fn apply_merge(
     let planned_writes = planned_write_paths(plan, resolutions);
     let mut state = pack_state::read_instance(instance_dir, conn, instance_id)
         .map_err(|error| error.to_string())?;
-    let snapshot_id =
-        service::take_undo_snapshot(ctx, instance_dir, planned_writes.iter().map(String::as_str))
-            .map_err(|error| error.to_string())?;
+    let snapshot_id = service::take_undo_snapshot(
+        ctx,
+        None,
+        instance_dir,
+        planned_writes.iter().map(String::as_str),
+    )
+    .map_err(|error| error.to_string())?;
     let snapshot_note = snapshot_id
         .as_ref()
         .map_or_else(String::new, |id| format!(" The undo snapshot is {id}."));
