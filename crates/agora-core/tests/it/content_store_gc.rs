@@ -85,6 +85,7 @@ fn write_generic_instance(ctx: &Ctx, id: &str, name: &str, game: &str, item_ids:
         instance_id: id.to_string(),
         name: name.to_string(),
         runtime_identity: None,
+        runtime_source: None,
         base: BaseReference::Unpinned {
             install: InstallId::new("steam:1").unwrap(),
             reason: "test".to_string(),

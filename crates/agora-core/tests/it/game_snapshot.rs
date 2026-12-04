@@ -784,6 +784,7 @@ fn a_backup_with_bytes_round_trips_into_an_empty_data_folder() {
         manifest_version: 1,
         base_id: base_id.to_string(),
         runtime,
+        runtime_source: None,
         mode: agora_game_api::BaseMode::Linked,
         source_install: InstallId::new("steam:489830").unwrap(),
         source_product: None,

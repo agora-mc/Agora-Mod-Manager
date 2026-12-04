@@ -26,6 +26,12 @@ pub(crate) enum GameInstanceCmd {
         /// Include files excluded by the game definition.
         #[arg(long)]
         include_excluded: bool,
+        /// State the game version as X.Y.Z.W.
+        #[arg(long, value_name = "X.Y.Z.W")]
+        game_version: Option<String>,
+        /// Use the stated version even if it disagrees with detection.
+        #[arg(long, requires = "game_version")]
+        allow_version_mismatch: bool,
     },
     /// List all game instances, Minecraft included.
     List,
@@ -255,6 +261,8 @@ pub(crate) fn run_game_instance_command(
             id,
             mode,
             include_excluded,
+            game_version,
+            allow_version_mismatch,
         } => {
             let inventory = agora_core::game_registry::installed_games(ctx);
             let install = inventory
@@ -279,6 +287,19 @@ pub(crate) fn run_game_instance_command(
                 .ok_or_else(|| anyhow::anyhow!("Game definition not found for {}", install.game))?;
             let base_mode: agora_game_api::BaseMode =
                 mode.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let player_install = game_version
+                .as_deref()
+                .map(|version| install.with_player_version(version, allow_version_mismatch))
+                .transpose()
+                .map_err(|error| match error {
+                    agora_core::game_registry::PlayerVersionError::Mismatch { .. } => {
+                        anyhow::anyhow!(
+                            "{error}. Repeat with --allow-version-mismatch to use your version."
+                        )
+                    }
+                    _ => error.into(),
+                })?;
+            let install = player_install.as_ref().unwrap_or(install);
 
             let start = std::time::Instant::now();
             let options = agora_core::game_base::BuildOptions { include_excluded };
@@ -316,15 +337,21 @@ pub(crate) fn run_game_instance_command(
             ) {
                 Ok(rec) => rec,
                 Err(e) => {
+                    let message = match e {
+                        agora_core::game_instance::InstanceError::RuntimeUnidentified(_) => {
+                            format!("{e}. Pass --game-version if you know it.")
+                        }
+                        _ => e.to_string(),
+                    };
                     if json {
                         let out = serde_json::json!({
                             "status": "error",
-                            "error": format!("{e}"),
+                            "error": message,
                             "exitCode": 1,
                         });
                         eprintln!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
-                        eprintln!("Error creating instance: {e}");
+                        eprintln!("Error creating instance: {message}");
                     }
                     std::process::exit(1);
                 }
