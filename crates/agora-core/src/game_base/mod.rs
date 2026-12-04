@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app_paths::AppPaths;
 use crate::game_discovery::volume::VolumeDetector;
-use crate::game_registry::IdentifiedInstall;
+use crate::game_registry::{IdentifiedInstall, RuntimeResolution, PLAYER_VERSION_SOURCE};
 
 pub use agora_game_api::BaseMode;
 
@@ -41,6 +41,9 @@ pub struct BaseManifest {
     pub manifest_version: u32, // 1
     pub base_id: String,
     pub runtime: RuntimeIdentity,
+    /// Recorded for a base built with a player-stated version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_source: Option<String>,
     pub mode: BaseMode,
     pub source_install: InstallId,
     #[serde(default)]
@@ -681,9 +684,9 @@ pub fn build_base_with_frameworks(
     #[cfg(not(debug_assertions))]
     let _ = seams;
     // 1. Runtime must be Identified
-    let runtime = match &install.runtime {
-        crate::game_registry::RuntimeResolution::Identified { runtime, .. } => runtime,
-        crate::game_registry::RuntimeResolution::Unidentified { .. } => {
+    let (runtime, source) = match &install.runtime {
+        RuntimeResolution::Identified { runtime, source } => (runtime, source),
+        RuntimeResolution::Unidentified { .. } => {
             return Err(BaseError::RuntimeUnknown);
         }
     };
@@ -693,6 +696,16 @@ pub fn build_base_with_frameworks(
     // files from the default one, so each gets its own id rather than being
     // answered by whichever was built first.
     let mut base_id = make_base_id(runtime);
+    let runtime_source = if source == PLAYER_VERSION_SOURCE {
+        // A player assertion applies to this install. It must never supply the base for a
+        // detected runtime or for another install that happens to claim the same version.
+        let install_hash = Sha256::digest(install.install_id.as_str().as_bytes());
+        base_id.push_str("_player_");
+        base_id.push_str(&hex::encode(&install_hash[..8]));
+        Some(source.clone())
+    } else {
+        None
+    };
     if mode == BaseMode::Copied {
         base_id.push_str("_copied");
     }
@@ -989,6 +1002,7 @@ pub fn build_base_with_frameworks(
                 manifest_version: 1,
                 base_id: base_id.clone(),
                 runtime: runtime.clone(),
+                runtime_source: runtime_source.clone(),
                 mode,
                 source_install: install.install_id.clone(),
                 source_product: Some(install.discovered.product.clone()),
@@ -1104,6 +1118,7 @@ pub fn build_base_with_frameworks(
         manifest_version: 1,
         base_id: base_id.clone(),
         runtime: runtime.clone(),
+        runtime_source,
         mode,
         source_install: install.install_id.clone(),
         source_product: Some(install.discovered.product.clone()),
