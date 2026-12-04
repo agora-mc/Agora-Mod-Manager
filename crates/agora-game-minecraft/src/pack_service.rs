@@ -92,6 +92,7 @@ pub struct PackService {
     allow_while_running: bool,
     undo_snapshot: Option<bool>,
     migration_services: mismatch::Services,
+    fetcher: Arc<dyn PackFileFetcher>,
 }
 
 /// Holds the exact resolved artifacts and input fingerprint for one review.
@@ -120,6 +121,23 @@ impl ReviewedPackPlan {
     pub fn warnings(&self) -> &[String] {
         &self.effective.warnings
     }
+
+    pub fn incoming_packs(&self) -> Vec<PackReleasePreview> {
+        self.effective
+            .change
+            .incoming_members()
+            .map(|member| PackReleasePreview {
+                name: member.source.display_name.clone(),
+                version: member.revision.version_number.clone().or_else(|| member.revision.version_id.clone()),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PackReleasePreview {
+    pub name: String,
+    pub version: Option<String>,
 }
 
 #[derive(Debug)]
@@ -136,7 +154,14 @@ impl PackService {
             ctx,
             allow_while_running: false,
             undo_snapshot: None,
+            fetcher: Arc::new(NetworkFetcher),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_file_fetcher(mut self, fetcher: Arc<dyn PackFileFetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
     }
 
     #[cfg(test)]
@@ -230,36 +255,9 @@ impl PackService {
         registry: &ProviderRegistry,
         release: ProviderRelease,
     ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_provider_add_inner(instance_id, registry, release, Arc::new(NetworkFetcher))
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn plan_provider_add_with_fetcher(
-        &self,
-        instance_id: &str,
-        registry: &ProviderRegistry,
-        release: ProviderRelease,
-        fetcher: Arc<dyn PackFileFetcher>,
-    ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_provider_add_inner(instance_id, registry, release, fetcher)
-            .await
-    }
-
-    async fn plan_provider_add_inner(
-        &self,
-        instance_id: &str,
-        registry: &ProviderRegistry,
-        release: ProviderRelease,
-        fetcher: Arc<dyn PackFileFetcher>,
-    ) -> LauncherResult<ReviewedPackPlan> {
         let pack = self.resolve_provider(registry, release).await?;
-        self.plan_on_worker_with_fetcher(
-            instance_id,
-            PackOperation::AddProvider(Box::new(pack)),
-            fetcher,
-        )
-        .await
+        self.plan_on_worker(instance_id, PackOperation::AddProvider(Box::new(pack)))
+            .await
     }
 
     /// Review updates from each member's source. An explicit release selects one catalog member.
@@ -270,47 +268,6 @@ impl PackService {
         ids: &[String],
         allow_unverified: bool,
         catalog_release: Option<String>,
-    ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_source_update_inner(
-            instance_id,
-            registry,
-            ids,
-            allow_unverified,
-            catalog_release,
-            Arc::new(NetworkFetcher),
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn plan_source_update_with_fetcher(
-        &self,
-        instance_id: &str,
-        registry: &ProviderRegistry,
-        ids: &[String],
-        allow_unverified: bool,
-        catalog_release: Option<String>,
-        fetcher: Arc<dyn PackFileFetcher>,
-    ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_source_update_inner(
-            instance_id,
-            registry,
-            ids,
-            allow_unverified,
-            catalog_release,
-            fetcher,
-        )
-        .await
-    }
-
-    async fn plan_source_update_inner(
-        &self,
-        instance_id: &str,
-        registry: &ProviderRegistry,
-        ids: &[String],
-        allow_unverified: bool,
-        catalog_release: Option<String>,
-        fetcher: Arc<dyn PackFileFetcher>,
     ) -> LauncherResult<ReviewedPackPlan> {
         if catalog_release.is_some() && ids.len() != 1 {
             return Err(error(
@@ -369,12 +326,8 @@ impl PackService {
                 },
             )));
         }
-        self.plan_on_worker_with_fetcher(
-            &instance_id,
-            PackOperation::UpdateSources(updates),
-            fetcher,
-        )
-        .await
+        self.plan_on_worker(&instance_id, PackOperation::UpdateSources(updates))
+            .await
     }
 
     async fn resolve_provider(
@@ -408,19 +361,9 @@ impl PackService {
         instance_id: &str,
         operation: PackOperation,
     ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_on_worker_with_fetcher(instance_id, operation, Arc::new(NetworkFetcher))
-            .await
-    }
-
-    async fn plan_on_worker_with_fetcher(
-        &self,
-        instance_id: &str,
-        operation: PackOperation,
-        fetcher: Arc<dyn PackFileFetcher>,
-    ) -> LauncherResult<ReviewedPackPlan> {
         let worker = self.clone();
         let id = instance_id.to_owned();
-        tokio::task::spawn_blocking(move || worker.plan_with_fetcher(&id, operation, &*fetcher))
+        tokio::task::spawn_blocking(move || worker.plan(&id, operation))
             .await
             .map_err(|e| error(e.to_string()))?
     }
@@ -430,7 +373,7 @@ impl PackService {
         instance_id: &str,
         operation: PackOperation,
     ) -> LauncherResult<ReviewedPackPlan> {
-        self.plan_with_fetcher(instance_id, operation, &NetworkFetcher)
+        self.plan_with_fetcher(instance_id, operation, &*self.fetcher)
     }
 
     pub(super) fn plan_with_fetcher(
@@ -1532,36 +1475,23 @@ impl Prepared {
         let plan = match &pack.plan {
             ProviderPackPlan::Pack(plan) => plan,
             ProviderPackPlan::Archive(archive_plan) => {
-                if archive_plan.archive.hashes.integrity() == Integrity::None {
-                    self.warnings.push(format!(
-                        "{} from {} has no published hash.",
-                        archive_plan.archive.filename, pack.provider_title
-                    ));
-                }
-                let bytes = fetcher.fetch_launcher(&archive_plan.archive.url)?;
-                crate::providers::install::verify_planned(&bytes, &archive_plan.archive)?;
+                self.warnings.extend(pack.archive_warnings.iter().cloned());
+                let bytes = fetcher.fetch_provider_pack_file(&archive_plan.archive, pack)?;
                 let hash = sha2_256_hex(&bytes);
-                let (theirs, excluded_files) = read_mrpack_bytes(&bytes).map_err(error)?;
+                let (mut theirs, excluded_files) = read_mrpack_bytes(&bytes).map_err(error)?;
                 if theirs.files.is_empty() && excluded_files {
                     return Err(no_installable_archive_files());
+                }
+                if theirs.pack_name.trim().is_empty() {
+                    theirs.pack_name = archive_plan.name.as_ref().unwrap_or(&pack.project_id).clone();
                 }
                 let target = self.stage.0.join(self.members.len().to_string());
                 stage_pack_bytes(&bytes, &target, fetcher).map_err(error)?;
                 let (mut member, entries) = self.staged_mrpack(target, theirs, hash, prior)?;
                 member.source.provider.clone_from(&pack.provider_id);
                 member.source.project = Some(pack.project_id.clone());
-                if member.source.display_name.trim().is_empty() {
-                    member.source.display_name = archive_plan
-                        .name
-                        .clone()
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or_else(|| pack.project_id.clone());
-                }
-                member.revision = PackRevision {
-                    version_id: Some(archive_plan.version_id.clone()),
-                    version_number: archive_plan.version_number.clone(),
-                    archive_sha256: member.revision.archive_sha256,
-                };
+                member.revision.version_id = Some(archive_plan.version_id.clone());
+                member.revision.version_number.clone_from(&archive_plan.version_number);
                 return Ok((member, entries));
             }
         };
@@ -1929,44 +1859,6 @@ impl Capture {
                         .collect();
                 }
             }
-        }
-        if matches!(change, Change::UpdateAll(_))
-            && change.incoming().into_iter().all(|(member, _)| {
-                self.state.members.iter().any(|existing| {
-                    existing.member_id == member.member_id
-                        && !is_recipe(existing)
-                        && existing.revision == member.revision
-                        && (member.revision.version_id.is_some()
-                            || member.revision.archive_sha256.is_some()
-                            || existing.baseline == member.baseline)
-                })
-            })
-        {
-            return Ok(Plan {
-                entries: self.entries.clone(),
-                pack_state: self.state.clone(),
-                files: self
-                    .inventory
-                    .iter()
-                    .map(|(path, sha256)| {
-                        (
-                            path.clone(),
-                            pack_planner::DesiredFile {
-                                sha256: sha256.clone(),
-                                source: FileSource::Live(path.clone()),
-                            },
-                        )
-                    })
-                    .collect(),
-                displace: BTreeMap::new(),
-                decisions: Vec::new(),
-                issues: Vec::new(),
-                fingerprint: self.fingerprint()?,
-                already_installed: true,
-                broken: false,
-                applicable: true,
-                changes: Vec::new(),
-            });
         }
         let mut plan = pack_planner::plan_pack_change(
             CurrentState {

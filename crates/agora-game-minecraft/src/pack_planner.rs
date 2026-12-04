@@ -450,6 +450,23 @@ impl<'a> Transition<'a> {
                 preserve_member(previous, &mut member);
                 resolved.push((previous, member, entries));
             }
+            // An explicit source update to the same archive release leaves the
+            // installed baseline and any local edits alone.
+            if resolved.iter().all(|(previous, member, _)| {
+                member.source.project.is_some()
+                    && member.revision.archive_sha256.is_some()
+                    && previous.revision == member.revision
+                    && previous.baseline == member.baseline
+            }) && !resolved.is_empty()
+            {
+                return Ok(Self {
+                    previous: None,
+                    incoming: None,
+                    detach: false,
+                    already_installed: true,
+                    additional: Vec::new(),
+                });
+            }
             let mut resolved = resolved.into_iter();
             let (previous, member, entries) = resolved.next().ok_or("No pack updates supplied")?;
             return Ok(Self {
@@ -468,11 +485,13 @@ impl<'a> Transition<'a> {
             } => {
                 let existing = state.members.iter().find(|existing| {
                     existing.source.provider == member.source.provider
-                        && (member.source.project.is_some()
-                            && existing.source.project == member.source.project
-                            || member.revision.archive_sha256.is_some()
-                                && existing.revision.archive_sha256
-                                    == member.revision.archive_sha256)
+                        && match &member.source.project {
+                            Some(project) => existing.source.project.as_ref() == Some(project),
+                            None => {
+                                member.revision.archive_sha256.is_some()
+                                    && existing.revision.archive_sha256 == member.revision.archive_sha256
+                            }
+                        }
                 });
                 let same_revision = existing.is_some_and(|existing| {
                     existing.revision == member.revision

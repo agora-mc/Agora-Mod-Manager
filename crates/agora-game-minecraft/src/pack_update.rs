@@ -73,6 +73,7 @@ use agora_core::{
     db::InstancePackFile,
     error::{LauncherError, LauncherResult},
     helpers,
+    providers::verify_planned,
     instance_runtime::InstanceGuard,
     models::{InstalledMod, InstanceManifest, PackOrigin, PackOwnership, PackPlatform},
     pack_state, snapshot,
@@ -2292,13 +2293,6 @@ fn commit_legacy_update(
 pub trait PackFileFetcher: Send + Sync {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
 
-    fn fetch_launcher(&self, url: &str) -> LauncherResult<Vec<u8>> {
-        self.fetch(url).map_err(|message| LauncherError::Generic {
-            code: "ERR_PACK_UPDATE".into(),
-            message,
-        })
-    }
-
     fn fetch_provider_pack_file(
         &self,
         download: &agora_plugin_api::provider::PlannedDownload,
@@ -2315,8 +2309,11 @@ pub trait PackFileFetcher: Send + Sync {
                 ),
             });
         }
-        let bytes = self.fetch_launcher(&download.url)?;
-        crate::providers::install::verify_planned(&bytes, download)?;
+        let bytes = self.fetch(&download.url).map_err(|message| LauncherError::Generic {
+            code: "ERR_PACK_UPDATE".into(),
+            message,
+        })?;
+        verify_planned(&bytes, download)?;
         Ok(bytes)
     }
 }
@@ -2427,24 +2424,14 @@ pub struct NetworkFetcher;
 
 impl PackFileFetcher for NetworkFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
-        self.fetch_launcher(url).map_err(|e| e.to_string())
-    }
-
-    fn fetch_launcher(&self, url: &str) -> LauncherResult<Vec<u8>> {
-        validate_download_url(url).map_err(|message| LauncherError::Generic {
-            code: "ERR_UNTRUSTED_SOURCE".into(),
-            message,
-        })?;
-        let clients =
-            agora_core::game_host::standalone_http().map_err(|e| LauncherError::Generic {
-                code: "ERR_HTTP_CLIENT_INIT".into(),
-                message: format!("Failed to initialize HTTP clients: {}", e.message),
-            })?;
+        validate_download_url(url)?;
+        let clients = agora_core::game_host::standalone_http().map_err(|e| e.message)?;
         crate::host_http::blocking_checked_get_bytes(
             &clients,
             crate::host_http::ClientCategory::Modpack,
             url,
         )
+        .map_err(|e| e.to_string())
     }
 
     fn fetch_provider_pack_file(
