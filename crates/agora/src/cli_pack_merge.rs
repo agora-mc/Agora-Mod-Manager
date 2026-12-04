@@ -112,7 +112,8 @@ pub struct UpdateArgs {
     /// Instance ID.
     pub instance: String,
     /// Member ID to update (repeatable; default: every member). A path to an
-    /// .mrpack here updates the base pack from that archive, as the older form did.
+    /// .mrpack here updates the base pack from that archive, as the older form
+    /// did, or adds it as `pack add` does when the instance has no base.
     pub members: Vec<String>,
     /// Update this member from a local archive instead of its provider.
     #[arg(long, value_name = "ARCHIVE", conflicts_with = "release")]
@@ -123,6 +124,8 @@ pub struct UpdateArgs {
     /// Re-read files from a provider that publish no integrity information, for this command only.
     #[arg(long)]
     pub allow_unverified: bool,
+    #[command(flatten)]
+    pub local: LocalArchiveFlags,
     #[command(flatten)]
     pub change: ChangeFlags,
 }
@@ -578,28 +581,44 @@ async fn update(ctx: &Ctx, args: UpdateArgs, json: bool) -> anyhow::Result<()> {
         }
         // The form `agora pack update <INSTANCE> <MRPACK>` that the CLI
         // documented before merging existed: the archive is the instance's
-        // pack, next release. An instance with no member at all takes the
-        // archive as its first pack, which is what that form did to a pack-free
-        // instance.
+        // pack, next release. Only the pack an instance was created from is its
+        // base, so an instance with none takes the archive exactly as
+        // `pack add` does: a merged member, with `pack add`'s same-name
+        // question. MASTER_SPEC 34.4, owner decision 2026-12-04.
         let archive = PathBuf::from(&args.members[0]);
-        let target = archive.display().to_string();
-        let operation = match base_member_of(ctx, &args.instance)? {
-            Some(member) => PackOperation::UpdateFromFile {
-                member_id: member,
-                archive,
-            },
-            None => PackOperation::Add(archive),
+        return match base_member_of(ctx, &args.instance)? {
+            Some(member) => {
+                let target = archive.display().to_string();
+                finish(
+                    ctx,
+                    &args.instance,
+                    change,
+                    target,
+                    PackOperation::UpdateFromFile {
+                        member_id: member,
+                        archive,
+                    },
+                    &args.change,
+                    json,
+                )
+                .await
+            }
+            None => {
+                add_local(
+                    ctx,
+                    &args.instance,
+                    archive,
+                    false,
+                    &args.local,
+                    &args.change,
+                    json,
+                )
+                .await
+            }
         };
-        return finish(
-            ctx,
-            &args.instance,
-            change,
-            target,
-            operation,
-            &args.change,
-            json,
-        )
-        .await;
+    }
+    if args.local != LocalArchiveFlags::default() {
+        anyhow::bail!("--update-member and --new-member require the older `pack update <INSTANCE> <MRPACK>` form.");
     }
     let target = if args.members.is_empty() {
         "every member".to_string()
