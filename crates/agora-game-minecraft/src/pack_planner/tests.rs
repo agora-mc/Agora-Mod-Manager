@@ -618,6 +618,70 @@ fn checks_dependency_versions_across_incoming_and_existing_content() {
     }
 }
 
+/// A break whose range holds means the loader will refuse to start the game, so
+/// it blocks the review the same way a broken dependency does (owner decision
+/// 2026-12-04), on every layer.
+#[test]
+fn a_declared_incompatibility_that_holds_blocks_until_apply_anyway() {
+    use crate::health::dependency_ops::{IncompatibilityDecl, IncompatibilitySource};
+
+    let mut fixture = Fixture::default();
+    let mut sodium = entry("sodium", "0.6.0-beta.1");
+    sodium.sha256 = "sodium-jar".into();
+    fixture.metadata.insert(
+        sodium.sha256.clone(),
+        JarDeps {
+            mod_jar_id: Some("sodium".into()),
+            incompatible_deps: vec!["iris".into()],
+            incompatibility_decls: vec![IncompatibilityDecl {
+                declaring_mod_id: Some("sodium".into()),
+                mod_id: "iris".into(),
+                version_ranges: vec!["<=1.7.3".into()],
+                source: IncompatibilitySource::FabricBreaks,
+            }],
+            ..JarDeps::default()
+        },
+    );
+    let mut iris = entry("iris", "1.7.0");
+    iris.sha256 = "iris-jar".into();
+    fixture.metadata.insert(
+        iris.sha256.clone(),
+        JarDeps {
+            mod_jar_id: Some("iris".into()),
+            ..JarDeps::default()
+        },
+    );
+    let entries = vec![sodium, iris];
+    let change = Change::Add {
+        member: member("pack", &entries, vec![]),
+        entries,
+    };
+
+    let plan = fixture.plan(change.clone(), &ReviewChoices::default());
+    assert!(plan
+        .issues
+        .iter()
+        .any(|issue| matches!(issue, Issue::DeclaredIncompatibility { .. })));
+    assert!(plan.broken, "a break that holds stops the game starting");
+    assert!(!plan.applicable);
+    let Decision::ApplyAnyway { selected: false } = plan
+        .decisions
+        .iter()
+        .find(|decision| matches!(decision, Decision::ApplyAnyway { .. }))
+        .expect("the review needs an explicit apply anyway")
+    else {
+        panic!("apply anyway must default to declining");
+    };
+
+    let choices = ReviewChoices {
+        apply_anyway: true,
+        ..ReviewChoices::default()
+    };
+    assert!(fixture.plan(change, &choices).applicable);
+}
+
+/// A declaration only applies inside its version range; the pack the owner
+/// merged on 2026-12-04 is outside every one Sodium declares.
 #[test]
 fn declared_incompatibilities_are_evaluated_against_the_installed_version() {
     use crate::health::dependency_ops::{IncompatibilityDecl, IncompatibilitySource};

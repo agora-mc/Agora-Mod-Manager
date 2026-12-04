@@ -175,20 +175,21 @@ export type IssueSeverity = 'blocks' | 'warning' | 'note';
 
 /**
  * How the review shows an issue. 'blocks' is what keeps the planner's `applicable` false (or
- * needs Apply anyway): a broken dependency or pin, missing files, nothing selected, a blocked
- * move. 'warning' does not stop the change but may stop the game. The rest are notes.
+ * needs Apply anyway): a broken dependency or pin, a break whose range holds, missing files,
+ * nothing selected, a blocked move. 'warning' does not stop the change but may stop the game.
+ * The rest are notes.
  */
 export function issueSeverity(issue: PackIssue): IssueSeverity {
   switch (issue.kind) {
     case 'nothingSelected':
     case 'packPinNotMet':
     case 'requiredDependency':
+    case 'declaredIncompatibility':
     case 'missingBytes':
     case 'missingOverride':
     case 'migrationBlocker':
     case 'migrationUnavailable':
       return 'blocks';
-    case 'declaredIncompatibility':
     case 'adaptationUnavailable':
       return 'warning';
     case 'versionDifference':
