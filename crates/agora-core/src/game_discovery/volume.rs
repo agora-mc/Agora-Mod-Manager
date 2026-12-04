@@ -230,7 +230,7 @@ pub fn get_volume_mount_root(path: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         let (probe, _) = unix_volume_probe(path)?;
-        let resolved = unix_resolved(&probe)?;
+        let resolved = unix_resolved(probe)?;
         unix_mount_root(&resolved, unix_device_id(&resolved)?, unix_device_id)
             .map(Path::to_path_buf)
     }
