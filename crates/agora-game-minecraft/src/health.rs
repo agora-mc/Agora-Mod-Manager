@@ -10,8 +10,8 @@ use crate::loader_manifests;
 #[cfg(debug_assertions)]
 use agora_core::db;
 pub(crate) use agora_core::dependency_ops::{
-    self, AliasMap, DependencyDecl, DependencyImportance, IncompatibilityDecl, JarDeps,
-    ProvidedMod, ProvidedModSource,
+    self, AliasMap, DependencyDecl, DependencyImportance, DependencySource, IncompatibilityDecl,
+    IncompatibilitySource, JarDeps, ProvidedMod, ProvidedModSource, VersionGrammar,
 };
 use agora_core::models::{InstalledMod, InstanceManifest};
 use agora_core::registry;
@@ -20,6 +20,7 @@ use agora_core::registry_sync::{open_verified_registry_with_trust, VerifiedRegis
 pub(crate) use agora_core::version_match;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1440,29 +1441,9 @@ fn health_from_inventory(
         // Collect the effective declarations for this jar, backfilling any
         // flat-list ids that are not already represented in the structured
         // decls (legacy parses).
-        let mut effective_decls: Vec<&IncompatibilityDecl> =
-            ij.metadata.incompatibility_decls.iter().collect();
-        let structured_ids: HashSet<String> = ij
-            .metadata
-            .incompatibility_decls
-            .iter()
-            .map(|d| d.mod_id.to_lowercase())
-            .collect();
-        let legacy_backfilled: Vec<agora_core::dependency_ops::IncompatibilityDecl> = ij
-            .metadata
-            .incompatible_deps
-            .iter()
-            .filter(|id| !structured_ids.contains(&id.to_lowercase()))
-            .map(|id| agora_core::dependency_ops::IncompatibilityDecl {
-                declaring_mod_id: source_mod_id.map(str::to_string),
-                mod_id: id.clone(),
-                version_ranges: Vec::new(),
-                source: agora_core::dependency_ops::IncompatibilitySource::ForgeDiscouraged,
-            })
-            .collect();
-        effective_decls.extend(legacy_backfilled.iter());
+        let effective_decls = effective_incompatibility_decls(&ij.metadata);
 
-        for decl in effective_decls {
+        for decl in &effective_decls {
             let incompat_resolved = aliases.resolve_or_self(&decl.mod_id).to_lowercase();
             let declaring_capability = decl
                 .declaring_mod_id
@@ -1870,6 +1851,111 @@ fn is_unconditional(ranges: &[String]) -> bool {
             let t = r.trim();
             t == "*" || t.is_empty() || t == "[,)" || t == "[,]"
         })
+}
+
+/// Every incompatibility declaration one JAR effectively carries.
+///
+/// The structured `incompatibility_decls` plus a backfill for older JAR parses
+/// that populated only the flat `incompatible_deps` list: those carry no
+/// severity or version, so they are soft (never a blocker) and unconditional.
+/// Shared by the health check and the pack planner so one jar is classified the
+/// same way in both.
+pub(crate) fn effective_incompatibility_decls(
+    metadata: &JarDeps,
+) -> Vec<Cow<'_, IncompatibilityDecl>> {
+    let structured: Vec<Cow<'_, IncompatibilityDecl>> = metadata
+        .incompatibility_decls
+        .iter()
+        .map(Cow::Borrowed)
+        .collect();
+    let structured_ids: HashSet<String> = metadata
+        .incompatibility_decls
+        .iter()
+        .map(|decl| decl.mod_id.to_lowercase())
+        .collect();
+    structured
+        .into_iter()
+        .chain(
+            metadata
+                .incompatible_deps
+                .iter()
+                .filter(|id| !structured_ids.contains(&id.to_lowercase()))
+                .map(|id| {
+                    Cow::Owned(IncompatibilityDecl {
+                        declaring_mod_id: metadata.mod_jar_id.clone(),
+                        mod_id: id.clone(),
+                        version_ranges: Vec::new(),
+                        source: IncompatibilitySource::ForgeDiscouraged,
+                    })
+                }),
+        )
+        .collect()
+}
+
+/// Whether a declared incompatibility applies to a provider's version.
+///
+/// `CannotTell` is a fail-closed answer, not "no incompatibility": either the
+/// installed version is unknown while the declaration is conditional, or the
+/// range cannot be interpreted at all. The health check treats it as silence
+/// (a possibly-wrong warning is worse than none) and the pack planner reports
+/// it as `CannotVerify`; neither calls it broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IncompatibilityVerdict {
+    /// The installed version falls inside the declared range.
+    Applies,
+    /// The installed version is explicitly outside the declared range.
+    DoesNotApply,
+    /// The range or the version cannot be interpreted.
+    CannotTell,
+}
+
+/// Evaluate one declaration against one provider's version.
+///
+/// Applicability follows the health check's lenient `evaluate_version_match`,
+/// so the two layers agree on the answer for a jar. The lenient comparator
+/// cannot report a failure, so a declaration whose range the strict parser
+/// rejects is `CannotTell` rather than "does not apply".
+pub(crate) fn incompatibility_verdict(
+    decl: &IncompatibilityDecl,
+    target_version: Option<&str>,
+) -> IncompatibilityVerdict {
+    if is_unconditional(&decl.version_ranges) {
+        return IncompatibilityVerdict::Applies;
+    }
+    let Some(version) = target_version.filter(|version| !version.trim().is_empty()) else {
+        return IncompatibilityVerdict::CannotTell;
+    };
+    let interpreted = crate::health::version_match::evaluate_requirement(
+        &DependencyDecl {
+            declaring_mod_id: decl.declaring_mod_id.clone(),
+            target_id: decl.mod_id.clone(),
+            version_ranges: decl.version_ranges.clone(),
+            importance: DependencyImportance::Required,
+            grammar: if decl.source.is_fabric_grammar() {
+                VersionGrammar::Fabric
+            } else {
+                VersionGrammar::Maven
+            },
+            source: DependencySource::FabricDepends,
+        },
+        version,
+    );
+    if matches!(
+        interpreted,
+        version_match::RequirementEvaluation::Unsupported { .. }
+    ) {
+        return IncompatibilityVerdict::CannotTell;
+    }
+    match version_match::evaluate_version_match(
+        &decl.version_ranges,
+        version,
+        decl.source.is_fabric_grammar(),
+    ) {
+        version_match::VersionMatch::Matched | version_match::VersionMatch::Unconditional => {
+            IncompatibilityVerdict::Applies
+        }
+        version_match::VersionMatch::NotMatched => IncompatibilityVerdict::DoesNotApply,
+    }
 }
 
 fn incompatibility_version_detail(ranges: &[String], target_version: Option<&str>) -> String {
