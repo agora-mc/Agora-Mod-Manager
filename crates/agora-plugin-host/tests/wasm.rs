@@ -536,7 +536,7 @@ fn a_blocking_host_call_is_stopped_by_the_time_limit() {
         &fixture,
         serde_json::json!({
             "module": "sleep.wasm",
-            "stdin": "3000",
+            "stdin": "30000",
             "limits": { "timeoutMs": 200 },
         }),
         None,
@@ -546,8 +546,13 @@ fn a_blocking_host_call_is_stopped_by_the_time_limit() {
     // which the host runs on its own thread. The epoch deadline is only checked
     // when wasm executes again, so the module outlives its 200 ms limit by the
     // whole sleep. A sandbox that promises a time limit must not allow this.
+    //
+    // The timed call also starts the script, which a loaded machine can stall
+    // for seconds before the module's clock starts (4.6 s once, in a full
+    // gate). So the sleep is long and the bound is half of it: a stopped module
+    // returns in about 200 ms, a missed deadline takes the whole 30 s.
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(15),
         "the time limit was missed while the module was blocked in a host call: {elapsed:?}"
     );
     assert!(
