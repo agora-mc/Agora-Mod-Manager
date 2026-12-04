@@ -489,7 +489,8 @@ impl<'a> Transition<'a> {
                             Some(project) => existing.source.project.as_ref() == Some(project),
                             None => {
                                 member.revision.archive_sha256.is_some()
-                                    && existing.revision.archive_sha256 == member.revision.archive_sha256
+                                    && existing.revision.archive_sha256
+                                        == member.revision.archive_sha256
                             }
                         }
                 });

@@ -676,15 +676,12 @@ fn cleanup_staging(target: &ImportTarget) {
 /// Publish a completed staged import.  `rename` is atomic because both paths
 /// are direct children of the same instances root.
 fn finalize_import(target: &ImportTarget, archive: Option<&Path>) -> LauncherResult<()> {
-    let archive_sha256 = archive
-        .map(hash_file_sha256)
-        .transpose()
-        .map_err(|error| {
-            import_error(
-                "ERR_PACK_STATE_WRITE",
-                format!("Cannot hash the imported pack archive: {error}"),
-            )
-        })?;
+    let archive_sha256 = archive.map(hash_file_sha256).transpose().map_err(|error| {
+        import_error(
+            "ERR_PACK_STATE_WRITE",
+            format!("Cannot hash the imported pack archive: {error}"),
+        )
+    })?;
     finalize_import_with_hash(target, archive_sha256)
 }
 
@@ -4940,9 +4937,13 @@ pub fn import_provider_pack(
         code: "ERR_HTTP_CLIENT_INIT".into(),
         message: format!("Failed to initialize HTTP clients: {}", e.message),
     })?;
-    import_provider_pack_using(pack, instances_root, name_override, ctx, |download, pack| {
-        fetch_provider_file(&clients, download, pack)
-    })
+    import_provider_pack_using(
+        pack,
+        instances_root,
+        name_override,
+        ctx,
+        |download, pack| fetch_provider_file(&clients, download, pack),
+    )
 }
 
 pub(crate) fn import_provider_pack_using(
@@ -4953,14 +4954,9 @@ pub(crate) fn import_provider_pack_using(
     fetch_file: impl Fn(&PlannedDownload, &ProviderPackImport) -> LauncherResult<Vec<u8>>,
 ) -> LauncherResult<ImportResult> {
     match &pack.plan {
-        ProviderPackPlan::Pack(plan) => import_provider_pack_with(
-            pack,
-            plan,
-            instances_root,
-            name_override,
-            ctx,
-            fetch_file,
-        ),
+        ProviderPackPlan::Pack(plan) => {
+            import_provider_pack_with(pack, plan, instances_root, name_override, ctx, fetch_file)
+        }
         ProviderPackPlan::Archive(archive_plan) => {
             let bytes = fetch_file(&archive_plan.archive, pack)?;
             let archive_sha256 = sha256_hex(&bytes);
@@ -4985,7 +4981,9 @@ pub(crate) fn import_provider_pack_using(
                 ctx,
                 None,
             )?;
-            result.warnings.extend(pack.archive_warnings.iter().cloned());
+            result
+                .warnings
+                .extend(pack.archive_warnings.iter().cloned());
             Ok(result)
         }
     }

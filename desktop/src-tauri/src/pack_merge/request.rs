@@ -10,7 +10,13 @@ pub(super) async fn plan_request(
 ) -> LauncherResult<ReviewedPackPlan> {
     match request.operation.into_plan_request() {
         PlanRequest::Operation(operation) => {
-            plan_operation(ctx, instance_id.into(), operation, request.allow_while_running).await
+            plan_operation(
+                ctx,
+                instance_id.into(),
+                operation,
+                request.allow_while_running,
+            )
+            .await
         }
         PlanRequest::ProviderAdd(release) => {
             service
@@ -40,7 +46,13 @@ pub(super) async fn plan_request(
             release,
         } => {
             service
-                .plan_source_update(instance_id, &registry()?, &members, allow_unverified, release)
+                .plan_source_update(
+                    instance_id,
+                    &registry()?,
+                    &members,
+                    allow_unverified,
+                    release,
+                )
                 .await
         }
     }
@@ -52,11 +64,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_add_provider_modrinth_request_reviews_archive_files_and_release() {
-        use agora_game_minecraft::pack_update::PackFileFetcher;
         use agora_core::providers::{
             ContentProvider, ProviderDescriptor, ProviderOrigin, ProviderPage,
         };
         use agora_game_api::GameHost;
+        use agora_game_minecraft::pack_update::PackFileFetcher;
         use agora_plugin_api::provider::{
             FileHashes, InstallPlan, PackArchivePlan, PlannedDownload, ProjectDetail, ProviderSort,
             ResolveRequest, SearchRequest, VersionsRequest, VersionsResponse,
@@ -123,13 +135,19 @@ mod tests {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         archive.start_file("modrinth.index.json", options).unwrap();
-        serde_json::to_writer(&mut archive, &serde_json::json!({
-            "name": "Fabulously Optimized",
-            "versionId": "pack-internal-version",
-            "files": [],
-            "dependencies": { "minecraft": "1.21", "fabric-loader": "0.15.0" }
-        })).unwrap();
-        archive.start_file("overrides/config/pack.toml", options).unwrap();
+        serde_json::to_writer(
+            &mut archive,
+            &serde_json::json!({
+                "name": "Fabulously Optimized",
+                "versionId": "pack-internal-version",
+                "files": [],
+                "dependencies": { "minecraft": "1.21", "fabric-loader": "0.15.0" }
+            }),
+        )
+        .unwrap();
+        archive
+            .start_file("overrides/config/pack.toml", options)
+            .unwrap();
         archive.write_all(b"fo = 1").unwrap();
         let bytes = archive.finish().unwrap().into_inner();
         let provider = FakeModrinthPack(PlannedDownload {
@@ -180,18 +198,27 @@ mod tests {
             }
         }))
         .expect("frontend addProvider shape");
-        let service = request.service(&ctx).with_file_fetcher(Arc::new(FakeFetcher(bytes)));
+        let service = request
+            .service(&ctx)
+            .with_file_fetcher(Arc::new(FakeFetcher(bytes)));
         let reviewed = plan_request(&ctx, "inst", request, &service, || {
             Ok(ProviderRegistry::from_providers(vec![Arc::new(provider)]))
-        }).await.expect("addProvider reached the archive planner");
+        })
+        .await
+        .expect("addProvider reached the archive planner");
         let preview = serde_json::to_value(plan_view(&reviewed)).unwrap();
         assert_eq!(preview["applicable"], true);
-        assert_eq!(preview["packs"], serde_json::json!([
-            {"name": "Fabulously Optimized", "version": "6.0.0"}
-        ]));
-        assert!(preview["changes"].as_array().unwrap().iter().any(|change| {
-            change["path"] == "config/pack.toml" && change["change"] == "added"
-        }));
+        assert_eq!(
+            preview["packs"],
+            serde_json::json!([
+                {"name": "Fabulously Optimized", "version": "6.0.0"}
+            ])
+        );
+        assert!(preview["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| { change["path"] == "config/pack.toml" && change["change"] == "added" }));
         drop(reviewed);
     }
 }

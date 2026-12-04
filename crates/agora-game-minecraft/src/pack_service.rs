@@ -128,7 +128,11 @@ impl ReviewedPackPlan {
             .incoming_members()
             .map(|member| PackReleasePreview {
                 name: member.source.display_name.clone(),
-                version: member.revision.version_number.clone().or_else(|| member.revision.version_id.clone()),
+                version: member
+                    .revision
+                    .version_number
+                    .clone()
+                    .or_else(|| member.revision.version_id.clone()),
             })
             .collect()
     }
@@ -1481,7 +1485,11 @@ impl Prepared {
                     return Err(no_installable_archive_files());
                 }
                 if theirs.pack_name.trim().is_empty() {
-                    theirs.pack_name = archive_plan.name.as_ref().unwrap_or(&pack.project_id).clone();
+                    theirs.pack_name = archive_plan
+                        .name
+                        .as_ref()
+                        .unwrap_or(&pack.project_id)
+                        .clone();
                 }
                 let target = self.stage.0.join(self.members.len().to_string());
                 stage_pack_bytes(&bytes, &target, fetcher).map_err(error)?;
@@ -1489,7 +1497,10 @@ impl Prepared {
                 member.source.provider.clone_from(&pack.provider_id);
                 member.source.project = Some(pack.project_id.clone());
                 member.revision.version_id = Some(archive_plan.version_id.clone());
-                member.revision.version_number.clone_from(&archive_plan.version_number);
+                member
+                    .revision
+                    .version_number
+                    .clone_from(&archive_plan.version_number);
                 return Ok((member, entries));
             }
         };
