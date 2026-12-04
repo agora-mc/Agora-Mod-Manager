@@ -3155,6 +3155,19 @@ mod tests {
         let manifest: InstanceManifest =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert!(!manifest.is_locked);
+        // Creating an instance from a pack is what makes the pack its base; a
+        // pack added to an existing instance is a merged member (MASTER_SPEC
+        // 34.4, owner decision 2026-12-04).
+        let state =
+            crate::pack_inventory::pack_state::read_existing(&instances_root.join("a-pack"))
+                .unwrap()
+                .expect("an imported pack instance records pack state");
+        assert_eq!(state.members.len(), 1);
+        assert_eq!(
+            state.members[0].role,
+            crate::pack_inventory::pack_state::PackRole::Base
+        );
+        assert_eq!(manifest.pack_origin.unwrap().pack_name, "a-pack");
         assert_eq!(
             fs::read(instances_root.join("keep-me").join("sentinel")).unwrap(),
             b"safe"

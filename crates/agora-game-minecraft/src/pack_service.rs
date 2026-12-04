@@ -1268,12 +1268,10 @@ impl Prepared {
                     },
                 );
             }
-            // Manifest and catalog adds are layers, including on pack-free instances.
-            if state.members.is_empty()
-                && !prepared.manifest_options.contains_key(&member.member_id)
-            {
-                member.role = PackRole::Base;
-            }
+            // Only the pack an instance was created from is its base; every
+            // `pack add`, including the first, is a merged member (owner
+            // decision 2026-12-04). The import path records the base itself
+            // (`pack_state::set_base`).
         }
         Ok(prepared)
     }
