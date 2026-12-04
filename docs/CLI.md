@@ -685,7 +685,7 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 | `agora pack update-preview <INSTANCE> <MRPACK>` | The older name for `pack update <INSTANCE> <MEMBER> --file <MRPACK> --dry-run`: prints that review. Changes nothing |
 | `agora pack list <INSTANCE> [--json]` | List an instance's pack members: role, kit, source, revision, pins and `adapted_to` |
 | `agora pack add <INSTANCE> <ARCHIVE> [flags]` | Merge an `.mrpack`, `.agora-pack.json`, or tier 1/2 manifest into an existing instance |
-| `agora pack add <INSTANCE> --catalog <ID> [--release <R>] [flags]` | Merge a curated catalog pack into an existing instance |
+| `agora pack add <INSTANCE> --catalog <ID> [--release <R>] [--accept-changed] [--allow-unverified] [flags]` | Merge a curated catalog pack into an existing instance |
 | `agora pack add <INSTANCE> --provider <P> --project <ID> [--version <V>] [--allow-unverified] [flags]` | Merge a provider's pack into an existing instance |
 | `agora pack update <INSTANCE> [<MEMBER>...] [flags]` | Update one member, or every member, from its source |
 | `agora pack update <INSTANCE> <MEMBER> --release <R> [flags]` | Move a catalog member to the chosen locked release |
@@ -707,6 +707,8 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 The installer commands are the installers' own documented CLI. Fabric: `server -dir . -mcversion <MC> -loader <LOADER> -downloadMinecraft` (`https://github.com/FabricMC/fabric-installer`, `ServerHandler.java` lines 69-94; the handler name is matched in `Main.java` lines 86-89; it writes `fabric-server-launch.jar`, `ServerInstaller.java` line 61). Quilt: `install server <MC> <LOADER> --install-dir=. --download-server` (`https://github.com/QuiltMC/quilt-installer`, `CliInstaller.java` lines 193-275; it writes `quilt-server-launch.jar`, `InstallServer.java` lines 67-70, 109 and 126-129).
 
 `migrate-data` is a dry-run unless `--yes` is supplied. Read every reported conflict before executing it.
+
+`pack add --catalog` with an entry that pins a provider's modpack makes the same check as `pack install-catalog`: it merges the version the curators pinned, refuses when the provider now serves something else, and `--accept-changed` merges it as it is now, as uncurated content. Such an entry has one version, so `--release` is refused for it. `--allow-unverified` works as it does for `pack add --provider`.
 
 `pack curated` uses the same review and apply as `pack add --catalog`. With no `--release`, it resolves the flexible recipe for the instance. A missing required mod blocks the review. The review lists recommended and optional mods that have no build for the target.
 

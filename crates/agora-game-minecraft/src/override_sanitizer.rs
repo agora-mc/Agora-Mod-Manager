@@ -126,6 +126,11 @@ fn as_created(path: &str) -> &str {
     path.trim_end_matches(['.', ' '])
 }
 
+/// Whether a path, as it would be created on disk, is one of Agora's own files.
+pub(crate) fn owned_by_agora(path: &str) -> bool {
+    is_agora_owned(as_created(path))
+}
+
 pub(crate) fn is_agora_owned(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     AGORA_OWNED_FILES.contains(&lower.as_str())

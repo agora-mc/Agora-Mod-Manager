@@ -174,6 +174,56 @@ impl PackService {
         self.allow_while_running
     }
 
+    /// Merge a catalog pack (`pack add --catalog`). A curated recipe merges as itself. An entry
+    /// whose source is `provider_pack` merges the version the curators pinned, after the same check
+    /// creating an instance from it makes (`install::resolve_catalog_provider_pack`): a plan that is
+    /// no longer the reviewed one is refused unless `accept_changed`, and then it merges as ordinary
+    /// content from its source. Such an entry has exactly one version, so a named release is refused.
+    pub async fn plan_catalog_add(
+        &self,
+        instance_id: &str,
+        registry: &ProviderRegistry,
+        id: &str,
+        selection: CatalogSelection,
+        accept_changed: bool,
+        allow_unverified: bool,
+    ) -> LauncherResult<ReviewedPackPlan> {
+        if let Some(item) = crate::providers::install::catalog_provider_pack_entry(&self.ctx, id) {
+            if let CatalogSelection::Release(release) = &selection {
+                return Err(error(format!(
+                    "'{}' is pinned to one version by the curators, so it has no release '{release}' to choose.",
+                    item.name
+                )));
+            }
+            let (pin, plan) = crate::providers::install::resolve_catalog_provider_pack(
+                &self.ctx,
+                registry,
+                &item,
+                accept_changed,
+            )
+            .await?;
+            let pack = authorize_pack_import(
+                &self.ctx,
+                registry,
+                &pin.provider_id,
+                &pin.project_id,
+                plan,
+                allow_unverified,
+            )?;
+            return self
+                .plan_on_worker(instance_id, PackOperation::AddProvider(Box::new(pack)))
+                .await;
+        }
+        self.plan_on_worker(
+            instance_id,
+            PackOperation::AddCatalog {
+                id: id.to_owned(),
+                selection,
+            },
+        )
+        .await
+    }
+
     pub async fn plan_provider_add(
         &self,
         instance_id: &str,

@@ -16,6 +16,7 @@ import {
   type RegistryItem,
 } from '@/lib/tauri';
 import { PackReviewDialog } from './PackReviewDialog';
+import { packAddRequest } from './packAddRequest';
 
 export interface AddToInstanceDialogProps {
   item: RegistryItem;
@@ -26,35 +27,6 @@ export interface AddToInstanceDialogProps {
   onOpenInstance?: (instanceId: string) => void;
 }
 
-/**
- * `<provider>:<project>@<version>`, the identifier a curated content-source pack carries. The
- * version is the one the curator reviewed, so it is always sent: without it the provider's newest
- * release would be merged instead.
- */
-export function providerSource(identifier: string): { provider: string; project: string; version: string } | null {
-  const colon = identifier.indexOf(':');
-  const at = identifier.lastIndexOf('@');
-  if (colon <= 0 || at <= colon + 1) return null;
-  const source = {
-    provider: identifier.slice(0, colon).trim(),
-    project: identifier.slice(colon + 1, at).trim(),
-    version: identifier.slice(at + 1).trim(),
-  };
-  return source.provider && source.project && source.version ? source : null;
-}
-
-/** The one request that adds this pack, from how it is published. */
-function requestFor(item: RegistryItem): PackPlanRequest | null {
-  if (item.download_strategy !== 'provider_pack') {
-    return { operation: { kind: 'addCatalog', catalog: item.id } };
-  }
-  const source = providerSource(item.source_identifier);
-  if (!source) return null;
-  return {
-    operation: { kind: 'addProvider', provider: source.provider, project: source.project, version: source.version },
-  };
-}
-
 type Phase = 'picking' | 'reviewing' | 'added';
 
 export function AddToInstanceDialog({ item, target, onClose, onOpenInstance }: AddToInstanceDialogProps) {
@@ -62,7 +34,7 @@ export function AddToInstanceDialog({ item, target, onClose, onOpenInstance }: A
   const [error, setError] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>('picking');
   const [chosen, setChosen] = useState<InstanceRow | null>(null);
-  const request = useMemo(() => requestFor(item), [item]);
+  const request = useMemo<PackPlanRequest | null>(() => packAddRequest(item), [item]);
 
   useEffect(() => {
     let cancelled = false;
@@ -92,7 +64,13 @@ export function AddToInstanceDialog({ item, target, onClose, onOpenInstance }: A
         title={`Add ${item.name}`}
         request={request}
         onClose={() => setPhase('picking')}
-        onApplied={() => setPhase('added')}
+        onApplied={() => {
+          // The instance's editor may still be open behind Browse: tell it to read the instance again.
+          window.dispatchEvent(new CustomEvent('agora-instance-content-changed', {
+            detail: { instanceId: chosen.instance_id },
+          }));
+          setPhase('added');
+        }}
       />
     );
   }
@@ -103,14 +81,14 @@ export function AddToInstanceDialog({ item, target, onClose, onOpenInstance }: A
         <DialogTitle>{phase === 'added' ? `Added to ${chosen?.name ?? 'the instance'}.` : `Add ${item.name} to an instance`}</DialogTitle>
         <DialogDescription>
           {phase === 'added'
-            ? 'The pack was merged into the instance. Its files are listed on the instance’s Packs tab.'
+            ? 'The pack was merged into the instance. It is listed on the instance’s Packs tab.'
             : 'The pack merges into the instance you choose. Nothing changes until you review and apply it.'}
         </DialogDescription>
 
         {phase === 'picking' && (
           <>
             {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
-            {!request && <p className="mt-3 text-sm text-destructive">Agora cannot read where this pack comes from.</p>}
+            {!request && <p className="mt-3 text-sm text-destructive">Agora cannot add this pack to an instance yet.</p>}
             {instances === null && <p className="mt-3 text-sm text-muted-foreground">Loading instances…</p>}
             {instances !== null && instances.length === 0 && (
               <p className="mt-3 text-sm text-muted-foreground">No instances yet. Create one from this pack first.</p>
@@ -125,7 +103,7 @@ export function AddToInstanceDialog({ item, target, onClose, onOpenInstance }: A
                     <li key={instance.instance_id}>
                       <button
                         type="button"
-                        disabled={!request}
+                        disabled={!request || instance.is_locked}
                         onClick={() => { setChosen(instance); setPhase('reviewing'); }}
                         data-testid={`add-pack-instance-${instance.instance_id}`}
                         className="w-full rounded-lg border border-transparent px-3 py-2 text-left hover:border-border hover:bg-accent disabled:opacity-50"
@@ -134,6 +112,11 @@ export function AddToInstanceDialog({ item, target, onClose, onOpenInstance }: A
                         {!fits && (
                           <span className="mt-0.5 block text-xs text-muted-foreground">
                             Minecraft {instance.minecraft_version} · {instance.loader} {instance.loader_version}
+                          </span>
+                        )}
+                        {instance.is_locked && (
+                          <span className="mt-0.5 block text-xs text-muted-foreground">
+                            Locked. Unlock it on its page to add packs.
                           </span>
                         )}
                       </button>

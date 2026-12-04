@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { Button } from '@/components/ui/button';
 import { KitBadge } from '@/components/browse/BrowseContextLabels';
 import { browseItems, formatError, type PackPlanRequest, type RegistryItem } from '@/lib/tauri';
+import { packAddRequest } from './packAddRequest';
 
 export interface AddPackDialogProps {
   onClose: () => void;
@@ -20,9 +21,9 @@ export interface AddPackDialogProps {
   onPickFile: () => void;
 }
 
-/** The catalog's packs, Kits first and the rest in the catalog's own order. */
+/** The catalog's packs Agora can merge, Kits first and the rest in the catalog's own order. */
 function kitsFirst(packs: RegistryItem[]): RegistryItem[] {
-  return [...packs].sort((left, right) => Number(right.pack_role === 'kit') - Number(left.pack_role === 'kit'));
+  return packs.filter((pack) => packAddRequest(pack) !== null).sort((left, right) => Number(right.pack_role === 'kit') - Number(left.pack_role === 'kit'));
 }
 
 export function AddPackDialog({ onClose, onChoose, onPickFile }: AddPackDialogProps) {
@@ -84,7 +85,10 @@ export function AddPackDialog({ onClose, onChoose, onPickFile }: AddPackDialogPr
               <li key={pack.id}>
                 <button
                   type="button"
-                  onClick={() => onChoose(`Add ${pack.name}`, { operation: { kind: 'addCatalog', catalog: pack.id } })}
+                  onClick={() => {
+                    const request = packAddRequest(pack);
+                    if (request) onChoose(`Add ${pack.name}`, request);
+                  }}
                   data-testid={`add-pack-${pack.id}`}
                   className="w-full rounded-lg border border-transparent px-3 py-2 text-left hover:border-border hover:bg-accent"
                 >

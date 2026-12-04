@@ -1052,8 +1052,16 @@ pub(crate) async fn run_pack_command(
         } => {
             use agora_game_minecraft::pack_service::CatalogSelection;
             let selection = release.map_or(CatalogSelection::Recipe, CatalogSelection::Release);
-            crate::cli_pack_merge::add_catalog(ctx, &instance, pack, selection, &change, json)
-                .await?;
+            crate::cli_pack_merge::add_catalog(
+                ctx,
+                &instance,
+                pack,
+                selection,
+                crate::cli_pack_merge::CatalogSource::default(),
+                &change,
+                json,
+            )
+            .await?;
         }
         PackCmd::UpdatePreview { instance, mrpack } => {
             pack_update_preview(ctx, &instance, mrpack, output_fmt).await?
