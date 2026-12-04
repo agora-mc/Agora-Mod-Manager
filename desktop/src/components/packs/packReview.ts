@@ -14,6 +14,7 @@ import type {
   PackMember,
   PackPathVersion,
   PackPlanPreview,
+  PackPlanRequest,
 } from '@/lib/tauri';
 
 export type ChangeGroupId = 'mods' | 'resourcepacks' | 'shaders' | 'datapacks' | 'files';
@@ -299,4 +300,32 @@ export function withAllFiles(choices: PackChoices, decisions: readonly FileDecis
     const wanted = side === 'installed' ? decision.installed : decision.incoming;
     return decision.options.includes(wanted) ? withFile(next, decision.path, wanted) : next;
   }, choices);
+}
+
+// ── Overrides a refused review can be retried with ──────────────────────────
+
+/** The two refusals a player may override for one review (`--allow-unverified`, `--while-running`). */
+export interface PackOverrides {
+  allowUnverified: boolean;
+  allowWhileRunning: boolean;
+}
+
+/** The refusal codes the review offers an override for. */
+export const UNVERIFIED_REFUSAL = 'ERR_LOW_SECURITY_DISABLED';
+export const RUNNING_REFUSAL = 'ERR_INSTANCE_RUNNING';
+
+/** Whether this operation downloads from a content source, so it can take files with no hash. */
+export function takesUnverified(request: PackPlanRequest): boolean {
+  const kind = request.operation.kind;
+  return kind === 'addProvider' || kind === 'updateAll' || kind === 'updateMembers';
+}
+
+/** The request with the player's overrides added. An override the operation cannot take is left out. */
+export function withOverrides(request: PackPlanRequest, overrides: PackOverrides): PackPlanRequest {
+  let next = request;
+  if (overrides.allowUnverified && takesUnverified(request)) {
+    next = { ...next, operation: { ...next.operation, allowUnverified: true } as PackPlanRequest['operation'] };
+  }
+  if (overrides.allowWhileRunning) next = { ...next, allowWhileRunning: true };
+  return next;
 }
