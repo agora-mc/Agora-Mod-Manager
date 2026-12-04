@@ -43,6 +43,9 @@ use std::sync::Arc;
 pub struct RawModrinthVersionCandidate {
     pub version: String,
     pub version_id: String,
+    /// The project id Modrinth returns for this version. The player may name a
+    /// project by slug or id, so this is the identity to record.
+    pub project_id: Option<String>,
     pub name: String,
     pub filename: String,
     pub download_url: String,
@@ -202,6 +205,11 @@ struct ModrinthSearchHit {
 #[derive(Deserialize)]
 struct ModrinthApiVersion {
     id: String,
+    /// The project this version belongs to. Modrinth accepts a project slug or
+    /// id in its URLs, so this is the only authoritative answer to "which
+    /// project is this" when the player asked by slug.
+    #[serde(default)]
+    project_id: Option<String>,
     name: Option<String>,
     version_number: String,
     date_published: Option<String>,
@@ -1663,6 +1671,7 @@ impl Resolver {
                     RawModrinthVersionCandidate {
                         version: v.version_number,
                         version_id: v.id,
+                        project_id: v.project_id,
                         name: v.name.unwrap_or_default(),
                         filename,
                         download_url,
@@ -3690,6 +3699,21 @@ fn raw_modrinth_artifact(
     content_type: &str,
     candidate: &RawModrinthVersionCandidate,
 ) -> LauncherResult<ResolvedArtifact> {
+    // The identity of the installed entry. Modrinth accepts a project slug or
+    // id in its URLs, so what the player typed is a search term, not an
+    // identity: a pack records the project id, and a later merge must see one
+    // identity for one mod. Refuse to record a guess when the response did not
+    // name the project.
+    let project_identity = candidate
+        .project_id
+        .clone()
+        .ok_or_else(|| LauncherError::Generic {
+            code: "ERR_PROJECT_ID_MISSING".into(),
+            message: format!(
+                "Modrinth did not say which project {} belongs to, so Agora cannot record what it installed.",
+                candidate.filename
+            ),
+        })?;
     let mut hashes = Vec::new();
     if let Some(sha512) = valid_hash(candidate.sha512.as_deref(), 128) {
         hashes.push(HashedValue {
@@ -3729,7 +3753,7 @@ fn raw_modrinth_artifact(
             provider: None,
             source_type: SourceType::Modrinth,
             registry_id: None,
-            modrinth_id: Some(project_id.to_string()),
+            modrinth_id: Some(project_identity),
             content_type: if content_type.is_empty() {
                 "mod".into()
             } else {
@@ -4314,6 +4338,7 @@ mod tests {
         let candidate = RawModrinthVersionCandidate {
             version: "1.0".into(),
             version_id: "version".into(),
+            project_id: Some("swingthrough-id".into()),
             name: "SwingThrough".into(),
             filename: "swingthrough.jar".into(),
             download_url: "https://cdn.modrinth.com/swingthrough.jar".into(),
@@ -4359,6 +4384,7 @@ mod tests {
         let candidate = RawModrinthVersionCandidate {
             version: "0.6.10".into(),
             version_id: "01J9MODRINTHVERSION".into(),
+            project_id: Some("AANobbMI".into()),
             name: "Sodium".into(),
             filename: "sodium-0.6.10.jar".into(),
             download_url: "https://cdn.modrinth.com/sodium.jar".into(),
@@ -4382,6 +4408,71 @@ mod tests {
         };
         assert_eq!(artifact.version_id, "01J9MODRINTHVERSION");
         assert_eq!(artifact.metadata.version.as_deref(), Some("0.6.10"));
+    }
+
+    /// A Modrinth version object as the API returns it for Mod Menu. The
+    /// player asked for the project by slug (`modmenu`); the response names
+    /// the project by id (`mOgUt4GM`), which is what a pack records.
+    const MOD_MENU_VERSION_RESPONSE: &str = r#"{
+        "id": "xhN1IvHi",
+        "project_id": "mOgUt4GM",
+        "name": "Mod Menu 15.0.0",
+        "version_number": "15.0.0",
+        "version_type": "release",
+        "game_versions": ["1.21.1"],
+        "loaders": ["fabric"],
+        "date_published": "2024-08-08T12:00:00Z",
+        "files": [{
+            "url": "https://cdn.modrinth.com/data/mOgUt4GM/versions/xhN1IvHi/modmenu-15.0.0.jar",
+            "filename": "modmenu-15.0.0.jar",
+            "primary": true,
+            "size": 1000,
+            "hashes": {"sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        }],
+        "dependencies": [{"project_id": "P7dR8mSH", "version_id": null, "dependency_type": "required"}]
+    }"#;
+
+    #[test]
+    fn modrinth_version_response_carries_the_project_id_the_player_did_not_type() {
+        let version: ModrinthApiVersion =
+            serde_json::from_str(MOD_MENU_VERSION_RESPONSE).expect("mocked Modrinth response");
+        assert_eq!(version.project_id.as_deref(), Some("mOgUt4GM"));
+    }
+
+    #[test]
+    fn raw_modrinth_artifact_records_the_project_id_not_the_requested_slug() {
+        let candidate = RawModrinthVersionCandidate {
+            version: "15.0.0".into(),
+            version_id: "xhN1IvHi".into(),
+            project_id: Some("mOgUt4GM".into()),
+            name: "Mod Menu 15.0.0".into(),
+            filename: "modmenu-15.0.0.jar".into(),
+            download_url:
+                "https://cdn.modrinth.com/data/mOgUt4GM/versions/xhN1IvHi/modmenu-15.0.0.jar".into(),
+            sha1: Some("a".repeat(40)),
+            sha512: None,
+            size: Some(1000),
+            dependencies: Vec::new(),
+            mc_versions: vec!["1.21.1".into()],
+            loaders: vec!["fabric".into()],
+            release_date: None,
+            primary: true,
+            changelog: None,
+            is_prerelease: false,
+            version_type: "release".into(),
+        };
+
+        // `mod install modmenu ... --source modrinth`: the player typed a slug.
+        let ResolvedArtifact::Download(artifact) =
+            raw_modrinth_artifact("modmenu", "mod", &candidate).unwrap()
+        else {
+            panic!("expected a downloadable Modrinth artifact");
+        };
+        assert_eq!(
+            artifact.metadata.modrinth_id.as_deref(),
+            Some("mOgUt4GM"),
+            "the recorded identity must be the project id Modrinth returned, not the typed slug"
+        );
     }
 
     // -------------------------------------------------------------------
@@ -5685,6 +5776,7 @@ mod tests {
             RawModrinthVersionCandidate {
                 version: "2.0.0".into(),
                 version_id: "best-available".into(),
+                project_id: Some("dep-project".into()),
                 name: "current".into(),
                 filename: "dep-2.0.0.jar".into(),
                 download_url: "https://example.com/dep-2.0.0.jar".into(),
@@ -5703,6 +5795,7 @@ mod tests {
             RawModrinthVersionCandidate {
                 version: "1.0.0".into(),
                 version_id: "old-pinned".into(),
+                project_id: Some("dep-project".into()),
                 name: "old".into(),
                 filename: "dep-1.0.0.jar".into(),
                 download_url: "https://example.com/dep-1.0.0.jar".into(),
