@@ -3206,6 +3206,14 @@ export interface PackPlanPreview {
   alreadyInstalled: boolean;
   decisions: PackDecision[];
   issues: PackIssue[];
+  /** Each file the plan, as answered so far, writes or removes, sorted by path. */
+  changes: PackChange[];
+}
+
+/** One file a plan writes or removes: `pack_merge::PackChange`. */
+export interface PackChange {
+  path: string;
+  change: 'added' | 'updated' | 'removed';
 }
 
 /** Serialized `pack_merge::PackReview`. An open preview expires 30 minutes after
@@ -3305,9 +3313,15 @@ export const packReplan = (reviewId: string, choices: PackChoices) =>
   invoke<PackReview>('pack_replan', { reviewId, choices });
 
 /** Confirm the revision displayed for this instance. A matching confirmation
- *  spends the review before applying. */
-export const packApply = (reviewId: string, revision: number, instanceId: string) =>
-  invoke<PackApplied>('pack_apply', { reviewId, revision, instanceId });
+ *  spends the review before applying. `snapshot` is the review's "Take a
+ *  snapshot first" box for this change only; omit it to follow the
+ *  `snapshot_before_pack_changes` setting. */
+export const packApply = (
+  reviewId: string,
+  revision: number,
+  instanceId: string,
+  snapshot?: boolean,
+) => invoke<PackApplied>('pack_apply', { reviewId, revision, instanceId, snapshot: snapshot ?? null });
 
 /** Forget an open review without changing the instance. */
 export const packDiscard = (reviewId: string) =>

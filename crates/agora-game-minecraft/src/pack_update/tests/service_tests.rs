@@ -225,6 +225,66 @@ fn local_archive_updates_named_member() {
     assert_eq!(fs::read(dir.join(CONFIG)).unwrap(), b"two");
 }
 
+/// The review lists each file the change writes or removes, so the player sees "adds 1, updates
+/// 1, removes 1" before anything changes. The kept-aside store is bookkeeping and never listed.
+#[test]
+fn the_review_lists_what_the_change_adds_updates_and_removes() {
+    use crate::pack_planner::ChangeKind::{Added, Removed, Updated};
+    fn listed(
+        reviewed: &service::ReviewedPackPlan,
+    ) -> Vec<(String, crate::pack_planner::ChangeKind)> {
+        reviewed
+            .preview()
+            .changes
+            .iter()
+            .map(|change| (change.path.clone(), change.kind))
+            .collect()
+    }
+    let (root, ctx, dir) = fixture();
+    let service = PackService::new(ctx);
+    let first = service
+        .plan(
+            "inst",
+            PackOperation::Add(archive(
+                root.path(),
+                "one",
+                &[(CONFIG, b"one"), ("config/old.toml", b"old")],
+            )),
+        )
+        .unwrap();
+    assert_eq!(
+        listed(&first),
+        [
+            (CONFIG.to_string(), Added),
+            ("config/old.toml".to_string(), Added)
+        ]
+    );
+    service.apply(&first).unwrap();
+    let member = read_state(&dir).members.remove(0);
+
+    let update = service
+        .plan(
+            "inst",
+            PackOperation::UpdateFromFile {
+                member_id: member.member_id,
+                archive: archive(
+                    root.path(),
+                    "two",
+                    &[(CONFIG, b"two"), ("config/new.toml", b"new")],
+                ),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        listed(&update),
+        [
+            (CONFIG.to_string(), Updated),
+            ("config/new.toml".to_string(), Added),
+            ("config/old.toml".to_string(), Removed),
+        ]
+    );
+}
+
 #[test]
 fn readding_local_archive_requires_a_membership_answer() {
     for update in [true, false] {
@@ -1079,6 +1139,53 @@ fn snapshot_setting_skips_the_undo_point() {
     );
     assert!(result.snapshot_id.is_none());
     assert_eq!(fs::read(dir.join(CONFIG)).unwrap(), b"a");
+}
+
+/// The review's "Take a snapshot first" box answers for one change only: unticking it skips the
+/// undo point although the setting asks for one, and the setting is left as it was.
+#[test]
+fn one_change_can_skip_the_undo_point_the_setting_asks_for() {
+    use agora_game_api::GameHost;
+    let (root, ctx, dir) = fixture();
+    let service = PackService::new(ctx.clone()).with_undo_snapshot(Some(false));
+    let result = apply(
+        &service,
+        PackOperation::Add(archive(root.path(), "a", &[(CONFIG, b"a")])),
+    );
+    assert!(result.snapshot_id.is_none());
+    assert_eq!(fs::read(dir.join(CONFIG)).unwrap(), b"a");
+    assert!(ctx
+        .get_bool_setting("snapshot_before_pack_changes", false)
+        .unwrap());
+
+    // Negative control: the same change with no answer follows the setting and takes one.
+    let service = PackService::new(ctx);
+    let result = apply(
+        &service,
+        PackOperation::Add(archive(root.path(), "b", &[("config/second.toml", b"b")])),
+    );
+    assert!(result.snapshot_id.is_some());
+}
+
+/// Ticking the box takes an undo point for this change although the setting turned them off.
+#[test]
+fn one_change_can_ask_for_an_undo_point_the_setting_turns_off() {
+    use agora_game_api::GameHost;
+    let (root, ctx, _dir) = fixture();
+    ctx.set_setting(
+        "snapshot_before_pack_changes",
+        &serde_json::Value::Bool(false),
+    )
+    .unwrap();
+    let service = PackService::new(ctx.clone()).with_undo_snapshot(Some(true));
+    let result = apply(
+        &service,
+        PackOperation::Add(archive(root.path(), "a", &[(CONFIG, b"a")])),
+    );
+    assert!(result.snapshot_id.is_some());
+    assert!(!ctx
+        .get_bool_setting("snapshot_before_pack_changes", true)
+        .unwrap());
 }
 
 #[tokio::test]

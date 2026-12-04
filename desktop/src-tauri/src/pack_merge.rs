@@ -573,6 +573,17 @@ pub struct PackPlanPreview {
     pub already_installed: bool,
     pub decisions: Vec<PackDecision>,
     pub issues: Vec<PackIssue>,
+    /// Each file the plan, as answered so far, writes or removes, sorted by path.
+    pub changes: Vec<PackChange>,
+}
+
+/// One file a plan writes or removes: `pack_planner::PlannedChange`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackChange {
+    pub path: String,
+    /// `added`, `updated` or `removed`.
+    pub change: &'static str,
 }
 
 /// A question the review asks. `options` holds the choices the player may give,
@@ -1005,6 +1016,14 @@ fn plan_view(plan: &Plan) -> PackPlanPreview {
         already_installed: plan.already_installed,
         decisions: plan.decisions.iter().map(decision_view).collect(),
         issues: plan.issues.iter().map(issue_view).collect(),
+        changes: plan
+            .changes
+            .iter()
+            .map(|change| PackChange {
+                path: change.path.clone(),
+                change: change.kind.as_str(),
+            })
+            .collect(),
     }
 }
 
@@ -1205,6 +1224,8 @@ pub async fn pack_replan(
 
 /// Apply the displayed revision of an open review for this instance.
 /// After the confirmation matches, it is spent even if service apply fails.
+/// `snapshot` is the review's "Take a snapshot first" box for this change
+/// only; `None` follows the `snapshot_before_pack_changes` setting.
 #[tauri::command]
 pub async fn pack_apply(
     app: tauri::AppHandle,
@@ -1212,6 +1233,7 @@ pub async fn pack_apply(
     review_id: String,
     revision: u32,
     instance_id: String,
+    snapshot: Option<bool>,
 ) -> LauncherResult<PackApplied> {
     let ctx = crate::core_context(&app)?;
     let reviews = Arc::clone(reviews.inner());
@@ -1222,7 +1244,9 @@ pub async fn pack_apply(
         let scheduler = ctx.task_scheduler.clone();
         scheduler
             .run_blocking(BlockingPriority::UserInitiated, move || {
-                PackService::new(ctx).apply(&reviewed)
+                PackService::new(ctx)
+                    .with_undo_snapshot(snapshot)
+                    .apply(&reviewed)
             })
             .await
             .map_err(|error| generic(ERR_PACK_UPDATE, format!("Pack apply task failed: {error}")))?
