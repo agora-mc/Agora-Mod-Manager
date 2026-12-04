@@ -140,8 +140,7 @@ import { ModGroupDialog } from '../components/ModGroupDialog';
 import { DatapackWorldsDialog } from '../components/DatapackWorldsDialog';
 import { MigrationReportPanel } from '../components/MigrationReportPanel';
 import { PacksPanel } from '../components/packs/PacksPanel';
-import { packNames, packOwnerByFile, packOwnerOf } from '../components/packs/packOwnership';
-import { memberTitle } from '../components/packs/packReview';
+import { packClaimsByFile, packClaimantsOf, packFilterOptions } from '../components/packs/packOwnership';
 import { LaunchHistoryPanel } from '../components/LaunchHistoryPanel';
 import { InstanceIntegrationPanel } from '../components/InstanceIntegrationPanel';
 import { WhyInstalledDialog } from '../components/WhyInstalledDialog';
@@ -514,6 +513,13 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
       .catch(() => { if (!cancelled) setPackMembers([]); });
     return () => { cancelled = true; };
   }, [instanceId]);
+
+  // The Pack filter names one pack. Once that pack is removed or detached from
+  // the instance, the filter goes back to all, so the mods it kept stay visible.
+  useEffect(() => {
+    setModsPackFilter((current) => current === 'all' || current === 'yours'
+      || packMembers.some((member) => member.member_id === current) ? current : 'all');
+  }, [packMembers]);
 
   /** Copy the persisted Java/launch settings into the Java & Args tab's editable state. */
   const seedJavaSettings = (result: InstanceDetail | null) => {
@@ -1615,13 +1621,14 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
     return map;
   }, [displayedContentRows]);
 
-  // Which pack installed each row of the content lists (design §4). A disabled
-  // file is the same file, and a path in another folder answers nothing.
-  const packFileOwners = useMemo(() => packOwnerByFile(packMembers), [packMembers]);
-  const packNamesOfInstance = useMemo(() => packNames(packMembers), [packMembers]);
-  const packOwnerForRow = useCallback(
-    (content: InstalledContentRow) => packOwnerOf(packFileOwners, content.content_type, content.filename),
-    [packFileOwners],
+  // Which packs ship each row of the content lists (design §4). A disabled file
+  // is the same file, a row two packs ship belongs to both, and a path in
+  // another folder answers nothing.
+  const packFileClaims = useMemo(() => packClaimsByFile(packMembers), [packMembers]);
+  const packOptionsOfInstance = useMemo(() => packFilterOptions(packMembers), [packMembers]);
+  const packClaimantsForRow = useCallback(
+    (content: InstalledContentRow) => packClaimantsOf(packFileClaims, content.content_type, content.filename),
+    [packFileClaims],
   );
 
   // Owners (installed mods with optional "recommends" edges) and their targets,
@@ -2354,7 +2361,7 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
           onChanged={() => { void reloadInstance().catch((cause) => setError(formatError(cause))); }}
           onFindKits={onOpenBrowseForInstance ? () => onOpenBrowseForInstance(instanceId, 'pack') : undefined}
           onShowMods={(member) => {
-            setModsPackFilter(memberTitle(member));
+            setModsPackFilter(member.member_id);
             setActiveTab('mods');
           }}
           addRequest={packAddRequest}
@@ -2366,8 +2373,8 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
         <InstalledContentPanel
           contentType="mod"
           rows={displayedContentRows.filter((content) => content.content_type === 'mod')}
-          packOwnerForRow={packOwnerForRow}
-          packNames={packNamesOfInstance}
+          packClaimantsForRow={packClaimantsForRow}
+          packOptions={packOptionsOfInstance}
           packFilter={modsPackFilter}
           onPackFilterChange={setModsPackFilter}
           locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null}
@@ -2403,15 +2410,15 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
       )}
 
       {activeTab === 'resourcepacks' && (
-        <InstalledContentPanel contentType="resourcepack" rows={displayedContentRows.filter((content) => content.content_type === 'resourcepack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Resource Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'resourcepack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packOwnerForRow={packOwnerForRow} packNames={packNamesOfInstance} />
+        <InstalledContentPanel contentType="resourcepack" rows={displayedContentRows.filter((content) => content.content_type === 'resourcepack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Resource Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'resourcepack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packClaimantsForRow={packClaimantsForRow} packOptions={packOptionsOfInstance} />
       )}
 
       {activeTab === 'shaders' && (
-        <InstalledContentPanel contentType="shader" rows={displayedContentRows.filter((content) => content.content_type === 'shader')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Shader" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'shader')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packOwnerForRow={packOwnerForRow} packNames={packNamesOfInstance} />
+        <InstalledContentPanel contentType="shader" rows={displayedContentRows.filter((content) => content.content_type === 'shader')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Shader" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'shader')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packClaimantsForRow={packClaimantsForRow} packOptions={packOptionsOfInstance} />
       )}
 
       {activeTab === 'datapacks' && (
-        <InstalledContentPanel contentType="datapack" onChooseWorlds={setWorldsTarget} onSyncWorlds={() => void handleSyncDatapacks()} rows={displayedContentRows.filter((content) => content.content_type === 'datapack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Data Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'datapack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packOwnerForRow={packOwnerForRow} packNames={packNamesOfInstance} />
+        <InstalledContentPanel contentType="datapack" onChooseWorlds={setWorldsTarget} onSyncWorlds={() => void handleSyncDatapacks()} rows={displayedContentRows.filter((content) => content.content_type === 'datapack')} locked={!!row?.is_locked || recoveryBlocked} lockedReason={recoveryBlocked ? mutationBlockReason : null} addLabel="+ Add Data Pack" onAdd={() => onOpenBrowseForInstance?.(instanceId, 'datapack')} onToggle={handleToggleMod} onBulkToggle={handleBulkToggle} onBulkRemove={handleBulkRemove} onRemove={(content) => handleRemove(content.filename)} onOpenDetails={handleOpenInstalledMod} onRevealFile={handleRevealInstalledContent} onCheckUpdates={() => checkInstanceUpdates(instanceId)} onApplyUpdate={handleApplyUpdate} onUpdateAll={handleUpdateAll} onTogglePin={handleTogglePin} onExplainPresence={setExplainTarget} modGroups={modGroups} onChooseGroup={setGroupTarget} initialUpdates={cachedUpdates} metadataLoading={!contentEnriched} onError={setError} packClaimantsForRow={packClaimantsForRow} packOptions={packOptionsOfInstance} />
       )}
 
       {activeTab === 'snapshots' && (

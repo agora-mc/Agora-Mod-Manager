@@ -97,6 +97,8 @@ function review(manyChanges: boolean, answered: boolean) {
 interface MockOptions {
   members?: unknown;
   manyChanges?: boolean;
+  /** The members `pack_list` reports once a change has been applied (a pack removed, say). */
+  membersAfterApply?: unknown;
   /** Reject the first apply as stale, as the core does when the instance changed. */
   staleFirstApply?: boolean;
   /** Refuse the first apply with an ordinary error (a locked instance, say). */
@@ -122,7 +124,7 @@ interface MockOptions {
 async function installPacksMock(page: Page, options: MockOptions = {}) {
   await page.addInitScript(
     (params: {
-      detail: unknown; members: unknown; reviews: { open: unknown; answered: unknown };
+      detail: unknown; members: unknown; membersAfterApply: unknown; reviews: { open: unknown; answered: unknown };
       staleFirstApply: boolean; failFirstApply: boolean; settingDelayMs: number; planDelayMs: number; pinQuestion: boolean;
       content: unknown[]; catalog: unknown[]; instances: unknown[];
       refuse: string | null; versions: unknown[];
@@ -148,6 +150,9 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
       const calls: { command: string; args: Record<string, unknown> }[] = [];
       let nextReview = 1;
       let applies = 0;
+      // What `pack_list` reads. A test can swap it for the list after a change, or with
+      // `__setPackMembers`, to stand in for something else changing the instance.
+      const state = { members: params.members, applied: false };
       const revisions = new Map<string, number>();
       const internals = {
         transformCallback(callback: (...args: unknown[]) => void) {
@@ -173,7 +178,9 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
           }
           if (command.startsWith('plugin:event|')) return Promise.resolve(1);
           if (command === 'get_instance_detail') return Promise.resolve(params.detail);
-          if (command === 'pack_list') return Promise.resolve(params.members);
+          if (command === 'pack_list') {
+            return Promise.resolve(state.applied && params.membersAfterApply ? params.membersAfterApply : state.members);
+          }
           if (command === 'pick_open_file') return Promise.resolve('C:/packs/new.mrpack');
           if (command === 'pack_plan') {
             const request = args.request as { operation: { allowUnverified?: boolean }; allowWhileRunning?: boolean };
@@ -210,6 +217,7 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
             if (params.staleFirstApply && applies === 1) {
               return Promise.reject({ code: 'ERR_PACK_REVIEW_STALE', message: 'This pack review was already applied or its instance or archive changed.' });
             }
+            state.applied = true;
             return Promise.resolve({ snapshotId: args.snapshot === false ? null : 'snap-1', keptAside: [], cleanupPending: false });
           }
           if (command === 'pack_discard') return Promise.resolve(null);
@@ -231,12 +239,15 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
         __TAURI_INTERNALS__: internals,
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
         __calls: calls,
+        /** Stand in for another screen changing the instance's packs. */
+        __setPackMembers: (next: unknown) => { state.members = next; },
       });
       window.history.replaceState({ __agora: { type: 'instance-detail', instanceId: 'test-instance' } }, '');
     },
     {
       detail: INSTANCE_DETAIL,
       members: options.members ?? MEMBERS,
+      membersAfterApply: options.membersAfterApply ?? null,
       reviews: { open: review(!!options.manyChanges, false), answered: review(!!options.manyChanges, true) },
       staleFirstApply: !!options.staleFirstApply,
       failFirstApply: !!options.failFirstApply,
@@ -513,6 +524,25 @@ test.describe('more ways to update', () => {
     await expect(dialog.getByRole('button', { name: 'Change it while the game runs' })).toBeVisible();
     await expect(dialog.getByRole('button', { name: 'Use them without a check' })).toHaveCount(0);
   });
+
+  test('a running game rules out moving the instance, and adapting still works', async ({ page }) => {
+    await installPacksMock(page, { refuse: 'running', pinQuestion: true });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Change it while the game runs' }).click();
+
+    // The core never migrates a running instance, so Move cannot be chosen.
+    const move = dialog.getByRole('radio', { name: /Move this instance to Minecraft 1\.21\.4/ });
+    await expect(move).toBeDisabled();
+    await expect(move).toContainText('Close the game to move this instance; then review again.');
+    const adapt = dialog.getByRole('radio', { name: /Adapt the pack to Minecraft 1\.21\.1/ });
+    await expect(adapt).toBeEnabled();
+    await adapt.click();
+    await expect(adapt).toHaveAttribute('aria-checked', 'true');
+    const replans = await callsOf(page, 'pack_replan');
+    expect(replans[replans.length - 1].choices).toMatchObject({ pinMismatch: 'adapt' });
+  });
 });
 
 // ── Adding a pack from the catalog ───────────────────────────────────────────
@@ -575,6 +605,65 @@ function modRow(filename: string, displayName: string, packManaged: boolean) {
 const MOD_ROWS = [
   modRow('sodium.jar', 'Sodium', true),
   modRow('journeymap.jar', 'JourneyMap', false),
+];
+
+/** The Kit ships the base pack's mod too: the file is theirs together. */
+const SHARED_MEMBERS = {
+  instance: 'test-instance',
+  legacy: false,
+  members: [
+    MEMBERS.members[1],
+    { ...MEMBERS.members[0], baseline: [{ path: 'mods/sodium.jar', sha256: 'c'.repeat(64), size: 10 }] },
+  ],
+};
+
+/** The instance with only its base pack left, as it reads after the Kit is detached. */
+const BASE_ONLY_MEMBERS = {
+  instance: 'test-instance',
+  legacy: false,
+  members: [MEMBERS.members[1]],
+};
+
+/** The mods list including the Kit's own mod, which stays behind when it is detached. */
+const DETACH_ROWS = [
+  modRow('sodium.jar', 'Sodium', true),
+  modRow('combat.jar', 'Battle Combat', true),
+  modRow('journeymap.jar', 'JourneyMap', false),
+];
+
+/** Two Kits with one title, each with its own mod. */
+const SAME_TITLE_MEMBERS = {
+  instance: 'test-instance',
+  legacy: false,
+  members: [
+    {
+      member_id: 'kit-a',
+      role: 'merged',
+      kit: true,
+      source: { provider: 'modrinth', project: 'cozy-a', display_name: 'Cozy Kit' },
+      revision: { version_id: 'v1', version_number: '1.0.0', archive_sha256: null },
+      pins: PINS,
+      adapted_to: null,
+      installed_at: '2026-10-02T10:00:00Z',
+      baseline: [{ path: 'mods/cozy-alpha.jar', sha256: 'a'.repeat(64), size: 10 }],
+    },
+    {
+      member_id: 'kit-b',
+      role: 'merged',
+      kit: true,
+      source: { provider: 'modrinth', project: 'cozy-b', display_name: 'Cozy Kit' },
+      revision: { version_id: 'v2', version_number: '2.0.0', archive_sha256: null },
+      pins: PINS,
+      adapted_to: null,
+      installed_at: '2026-10-03T10:00:00Z',
+      baseline: [{ path: 'mods/cozy-beta.jar', sha256: 'b'.repeat(64), size: 10 }],
+    },
+  ],
+};
+
+const SAME_TITLE_ROWS = [
+  modRow('cozy-alpha.jar', 'Cozy Alpha', true),
+  modRow('cozy-beta.jar', 'Cozy Beta', true),
 ];
 
 test.describe('Add a pack…', () => {
@@ -677,9 +766,60 @@ test.describe('the mod list and packs', () => {
     await page.getByTestId('pack-member-base-1').getByRole('button', { name: 'Show its mods' }).click();
 
     await expect(page.getByRole('button', { name: /^Mods \(/ })).toHaveAttribute('aria-current', 'page');
-    await expect(page.getByLabel('Pack filter')).toHaveValue('Fabulously Optimized');
+    await expect(page.getByLabel('Pack filter')).toHaveValue('base-1');
     await expect(modTableRow(page, 'Sodium')).toHaveCount(1);
     await expect(modTableRow(page, 'JourneyMap')).toHaveCount(0);
+  });
+
+  test('a file two packs ship shows both, and says when it would be removed', async ({ page }) => {
+    await installPacksMock(page, { members: SHARED_MEMBERS, content: MOD_ROWS });
+    const chip = page.getByTestId('pack-owner-chip');
+    await expect(chip).toHaveCount(1);
+    await expect(chip).toHaveText('Fabulously Optimized +1');
+    await expect(chip).toHaveAttribute(
+      'title',
+      'Installed by Fabulously Optimized and Better Combat Kit. This file stays until you remove every one of them.',
+    );
+    // The file belongs to both, so either pack's filter shows it.
+    const filter = page.getByLabel('Pack filter');
+    await filter.selectOption('kit-1');
+    await expect(modTableRow(page, 'Sodium')).toHaveCount(1);
+    await filter.selectOption('base-1');
+    await expect(modTableRow(page, 'Sodium')).toHaveCount(1);
+  });
+
+  test('Show its mods tells two packs of one title apart', async ({ page }) => {
+    await installPacksMock(page, { members: SAME_TITLE_MEMBERS, content: SAME_TITLE_ROWS });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-b').getByRole('button', { name: 'Show its mods' }).click();
+
+    const filter = page.getByLabel('Pack filter');
+    await expect(filter).toHaveValue('kit-b');
+    await expect(filter.locator('option[value="kit-a"]')).toHaveText('Cozy Kit (1.0.0)');
+    await expect(filter.locator('option[value="kit-b"]')).toHaveText('Cozy Kit (2.0.0)');
+    await expect(modTableRow(page, 'Cozy Beta')).toHaveCount(1);
+    await expect(modTableRow(page, 'Cozy Alpha')).toHaveCount(0);
+  });
+
+  test('detaching the pack the list is filtered to shows every mod again', async ({ page }) => {
+    await installPacksMock(page, { content: DETACH_ROWS, membersAfterApply: BASE_ONLY_MEMBERS });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Show its mods' }).click();
+    await expect(page.getByLabel('Pack filter')).toHaveValue('kit-1');
+    await expect(modTableRow(page, 'Battle Combat')).toHaveCount(1);
+
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Detach' }).click();
+    await page.getByRole('button', { name: 'Review detaching' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('radio', { name: 'Different mods' }).click();
+    await dialog.getByTestId('pack-review-apply').click();
+    await expect(dialog).toBeHidden();
+
+    await page.getByRole('button', { name: /^Mods \(/ }).click();
+    await expect(page.getByLabel('Pack filter')).toHaveValue('all');
+    await expect(modTableRow(page, 'Battle Combat')).toHaveCount(1);
+    await expect(page.getByTestId('pack-owner-chip')).toHaveText('Fabulously Optimized');
   });
 
   test('an instance with no pack shows no Pack filter', async ({ page }) => {
@@ -818,5 +958,47 @@ test.describe('Browse: add to an instance', () => {
       // The version the curator reviewed, never the provider's newest.
       request: { operation: { kind: 'addProvider', provider: 'modrinth', project: 'provider-kit', version: 'v3' } },
     });
+  });
+});
+
+// ── Something else changes the instance ──────────────────────────────────────
+
+/** The instance after another screen added a Kit to it. */
+const MEMBERS_WITH_A_NEW_KIT = {
+  instance: 'test-instance',
+  legacy: false,
+  members: [
+    ...MEMBERS.members,
+    {
+      member_id: 'kit-new',
+      role: 'merged',
+      kit: true,
+      source: { provider: 'modrinth', project: 'cozy-kit', display_name: 'Cozy Kit' },
+      revision: { version_id: 'v1', version_number: '1.0.0', archive_sha256: null },
+      pins: PINS,
+      adapted_to: null,
+      installed_at: '2026-10-04T10:00:00Z',
+      baseline: [{ path: 'mods/cozy.jar', sha256: 'f'.repeat(64), size: 10 }],
+    },
+  ],
+};
+
+test.describe('the Packs list follows the instance', () => {
+  test('a pack added elsewhere shows up without reopening the tab', async ({ page }) => {
+    await installPacksMock(page);
+    await openPacks(page);
+    const cards = page.locator('[data-testid^="pack-member-"]');
+    await expect(cards).toHaveCount(2);
+    const listed = (await callsOf(page, 'pack_list')).length;
+
+    // Browse's "Add to an instance" announces the change on this event.
+    await page.evaluate((members) => {
+      (window as unknown as { __setPackMembers: (next: unknown) => void }).__setPackMembers(members);
+      window.dispatchEvent(new CustomEvent('agora-instance-content-changed', { detail: { instanceId: 'test-instance' } }));
+    }, MEMBERS_WITH_A_NEW_KIT);
+
+    await expect(page.getByTestId('pack-member-kit-new')).toBeVisible();
+    await expect(cards).toHaveCount(3);
+    await expect.poll(async () => (await callsOf(page, 'pack_list')).length).toBeGreaterThan(listed);
   });
 });

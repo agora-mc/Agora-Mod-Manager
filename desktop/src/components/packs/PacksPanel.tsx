@@ -89,6 +89,18 @@ export function PacksPanel({ instanceId, locked, onChanged, onFindKits, onShowMo
 
   useEffect(() => { void load(); }, [load]);
 
+  // Browse's "Add to an instance" and anything else outside this panel can change
+  // the instance's packs. The page says so on this event; the list is read again.
+  useEffect(() => {
+    const onContentChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ instanceId?: string }>).detail;
+      if (detail?.instanceId && detail.instanceId !== instanceId) return;
+      void load();
+    };
+    window.addEventListener('agora-instance-content-changed', onContentChanged);
+    return () => window.removeEventListener('agora-instance-content-changed', onContentChanged);
+  }, [instanceId, load]);
+
   const open = (title: string, request: PackPlanRequest) => {
     setStatus(null);
     setReview({ title, request });

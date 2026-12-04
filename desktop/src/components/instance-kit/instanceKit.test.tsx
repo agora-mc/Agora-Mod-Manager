@@ -289,6 +289,26 @@ describe('ChoiceCards', () => {
     expect(recommendedLabel({ label: 'Automatic', recommended: true })).toBe('Automatic (recommended)');
     expect(recommendedLabel({ label: 'Copied files' })).toBe('Copied files');
   });
+
+  it('disables one option alone and steps over it with the arrow keys', () => {
+    const options = [
+      { value: 'move', label: 'Move', description: 'Close the game first.', disabled: true },
+      { value: 'adapt', label: 'Adapt', description: 'Fit it to this version.' },
+    ] as const;
+    function OneDisabled() {
+      const [value, setValue] = useState<'move' | 'adapt'>('adapt');
+      return <ChoiceCards label="How" options={options} value={value} onChange={setValue} />;
+    }
+    render(<OneDisabled />);
+    const [move, adapt] = screen.getAllByRole('radio');
+    expect(move).toBeDisabled();
+    expect(move).toHaveTextContent('Close the game first.');
+    expect(adapt).toBeEnabled();
+    expect(adapt).toHaveAttribute('aria-checked', 'true');
+    // Arrows cannot land on the disabled option, so Adapt stays chosen.
+    fireEvent.keyDown(adapt, { key: 'ArrowRight' });
+    expect(adapt).toHaveAttribute('aria-checked', 'true');
+  });
 });
 
 describe('FormField', () => {

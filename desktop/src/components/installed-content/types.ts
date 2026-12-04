@@ -1,4 +1,5 @@
 import type { InstalledContentRow, UpdateInfo } from '../../lib/tauri';
+import type { PackClaimant } from '../packs/packOwnership';
 import type React from 'react';
 
 export type InstalledContentType = 'mod' | 'resourcepack' | 'shader' | 'datapack';
@@ -54,7 +55,7 @@ export interface ContentFilters {
   curation: string;
   source: string;
   enabled: 'all' | 'enabled' | 'disabled' | 'missing';
-  /** `all`, `yours` (no pack installed the row), or one pack's name. */
+  /** `all`, `yours` (no pack ships the row), or one pack's member id. */
   pack: string;
 }
 
@@ -92,13 +93,16 @@ export interface InstalledContentPanelProps {
    */
   lockedReason?: string | null;
   /**
-   * The pack that installed a row, or null when the player owns it. Absent
-   * where packs are not tracked: the rows then show no pack chip and the Pack
-   * filter stays hidden.
+   * The packs that ship a row's file, in the order the packs were added; empty
+   * when the row is the player's own. Absent where packs are not tracked: the
+   * rows then show no pack chip and the Pack filter stays hidden.
    */
-  packOwnerForRow?: (row: InstalledContentRow) => string | null;
-  /** Every pack of the instance, for the Pack filter's options. */
-  packNames?: string[];
+  packClaimantsForRow?: (row: InstalledContentRow) => PackClaimant[];
+  /**
+   * Every pack of the instance, for the Pack filter's options. The value is the
+   * member's id, so two packs of one title stay apart.
+   */
+  packOptions?: { value: string; label: string }[];
   /**
    * The Pack filter, when the page sets it rather than the panel: the Packs
    * tab's "Show its mods" opens the list already filtered to one pack.
