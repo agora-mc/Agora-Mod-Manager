@@ -394,7 +394,7 @@ impl ChangeKind {
 
 /// The files `files` writes or removes compared with `inventory`, the same comparison apply makes.
 /// The kept-aside store (`.agora-displaced/`) is left out: it is Agora's bookkeeping, not content.
-fn planned_changes(
+pub(crate) fn planned_changes(
     inventory: &BTreeMap<String, String>,
     files: &BTreeMap<String, DesiredFile>,
 ) -> Vec<PlannedChange> {

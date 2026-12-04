@@ -519,6 +519,19 @@ impl PackService {
             )?
         };
         let mut preview = current.plan(&effective, choices)?;
+        if migration.is_some() {
+            // The merge is planned on the instance as the move leaves it, so its changes leave out
+            // what the move itself rewrites (each mod swapped for its build for the new version).
+            // The review lists the whole change: the live files against the final ones.
+            let live = Capture::read(
+                &reviewed.dir,
+                &conn,
+                &reviewed.instance_id,
+                &effective,
+                Some(&self.ctx),
+            )?;
+            preview.changes = pack_planner::planned_changes(&live.inventory, &preview.files);
+        }
         if let Some(question) = &question {
             question.issue_review(&mut preview, choices.pin_mismatch);
         }

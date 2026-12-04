@@ -268,6 +268,20 @@ fn migrate_reviews_other_pack_pins_and_personal_mods_and_always_takes_snapshot()
         "{:?}",
         reviewed.preview().issues
     );
+    // The review lists what the whole change writes, the move's own jar swap included: the
+    // merge itself is planned on the instance as the move leaves it, which hides that swap.
+    let listed: Vec<_> = reviewed
+        .preview()
+        .changes
+        .iter()
+        .map(|change| (change.path.as_str(), change.kind))
+        .collect();
+    use crate::pack_planner::ChangeKind;
+    assert!(listed.contains(&(JAR, ChangeKind::Removed)), "{listed:?}");
+    assert!(
+        listed.contains(&("mods/personal-1.21.4.jar", ChangeKind::Added)),
+        "{listed:?}"
+    );
     let outcome = service.apply(&reviewed).unwrap();
     assert!(snapshot::snapshot_present(&dir, &outcome.snapshot_id.unwrap()).unwrap());
     assert_runtime(&ctx, &dir, TARGET_MC, &loader_build);

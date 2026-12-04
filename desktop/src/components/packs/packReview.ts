@@ -111,7 +111,7 @@ export function summaryLine(plan: PackPlanPreview, choices: PackChoices): string
     parts.push(first.charAt(0).toUpperCase() + first.slice(1));
   }
   if (others > 0) parts.push(modParts.length > 0 ? plural(others, 'other file') : plural(others, 'file'));
-  if (parts.length === 0) parts.push('No files change');
+  if (parts.length === 0) parts.push('No game files change');
   const questions = openQuestions(plan, choices).length;
   if (questions > 0) parts.push(plural(questions, 'question'));
   return parts.join(' · ');
@@ -124,8 +124,10 @@ export function sameIdentity(left: ContentIdentity, right: ContentIdentity): boo
 /** A content identity in words: the project's id, or the start of a file's hash. */
 export function identityName(identity: ContentIdentity): string {
   if ('project' in identity) return identity.project;
-  if ('provider_project' in identity) return identity.provider_project.project;
-  return `a file (${identity.sha256.slice(0, 8)})`;
+  if ('provider_project' in identity) {
+    return `${identity.provider_project.project} (${identity.provider_project.provider})`;
+  }
+  return `an unnamed file (${identity.sha256.slice(0, 8)})`;
 }
 
 /** What a version or file option is called in the review, from where it comes from. */
@@ -168,17 +170,32 @@ function capitalize(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/** Whether an issue stops the change (red) or is a note under it (grey). */
-export function issueBlocks(issue: PackIssue): boolean {
+export type IssueSeverity = 'blocks' | 'warning' | 'note';
+
+/**
+ * How the review shows an issue. 'blocks' is what keeps the planner's `applicable` false (or
+ * needs Apply anyway): a broken dependency or pin, missing files, nothing selected, a blocked
+ * move. 'warning' does not stop the change but may stop the game. The rest are notes.
+ */
+export function issueSeverity(issue: PackIssue): IssueSeverity {
   switch (issue.kind) {
+    case 'nothingSelected':
+    case 'packPinNotMet':
+    case 'requiredDependency':
+    case 'missingBytes':
+    case 'missingOverride':
+    case 'migrationBlocker':
+    case 'migrationUnavailable':
+      return 'blocks';
+    case 'declaredIncompatibility':
+    case 'adaptationUnavailable':
+      return 'warning';
+    case 'versionDifference':
     case 'cannotVerify':
     case 'adaptationUnknown':
-    case 'adaptationUnavailable':
     case 'retainedDependency':
     case 'providedIdCollision':
-      return false;
-    default:
-      return true;
+      return 'note';
   }
 }
 

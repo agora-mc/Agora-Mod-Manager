@@ -3,7 +3,8 @@ import type { PackDecision, PackPlanPreview } from '@/lib/tauri';
 import {
   groupChanges,
   groupOf,
-  issueBlocks,
+  identityName,
+  issueSeverity,
   openQuestions,
   optionLabel,
   summaryLine,
@@ -65,7 +66,7 @@ describe('summaryLine', () => {
     const plan = preview({ decisions: [decision] });
     const answered = withSameMod({}, decision.first, decision.second, false);
     expect(openQuestions(plan, answered)).toEqual([]);
-    expect(summaryLine(plan, answered)).toBe('No files change');
+    expect(summaryLine(plan, answered)).toBe('No game files change');
   });
 
   it('says so when the pack is already installed', () => {
@@ -136,9 +137,16 @@ describe('labels', () => {
     expect(optionLabel(null, { installed: null, incoming: B, default: B }, 'version')).toBe('Leave it out');
   });
 
-  it('treats unverifiable dependencies as notes and broken ones as problems', () => {
-    expect(issueBlocks({ kind: 'cannotVerify', path: 'mods/a.jar', dependency: null })).toBe(false);
-    expect(issueBlocks({ kind: 'requiredDependency', path: 'mods/a.jar', dependency: 'sodium', wrongVersion: false })).toBe(true);
-    expect(issueBlocks({ kind: 'nothingSelected', packName: 'Kit' })).toBe(true);
+  it('shows what blocks red, what may break the game amber, and the rest as notes', () => {
+    expect(issueSeverity({ kind: 'cannotVerify', path: 'mods/a.jar', dependency: null })).toBe('note');
+    expect(issueSeverity({ kind: 'requiredDependency', path: 'mods/a.jar', dependency: 'sodium', wrongVersion: false })).toBe('blocks');
+    expect(issueSeverity({ kind: 'nothingSelected', packName: 'Kit' })).toBe('blocks');
+    expect(issueSeverity({ kind: 'declaredIncompatibility', path: 'mods/a.jar', incompatible: 'optifine' })).toBe('warning');
+  });
+
+  it('tells two mods with the same project name apart by where they come from', () => {
+    expect(identityName({ project: 'sodium' })).not.toBe(
+      identityName({ provider_project: { provider: 'modrinth', project: 'sodium' } }),
+    );
   });
 });
