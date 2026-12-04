@@ -26,15 +26,21 @@ export interface AddToInstanceDialogProps {
   onOpenInstance?: (instanceId: string) => void;
 }
 
-/** `<provider>:<project>@<version>`, the identifier a curated content-source pack carries. */
-function providerSource(identifier: string): { provider: string; project: string } | null {
+/**
+ * `<provider>:<project>@<version>`, the identifier a curated content-source pack carries. The
+ * version is the one the curator reviewed, so it is always sent: without it the provider's newest
+ * release would be merged instead.
+ */
+export function providerSource(identifier: string): { provider: string; project: string; version: string } | null {
   const colon = identifier.indexOf(':');
   const at = identifier.lastIndexOf('@');
   if (colon <= 0 || at <= colon + 1) return null;
-  return {
+  const source = {
     provider: identifier.slice(0, colon).trim(),
     project: identifier.slice(colon + 1, at).trim(),
+    version: identifier.slice(at + 1).trim(),
   };
+  return source.provider && source.project && source.version ? source : null;
 }
 
 /** The one request that adds this pack, from how it is published. */
@@ -43,8 +49,10 @@ function requestFor(item: RegistryItem): PackPlanRequest | null {
     return { operation: { kind: 'addCatalog', catalog: item.id } };
   }
   const source = providerSource(item.source_identifier);
-  if (!source || !source.provider || !source.project) return null;
-  return { operation: { kind: 'addProvider', provider: source.provider, project: source.project } };
+  if (!source) return null;
+  return {
+    operation: { kind: 'addProvider', provider: source.provider, project: source.project, version: source.version },
+  };
 }
 
 type Phase = 'picking' | 'reviewing' | 'added';
