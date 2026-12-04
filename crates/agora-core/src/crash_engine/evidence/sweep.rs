@@ -218,7 +218,13 @@ pub fn sweep(
                         continue;
                     }
                 };
-                if crate::content_store::is_reparse_point_or_symlink(&path) {
+                // The entry's own metadata (not following links, and free on Windows: it comes
+                // with the listing) says whether this is a reparse point at all. Only one that
+                // is needs the per-path tag lookup, which opens the file: doing that for every
+                // entry made a 50,000-file sweep ~6 s instead of ~30 ms.
+                if agora_game_api::is_a_reparse_point(&metadata)
+                    && crate::content_store::is_reparse_point_or_symlink(&path)
+                {
                     result.problems.push(SweepProblem {
                         root: root.name.clone(),
                         path,
