@@ -575,6 +575,18 @@ test.describe('more ways to update', () => {
     expect(replans[replans.length - 1].choices).toMatchObject({ applyAnyway: true });
   });
 
+  test('a break Agora cannot check is a warning that never stops the change', async ({ page }) => {
+    await installPacksMock(page, { breakIssue: 'unverifiableIncompatibility' });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByTestId('pack-review-warnings')).toContainText(
+      "sodium.jar says it breaks some versions of iris. Agora can't tell whether yours is one of them.",
+    );
+    await expect(dialog.getByTestId('pack-review-problems')).toHaveCount(0);
+    await expect(dialog.getByTestId('pack-review-apply')).toBeEnabled();
+  });
+
   test('a running game rules out moving the instance, and adapting still works', async ({ page }) => {
     await installPacksMock(page, { refuse: 'running', pinQuestion: true });
     await openPacks(page);

@@ -5,6 +5,7 @@ import {
   groupOf,
   identityName,
   issueSeverity,
+  issueText,
   openQuestions,
   optionLabel,
   summaryLine,
@@ -170,6 +171,18 @@ describe('labels', () => {
     expect(issueSeverity({ kind: 'requiredDependency', path: 'mods/a.jar', dependency: 'sodium', wrongVersion: false })).toBe('blocks');
     expect(issueSeverity({ kind: 'nothingSelected', packName: 'Kit' })).toBe('blocks');
     expect(issueSeverity({ kind: 'declaredIncompatibility', path: 'mods/a.jar', incompatible: 'optifine' })).toBe('blocks');
+    expect(issueSeverity({ kind: 'unverifiableIncompatibility', path: 'mods/a.jar', incompatible: 'optifine' })).toBe(
+      'warning',
+    );
+  });
+
+  it('says a break Agora cannot check in its own words, not as a missing dependency', () => {
+    expect(issueText({ kind: 'unverifiableIncompatibility', path: 'mods/sodium.jar', incompatible: 'iris' })).toBe(
+      "sodium.jar says it breaks some versions of iris. Agora can't tell whether yours is one of them.",
+    );
+    expect(issueText({ kind: 'declaredIncompatibility', path: 'mods/sodium.jar', incompatible: 'iris' })).toBe(
+      'sodium.jar says it does not work with iris.',
+    );
   });
 
   it('tells two mods with the same project name apart by where they come from', () => {

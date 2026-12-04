@@ -774,6 +774,12 @@ pub enum PackIssue {
         path: String,
         incompatible: String,
     },
+    /// A jar says it breaks some versions of another mod and Agora cannot tell
+    /// whether this one is among them. A warning, never a blocker.
+    UnverifiableIncompatibility {
+        path: String,
+        incompatible: String,
+    },
     CannotVerify {
         path: String,
         dependency: Option<String>,
@@ -999,6 +1005,12 @@ fn issue_view(issue: &Issue) -> PackIssue {
         },
         Issue::DeclaredIncompatibility { path, incompatible } => {
             PackIssue::DeclaredIncompatibility {
+                path: path.clone(),
+                incompatible: incompatible.clone(),
+            }
+        }
+        Issue::UnverifiableIncompatibility { path, incompatible } => {
+            PackIssue::UnverifiableIncompatibility {
                 path: path.clone(),
                 incompatible: incompatible.clone(),
             }

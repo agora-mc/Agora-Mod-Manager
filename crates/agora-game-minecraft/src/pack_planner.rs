@@ -289,6 +289,13 @@ pub enum Issue {
         path: String,
         incompatible: String,
     },
+    /// A jar says it breaks some versions of another mod, and Agora cannot tell
+    /// whether the installed or incoming one is among them: not broken, and
+    /// never reported as a missing dependency.
+    UnverifiableIncompatibility {
+        path: String,
+        incompatible: String,
+    },
     CannotVerify {
         path: String,
         dependency: Option<String>,
