@@ -465,7 +465,8 @@ test('an archive with an installer asks its questions, previews the files, then 
   await page.goto('/');
 
   await expect(page.getByText('This instance has no content yet.')).toBeVisible();
-  await page.getByLabel('Choose an item to add').selectOption({ label: 'Sky Mod' });
+  await page.getByLabel('Search your library').fill('sky');
+  await page.getByRole('option', { name: /^Sky Mod/ }).click();
   await page.getByRole('button', { name: 'Add to instance' }).click();
 
   const wizard = page.getByRole('dialog');
