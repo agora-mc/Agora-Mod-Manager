@@ -221,9 +221,14 @@ export function InstanceHero({ onShowChecks }: { onShowChecks: () => void }) {
             </p>
           )}
           {actionError !== null && (
-            <p role="alert" className="rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
-              {actionError}
-            </p>
+            <div role="alert" className="space-y-2 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
+              <p>{actionError}</p>
+              {session.canLaunchWithoutMods && (
+                <Button type="button" variant="outline" disabled={busy !== null || detail.running} onClick={() => void session.launch(undefined, { withoutMods: true })}>
+                  Launch without mods
+                </Button>
+              )}
+            </div>
           )}
           {busy === 'launch' && (
             <div role="status" className="space-y-1 text-sm">

@@ -503,7 +503,8 @@ fn starting_contents(
         );
         return Ok(blank_doc(rule));
     }
-    let prefix = crate::game_instance::proton_prefix(ctx, instance_id);
+    let prefix = crate::game_instance::proton_prefix_for_store_checked(ctx, instance_id, store)
+        .map_err(|error| PluginListError::Other(error.to_string()))?;
     let real =
         crate::game_user_files::resolve_user_file_source_in(prefix.as_deref(), &mapping.source)?;
     Ok(match read_optional(&real)? {
@@ -769,6 +770,36 @@ fn apply_sync_script(
     (added, removed)
 }
 
+fn unmapped_plugin_list(definition: &GameDefinition, store: &StoreId) -> String {
+    if *store == StoreId::direct() {
+        return format!("Agora can't tell where this copy of {} keeps its plugin list, so your plugins won't be switched on.", definition.name);
+    }
+    format!("the plugin list is not swapped in for the '{store}' store, so its plugins will not be activated")
+}
+
+pub(crate) fn missing_plugin_mapping(
+    definition: &GameDefinition,
+    store: &StoreId,
+) -> Option<String> {
+    definition
+        .load_orders
+        .iter()
+        .any(|rule| {
+            rule.destination != agora_game_api::LoadOrderDestination::View
+                && user_file_mapping(definition, rule, store).is_none()
+        })
+        .then(|| unmapped_plugin_list(definition, store))
+}
+
+pub(crate) fn sync_diagnostic(message: String) -> agora_game_api::Diagnostic {
+    agora_game_api::Diagnostic {
+        code: crate::error_code::ErrorCode::GamePluginSync.as_str().into(),
+        message,
+        severity: agora_game_api::DiagnosticSeverity::Warning,
+        repairs: Vec::new(),
+    }
+}
+
 /// Bring an instance's plugin list in step with the plugins its deployment provides.
 ///
 /// The caller holds the instance lock. `None` when the game keeps no plugin list.
@@ -807,9 +838,9 @@ pub(crate) fn sync_locked_in_with_view(
     } else {
         let Some(mapping) = user_file_mapping(definition, rule, store) else {
             if !desired.is_empty() || !old.managed.is_empty() {
-                report.warnings.push(format!(
-                    "the plugin list is not swapped in for the '{store}' store, so its plugins                      will not be activated"
-                ));
+                report
+                    .warnings
+                    .push(unmapped_plugin_list(definition, store));
             }
             return Ok(Some(report));
         };
@@ -1030,12 +1061,19 @@ pub fn list_in(
     })
 }
 
-/// The store an instance runs under, when it can be told.
-pub fn instance_store(ctx: &Ctx, instance_id: &str) -> Result<Option<StoreId>, PluginListError> {
-    let manifest = crate::game_instance::get_manifest(ctx, instance_id).map_err(|e| match e {
+fn instance_manifest(
+    ctx: &Ctx,
+    instance_id: &str,
+) -> Result<crate::game_instance::GameInstanceManifest, PluginListError> {
+    crate::game_instance::get_manifest(ctx, instance_id).map_err(|e| match e {
         crate::game_instance::InstanceError::NotFound(id) => PluginListError::InstanceNotFound(id),
         other => PluginListError::Other(other.to_string()),
-    })?;
+    })
+}
+
+/// The store an instance runs under, when it can be told.
+pub fn instance_store(ctx: &Ctx, instance_id: &str) -> Result<Option<StoreId>, PluginListError> {
+    let manifest = instance_manifest(ctx, instance_id)?;
     match &manifest.base {
         agora_game_api::BaseReference::Pinned { id, .. } => {
             let path = ctx.paths.base_manifest_path(id);
@@ -1045,10 +1083,18 @@ pub fn instance_store(ctx: &Ctx, instance_id: &str) -> Result<Option<StoreId>, P
                     source,
                 })?;
             let base: crate::game_base::BaseManifest = serde_json::from_str(&text)?;
-            Ok(Some(base.runtime.store))
+            crate::game_instance::effective_store(
+                ctx,
+                &manifest.game,
+                &base.runtime.store,
+                &base.source_location,
+            )
+            .map(Some)
+            .map_err(|error| PluginListError::Other(error.to_string()))
         }
         agora_game_api::BaseReference::Unpinned { .. } => {
-            Ok(manifest.runtime_identity.map(|r| r.store))
+            crate::game_instance::effective_instance_store(ctx, &manifest)
+                .map_err(|error| PluginListError::Other(error.to_string()))
         }
     }
 }
@@ -1171,7 +1217,10 @@ fn ensure_copy_editable(
     instance_id: &str,
     definition: &GameDefinition,
 ) -> Result<(), PluginListError> {
-    if let Some(store) = instance_store(ctx, instance_id)? {
+    let manifest = instance_manifest(ctx, instance_id)?;
+    let store = crate::game_instance::session_store(ctx, &manifest)
+        .map_err(|error| PluginListError::Other(error.to_string()))?;
+    if let Some(store) = store {
         recover_stale_session(ctx, definition, &store)?;
         // A running session of this instance rewrites its copy of the list when it ends.
         if let Some(status) = crate::game_user_files::status(ctx, &definition.id, &store)? {

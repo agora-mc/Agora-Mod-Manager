@@ -62,6 +62,7 @@ pub fn definition() -> GameDefinition {
         stores: vec![StoreIdentifier {
             store: store(),
             product: "990001".into(),
+            install_markers: Vec::new(),
         }],
         version_sources: vec![VersionSource::Executable {
             path: RelPath::new("bin/NeonCourier.exe").unwrap(),

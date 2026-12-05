@@ -723,6 +723,7 @@ error_codes! {
     GameFolderNotAFolder = "ERR_GAME_FOLDER_NOT_A_FOLDER", Games, 1;
     GameFolderNotAGame = "ERR_GAME_FOLDER_NOT_A_GAME", Games, 1;
     GameFolderNotListed = "ERR_GAME_FOLDER_NOT_LISTED", Games, 1;
+    GamePluginSync = "ERR_GAME_PLUGIN_SYNC", Games, 1;
     GameHookFailed = "ERR_GAME_HOOK_FAILED", Games, 1;
     GameHookReply = "ERR_GAME_HOOK_REPLY", Games, 1;
     GameScriptHost = "ERR_GAME_SCRIPT_HOST", Games, 1;
@@ -768,6 +769,7 @@ error_codes! {
     LaunchSpawn = "ERR_LAUNCH_SPAWN", Games, 1;
     LaunchStartSignal = "ERR_LAUNCH_START_SIGNAL", Games, 1;
     LaunchTask = "ERR_LAUNCH_TASK", Games, 1;
+    SteamSandboxed = "ERR_STEAM_SANDBOXED", Games, 71;
     LibraryArtifactMissing = "ERR_LIBRARY_ARTIFACT_MISSING", Games, 1;
     LoaderCatalogConflict = "ERR_LOADER_CATALOG_CONFLICT", Games, 1;
     LoaderCatalogLock = "ERR_LOADER_CATALOG_LOCK", Games, 1;

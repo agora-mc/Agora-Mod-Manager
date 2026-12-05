@@ -102,6 +102,7 @@ fn game_package_in_steam(game: &str, product: &str) -> PackageDefinition {
     package.games[0].stores = vec![StoreIdentifier {
         store: StoreId::steam(),
         product: product.to_string(),
+        install_markers: Vec::new(),
     }];
     package
 }

@@ -2609,7 +2609,8 @@ pub fn remove_item_with_report(
                 .iter()
                 .map(|snapshot| {
                     format!(
-                        "snapshot '{}' of instance '{}' ({}) at {} cannot be read ({}), so it                          might use the item; delete it with: {}",
+                        "snapshot '{}' of instance '{}' ({}) at {} cannot be read ({}), so it \
+                         might use the item; delete it with: {}",
                         snapshot.snapshot_id,
                         snapshot.instance_id,
                         snapshot.created_at,

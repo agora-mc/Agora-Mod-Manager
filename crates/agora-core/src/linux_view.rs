@@ -225,13 +225,14 @@ mod linux_impl {
             // view is diagnosable, so the deploy must allow the session it opened
             // itself; `wrap` already refused while any other session was live. The
             // instance lock is still taken.
-            crate::game_deploy::deploy_while_running(
+            let outcome = crate::game_deploy::deploy_while_running(
                 ctx,
                 &request.instance_id,
                 definition,
                 DeployMode::Virtual,
                 true,
             )?;
+            crate::game_wrap::report_plugin_warnings(&outcome);
             let lower = crate::game_deploy::deployment_dir(ctx, &request.instance_id)?
                 .ok_or_else(|| ViewError::NoDeployment(request.instance_id.clone()))?;
             let instance_dir = ctx

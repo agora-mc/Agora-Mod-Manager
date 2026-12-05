@@ -52,6 +52,8 @@ struct Seams {
     write_fault_installed: AtomicBool,
     write_fault_hits: AtomicUsize,
     plan_calls: AtomicUsize,
+    #[cfg(debug_assertions)]
+    store_marker_denial: Mutex<Option<(PathBuf, Arc<AtomicUsize>)>>,
     update_fault: Mutex<Option<usize>>,
     update_fault_armed: AtomicBool,
     update_stops: AtomicUsize,
@@ -95,6 +97,28 @@ struct Seams {
     snapshot_migration_stops: AtomicUsize,
     #[cfg(test)]
     snapshot_migration_before_unlink: Mutex<Option<SnapshotMigrationUnlinkHook>>,
+}
+
+impl TestSeams {
+    #[cfg(debug_assertions)]
+    pub fn deny_store_marker_probe(&self, path: PathBuf) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        *slot(&self.0.store_marker_denial) = Some((path, hits.clone()));
+        hits
+    }
+
+    pub(crate) fn probe_store_marker(&self, path: &Path) -> agora_game_api::probe::Probe {
+        #[cfg(debug_assertions)]
+        if let Some((denied, hits)) = slot(&self.0.store_marker_denial).as_ref() {
+            if crate::game_user_files::paths_eq_exact(path, denied) {
+                hits.fetch_add(1, Ordering::Relaxed);
+                return agora_game_api::probe::Probe::CantTell(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                );
+            }
+        }
+        agora_game_api::probe::probe(path)
+    }
 }
 
 /// Simulate an error or process loss after migration commits and before the pack merge.

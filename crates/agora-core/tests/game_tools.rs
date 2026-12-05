@@ -270,6 +270,7 @@ fn definition(tools: &[ToolDefinition], user_files: bool, plugins: bool) -> Game
         stores: vec![StoreIdentifier {
             store: StoreId::steam(),
             product: "12345".into(),
+            install_markers: Vec::new(),
         }],
         version_sources: vec![],
         deployment: DeploymentStrategy::VirtualFileSystem,

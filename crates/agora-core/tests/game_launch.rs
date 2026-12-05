@@ -31,10 +31,12 @@ fn make_test_definition(recipe: Option<LaunchRecipe>) -> GameDefinition {
             StoreIdentifier {
                 store: StoreId::new("steam").unwrap(),
                 product: "489830".into(),
+                install_markers: Vec::new(),
             },
             StoreIdentifier {
                 store: StoreId::new("gog").unwrap(),
                 product: "1711230643".into(),
+                install_markers: Vec::new(),
             },
         ],
         version_sources: vec![],
@@ -104,6 +106,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
     }
     struct FakeSteam {
         root: PathBuf,
+        home: PathBuf,
         urls: Mutex<Vec<String>>,
     }
     impl game_wrap::SteamLauncher for FakeSteam {
@@ -118,6 +121,10 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
 
         fn steam_roots(&self) -> Vec<PathBuf> {
             vec![self.root.clone()]
+        }
+
+        fn home(&self) -> Option<PathBuf> {
+            Some(self.home.clone())
         }
     }
 
@@ -160,9 +167,10 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         .with_games(Arc::new(games.build()))
         .with_clock(clock.clone());
     agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+    let library = tmp.path().join("snap/steam/common/.local/share/Steam");
     let create = |store: &str, pinned: bool| {
         let install_dir = if store == "direct" {
-            tmp.path().join("Library/steamapps/common/Stock Game")
+            library.join("steamapps/common/Stock Game")
         } else {
             tmp.path().join(store).join("Stock Game")
         };
@@ -206,16 +214,26 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
     };
 
     let launcher = FakeSteam {
-        root: tmp.path().join("Steam"),
+        root: tmp.path().join(".local/share/Steam"),
+        home: tmp.path().to_path_buf(),
         urls: Mutex::default(),
     };
+    std::fs::create_dir_all(&launcher.root).unwrap();
+    std::fs::write(launcher.root.join("steam.sh"), b"Steam bootstrap").unwrap();
     let folder = create("folder", true);
     assert!(matches!(
         game_wrap::start_via_steam_with(&ctx, &folder, &launcher, false),
         Err(WrapError::NotSteam(_))
     ));
     assert!(matches!(
-        game_wrap::dispatch_launch_with(&ctx, &folder, LaunchPlatform::Linux, &launcher, false),
+        game_wrap::dispatch_launch_with(
+            &ctx,
+            &folder,
+            LaunchPlatform::Linux,
+            &launcher,
+            false,
+            false
+        ),
         Err(WrapError::NotSteam(_))
     ));
     assert!(!ctx.paths.pending_launch_path().exists());
@@ -314,10 +332,95 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
     assert_eq!(pending.instance_id, steam);
     assert!(pending.plain);
 
+    for (layout, package) in [
+        ("snap/steam/123/.local/share/Steam", "Snap"),
+        (
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+            "Flatpak",
+        ),
+    ] {
+        let sandbox = FakeSteam {
+            root: tmp.path().join(layout),
+            home: tmp.path().to_path_buf(),
+            urls: Mutex::default(),
+        };
+        std::fs::create_dir_all(&sandbox.root).unwrap();
+        std::fs::write(sandbox.root.join("steam.sh"), b"Steam bootstrap").unwrap();
+        for plain in [false, true] {
+            let error = game_wrap::dispatch_launch_with(
+                &ctx,
+                &steam,
+                LaunchPlatform::Linux,
+                &sandbox,
+                plain,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.code().unwrap().as_str(), "ERR_STEAM_SANDBOXED");
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "Your mods won't load: this Steam is the {package} version"
+                )),
+                "{message}"
+            );
+            assert!(message.contains("--without-mods"), "{message}");
+            assert!(sandbox.urls.lock().unwrap().is_empty());
+            assert!(game_wrap::take_pending(&ctx).is_none());
+        }
+
+        let shortcut = sandbox.root.join("userdata/123/config/shortcuts.vdf");
+        write_shortcuts(
+            &shortcut,
+            &install,
+            &[(0x89abcdef, "A shortcut", "Game.exe")],
+        );
+        let error = game_wrap::start_via_steam_with(&ctx, &folder, &sandbox, false).unwrap_err();
+        assert_eq!(error.code().unwrap().as_str(), "ERR_STEAM_SANDBOXED");
+        assert!(sandbox.urls.lock().unwrap().is_empty());
+        assert!(game_wrap::take_pending(&ctx).is_none());
+
+        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false).unwrap();
+        assert_eq!(
+            game_wrap::take_pending(&ctx).unwrap().route,
+            game_wrap::PendingRoute::Launcher
+        );
+        assert!(sandbox.urls.lock().unwrap().is_empty());
+
+        let game_wrap::PlatformLaunch::Steam(status) = game_wrap::dispatch_launch_with(
+            &ctx,
+            &steam,
+            LaunchPlatform::Linux,
+            &sandbox,
+            false,
+            true,
+        )
+        .unwrap() else {
+            panic!("expected a Steam hand-off")
+        };
+        assert_eq!(
+            status.handoff_warning(),
+            Some("Starting through Steam. Your mods are not loaded.")
+        );
+        assert_eq!(*sandbox.urls.lock().unwrap(), ["steam://rungameid/489830"]);
+        assert!(game_wrap::take_pending(&ctx).unwrap().without_mods);
+    }
+
+    let unreadable = FakeSteam {
+        root: tmp.path().join("missing-steam-root"),
+        home: tmp.path().to_path_buf(),
+        urls: Mutex::default(),
+    };
+    let error = game_wrap::start_via_steam_with(&ctx, &steam, &unreadable, false).unwrap_err();
+    assert_eq!(error.code().unwrap().as_str(), "ERR_STEAM_SANDBOXED");
+    assert!(error.to_string().contains("could not verify"));
+    assert!(unreadable.urls.lock().unwrap().is_empty());
+    assert!(game_wrap::take_pending(&ctx).is_none());
+
     use agora_core::game_discovery::{self, steam::roots};
 
     let direct = create("direct", true);
-    let install = tmp.path().join("Library/steamapps/common/Stock Game");
+    let install = library.join("steamapps/common/Stock Game");
     custom_folders::add_folder(&ctx.paths, &ctx.games, install.to_str().unwrap()).unwrap();
     let invalid = tmp.path().join("not-steam");
     std::fs::create_dir_all(invalid.join("config")).unwrap();
@@ -326,7 +429,6 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
     let steamapps = launcher.root.join("steamapps");
     std::fs::create_dir_all(&steamapps).unwrap();
     std::fs::create_dir_all(launcher.root.join("config")).unwrap();
-    let library = tmp.path().join("Library");
     let library_path = library.to_string_lossy().replace('\\', "\\\\");
     std::fs::write(
         steamapps.join("libraryfolders.vdf"),
@@ -371,6 +473,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
     assert_eq!(stock[0].store, StoreId::steam());
     let connected_launcher = FakeSteam {
         root: invalid,
+        home: tmp.path().to_path_buf(),
         urls: Mutex::default(),
     };
     assert_eq!(
@@ -394,7 +497,61 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         game_wrap::PendingRoute::Steam
     );
 
+    let snap = FakeSteam {
+        root: library.clone(),
+        home: tmp.path().to_path_buf(),
+        urls: Mutex::default(),
+    };
+    for also_snap_client in [false, true] {
+        if also_snap_client {
+            std::fs::write(snap.root.join("steam.sh"), b"Steam bootstrap").unwrap();
+            std::fs::copy(
+                steamapps.join("libraryfolders.vdf"),
+                snap.root.join("steamapps/libraryfolders.vdf"),
+            )
+            .unwrap();
+        }
+        let status = game_wrap::start_via_steam_with(&ctx, &direct, &snap, false).unwrap();
+        assert_eq!(status.sandbox_warning, None);
+        assert!(status.wrapper_present);
+        assert_eq!(status.files.len(), 1);
+        assert!(agora_core::game_user_files::paths_eq_exact(
+            &status.files[0].canonicalize().unwrap(),
+            &file
+                .with_file_name("localconfig.vdf")
+                .canonicalize()
+                .unwrap(),
+        ));
+        assert_eq!(
+            snap.urls.lock().unwrap().pop().as_deref(),
+            Some("steam://rungameid/4250000042")
+        );
+        assert!(game_wrap::take_pending(&ctx).is_some());
+    }
+
     roots::disconnect(&ctx.paths, &launcher.root).unwrap();
+    let flatpak = FakeSteam {
+        root: tmp
+            .path()
+            .join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        home: tmp.path().to_path_buf(),
+        urls: Mutex::default(),
+    };
+    std::fs::create_dir_all(flatpak.root.join("config")).unwrap();
+    std::fs::copy(
+        steamapps.join("libraryfolders.vdf"),
+        flatpak.root.join("config/libraryfolders.vdf"),
+    )
+    .unwrap();
+    for (sandbox, package) in [(&snap, "Snap"), (&flatpak, "Flatpak")] {
+        let error = game_wrap::start_via_steam_with(&ctx, &direct, sandbox, false).unwrap_err();
+        assert_eq!(error.code().unwrap().as_str(), "ERR_STEAM_SANDBOXED");
+        assert!(error
+            .to_string()
+            .contains(&format!("the {package} version")));
+        assert!(sandbox.urls.lock().unwrap().is_empty());
+        assert!(game_wrap::take_pending(&ctx).is_none());
+    }
     assert!(matches!(
         game_wrap::start_via_steam_with(&ctx, &folder, &connected_launcher, false),
         Err(WrapError::NotSteam(_))
@@ -409,6 +566,17 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         .any(|entry| entry.store == StoreId::steam() && entry.name == "Stock Game"));
     custom_folders::remove_folder(&ctx.paths, install.to_str().unwrap()).unwrap();
     assert!(install.join("Game.exe").is_file());
+
+    std::fs::write(ctx.paths.root().join(roots::ROOTS_FILE), b"invalid JSON").unwrap();
+    launcher.urls.lock().unwrap().clear();
+    let error = game_wrap::start_via_steam_with(&ctx, &steam, &launcher, false).unwrap_err();
+    assert_eq!(error.code().unwrap().as_str(), "ERR_STEAM_SANDBOXED");
+    assert!(error.to_string().contains("could not verify"));
+    assert!(launcher.urls.lock().unwrap().is_empty());
+    assert!(game_wrap::take_pending(&ctx).is_none());
+    game_wrap::dispatch_launch_with(&ctx, &steam, LaunchPlatform::Linux, &launcher, false, true)
+        .unwrap();
+    assert_eq!(*launcher.urls.lock().unwrap(), ["steam://rungameid/489830"]);
 }
 
 fn write_shortcuts(path: &Path, install: &Path, shortcuts: &[(u32, &str, &str)]) {

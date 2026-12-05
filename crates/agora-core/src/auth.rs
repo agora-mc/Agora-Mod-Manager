@@ -3015,7 +3015,8 @@ mod tests {
 
         assert!(
             !dir.path().join(DEVICE_KEY_FILE).exists(),
-            "DPAPI holds the key; leaving a device key beside the ciphertext              would reintroduce exactly the weakness this replaces"
+            "DPAPI holds the key; leaving a device key beside the ciphertext \
+             would reintroduce exactly the weakness this replaces"
         );
     }
 

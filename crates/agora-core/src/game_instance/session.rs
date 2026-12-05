@@ -201,10 +201,10 @@ fn has_running_journal_session(
     instance_id: &str,
     definition: &GameDefinition,
 ) -> Result<bool, InstanceError> {
-    let record = game_instance::get(ctx, instance_id)?
+    game_instance::get(ctx, instance_id)?
         .ok_or_else(|| InstanceError::NotFound(instance_id.to_string()))?;
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
-    let Some(store) = game_instance::session_store(&record.base, &manifest) else {
+    let Some(store) = game_instance::session_store(ctx, &manifest)? else {
         return Ok(false);
     };
     let Some(details) = game_user_files::details(ctx, &definition.id, &store)? else {
@@ -262,10 +262,10 @@ fn end_session_if_journal(
     instance_id: &str,
     definition: &GameDefinition,
 ) -> Result<Option<SessionEnd>, InstanceError> {
-    let record = game_instance::get(ctx, instance_id)?
+    game_instance::get(ctx, instance_id)?
         .ok_or_else(|| InstanceError::NotFound(instance_id.to_string()))?;
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
-    let Some(store) = game_instance::session_store(&record.base, &manifest) else {
+    let Some(store) = game_instance::session_store(ctx, &manifest)? else {
         return Ok(None);
     };
     let Some(details) = game_user_files::details(ctx, &definition.id, &store)? else {
@@ -307,10 +307,10 @@ fn stop_journal_session(
     instance_id: &str,
     definition: &GameDefinition,
 ) -> Result<StopOutcome, InstanceError> {
-    let record = game_instance::get(ctx, instance_id)?
+    game_instance::get(ctx, instance_id)?
         .ok_or_else(|| InstanceError::NotFound(instance_id.to_string()))?;
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
-    let store = game_instance::session_store(&record.base, &manifest)
+    let store = game_instance::session_store(ctx, &manifest)?
         .ok_or_else(|| InstanceError::NothingRunning(instance_id.to_string()))?;
 
     let details = game_user_files::details(ctx, &definition.id, &store)?

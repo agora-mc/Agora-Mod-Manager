@@ -1003,20 +1003,125 @@ pub fn is_minecraft_instance(ctx: &Ctx, id: &str) -> bool {
     .is_ok()
 }
 
-/// The store whose user-files session belongs to an instance: the pinned base's runtime, else the
-/// identity the manifest kept. Every check for "is this instance running" asks the same question,
-/// so a manifest without a runtime identity cannot hide a running game from one of them.
-pub(crate) fn session_store(
-    base: &BaseReference,
-    manifest: &GameInstanceManifest,
-) -> Option<agora_game_api::StoreId> {
-    match base {
+pub(crate) fn recorded_store(manifest: &GameInstanceManifest) -> Option<agora_game_api::StoreId> {
+    match &manifest.base {
         BaseReference::Pinned { runtime, .. } => Some(runtime.store.clone()),
         BaseReference::Unpinned { .. } => manifest
             .runtime_identity
             .as_ref()
             .map(|runtime| runtime.store.clone()),
     }
+}
+
+/// An exact Steam library match takes precedence over marker evidence. Two Steam apps claiming
+/// the directory still agree on the store; the hand-off resolves the app separately.
+pub fn effective_store(
+    ctx: &Ctx,
+    game: &GameId,
+    recorded: &agora_game_api::StoreId,
+    source: &Path,
+) -> crate::error::LauncherResult<agora_game_api::StoreId> {
+    use crate::game_discovery::steam;
+    use agora_game_api::StoreId;
+    if *recorded != StoreId::direct() {
+        return Ok(recorded.clone());
+    }
+    let roots = steam::roots::active(&ctx.paths)?;
+    if !matches!(steam::adapter::app_at(&roots, source, None), Ok(None)) {
+        return Ok(StoreId::steam());
+    }
+    Ok(store_from_markers(ctx, game, source).unwrap_or_else(|| recorded.clone()))
+}
+
+fn marker_stores<'a>(
+    ctx: &'a Ctx,
+    game: &GameId,
+) -> impl Iterator<Item = &'a agora_game_api::StoreIdentifier> {
+    ctx.games
+        .game(game)
+        .into_iter()
+        .flat_map(|definition| &definition.stores)
+        .filter(|entry| !entry.install_markers.is_empty())
+}
+
+fn store_from_markers(ctx: &Ctx, game: &GameId, source: &Path) -> Option<agora_game_api::StoreId> {
+    use agora_game_api::probe::Probe;
+    let mut matched = None;
+    for entry in marker_stores(ctx, game) {
+        let mut all_present = true;
+        for marker in &entry.install_markers {
+            match ctx
+                .test_seams
+                .probe_store_marker(&source.join(marker.as_str()))
+            {
+                Probe::Present(_) => {}
+                Probe::Absent => all_present = false,
+                Probe::CantTell(_) => return None,
+            }
+        }
+        if all_present {
+            if matched.is_some_and(|store| store != &entry.store) {
+                return None;
+            }
+            matched = Some(&entry.store);
+        }
+    }
+    matched.cloned()
+}
+
+pub(crate) fn effective_instance_store(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+) -> Result<Option<agora_game_api::StoreId>, InstanceError> {
+    let store = recorded_store(manifest);
+    if let Some(recorded) = &store {
+        if *recorded == agora_game_api::StoreId::direct() {
+            // Keep the recorded identity when the source is unavailable, e.g. an unplugged drive.
+            if let Ok((source, _)) = crate::game_wrap::instance_install(ctx, manifest) {
+                return effective_store(ctx, &manifest.game, recorded, &source)
+                    .map(Some)
+                    .map_err(|error| InstanceError::Other(error.to_string()));
+            }
+        }
+    }
+    Ok(store)
+}
+
+/// A stop or liveness query uses an existing journal's store even if the library was moved or
+/// the session predates store resolution. New sessions use the effective store.
+pub fn session_store(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+) -> Result<Option<agora_game_api::StoreId>, InstanceError> {
+    if let Some(store) = journal_store(ctx, manifest)? {
+        return Ok(Some(store));
+    }
+    effective_instance_store(ctx, manifest)
+}
+
+fn journal_store(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+) -> Result<Option<StoreId>, InstanceError> {
+    if recorded_store(manifest) != Some(StoreId::direct()) {
+        return Ok(None);
+    }
+    let known = [StoreId::direct(), StoreId::steam()];
+    let marker_stores = marker_stores(ctx, &manifest.game)
+        .map(|entry| &entry.store)
+        .filter(|store| !known.contains(store));
+    let mut recoverable = None;
+    for store in known.iter().chain(marker_stores) {
+        if let Some(session) = crate::game_user_files::status(ctx, &manifest.game, store)?
+            .filter(|session| session.instance == manifest.instance_id)
+        {
+            if session.running {
+                return Ok(Some(store.clone()));
+            }
+            recoverable.get_or_insert_with(|| store.clone());
+        }
+    }
+    Ok(recoverable)
 }
 
 /// The Proton prefix an instance's game runs in, when it is a Steam game on Linux whose prefix
@@ -1027,10 +1132,26 @@ pub fn proton_prefix(ctx: &Ctx, id: &str) -> Option<PathBuf> {
 }
 
 /// [`proton_prefix`], but a prefix that cannot be resolved is an error rather than "no prefix".
-/// The user-files swap uses this: falling back to the Linux home would put a Windows game's files
-/// in the wrong place.
 pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, InstanceError> {
-    if !cfg!(target_os = "linux") {
+    proton_prefix_with_store(ctx, id, None)
+}
+
+/// Use the store already selected for this swap or recorded by its journal, even if the source
+/// install's store evidence changed after the session started.
+pub(crate) fn proton_prefix_for_store_checked(
+    ctx: &Ctx,
+    id: &str,
+    store: &StoreId,
+) -> Result<Option<PathBuf>, InstanceError> {
+    proton_prefix_with_store(ctx, id, Some(store))
+}
+
+fn proton_prefix_with_store(
+    ctx: &Ctx,
+    id: &str,
+    session_store: Option<&StoreId>,
+) -> Result<Option<PathBuf>, InstanceError> {
+    if !cfg!(target_os = "linux") || session_store.is_some_and(|store| *store != StoreId::steam()) {
         return Ok(None);
     }
     let manifest = match get_manifest(ctx, id) {
@@ -1040,7 +1161,7 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
         Err(InstanceError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let (location, product) = match &manifest.base {
+    let (location, product, recorded) = match &manifest.base {
         BaseReference::Pinned { id: base_id, .. } => {
             let text = std::fs::read_to_string(ctx.paths.base_manifest_path(base_id)).map_err(|e| {
                 InstanceError::Other(format!(
@@ -1055,7 +1176,7 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
             let product = base
                 .source_product
                 .filter(|_| base.source_install.as_str().starts_with("steam:"));
-            (base.source_location, product)
+            (base.source_location, product, base.runtime.store)
         }
         BaseReference::Unpinned { install, .. } => {
             let (store, product) = install.as_str().split_once(':').ok_or_else(|| {
@@ -1071,9 +1192,30 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
             (
                 found.location,
                 (store == "steam").then(|| product.to_string()),
+                found.store,
             )
         }
     };
+    let store = match session_store {
+        Some(store) => store.clone(),
+        None => match journal_store(ctx, &manifest)? {
+            Some(store) => store,
+            None => effective_store(ctx, &manifest.game, &recorded, &location)
+                .map_err(|error| InstanceError::Other(error.to_string()))?,
+        },
+    };
+    resolve_proton_prefix(ctx, location, product, &store)
+}
+
+fn resolve_proton_prefix(
+    ctx: &Ctx,
+    location: PathBuf,
+    product: Option<String>,
+    store: &StoreId,
+) -> Result<Option<PathBuf>, InstanceError> {
+    if *store != StoreId::steam() {
+        return Ok(None);
+    }
     let (location, product) = match product {
         Some(product) => (location, product),
         None => {
@@ -1728,6 +1870,7 @@ pub fn launch_checks(
         hook_context(ctx, record, definition)?,
         &orders,
     );
+    add_plugin_mapping_diagnostic(ctx, &get_manifest(ctx, id)?, definition, &mut diagnostics)?;
     // The game's own INI rules read the instance's copies, so they apply to a pinned or unpinned
     // instance alike. They are warnings, never a refusal: the player decides.
     diagnostics.extend(crate::game_ini::check_instance_ini(ctx, id, definition));
@@ -2079,12 +2222,14 @@ pub fn prepare_launch_with(
                     .map_err(InstanceError::Other)?;
                 }
                 // Layers removed since the last deploy take their plugin lines with them.
-                crate::game_plugins::sync_without_content(
+                let store = effective_store(
                     ctx,
-                    id,
-                    definition,
+                    &definition.id,
                     &base_manifest.runtime.store,
-                )?;
+                    &base_manifest.source_location,
+                )
+                .map_err(|error| InstanceError::Other(error.to_string()))?;
+                let sync = crate::game_plugins::sync_without_content(ctx, id, definition, &store)?;
                 let Some(recipe) = &definition.launch else {
                     return Err(LaunchError::NoRecipe.into());
                 };
@@ -2128,6 +2273,13 @@ pub fn prepare_launch_with(
                         }),
                     ),
                 );
+                if let Some(sync) = sync {
+                    prepared.diagnostics.extend(
+                        sync.warnings
+                            .into_iter()
+                            .map(crate::game_plugins::sync_diagnostic),
+                    );
+                }
                 write_launch_notes(ctx, id, &notes)?;
                 Ok(prepared)
             }
@@ -2226,6 +2378,7 @@ pub fn prepare_launch_with(
             ))
         }
     }?;
+    add_plugin_mapping_diagnostic(ctx, &manifest, definition, &mut prepared.diagnostics)?;
     // The game's own INI rules read the instance's copies, so they apply to a pinned or unpinned
     // instance alike. A launch already carries the game package's diagnostics over its load order;
     // the INI warnings join them from the same function the check runs.
@@ -2233,6 +2386,32 @@ pub fn prepare_launch_with(
         .diagnostics
         .extend(crate::game_ini::check_instance_ini(ctx, id, definition));
     Ok(prepared)
+}
+
+fn add_plugin_mapping_diagnostic(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+    definition: &GameDefinition,
+    diagnostics: &mut Vec<agora_game_api::Diagnostic>,
+) -> Result<(), InstanceError> {
+    if let Some(message) = plugin_mapping_warning(ctx, manifest, definition)? {
+        if !diagnostics.iter().any(|finding| finding.message == message) {
+            diagnostics.push(crate::game_plugins::sync_diagnostic(message));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn plugin_mapping_warning(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+    definition: &GameDefinition,
+) -> Result<Option<String>, InstanceError> {
+    if definition.load_orders.is_empty() {
+        return Ok(None);
+    }
+    let store = effective_instance_store(ctx, manifest)?;
+    Ok(store.and_then(|store| crate::game_plugins::missing_plugin_mapping(definition, &store)))
 }
 
 /// Deploy a pinned instance on `rung` and resolve its launch from the deployed folder.
@@ -2308,12 +2487,20 @@ fn prepare_deployed(
     // The same warnings `games instance check` prints, from the same two sources: the game
     // package's diagnostics hook over this launch's order, and the mods' unmet requirements.
     let manifest_for_checks = get_manifest(ctx, id)?;
-    let diagnostics = diagnostics_for_orders(
+    let mut diagnostics = diagnostics_for_orders(
         ctx,
         definition,
         hook_context_from_manifest(id, &manifest_for_checks, definition),
         &orders,
     );
+    if let Some(sync) = outcome.plugins() {
+        diagnostics.extend(
+            sync.warnings
+                .iter()
+                .cloned()
+                .map(crate::game_plugins::sync_diagnostic),
+        );
+    }
     let requirements = crate::catalog_install::requirement_findings(ctx, id, definition);
 
     let game_dir = crate::game_deploy::deployment_dir(ctx, id)?
@@ -2560,7 +2747,13 @@ pub fn launch_with(
             }
             let text = std::fs::read_to_string(&manifest_path)?;
             let base_manifest: crate::game_base::BaseManifest = serde_json::from_str(&text)?;
-            let store = base_manifest.runtime.store.clone();
+            let store = effective_store(
+                ctx,
+                &definition.id,
+                &base_manifest.runtime.store,
+                &base_manifest.source_location,
+            )
+            .map_err(|error| InstanceError::Other(error.to_string()))?;
             let running_from = if prepared.deploy_outcome.is_some() {
                 crate::game_deploy::deployment_dir(ctx, id)?
                     .unwrap_or_else(|| base_manifest.location.clone())
@@ -2575,7 +2768,10 @@ pub fn launch_with(
             let Some(discovered) = matching else {
                 return Err(InstanceError::InstallNotFound(install.to_string()));
             };
-            (discovered.store.clone(), discovered.location.clone())
+            let store =
+                effective_store(ctx, &definition.id, &discovered.store, &discovered.location)
+                    .map_err(|error| InstanceError::Other(error.to_string()))?;
+            (store, discovered.location.clone())
         }
     };
 
@@ -2880,4 +3076,49 @@ pub fn list_all(ctx: &Ctx) -> (Vec<InstanceSummary>, Vec<String>) {
     });
 
     (summaries, warnings)
+}
+
+#[cfg(test)]
+mod proton_tests {
+    use super::*;
+
+    #[test]
+    fn proton_prefix_lookup_does_not_borrow_a_steam_apps_prefix_for_gog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        let root = tmp.path().join("Steam");
+        let steamapps = root.join("steamapps");
+        let install = steamapps.join("common/Game");
+        let prefix = steamapps.join("compatdata/4242/pfx");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            steamapps.join("libraryfolders.vdf"),
+            r#""libraryfolders" {}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            steamapps.join("appmanifest_4242.acf"),
+            r#""AppState" { "appid" "4242" "name" "Game" "StateFlags" "4" "installdir" "Game" }"#,
+        )
+        .unwrap();
+        crate::game_discovery::steam::roots::connect(&ctx.paths, &root).unwrap();
+        let game = GameId::new("test-game").unwrap();
+
+        let gog = effective_store(&ctx, &game, &StoreId::gog(), &install).unwrap();
+        assert_eq!(
+            resolve_proton_prefix(&ctx, install.clone(), None, &gog).unwrap(),
+            None
+        );
+        let steam = effective_store(&ctx, &game, &StoreId::direct(), &install).unwrap();
+        assert_eq!(steam, StoreId::steam());
+        let found = resolve_proton_prefix(&ctx, install, None, &steam)
+            .unwrap()
+            .unwrap();
+        assert!(crate::game_user_files::paths_eq_exact(
+            &found.canonicalize().unwrap(),
+            &prefix.canonicalize().unwrap()
+        ));
+    }
 }

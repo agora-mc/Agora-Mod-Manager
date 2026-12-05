@@ -36,10 +36,12 @@ fn make_test_definition() -> GameDefinition {
             StoreIdentifier {
                 store: StoreId::new("steam").unwrap(),
                 product: "489830".into(),
+                install_markers: Vec::new(),
             },
             StoreIdentifier {
                 store: StoreId::new("microsoft-store").unwrap(),
                 product: "BethesdaSoftworks.SkyrimSE-PC".into(),
+                install_markers: Vec::new(),
             },
         ],
         version_sources: vec![],

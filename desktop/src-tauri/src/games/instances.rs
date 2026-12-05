@@ -17,7 +17,7 @@ use agora_core::game_base::{BaseProblem, BuildOptions, BuildOutcome, BuildProgre
 use agora_core::game_deploy::DeployMode;
 use agora_core::game_instance::{
     self, GameInstanceManifest, GameInstanceRecord, InstanceError, LaunchOptions, LaunchedInstance,
-    PlayStats, VfsFailure,
+    PlayStats,
 };
 use agora_core::game_launch::{LaunchError, LaunchedGame};
 use agora_core::game_user_files::{self, SessionStatus};
@@ -470,25 +470,32 @@ pub async fn games_instance_steam_status(
     blocking(move || linux_launch::steam_status(&app, &instance_id)).await
 }
 
-/// Launch an instance. `deployment` runs this launch only (`None` uses the instance's choice);
-/// `launch_anyway` starts the game past the checks that would stop it.
-#[tauri::command]
-pub async fn games_instance_launch(
-    app: tauri::AppHandle,
-    instance_id: String,
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceLaunchRequest {
     launch_anyway: bool,
     deployment: Option<String>,
     skip_before_launch: Option<bool>,
     before_launch: Option<std::collections::BTreeMap<String, String>>,
     via_launcher: Option<bool>,
+    without_mods: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn games_instance_launch(
+    app: tauri::AppHandle,
+    instance_id: String,
+    options: InstanceLaunchRequest,
 ) -> Result<LaunchReply, GamesError> {
-    let chosen = match deployment {
-        Some(word) => parse_deployment(&word)?,
-        None => None,
-    };
-    let before = if skip_before_launch.unwrap_or(false) {
+    let deployment = options
+        .deployment
+        .as_deref()
+        .map(parse_deployment)
+        .transpose()?
+        .flatten();
+    let before_launch = if options.skip_before_launch.unwrap_or(false) {
         game_instance::BeforeLaunchChoice::Skip
-    } else if let Some(answers) = before_launch {
+    } else if let Some(answers) = options.before_launch {
         let mut parsed = std::collections::BTreeMap::new();
         for (tool, answer) in answers {
             let answer = match answer.as_str() {
@@ -509,17 +516,20 @@ pub async fn games_instance_launch(
         }
         game_instance::BeforeLaunchChoice::Answers(parsed)
     } else {
-        // The page asks before a protected launch: nothing runs unasked.
         game_instance::BeforeLaunchChoice::Ask
     };
     blocking(move || {
         launch_instance(
             &app,
             &instance_id,
-            launch_anyway,
-            chosen,
-            before,
-            via_launcher.unwrap_or(false),
+            LaunchOptions {
+                launch_anyway: options.launch_anyway,
+                deployment,
+                before_launch,
+                ..Default::default()
+            },
+            options.via_launcher.unwrap_or(false),
+            options.without_mods.unwrap_or(false),
         )
     })
     .await
@@ -935,10 +945,9 @@ fn set_deployment(
 fn launch_instance(
     app: &tauri::AppHandle,
     instance_id: &str,
-    launch_anyway: bool,
-    deployment: Option<DeployMode>,
-    before_launch: game_instance::BeforeLaunchChoice,
+    options: LaunchOptions,
     via_launcher: bool,
+    without_mods: bool,
 ) -> Result<LaunchReply, GamesError> {
     let ctx = crate::core_context(app)?;
     let record = load_record(&ctx, instance_id)?;
@@ -946,7 +955,7 @@ fn launch_instance(
     if is_running(&ctx, &record, &manifest)? {
         return Err(running_error(instance_id));
     }
-    if let Some(reply) = linux_launch::handoff(&ctx, instance_id, via_launcher)? {
+    if let Some(reply) = linux_launch::handoff(&ctx, instance_id, via_launcher, without_mods)? {
         return Ok(reply);
     }
     let definition = ctx
@@ -954,14 +963,6 @@ fn launch_instance(
         .game(&record.game)
         .ok_or_else(|| game_missing(record.game.as_str()))?;
 
-    let options = LaunchOptions {
-        launch_anyway,
-        plain: false,
-        deployment,
-        // Ask, never step down on our own: the page asks the user and launches again if they say yes.
-        on_vfs_failure: VfsFailure::Ask,
-        before_launch,
-    };
     let launched = match game_instance::launch_with(
         &ctx,
         instance_id,
@@ -1181,13 +1182,11 @@ fn is_running(
     record: &GameInstanceRecord,
     manifest: &GameInstanceManifest,
 ) -> Result<bool, GamesError> {
-    match runtime_of(record, manifest) {
-        Some(runtime) => Ok(running_from_session(
-            game_user_files::status(ctx, &record.game, &runtime.store).map_err(core_failed)?,
+    match game_instance::session_store(ctx, manifest).map_err(map_error)? {
+        Some(store) => Ok(running_from_session(
+            game_user_files::status(ctx, &record.game, &store).map_err(core_failed)?,
             &record.instance_id,
         )),
-        // An instance with no recorded runtime has no store to look a session up under. It has
-        // never been launched through a store this build can name, so no session can be ours.
         None => Ok(false),
     }
 }
@@ -1369,9 +1368,9 @@ fn diagnostic_finding(diagnostic: &agora_game_api::Diagnostic) -> CheckFinding {
         CheckFinding {
             kind: "diagnostic",
             blocks: diagnostic.severity == agora_game_api::DiagnosticSeverity::Error,
-            title: "The game's plugin check".to_string(),
+            title: "Game diagnostic".to_string(),
             detail: diagnostic.message.clone(),
-            why: "The game's own plugin reported this while checking the instance.".to_string(),
+            why: "Agora found this while checking how the instance will run.".to_string(),
             repair: diagnostic.repairs.first().cloned(),
             repair_base: None,
         }

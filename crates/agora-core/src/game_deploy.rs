@@ -2290,6 +2290,13 @@ fn sync_view_orders_from(
         .iter()
         .map(|file| file.path.as_str())
         .collect();
+    let store = crate::game_instance::effective_store(
+        ctx,
+        &definition.id,
+        &target.base_manifest.runtime.store,
+        &target.base_manifest.source_location,
+    )
+    .map_err(|error| DeployError::Other(error.to_string()))?;
     for rule in &definition.load_orders {
         if rule.destination != LoadOrderDestination::View {
             continue;
@@ -2305,7 +2312,7 @@ fn sync_view_orders_from(
             instance_id,
             definition,
             Some(&rule.id),
-            &target.base_manifest.runtime.store,
+            &store,
             &desired,
             Some(plan),
         )
@@ -2381,6 +2388,13 @@ fn activate_plugins(
         .map(|f| f.path.as_str())
         .collect();
     let mut all = crate::game_plugins::PluginSyncReport::default();
+    let store = crate::game_instance::effective_store(
+        ctx,
+        &definition.id,
+        &base_manifest.runtime.store,
+        &base_manifest.source_location,
+    )
+    .map_err(|error| DeployError::Other(error.to_string()))?;
     for rule in &definition.load_orders {
         let desired = crate::game_plugins::desired_plugins(
             rule,
@@ -2393,7 +2407,7 @@ fn activate_plugins(
             instance_id,
             definition,
             Some(&rule.id),
-            &base_manifest.runtime.store,
+            &store,
             &desired,
             links,
         )? {

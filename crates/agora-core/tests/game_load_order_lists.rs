@@ -281,6 +281,7 @@ fn definition(lists: Vec<LoadOrderDefinition>) -> GameDefinition {
         stores: vec![StoreIdentifier {
             store: StoreId::steam(),
             product: "12345".into(),
+            install_markers: Vec::new(),
         }],
         version_sources: vec![],
         deployment: DeploymentStrategy::VirtualFileSystem,

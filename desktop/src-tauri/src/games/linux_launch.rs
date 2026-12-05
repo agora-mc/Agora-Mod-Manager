@@ -90,19 +90,35 @@ pub(super) fn handoff(
     ctx: &Ctx,
     instance_id: &str,
     via_launcher: bool,
+    without_mods: bool,
 ) -> Result<Option<LaunchReply>, GamesError> {
     if via_launcher {
+        let warning = game_wrap::launch_plugin_warning(ctx, instance_id).map_err(core_failed)?;
         game_wrap::arm_launcher_launch(ctx, instance_id, LaunchPlatform::Native, false)
             .map_err(core_failed)?;
-        return Ok(Some(handoff_launch_reply(format!(
-            "{} {}",
-            game_wrap::LAUNCHER_NEXT_STEP,
-            game_wrap::LAUNCHER_UNTESTED
-        ))));
+        return Ok(Some(handoff_launch_reply(
+            format!(
+                "{} {}",
+                game_wrap::LAUNCHER_NEXT_STEP,
+                game_wrap::LAUNCHER_UNTESTED
+            ),
+            warning.as_deref(),
+        )));
     }
-    match game_wrap::dispatch_launch(ctx, instance_id, LaunchPlatform::Native, false)
-        .map_err(core_failed)?
-    {
+    match game_wrap::dispatch_launch(
+        ctx,
+        instance_id,
+        LaunchPlatform::Native,
+        false,
+        without_mods,
+    )
+    .map_err(|error| {
+        let reply = core_failed(&error);
+        match error.code() {
+            Some(code) => reply.with_core_code(code.as_str()),
+            None => reply,
+        }
+    })? {
         PlatformLaunch::Steam(status) => Ok(Some(steam_launch_reply(&status))),
         PlatformLaunch::Ordinary => Ok(None),
     }
@@ -114,6 +130,9 @@ pub(super) fn handoff(
 pub(super) fn steam_launch_reply(
     status: &agora_core::game_discovery::steam::SteamLaunchStatus,
 ) -> LaunchReply {
+    if let Some(warning) = status.handoff_warning() {
+        return handoff_launch_reply(warning.to_string(), None);
+    }
     let mut notice = format!(
         "Steam was asked to start this game through the Agora wrapper (app {}).",
         status.app_id
@@ -126,10 +145,14 @@ pub(super) fn steam_launch_reply(
     }
     notice.push(' ');
     notice.push_str(agora_core::game_wrap::PROTON_UNTESTED);
-    handoff_launch_reply(notice)
+    handoff_launch_reply(notice, status.plugin_warning.as_deref())
 }
 
-fn handoff_launch_reply(notice: String) -> LaunchReply {
+fn handoff_launch_reply(mut notice: String, warning: Option<&str>) -> LaunchReply {
+    if let Some(warning) = warning {
+        notice.push(' ');
+        notice.push_str(warning);
+    }
     LaunchReply {
         status: "launched",
         pid: None,

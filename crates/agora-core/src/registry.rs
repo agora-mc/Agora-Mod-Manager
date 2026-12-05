@@ -68,7 +68,8 @@ fn curated_strategy_whitelist(enabled: &[String]) -> (Option<String>, Vec<String
     let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     (
         Some(format!(
-            "EXISTS (SELECT 1 FROM json_each({DOWNLOAD_SOURCES_SQL}) src              WHERE json_extract(src.value, '$.strategy') IN ({placeholders}))"
+            "EXISTS (SELECT 1 FROM json_each({DOWNLOAD_SOURCES_SQL}) src \
+             WHERE json_extract(src.value, '$.strategy') IN ({placeholders}))"
         )),
         allowed,
     )
@@ -1956,7 +1957,8 @@ pub fn get_all_manifest_dependencies(
 pub fn registry_mean_approval(conn: &Connection) -> f64 {
     let mean: Option<f64> = conn
         .query_row(
-            "SELECT AVG(CAST(upvotes AS REAL) / (upvotes + downvotes))              FROM registry_items              WHERE status = 'active' AND (upvotes + downvotes) > 0",
+            "SELECT AVG(CAST(upvotes AS REAL) / (upvotes + downvotes)) \
+             FROM registry_items WHERE status = 'active' AND (upvotes + downvotes) > 0",
             [],
             |row| row.get(0),
         )

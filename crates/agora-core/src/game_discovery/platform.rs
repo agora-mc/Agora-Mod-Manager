@@ -75,8 +75,17 @@ fn find_steam_roots_linux() -> Vec<PathBuf> {
 
 #[cfg(any(target_os = "linux", test))]
 fn steam_roots_in_home(home: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for candidate in [
+    super::steam::roots::unique_roots(
+        steam_root_candidates(home)
+            .into_iter()
+            .filter(|candidate| candidate.is_dir())
+            .collect(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn steam_root_candidates(home: &Path) -> [PathBuf; 8] {
+    [
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
@@ -86,10 +95,28 @@ fn steam_roots_in_home(home: &Path) -> Vec<PathBuf> {
         home.join("snap/steam/common/.steam/steam"),
         home.join(".snap/data/steam/common/.local/share/Steam"),
         home.join(".snap/data/steam/common/.steam/steam"),
-    ] {
-        roots.extend(candidate.is_dir().then_some(candidate));
+    ]
+}
+
+pub(crate) fn find_steam_launch_roots() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(root) = std::env::var_os(STEAM_ROOT_ENV) {
+            return vec![PathBuf::from(root)];
+        }
+        let Some(home) = dirs::home_dir() else {
+            return Vec::new();
+        };
+        steam_root_candidates(&home)
+            .into_iter()
+            .filter(|candidate| match std::fs::metadata(candidate) {
+                Ok(metadata) => metadata.is_dir(),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            })
+            .collect()
     }
-    super::steam::roots::unique_roots(roots)
+    #[cfg(not(target_os = "linux"))]
+    find_steam_roots()
 }
 
 /// Find GOG registry entries on Windows.

@@ -2243,7 +2243,8 @@ impl PluginService {
         let wants = wants.join("; and ");
         let message = if previous.is_some() {
             format!(
-                "`{}` now asks for {wants}, which was not granted before; installing it is a                  new decision",
+                "`{}` now asks for {wants}, which was not granted before; installing it is a \
+                 new decision",
                 manifest.id
             )
         } else {

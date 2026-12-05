@@ -1453,9 +1453,8 @@ pub(crate) fn instance_runtime(manifest: &GameInstanceManifest) -> Option<Runtim
         })
 }
 
-/// A folder-add runtime keeps its recorded version and uses Steam only when Steam lists that
-/// exact source directory as an app. Resolving it any other way would guess a store the install
-/// does not have: a GOG build and a Steam build of the same game carry store-specific binaries.
+/// A folder-add runtime keeps its recorded version and uses the same store evidence as launch:
+/// an exact Steam library match, then the game's declared markers.
 ///
 /// This is the resolution the launch uses ([`crate::game_wrap`]), not a second one. When the
 /// source folder cannot be found at all, the recorded identity stands: refusing would fail a
@@ -1464,7 +1463,6 @@ fn compatibility_runtime(
     ctx: &Ctx,
     manifest: &GameInstanceManifest,
 ) -> LauncherResult<Option<RuntimeIdentity>> {
-    use crate::game_discovery::steam;
     use crate::game_wrap::instance_install;
 
     let Some(mut runtime) = instance_runtime(manifest) else {
@@ -1473,21 +1471,11 @@ fn compatibility_runtime(
     if runtime.store != StoreId::direct() {
         return Ok(Some(runtime));
     }
-    let roots = steam::roots::active(&ctx.paths)?;
-    let Ok((location, app_id)) = instance_install(ctx, manifest) else {
+    let Ok((location, _)) = instance_install(ctx, manifest) else {
         return Ok(Some(runtime));
     };
-    // An ambiguous answer (`Err`) means two Steam apps claim the folder: it is a Steam app
-    // either way, and a compatibility entry only needs the store. The app id picks which app a
-    // launch starts, which is `game_wrap`'s decision, not this one.
-    if !roots.is_empty()
-        && !matches!(
-            steam::adapter::app_at(&roots, &location, app_id.as_deref()),
-            Ok(None)
-        )
-    {
-        runtime.store = StoreId::steam();
-    }
+    runtime.store =
+        crate::game_instance::effective_store(ctx, &manifest.game, &runtime.store, &location)?;
     Ok(Some(runtime))
 }
 

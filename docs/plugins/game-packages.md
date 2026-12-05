@@ -396,7 +396,7 @@ Each value is a function name in your script. Every field is optional.
 | `id` | string | required | The game id, unique across installed packages |
 | `name` | string | required | What the player sees |
 | `extends` | string | optional | A `game_templates` entry to merge before parsing |
-| `stores` | list of `{ store, product }` | required | Where the game is sold; may be empty |
+| `stores` | list of store entries | required | Where the game is sold. May be empty |
 | `version_sources` | list of version sources | required | How Agora finds the game's version |
 | `deployment` | string | required | `redirect` or `virtual_file_system` |
 | `content_rules` | list of content rules | optional | Placement rules, tried in order |
@@ -420,8 +420,13 @@ Each value is a function name in your script. Every field is optional.
 | `session` | session rules | optional | Which process ends a session and which exits are normal |
 | `snapshot` | snapshot scope | optional | The folders a snapshot of this game's instance owns (see below). Leave it out to snapshot only the state files this definition names |
 
-A store is `{ "store": "gog", "product": "1234567890" }`: `store` names the store and `product`
-names the game there.
+A store is `{ "store": "gog", "product": "1234567890" }`. `store` names the store and `product`
+names the game there. Optional `install_markers` lists strict relative paths, such as
+`["Galaxy64.dll"]`. Omit it or use an empty list to leave that store out of marker matching.
+For a folder-added install, Agora checks Steam's library records first. It then uses the store
+whose nonempty marker list is fully present under the install folder, when exactly one store
+matches and every declared marker can be checked. A missing path makes that entry ineligible.
+Multiple matches or a filesystem error leave the recorded `direct` store in effect.
 
 A snapshot scope is `{ "tracked": ["characters", "config"], "prelaunch": ["config"] }`. `tracked`
 lists the folders a snapshot of this game's instance captures and a restore replaces; `prelaunch`,
