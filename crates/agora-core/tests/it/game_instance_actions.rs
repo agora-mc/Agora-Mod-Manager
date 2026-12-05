@@ -440,7 +440,10 @@ fn stop_ends_agoras_process_tree_and_not_an_unrelated_process() {
     let child = first_child_of(game.id());
     // The liveness check can see a running child, so its "not running" after Stop means something.
     if let Some((pid, start_time)) = child {
-        assert!(is_alive(pid, start_time), "the game's child runs before Stop");
+        assert!(
+            is_alive(pid, start_time),
+            "the game's child runs before Stop"
+        );
     }
     let mut innocent = spawn_sleeper();
     let innocent_identity = live_identity(&innocent);
