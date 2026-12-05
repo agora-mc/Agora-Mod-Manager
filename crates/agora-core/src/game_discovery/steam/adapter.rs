@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use agora_game_api::path::absolute_host_path;
 use agora_game_api::{FileName, InstallCapabilities, InstallKind, StoreId};
 
-use super::roots::{same_directory, unique_roots};
+use super::roots::{same_directory, unique_roots, LIBRARY_LISTS};
 use super::vdf_binary::{parse_appinfo_vdf, SteamAppMetadata};
 use super::vdf_text::{get_object, get_str, parse_vdf_text, VdfValue};
 use crate::game_discovery::volume::VolumeDetector;
@@ -179,7 +179,7 @@ struct RawSteamApp {
 
 pub(crate) struct StoreApp<'a> {
     pub app_id: String,
-    pub root: &'a Path,
+    pub roots: Vec<&'a Path>,
     pub location: PathBuf,
 }
 
@@ -198,15 +198,23 @@ pub(crate) fn app_at<'a>(
             {
                 continue;
             }
-            match &matched {
+            match &mut matched {
                 None => {
                     matched = Some(StoreApp {
                         app_id: id,
-                        root,
+                        roots: vec![root],
                         location: app.location,
                     })
                 }
-                Some(previous) if previous.app_id == id => {}
+                Some(previous) if previous.app_id == id => {
+                    if previous
+                        .roots
+                        .last()
+                        .is_none_or(|prior| !same_directory(prior, root))
+                    {
+                        previous.roots.push(root);
+                    }
+                }
                 Some(previous) => {
                     return Err(format!(
                         "Steam apps {} and {id} both claim '{}'.",
@@ -226,8 +234,8 @@ fn read_installed_apps(root: &Path) -> (Vec<DiscoveryWarning>, Vec<RawSteamApp>)
     // 1. Resolve library folders
     let mut libraries = vec![root.to_path_buf()];
 
-    let libraryfolders_vdf = root.join("steamapps").join("libraryfolders.vdf");
-    if libraryfolders_vdf.exists() {
+    for list in LIBRARY_LISTS {
+        let libraryfolders_vdf = root.join(list);
         match fs::read_to_string(&libraryfolders_vdf) {
             Ok(content) => match parse_vdf_text(&content) {
                 Ok(parsed) => {
@@ -254,6 +262,7 @@ fn read_installed_apps(root: &Path) -> (Vec<DiscoveryWarning>, Vec<RawSteamApp>)
                     });
                 }
             },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 warnings.push(DiscoveryWarning {
                     store: StoreId::steam(),
@@ -261,6 +270,7 @@ fn read_installed_apps(root: &Path) -> (Vec<DiscoveryWarning>, Vec<RawSteamApp>)
                 });
             }
         }
+        break;
     }
 
     // 2. Discover apps from appmanifest_*.acf

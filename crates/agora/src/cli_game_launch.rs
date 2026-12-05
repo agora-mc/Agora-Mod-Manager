@@ -56,6 +56,7 @@ pub(crate) struct InstanceLaunchArgs {
     pub(crate) fall_back: bool,
     pub(crate) skip_before_launch: bool,
     pub(crate) via_launcher: bool,
+    pub(crate) without_mods: bool,
 }
 
 pub(crate) fn run_instance_launch_command(
@@ -72,6 +73,7 @@ pub(crate) fn run_instance_launch_command(
         fall_back,
         skip_before_launch,
         via_launcher,
+        without_mods,
     } = args;
     if via_launcher {
         use agora_core::game_wrap::{self, LaunchPlatform};
@@ -98,8 +100,7 @@ pub(crate) fn run_instance_launch_command(
             Err(error) => std::process::exit(report_handoff_error(&error, json)?),
         }
     }
-    #[cfg(target_os = "linux")]
-    if let Some(code) = cli_linux_launch(ctx, &instance_id, json, plain)? {
+    if let Some(code) = cli_platform_launch(ctx, &instance_id, json, plain, without_mods)? {
         std::process::exit(code);
     }
     let on_vfs_failure = if fall_back {
@@ -1098,7 +1099,6 @@ pub(crate) fn run_pinned_base_launch_command(
 /// The CLI's reading of the shared dispatch: a Steam hand-off ends the command, an ordinary route
 /// falls through to the normal launch, and a failed hand-off is an error (the ordinary path cannot
 /// start a Steam game either).
-#[cfg(target_os = "linux")]
 fn cli_dispatch_outcome(
     result: Result<agora_core::game_wrap::PlatformLaunch, agora_core::game_wrap::WrapError>,
 ) -> Result<
@@ -1117,26 +1117,33 @@ fn report_handoff_error(
     error: &agora_core::game_wrap::WrapError,
     json: bool,
 ) -> anyhow::Result<i32> {
+    let code = error.code();
+    let exit_code = code.map_or(1, agora_core::error_code::ErrorCode::exit_code);
     if json {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "status": "error",
             "error": error.to_string(),
-            "exitCode": 1,
+            "exitCode": exit_code,
         });
+        if let Some(code) = code {
+            out["code"] = serde_json::json!(code.as_str());
+        }
         eprintln!("{}", serde_json::to_string_pretty(&out)?);
+    } else if let Some(code) = code {
+        eprintln!("{}: {error}", code.as_str());
     } else {
         eprintln!("Error: {error}");
     }
-    Ok(1)
+    Ok(exit_code)
 }
 
-/// The default Linux route hands a Steam store game or shortcut to Steam.
-#[cfg(target_os = "linux")]
-fn cli_linux_launch(
+/// On Linux, the shared dispatch hands a Steam store game or shortcut to Steam.
+fn cli_platform_launch(
     ctx: &agora_core::ctx::Ctx,
     instance_id: &str,
     json: bool,
     plain: bool,
+    without_mods: bool,
 ) -> anyhow::Result<Option<i32>> {
     use agora_core::game_wrap::{dispatch_launch, LaunchPlatform};
     let status = match cli_dispatch_outcome(dispatch_launch(
@@ -1144,14 +1151,18 @@ fn cli_linux_launch(
         instance_id,
         LaunchPlatform::Native,
         plain,
+        without_mods,
     )) {
         Ok(Some(status)) => status,
         Ok(None) => return Ok(None),
         Err(error) => return Ok(Some(report_handoff_error(&error, json)?)),
     };
 
+    if let Some(warning) = status.handoff_warning() {
+        eprintln!("{warning}");
+    }
     if json {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "status": "launching",
             "instance_id": instance_id,
             "app_id": status.app_id,
@@ -1164,8 +1175,11 @@ fn cli_linux_launch(
             "note": agora_core::game_wrap::PROTON_UNTESTED,
             "exitCode": 0,
         });
+        if status.without_mods {
+            out["without_mods"] = serde_json::json!(true);
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
+    } else if !status.without_mods {
         println!("{}", agora_core::game_wrap::PROTON_UNTESTED);
         println!(
             "Asked Steam to start app {} through {}. Agora recorded instance '{}' for the next two minutes.",
@@ -1182,7 +1196,6 @@ fn cli_linux_launch(
     Ok(Some(0))
 }
 
-#[cfg(target_os = "linux")]
 fn print_linux_launch_options(status: &agora_core::game_discovery::steam::SteamLaunchStatus) {
     if status.wrapper_present {
         println!(
@@ -1359,7 +1372,6 @@ fn deploy_summary_json(
 mod tests {
     /// A Steam instance that cannot reach Steam must not be handed to the ordinary launch: that
     /// path cannot start it. Only the dispatch's ordinary route falls through.
-    #[cfg(target_os = "linux")]
     #[test]
     fn only_an_ordinary_dispatch_falls_through_to_the_cli_launch() {
         use agora_core::game_discovery::steam::SteamLaunchStatus;
@@ -1376,6 +1388,7 @@ mod tests {
             files: Vec::new(),
             problems: Vec::new(),
             sandbox_warning: None,
+            without_mods: false,
             launcher: "fake steam".into(),
         })));
         assert!(steam
@@ -1385,5 +1398,11 @@ mod tests {
         assert!(
             super::cli_dispatch_outcome(Err(WrapError::InstallNotFound("skyrim".into()))).is_err()
         );
+    }
+
+    #[test]
+    fn a_sandbox_refusal_uses_the_decision_exit_code() {
+        let refusal = agora_core::game_wrap::WrapError::SandboxedSteam("Steam is sandboxed".into());
+        assert_eq!(super::report_handoff_error(&refusal, true).unwrap(), 71);
     }
 }

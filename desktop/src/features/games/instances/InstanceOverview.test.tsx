@@ -11,6 +11,7 @@ import { clearInstanceSessionCache } from './instanceSession';
 import {
   checkGameInstance,
   getGameInstance,
+  launchGameInstance,
   setGameInstanceDeployment,
   type InstanceCheck,
   type InstanceDetail,
@@ -36,6 +37,7 @@ vi.mock('./api', async (importOriginal) => {
     getGameInstance: vi.fn(),
     checkGameInstance: vi.fn(),
     getSteamLaunchInfo: vi.fn(async () => ({ supported: false })),
+    launchGameInstance: vi.fn(),
     setGameInstanceDeployment: vi.fn(),
     onInstanceExited: vi.fn(() => Promise.resolve(() => undefined)),
   };
@@ -84,6 +86,32 @@ beforeEach(() => {
   vi.mocked(getGameInstance).mockReset();
   vi.mocked(checkGameInstance).mockReset().mockResolvedValue(cleanCheck);
   vi.mocked(setGameInstanceDeployment).mockReset();
+  vi.mocked(launchGameInstance).mockReset();
+});
+
+it('retries a sandboxed Steam launch only after the player chooses to launch without mods', async () => {
+  vi.mocked(getGameInstance).mockImplementation(async (id) => detail(id));
+  vi.mocked(launchGameInstance)
+    .mockRejectedValueOnce({
+      code: 'core_failed',
+      coreCode: 'ERR_STEAM_SANDBOXED',
+      message: "Your mods won't load: this Steam is the Snap version.",
+    })
+    .mockResolvedValueOnce({
+      status: 'launched', pid: null, deployment: null,
+      notice: 'Starting through Steam. Your mods are not loaded.',
+      findings: [], reason: null, next: null, beforeLaunch: [], beforeLaunchFailure: null,
+    });
+  render(<InstanceOverviewTab gameId="skyrim-se" instanceId="grounded-1" />);
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Launch', exact: true }));
+  const retry = await screen.findByRole('button', { name: 'Launch without mods' });
+  expect(retry.closest('[role="alert"]')).toHaveTextContent("Your mods won't load");
+  expect(launchGameInstance).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(retry);
+  expect(await screen.findByText('Starting through Steam. Your mods are not loaded.')).toBeInTheDocument();
+  expect(launchGameInstance).toHaveBeenLastCalledWith('grounded-1', expect.objectContaining({ withoutMods: true }));
 });
 
 describe('Launch anyway', () => {

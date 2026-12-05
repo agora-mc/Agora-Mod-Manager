@@ -238,6 +238,7 @@ impl Fixture {
                 runtime.store = StoreId::direct();
             }
             let root = tmp.path().join("Steam");
+            std::fs::write(root.join("steam.sh"), b"Steam bootstrap").unwrap();
             std::fs::create_dir(root.join("config")).unwrap();
             std::fs::write(
                 root.join("steamapps/libraryfolders.vdf"),
@@ -309,6 +310,7 @@ impl Fixture {
                     .unwrap()
                     .as_millis() as i64,
                 plain: false,
+                without_mods: false,
             },
         )
         .unwrap();
@@ -353,6 +355,7 @@ fn the_shared_dispatch_hands_a_steam_instance_to_steam() {
     let _serial = serial();
     let fixture = Fixture::new();
     struct FakeSteam {
+        root: PathBuf,
         urls: Arc<Mutex<Vec<String>>>,
     }
     impl game_wrap::SteamLauncher for FakeSteam {
@@ -363,16 +366,25 @@ fn the_shared_dispatch_hands_a_steam_instance_to_steam() {
         fn describe(&self) -> String {
             "fake steam".to_string()
         }
+        fn steam_roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn home(&self) -> Option<PathBuf> {
+            Some(self.root.clone())
+        }
     }
     let urls = Arc::new(Mutex::new(Vec::new()));
     let fake = FakeSteam {
+        root: fixture._tmp.path().to_path_buf(),
         urls: Arc::clone(&urls),
     };
+    std::fs::write(fake.root.join("steam.sh"), b"Steam bootstrap").unwrap();
     let dispatch = game_wrap::dispatch_launch_with(
         &fixture.ctx,
         &fixture.instance_id,
         game_wrap::LaunchPlatform::Linux,
         &fake,
+        false,
         false,
     )
     .expect("the fake Steam launcher succeeded");
@@ -397,7 +409,8 @@ fn the_shared_dispatch_hands_a_steam_instance_to_steam() {
 fn the_shared_dispatch_fails_closed_when_steam_cannot_start() {
     let _serial = serial();
     let fixture = Fixture::new();
-    struct BrokenSteam;
+    std::fs::write(fixture._tmp.path().join("steam.sh"), b"Steam bootstrap").unwrap();
+    struct BrokenSteam(PathBuf);
     impl game_wrap::SteamLauncher for BrokenSteam {
         fn start(&self, _url: &str) -> std::io::Result<()> {
             Err(std::io::Error::new(
@@ -408,12 +421,19 @@ fn the_shared_dispatch_fails_closed_when_steam_cannot_start() {
         fn describe(&self) -> String {
             "broken steam".to_string()
         }
+        fn steam_roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn home(&self) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
     }
     let error = game_wrap::dispatch_launch_with(
         &fixture.ctx,
         &fixture.instance_id,
         game_wrap::LaunchPlatform::Linux,
-        &BrokenSteam,
+        &BrokenSteam(fixture._tmp.path().to_path_buf()),
+        false,
         false,
     )
     .expect_err("a failed Steam start is an error");
@@ -490,6 +510,7 @@ fn external_wrapper_claims_a_pending_launch_and_uses_its_prefix() {
                     .unwrap()
                     .as_millis() as i64,
                 plain: false,
+                without_mods: false,
                 route: shortcut.clone(),
             },
         )

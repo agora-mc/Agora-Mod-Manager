@@ -23,15 +23,9 @@ import {
   type InstanceDetail,
   type LaunchReply,
 } from './api';
-import { clearGameLaunches, dismissGameLaunch, gameLaunchState, startGameLaunch, useGameLaunch } from './launchController';
+import { clearGameLaunches, dismissGameLaunch, gameLaunchState, startGameLaunch, useGameLaunch, type LaunchOptions } from './launchController';
 
-/** What the page says about the tools a launch needs first. */
-export interface BeforeLaunchAnswerOptions {
-  beforeLaunch?: Record<string, 'run' | 'launch_anyway'>;
-  skipBeforeLaunch?: boolean;
-  runningTool?: string;
-  runningTools?: number;
-}
+type InstanceLaunchOptions = Omit<LaunchOptions, 'deployment' | 'launchAnyway' | 'viaLauncher'>;
 
 export interface InstanceSnapshot {
   detail: InstanceDetail;
@@ -57,6 +51,7 @@ export interface InstanceSession {
   runningTools: number;
   reply: LaunchReply | null;
   actionError: string | null;
+  canLaunchWithoutMods: boolean;
   launchAnyway: boolean;
   setLaunchAnyway: (value: boolean) => void;
   /** Read the instance and run its checks again, keeping the last answer on screen meanwhile. */
@@ -64,7 +59,7 @@ export interface InstanceSession {
   /** Read the instance again (name, running, play time) without re-running the checks. */
   refreshInstance: () => void;
   changeDeployment: (choice: DeploymentChoice) => Promise<void>;
-  launch: (deployment?: DeploymentMode, before?: BeforeLaunchAnswerOptions) => Promise<void>;
+  launch: (deployment?: DeploymentMode, options?: InstanceLaunchOptions) => Promise<void>;
   answerFallback: (next: DeploymentMode, always: boolean) => Promise<void>;
   dismissReply: () => void;
 }
@@ -105,6 +100,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
   const runningTool = launchState.runningTool;
   const runningTools = launchState.runningTools;
   const actionError = ownError ?? launchState.error;
+  const canLaunchWithoutMods = ownError === null && launchState.canLaunchWithoutMods;
   const [launchAnyway, setLaunchAnyway] = useState(false);
   // An answer that arrives after the user moved to another instance is remembered, not shown.
   const shownId = useRef(instanceId);
@@ -216,15 +212,12 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     refreshDetail();
   }, [instanceId, refreshDetail]);
 
-  const launch = useCallback(async (deployment?: DeploymentMode, before: BeforeLaunchAnswerOptions = {}) => {
+  const launch = useCallback(async (deployment?: DeploymentMode, options: InstanceLaunchOptions = {}) => {
     setActionError(null);
     const answer = await startGameLaunch(instanceId, {
       launchAnyway,
       deployment,
-      beforeLaunch: before.beforeLaunch,
-      skipBeforeLaunch: before.skipBeforeLaunch,
-      runningTool: before.runningTool,
-      runningTools: before.runningTools,
+      ...options,
     });
     if (answer === null) return;
     // Launched, or failed outright: either way the header's running state may have changed.
@@ -262,6 +255,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     runningTools,
     reply,
     actionError,
+    canLaunchWithoutMods,
     launchAnyway,
     setLaunchAnyway,
     reload,
@@ -270,7 +264,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     launch,
     answerFallback,
     dismissReply,
-  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, launchAnyway, reload, refreshDetail, changeDeployment, launch, answerFallback, dismissReply]);
+  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, canLaunchWithoutMods, launchAnyway, reload, refreshDetail, changeDeployment, launch, answerFallback, dismissReply]);
 
   return <InstanceSessionContext.Provider value={session}>{children}</InstanceSessionContext.Provider>;
 }

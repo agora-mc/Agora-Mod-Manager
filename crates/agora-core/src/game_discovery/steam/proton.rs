@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use agora_game_api::UserDataLocation;
 
-use super::roots::SandboxedSteam;
+use super::roots::{self, SandboxedSteam, SteamClient};
 use super::vdf_text::{get_object, get_str, parse_vdf_text, VdfValue};
 
 /// The exact launch options text Agora asks the player to paste into Steam.
@@ -116,6 +116,9 @@ pub struct SteamLaunchStatus {
     /// Why this Steam cannot run the wrapper, when it uses a packaged sandbox.
     #[serde(default)]
     pub sandbox_warning: Option<String>,
+    /// The player chose a Steam launch that skips Agora's deployment and loader substitution.
+    #[serde(default)]
+    pub without_mods: bool,
 }
 
 impl SteamLaunchStatus {
@@ -135,6 +138,7 @@ impl SteamLaunchStatus {
             problems,
             launcher: String::new(),
             sandbox_warning: None,
+            without_mods: false,
         }
     }
 
@@ -142,51 +146,59 @@ impl SteamLaunchStatus {
     pub fn paste_text(&self) -> Option<&'static str> {
         (!self.wrapper_present && self.sandbox_warning.is_none()).then_some(WRAPPER_TEXT)
     }
+
+    pub fn handoff_warning(&self) -> Option<&'static str> {
+        self.without_mods
+            .then_some("Starting through Steam. Your mods are not loaded.")
+    }
 }
 
-/// Read the launch options for one app across every account under the roots. A file that cannot be
-/// read is reported in `problems`; it never hides another account's answer.
+/// Read the launch options for one app across every account of the preferred client.
 pub fn launch_status(steam_roots: &[PathBuf], app_id: &str) -> SteamLaunchStatus {
     launch_status_in_home(steam_roots, app_id, dirs::home_dir().as_deref())
 }
 
-fn launch_status_in_home(
+pub(crate) fn launch_status_in_home(
     steam_roots: &[PathBuf],
     app_id: &str,
     home: Option<&Path>,
 ) -> SteamLaunchStatus {
+    let (clients, _) = roots::client_roots(steam_roots);
+    let client = roots::select_client(clients.iter().map(PathBuf::as_path), home, true);
+    client_launch_status(app_id, client.as_ref().map_err(String::as_str))
+}
+
+pub(crate) fn client_launch_status(
+    app_id: &str,
+    client: Result<&SteamClient<'_>, &str>,
+) -> SteamLaunchStatus {
+    let client = match client {
+        Ok(client) => client,
+        Err(problem) => {
+            return SteamLaunchStatus::new(app_id.into(), None, Vec::new(), vec![problem.into()]);
+        }
+    };
     let mut files = Vec::new();
     let mut problems = Vec::new();
     let mut configured = None;
-    for root in steam_roots {
-        for file in local_config_files(root) {
-            files.push(file.clone());
-            match std::fs::read_to_string(&file) {
-                Ok(text) => match parse_vdf_text(&text) {
-                    Ok(parsed) => {
-                        if configured.is_none() {
-                            if let Some(options) = app_launch_options(&parsed, app_id) {
-                                configured = Some(options);
-                            }
+    for file in local_config_files(client.root) {
+        files.push(file.clone());
+        match std::fs::read_to_string(&file) {
+            Ok(text) => match parse_vdf_text(&text) {
+                Ok(parsed) => {
+                    if configured.is_none() {
+                        if let Some(options) = app_launch_options(&parsed, app_id) {
+                            configured = Some(options);
                         }
                     }
-                    Err(error) => problems.push(format!("{}: {error}", file.display())),
-                },
+                }
                 Err(error) => problems.push(format!("{}: {error}", file.display())),
-            }
+            },
+            Err(error) => problems.push(format!("{}: {error}", file.display())),
         }
     }
     let mut status = SteamLaunchStatus::new(app_id.to_string(), configured, files, problems);
-    if let Some((first, rest)) = steam_roots.split_first() {
-        if let Some(sandbox) = SandboxedSteam::at(first, home) {
-            if rest
-                .iter()
-                .all(|root| SandboxedSteam::at(root, home) == Some(sandbox))
-            {
-                status.sandbox_warning = Some(sandbox.warning());
-            }
-        }
-    }
+    status.sandbox_warning = client.sandbox.map(SandboxedSteam::warning);
     status
 }
 
@@ -223,6 +235,7 @@ mod tests {
     fn steam_tree(root: &Path, app_id: &str, options: &str) {
         let config = root.join("userdata/123/config");
         std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(root.join("steam.sh"), b"Steam bootstrap").unwrap();
         std::fs::write(
             config.join("localconfig.vdf"),
             format!(
@@ -289,6 +302,7 @@ mod tests {
         let root = tmp.path().join("Steam");
         let file = root.join("userdata/123/config/localconfig.vdf");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(root.join("steam.sh"), b"Steam bootstrap").unwrap();
         std::fs::write(&file, b"\"unterminated").unwrap();
         let status = launch_status(std::slice::from_ref(&root), "4242");
         assert!(!status.problems.is_empty(), "{status:?}");

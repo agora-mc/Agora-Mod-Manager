@@ -90,6 +90,7 @@ pub(super) fn handoff(
     ctx: &Ctx,
     instance_id: &str,
     via_launcher: bool,
+    without_mods: bool,
 ) -> Result<Option<LaunchReply>, GamesError> {
     if via_launcher {
         game_wrap::arm_launcher_launch(ctx, instance_id, LaunchPlatform::Native, false)
@@ -100,9 +101,20 @@ pub(super) fn handoff(
             game_wrap::LAUNCHER_UNTESTED
         ))));
     }
-    match game_wrap::dispatch_launch(ctx, instance_id, LaunchPlatform::Native, false)
-        .map_err(core_failed)?
-    {
+    match game_wrap::dispatch_launch(
+        ctx,
+        instance_id,
+        LaunchPlatform::Native,
+        false,
+        without_mods,
+    )
+    .map_err(|error| {
+        let reply = core_failed(&error);
+        match error.code() {
+            Some(code) => reply.with_core_code(code.as_str()),
+            None => reply,
+        }
+    })? {
         PlatformLaunch::Steam(status) => Ok(Some(steam_launch_reply(&status))),
         PlatformLaunch::Ordinary => Ok(None),
     }
@@ -114,6 +126,9 @@ pub(super) fn handoff(
 pub(super) fn steam_launch_reply(
     status: &agora_core::game_discovery::steam::SteamLaunchStatus,
 ) -> LaunchReply {
+    if let Some(warning) = status.handoff_warning() {
+        return handoff_launch_reply(warning.to_string());
+    }
     let mut notice = format!(
         "Steam was asked to start this game through the Agora wrapper (app {}).",
         status.app_id

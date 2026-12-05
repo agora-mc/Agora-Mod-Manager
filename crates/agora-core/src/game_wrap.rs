@@ -29,8 +29,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::crash_live::LivePacks;
 use crate::ctx::Ctx;
+use crate::error_code::ErrorCode;
 use crate::game_deploy::DeployMode;
-use crate::game_discovery::steam::{self, roots::SandboxedSteam};
+use crate::game_discovery::steam::{
+    self,
+    roots::{SandboxedSteam, SteamClient},
+};
 use crate::game_instance;
 use crate::game_launch::{AppliedAlternative, LaunchRoots, ResolvedLaunch};
 use crate::linux_view::{self, CommandSpec, PerUserMount, ViewOutcome, ViewRequest};
@@ -58,6 +62,9 @@ pub struct PendingLaunch {
     /// The launch asked to skip framework loaders, so the wrapper must not substitute one either.
     #[serde(default)]
     pub plain: bool,
+    /// If the wrapper receives this hand-off, pass the Steam command through unchanged.
+    #[serde(default)]
+    pub without_mods: bool,
     #[serde(default)]
     pub route: PendingRoute,
 }
@@ -104,6 +111,8 @@ pub enum WrapError {
     SteamStart(String),
     #[error("{0}")]
     SandboxedSteam(String),
+    #[error("--without-mods is available for Steam instance launches on Linux")]
+    WithoutModsPlatform,
     #[error("the instance's view could not run: {0}")]
     View(#[from] crate::linux_view::ViewError),
     #[error("the per-user file '{}' cannot be used: {reason}", path.display())]
@@ -120,6 +129,15 @@ pub enum WrapError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Paths(#[from] crate::error::LauncherError),
+}
+
+impl WrapError {
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::SandboxedSteam(_) => Some(ErrorCode::SteamSandboxed),
+            _ => None,
+        }
+    }
 }
 
 /// What a wrapper run did.
@@ -356,31 +374,57 @@ fn install_executables(
 
 /// What Steam's launch options look like for one instance.
 pub fn launch_status(ctx: &Ctx, instance_id: &str) -> Result<steam::SteamLaunchStatus, WrapError> {
-    let roots = steam::roots::active(&ctx.paths)?;
+    let found = crate::game_discovery::platform::find_steam_launch_roots();
+    let roots = steam::roots::with_connected_for_launch(&ctx.paths, &found)?;
+    let (clients, problems) = steam::roots::client_roots(&roots);
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
-    Ok(steam_target(ctx, &manifest, &roots)?.status(&roots))
+    let target = steam_target(ctx, &manifest, &clients)?;
+    let client = target.client(&clients, dirs::home_dir().as_deref(), &problems);
+    Ok(target.status(client.as_ref().map_err(String::as_str)))
 }
 
 enum SteamTarget<'a> {
     Store {
         app_id: String,
-        root: Option<&'a Path>,
+        clients: Vec<&'a Path>,
     },
     Shortcut(steam::shortcuts::Shortcut),
 }
 
 impl SteamTarget<'_> {
-    fn status(&self, roots: &[PathBuf]) -> steam::SteamLaunchStatus {
+    fn client<'a>(
+        &'a self,
+        clients: &'a [PathBuf],
+        home: Option<&Path>,
+        problems: &[String],
+    ) -> Result<SteamClient<'a>, String> {
         match self {
-            Self::Store { app_id, root } => match root {
-                Some(root) => steam::launch_status(&[root.to_path_buf()], app_id),
-                None => steam::launch_status(roots, app_id),
-            },
+            Self::Shortcut(shortcut) => {
+                steam::roots::select_client([shortcut.steam_root.as_path()], home, true)
+            }
+            Self::Store { clients, .. } if !clients.is_empty() => {
+                steam::roots::select_client(clients.iter().copied(), home, true)
+            }
+            Self::Store { .. } => {
+                if let Some(problem) = problems.first() {
+                    return Err(problem.clone());
+                }
+                steam::roots::select_client(clients.iter().map(PathBuf::as_path), home, false)
+            }
+        }
+    }
+
+    fn status(&self, client: Result<&SteamClient<'_>, &str>) -> steam::SteamLaunchStatus {
+        match self {
+            Self::Store { app_id, .. } => steam::proton::client_launch_status(app_id, client),
             Self::Shortcut(shortcut) => {
                 let mut status = shortcut.status.clone();
-                status.sandbox_warning =
-                    SandboxedSteam::at(&shortcut.steam_root, dirs::home_dir().as_deref())
-                        .map(SandboxedSteam::warning);
+                match client {
+                    Ok(client) => {
+                        status.sandbox_warning = client.sandbox.map(SandboxedSteam::warning)
+                    }
+                    Err(problem) => status.problems.push(problem.into()),
+                }
                 status
             }
         }
@@ -390,22 +434,26 @@ impl SteamTarget<'_> {
 fn steam_target<'a>(
     ctx: &Ctx,
     manifest: &game_instance::GameInstanceManifest,
-    roots: &'a [PathBuf],
+    clients: &'a [PathBuf],
 ) -> Result<SteamTarget<'a>, WrapError> {
     let (install, app_id) = instance_install(ctx, manifest)?;
-    if let Some(app) =
-        steam::adapter::app_at(roots, &install, app_id.as_deref()).map_err(WrapError::SteamStart)?
+    if let Some(app) = steam::adapter::app_at(clients, &install, app_id.as_deref())
+        .map_err(WrapError::SteamStart)?
     {
         return Ok(SteamTarget::Store {
             app_id: app.app_id,
-            root: Some(app.root),
+            clients: app.roots,
         });
     }
     if let Some(app_id) = app_id {
-        return Ok(SteamTarget::Store { app_id, root: None });
+        return Ok(SteamTarget::Store {
+            app_id,
+            clients: Vec::new(),
+        });
     }
     let executables = install_executables(ctx, &manifest.game, &install)?;
-    steam::shortcuts::find(roots, &install, &executables)
+    // Only a client's account configuration can select a shortcut.
+    steam::shortcuts::find(clients, &install, &executables)
         .map_err(WrapError::Shortcut)?
         .map(SteamTarget::Shortcut)
         .ok_or_else(|| WrapError::NotSteam(manifest.instance_id.clone()))
@@ -443,7 +491,11 @@ pub trait SteamLauncher: Send + Sync {
     fn describe(&self) -> String;
     /// The Steam trees this launcher can see. Fixtures supply their own tree.
     fn steam_roots(&self) -> Vec<PathBuf> {
-        crate::game_discovery::platform::find_steam_roots()
+        crate::game_discovery::platform::find_steam_launch_roots()
+    }
+    /// The home directory used to classify the roots. Fixtures can supply their own home.
+    fn home(&self) -> Option<PathBuf> {
+        dirs::home_dir()
     }
 }
 
@@ -454,7 +506,7 @@ pub fn start_via_steam(
     instance_id: &str,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    start_steam_launch(ctx, instance_id, None, plain)
+    start_steam_launch(ctx, instance_id, None, plain, false)
 }
 
 /// [`start_via_steam`] with an injected launcher, so a launch hand-off can be tested without a
@@ -466,7 +518,7 @@ pub fn start_via_steam_with(
     launcher: &dyn SteamLauncher,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    start_steam_launch(ctx, instance_id, Some(launcher), plain)
+    start_steam_launch(ctx, instance_id, Some(launcher), plain, false)
 }
 
 fn start_steam_launch(
@@ -474,47 +526,66 @@ fn start_steam_launch(
     instance_id: &str,
     launcher: Option<&dyn SteamLauncher>,
     plain: bool,
+    without_mods: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
-    let roots = match launcher {
-        Some(launcher) => steam::roots::with_connected(&ctx.paths, launcher.steam_roots())?,
-        None => steam::roots::active(&ctx.paths)?,
+    let found = launcher.map_or_else(
+        crate::game_discovery::platform::find_steam_launch_roots,
+        SteamLauncher::steam_roots,
+    );
+    let roots = match steam::roots::with_connected_for_launch(&ctx.paths, &found) {
+        Ok(roots) => roots,
+        // The opt-in can use a detected client even when Agora cannot read connected roots.
+        Err(_) if without_mods => steam::roots::unique_roots(found),
+        Err(error) => return Err(unverified_steam(&error.to_string())),
     };
-    let target = steam_target(ctx, &manifest, &roots)?;
-    let (game_id, route, matched_root) = match &target {
-        SteamTarget::Store { app_id, root } => (app_id.clone(), PendingRoute::Steam, *root),
+    let (clients, problems) = steam::roots::client_roots(&roots);
+    let target = steam_target(ctx, &manifest, &clients)?;
+    let (game_id, route) = match &target {
+        SteamTarget::Store { app_id, .. } => (app_id.clone(), PendingRoute::Steam),
         SteamTarget::Shortcut(shortcut) => (
             steam::shortcuts::game_id(shortcut.app_id).to_string(),
             PendingRoute::Shortcut {
                 app_id: shortcut.app_id,
                 steam_root: shortcut.steam_root.clone(),
             },
-            Some(shortcut.steam_root.as_path()),
         ),
     };
-    let mut status = target.status(&roots);
-    if let Some(warning) = status.sandbox_warning.take() {
-        return Err(WrapError::SandboxedSteam(warning));
+    let home = launcher.map_or_else(dirs::home_dir, SteamLauncher::home);
+    let client = target.client(&clients, home.as_deref(), &problems);
+    if !without_mods {
+        match &client {
+            Ok(SteamClient {
+                sandbox: Some(sandbox),
+                ..
+            }) => return Err(sandbox_refusal(*sandbox)),
+            Err(reason) => return Err(unverified_steam(reason)),
+            Ok(_) => {}
+        }
     }
     let native;
     let launcher = match launcher {
         Some(launcher) => launcher,
         None => {
-            native = native_steam_launcher(&roots, matched_root).ok_or(WrapError::SteamMissing)?;
-            let sandbox = match native {
-                StoreSteamLauncher::Snap(_) => Some(SandboxedSteam::Snap),
-                StoreSteamLauncher::Flatpak(_) => Some(SandboxedSteam::Flatpak),
-                StoreSteamLauncher::Native(_) => None,
-            };
-            if let Some(sandbox) = sandbox {
-                return Err(WrapError::SandboxedSteam(sandbox.warning()));
+            native = native_steam_launcher(&clients, &client, home.as_deref())
+                .map_err(|reason| unverified_steam(&reason))?
+                .ok_or(WrapError::SteamMissing)?;
+            if !without_mods {
+                match native.sandbox() {
+                    Ok(Some(sandbox)) => return Err(sandbox_refusal(sandbox)),
+                    Err(reason) => return Err(unverified_steam(&reason)),
+                    Ok(None) => {}
+                }
             }
             &native
         }
     };
+    let mut status = target.status(client.as_ref().map_err(String::as_str));
     let record = launch_record(ctx, instance_id)?;
     let lock = pending_lock(ctx)?;
-    write_pending_locked(ctx, &pending_launch(ctx, &record, plain, route))?;
+    let mut pending = pending_launch(ctx, &record, plain, route);
+    pending.without_mods = without_mods;
+    write_pending_locked(ctx, &pending)?;
     let started = launcher.start(&format!("steam://rungameid/{game_id}"));
     if let Err(error) = started {
         // Nothing will pick the record up, so it must not claim a later launch.
@@ -526,7 +597,21 @@ fn start_steam_launch(
     }
     drop(lock);
     status.launcher = launcher.describe();
+    status.without_mods = without_mods;
     Ok(status)
+}
+
+fn sandbox_refusal(sandbox: SandboxedSteam) -> WrapError {
+    WrapError::SandboxedSteam(format!(
+        "Your mods won't load: this Steam is the {} version, which runs games in a sandbox Agora can't reach, so the game would start without your mods or SKSE. Install Steam from Valve's package (on Ubuntu: `sudo apt install steam-installer`), or launch through another launcher (see `agora games instance launch --via-launcher`). To start the game anyway without your mods, use --without-mods.",
+        sandbox.package()
+    ))
+}
+
+fn unverified_steam(reason: &str) -> WrapError {
+    WrapError::SandboxedSteam(format!(
+        "Agora could not verify whether Steam can load your mods: {reason}. Launch through another launcher (see `agora games instance launch --via-launcher`), or use --without-mods to start this game without your mods."
+    ))
 }
 
 /// Arm one launch for a player who will start their own Wine or Proton launcher.
@@ -573,6 +658,7 @@ fn pending_launch(
         game: record.game.to_string(),
         created_unix_ms: now_ms(ctx),
         plain,
+        without_mods: false,
         route,
     }
 }
@@ -592,8 +678,9 @@ pub fn dispatch_launch(
     instance_id: &str,
     platform: LaunchPlatform,
     plain: bool,
+    without_mods: bool,
 ) -> Result<PlatformLaunch, WrapError> {
-    dispatch_launch_using(ctx, instance_id, platform, None, plain)
+    dispatch_launch_using(ctx, instance_id, platform, None, plain, without_mods)
 }
 
 /// [`dispatch_launch`] with an injected Steam launcher, for testing the hand-off both surfaces
@@ -604,8 +691,16 @@ pub fn dispatch_launch_with(
     platform: LaunchPlatform,
     launcher: &dyn SteamLauncher,
     plain: bool,
+    without_mods: bool,
 ) -> Result<PlatformLaunch, WrapError> {
-    dispatch_launch_using(ctx, instance_id, platform, Some(launcher), plain)
+    dispatch_launch_using(
+        ctx,
+        instance_id,
+        platform,
+        Some(launcher),
+        plain,
+        without_mods,
+    )
 }
 
 fn dispatch_launch_using(
@@ -614,44 +709,49 @@ fn dispatch_launch_using(
     platform: LaunchPlatform,
     launcher: Option<&dyn SteamLauncher>,
     plain: bool,
+    without_mods: bool,
 ) -> Result<PlatformLaunch, WrapError> {
     if !platform.is_linux() {
+        if without_mods {
+            return Err(WrapError::WithoutModsPlatform);
+        }
         return Ok(PlatformLaunch::Ordinary);
     }
-    start_steam_launch(ctx, instance_id, launcher, plain).map(PlatformLaunch::Steam)
+    start_steam_launch(ctx, instance_id, launcher, plain, without_mods).map(PlatformLaunch::Steam)
 }
 
 fn native_steam_launcher(
     roots: &[PathBuf],
-    matched_root: Option<&Path>,
-) -> Option<StoreSteamLauncher> {
+    client: &Result<SteamClient<'_>, String>,
+    home: Option<&Path>,
+) -> Result<Option<StoreSteamLauncher>, String> {
     if let Some(program) = std::env::var_os(STEAM_COMMAND_ENV) {
-        return Some(StoreSteamLauncher::Native(PathBuf::from(program)));
+        return Ok(Some(StoreSteamLauncher::Native(PathBuf::from(program))));
     }
     let path = std::env::var_os("PATH");
-    let home = dirs::home_dir();
-    let sandbox = |root: &Path| SandboxedSteam::at(root, home.as_deref());
-    if let Some(root) = matched_root {
-        return match sandbox(root) {
+    if let Ok(client) = client {
+        return match client.sandbox {
             Some(SandboxedSteam::Flatpak) => {
-                find_executable(path.as_deref(), "flatpak").map(StoreSteamLauncher::Flatpak)
+                Ok(find_executable(path.as_deref(), "flatpak").map(StoreSteamLauncher::Flatpak))
             }
             Some(SandboxedSteam::Snap) => {
-                find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap)
+                Ok(find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap))
             }
-            None => find_executable(path.as_deref(), "steam").map(StoreSteamLauncher::Native),
+            None => find_native_steam(path.as_deref()),
         };
     }
+    // Only the explicit unmodded override can reach here without a selected client.
+    let sandbox = |root: &Path| SandboxedSteam::at(root, home);
     let flatpak_root = roots
         .iter()
         .any(|root| sandbox(root) == Some(SandboxedSteam::Flatpak));
-    launcher_in(path.as_deref(), flatpak_root).or_else(|| {
+    Ok(launcher_in(path.as_deref(), flatpak_root).or_else(|| {
         roots
             .iter()
             .any(|root| sandbox(root) == Some(SandboxedSteam::Snap))
             .then(|| find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap))
             .flatten()
-    })
+    }))
 }
 
 /// How Steam can be asked to start a game on this machine.
@@ -665,6 +765,24 @@ enum StoreSteamLauncher {
 }
 
 impl StoreSteamLauncher {
+    fn sandbox(&self) -> Result<Option<SandboxedSteam>, String> {
+        match self {
+            Self::Snap(_) => Ok(Some(SandboxedSteam::Snap)),
+            Self::Flatpak(_) => Ok(Some(SandboxedSteam::Flatpak)),
+            Self::Native(program) => {
+                let resolved = program.canonicalize().map_err(|error| {
+                    format!(
+                        "Steam's command '{}' could not be resolved: {error}",
+                        program.display()
+                    )
+                })?;
+                // Ubuntu exposes the Steam Snap as a `steam` command pointing at `snap`.
+                Ok((resolved.file_name() == Some(OsStr::new("snap")))
+                    .then_some(SandboxedSteam::Snap))
+            }
+        }
+    }
+
     fn command(&self, url: &str) -> Command {
         match self {
             StoreSteamLauncher::Native(program) => {
@@ -719,20 +837,31 @@ fn launcher_in(path: Option<&OsStr>, flatpak_root: bool) -> Option<StoreSteamLau
 }
 
 fn find_executable(path: Option<&OsStr>, name: &str) -> Option<PathBuf> {
-    let path = path?;
-    for dir in std::env::split_paths(path) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let with_exe = dir.join(format!("{name}.exe"));
-            if is_executable(&with_exe) {
-                return Some(with_exe);
-            }
+    std::env::split_paths(path?).find_map(|dir| executable_in(&dir, name))
+}
+
+fn find_native_steam(path: Option<&OsStr>) -> Result<Option<StoreSteamLauncher>, String> {
+    let Some(path) = path else { return Ok(None) };
+    for program in std::env::split_paths(path).filter_map(|dir| executable_in(&dir, "steam")) {
+        let launcher = StoreSteamLauncher::Native(program);
+        if launcher.sandbox()?.is_none() {
+            return Ok(Some(launcher));
         }
     }
+    Ok(None)
+}
+
+fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = dir.join(name);
+    if is_executable(&candidate) {
+        return Some(candidate);
+    }
+    #[cfg(windows)]
+    {
+        let with_exe = dir.join(format!("{name}.exe"));
+        is_executable(&with_exe).then_some(with_exe)
+    }
+    #[cfg(not(windows))]
     None
 }
 
@@ -759,13 +888,15 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
     let args: Vec<String> = command.iter().skip(1).cloned().collect();
 
     let cwd = std::env::current_dir()?;
-    let Some((instance_id, plain, route)) = choose_instance(ctx, command, &cwd)? else {
-        return Ok(run_passthrough(
-            &program,
-            &args,
-            None,
-            "no pending launch and no default instance for this game",
-        ));
+    let (instance_id, plain, route) = match choose_instance(ctx, command, &cwd)? {
+        WrapperLaunch::Instance {
+            instance_id,
+            plain,
+            route,
+        } => (instance_id, plain, route),
+        WrapperLaunch::PassThrough(reason) => {
+            return Ok(run_passthrough(&program, &args, None, reason))
+        }
     };
 
     let record = game_instance::get(ctx, &instance_id)?
@@ -1103,13 +1234,32 @@ fn now_ms(ctx: &Ctx) -> i64 {
         .unwrap_or(0)
 }
 
-/// The instance to play and whether its launch asked for a plain start: the pending launch, else
-/// the default for the game the command belongs to.
-fn choose_instance(
-    ctx: &Ctx,
-    command: &[String],
-    cwd: &Path,
-) -> Result<Option<(String, bool, PendingRoute)>, WrapError> {
+#[derive(Debug, PartialEq, Eq)]
+enum WrapperLaunch {
+    Instance {
+        instance_id: String,
+        plain: bool,
+        route: PendingRoute,
+    },
+    PassThrough(&'static str),
+}
+
+impl From<PendingLaunch> for WrapperLaunch {
+    fn from(pending: PendingLaunch) -> Self {
+        if pending.without_mods {
+            Self::PassThrough("the player chose --without-mods")
+        } else {
+            Self::Instance {
+                instance_id: pending.instance_id,
+                plain: pending.plain,
+                route: pending.route,
+            }
+        }
+    }
+}
+
+/// The pending launch's choice, or the default instance for the game the command belongs to.
+fn choose_instance(ctx: &Ctx, command: &[String], cwd: &Path) -> Result<WrapperLaunch, WrapError> {
     let app_id = std::env::var("SteamAppId").ok();
     let lock = pending_lock(ctx)?;
     let pending = read_pending(ctx)?;
@@ -1140,11 +1290,7 @@ fn choose_instance(
             });
         if matches {
             remove_pending(ctx)?;
-            return Ok(Some((
-                pending.instance_id.clone(),
-                pending.plain,
-                pending.route.clone(),
-            )));
+            return Ok(pending.clone().into());
         }
     }
 
@@ -1162,7 +1308,7 @@ fn choose_instance(
                 game.as_str()
             );
         } else {
-            return Ok(Some((pending.instance_id, pending.plain, pending.route)));
+            return Ok(pending.into());
         }
     }
     drop(lock);
@@ -1175,10 +1321,16 @@ fn choose_instance(
                 .map_err(WrapError::Prefix)?
                 .is_some()
         {
-            return Ok(Some((id, false, PendingRoute::Steam)));
+            return Ok(WrapperLaunch::Instance {
+                instance_id: id,
+                plain: false,
+                route: PendingRoute::Steam,
+            });
         }
     }
-    Ok(None)
+    Ok(WrapperLaunch::PassThrough(
+        "no pending launch and no default instance for this game",
+    ))
 }
 
 fn wrapper_prefix(
@@ -2060,6 +2212,7 @@ mod tests {
                 game: "a-game".into(),
                 created_unix_ms: 0,
                 plain: false,
+                without_mods: false,
                 route: PendingRoute::Steam,
             },
         )
@@ -2082,11 +2235,35 @@ mod tests {
                 game: "a-game".into(),
                 created_unix_ms: now_ms(&ctx),
                 plain: false,
+                without_mods: false,
                 route: PendingRoute::Steam,
             },
         )
         .unwrap();
         assert_eq!(take_pending(&ctx).unwrap().instance_id, "fresh");
+        assert!(take_pending(&ctx).is_none());
+    }
+
+    #[test]
+    fn a_steam_launch_without_mods_passes_through_the_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        write_pending(
+            &ctx,
+            &PendingLaunch {
+                instance_id: "fresh".into(),
+                game: "a-game".into(),
+                created_unix_ms: now_ms(&ctx),
+                plain: false,
+                without_mods: true,
+                route: PendingRoute::Steam,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            choose_instance(&ctx, &["not-a-game".into()], tmp.path()).unwrap(),
+            WrapperLaunch::PassThrough("the player chose --without-mods"),
+        );
         assert!(take_pending(&ctx).is_none());
     }
 
@@ -2119,6 +2296,10 @@ exit 0
         let flatpak = make("flatpak");
         assert_eq!(
             launcher_in(Some(&path), true),
+            Some(StoreSteamLauncher::Native(steam.clone()))
+        );
+        assert_eq!(
+            find_native_steam(Some(&path)).unwrap(),
             Some(StoreSteamLauncher::Native(steam))
         );
 

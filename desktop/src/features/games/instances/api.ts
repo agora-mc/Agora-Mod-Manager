@@ -567,6 +567,8 @@ export async function launchGameInstance(
     skipBeforeLaunch?: boolean;
     /** Arm the instance and let the player start it in an external launcher. */
     viaLauncher?: boolean;
+    /** Ask Steam to start this run without Agora's mods or loader. */
+    withoutMods?: boolean;
   },
 ): Promise<LaunchReply> {
   const reply: unknown = await invoke<unknown>('games_instance_launch', {
@@ -576,6 +578,7 @@ export async function launchGameInstance(
     skipBeforeLaunch: options.skipBeforeLaunch ?? false,
     beforeLaunch: options.beforeLaunch ?? null,
     ...(options.viaLauncher ? { viaLauncher: true } : {}),
+    ...(options.withoutMods ? { withoutMods: true } : {}),
   });
   if (!isLaunchReply(reply)) throw shapeError('games_instance_launch');
   return reply;

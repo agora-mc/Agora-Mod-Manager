@@ -9,6 +9,7 @@
  */
 
 import { useCallback, useSyncExternalStore } from 'react';
+import { isGamesError } from '../shared/types';
 import {
   gamesErrorCode,
   gamesErrorMessage,
@@ -27,6 +28,7 @@ export interface GameLaunchState {
   reply: LaunchReply | null;
   /** The last launch failed outright, in a sentence. */
   error: string | null;
+  canLaunchWithoutMods: boolean;
   /** The before-launch tool Agora is running now, when exactly one is running. */
   runningTool: string | null;
   /** How many before-launch tools the launch is running, so the page can avoid naming one. */
@@ -43,13 +45,14 @@ export interface LaunchOptions {
   /** Launch without running any before-launch tool. */
   skipBeforeLaunch?: boolean;
   viaLauncher?: boolean;
+  withoutMods?: boolean;
   /** The tool whose run the progress line names, when exactly one is running. */
   runningTool?: string;
   /** How many before-launch tools are running. */
   runningTools?: number;
 }
 
-const IDLE: GameLaunchState = Object.freeze({ busy: false, startedAt: null, reply: null, error: null, runningTool: null, runningTools: 0 });
+const IDLE: GameLaunchState = Object.freeze({ busy: false, startedAt: null, reply: null, error: null, canLaunchWithoutMods: false, runningTool: null, runningTools: 0 });
 
 const states = new Map<string, GameLaunchState>();
 const listeners = new Set<() => void>();
@@ -99,10 +102,9 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
   if (gameLaunchState(instanceId).busy) return null;
   watchExits();
   update(instanceId, {
+    ...IDLE,
     busy: true,
     startedAt: Date.now(),
-    reply: null,
-    error: null,
     runningTool: options.runningTool ?? null,
     runningTools: options.runningTools ?? 0,
   });
@@ -113,6 +115,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
       beforeLaunch: options.beforeLaunch,
       skipBeforeLaunch: options.skipBeforeLaunch,
       ...(options.viaLauncher ? { viaLauncher: true } : {}),
+      ...(options.withoutMods ? { withoutMods: true } : {}),
     });
     // Run-mode tools run by themselves, visibly. Ask-mode tools stay for the page's dialog.
     if (
@@ -127,10 +130,9 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
         const answers: Record<string, 'run' | 'launch_anyway'> = {};
         for (const need of runs) answers[need.tool] = 'run';
         update(instanceId, {
+          ...IDLE,
           busy: true,
           startedAt: Date.now(),
-          reply: null,
-          error: null,
           runningTool: runs.length === 1 ? runs[0]?.name ?? null : null,
           runningTools: runs.length,
         });
@@ -144,11 +146,13 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
     update(instanceId, { ...IDLE, reply });
     return reply;
   } catch (failure) {
+    const sandboxRefusal = isGamesError(failure) && failure.coreCode === 'ERR_STEAM_SANDBOXED';
     update(instanceId, {
       ...IDLE,
+      canLaunchWithoutMods: sandboxRefusal,
       error: gamesErrorCode(failure) === 'instance_running'
         ? 'The game is already running from this instance.'
-        : `The game did not start. ${gamesErrorMessage(failure)}`,
+        : sandboxRefusal ? failure.message : `The game did not start. ${gamesErrorMessage(failure)}`,
     });
     return null;
   }

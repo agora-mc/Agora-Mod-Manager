@@ -768,6 +768,7 @@ error_codes! {
     LaunchSpawn = "ERR_LAUNCH_SPAWN", Games, 1;
     LaunchStartSignal = "ERR_LAUNCH_START_SIGNAL", Games, 1;
     LaunchTask = "ERR_LAUNCH_TASK", Games, 1;
+    SteamSandboxed = "ERR_STEAM_SANDBOXED", Games, 71;
     LibraryArtifactMissing = "ERR_LIBRARY_ARTIFACT_MISSING", Games, 1;
     LoaderCatalogConflict = "ERR_LOADER_CATALOG_CONFLICT", Games, 1;
     LoaderCatalogLock = "ERR_LOADER_CATALOG_LOCK", Games, 1;

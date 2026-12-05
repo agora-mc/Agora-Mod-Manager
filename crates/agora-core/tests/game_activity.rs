@@ -209,6 +209,7 @@ fn a_second_view_is_refused_by_the_first_ones_open_session() {
                 .unwrap()
                 .as_millis() as i64,
             plain: false,
+            without_mods: false,
         },
     )
     .unwrap();

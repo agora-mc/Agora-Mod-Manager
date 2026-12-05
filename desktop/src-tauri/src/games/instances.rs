@@ -481,6 +481,7 @@ pub async fn games_instance_launch(
     skip_before_launch: Option<bool>,
     before_launch: Option<std::collections::BTreeMap<String, String>>,
     via_launcher: Option<bool>,
+    without_mods: Option<bool>,
 ) -> Result<LaunchReply, GamesError> {
     let chosen = match deployment {
         Some(word) => parse_deployment(&word)?,
@@ -520,6 +521,7 @@ pub async fn games_instance_launch(
             chosen,
             before,
             via_launcher.unwrap_or(false),
+            without_mods.unwrap_or(false),
         )
     })
     .await
@@ -939,6 +941,7 @@ fn launch_instance(
     deployment: Option<DeployMode>,
     before_launch: game_instance::BeforeLaunchChoice,
     via_launcher: bool,
+    without_mods: bool,
 ) -> Result<LaunchReply, GamesError> {
     let ctx = crate::core_context(app)?;
     let record = load_record(&ctx, instance_id)?;
@@ -946,7 +949,7 @@ fn launch_instance(
     if is_running(&ctx, &record, &manifest)? {
         return Err(running_error(instance_id));
     }
-    if let Some(reply) = linux_launch::handoff(&ctx, instance_id, via_launcher)? {
+    if let Some(reply) = linux_launch::handoff(&ctx, instance_id, via_launcher, without_mods)? {
         return Ok(reply);
     }
     let definition = ctx
