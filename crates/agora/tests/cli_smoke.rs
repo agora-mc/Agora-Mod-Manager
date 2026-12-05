@@ -365,6 +365,7 @@ const JSON_COMMANDS: &[&[&str]] = &[
     &["games", "base", "list"],
     &["games", "instance", "list"],
     &["games", "content", "list"],
+    &["games", "wrap-log"],
     &["registry", "status"],
     &["loader", "list"],
     &["governance", "config"],

@@ -42,6 +42,13 @@ pub(crate) enum GamesCmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Show what the wrapper did on its last runs, from its own log.
+    #[command(name = "wrap-log")]
+    WrapLog {
+        /// How many of the last entries to print.
+        #[arg(long, default_value_t = 3, value_name = "N")]
+        lines: usize,
+    },
     /// Manage game instances.
     Instance {
         #[command(subcommand)]
@@ -90,6 +97,7 @@ pub(crate) async fn run_games_command(
     match action {
         GamesCmd::Discover => cli_discovery::run_discover(ctx, json)?,
         GamesCmd::Wrap { command } => cli_game_launch::run_wrap_command(ctx, command, json)?,
+        GamesCmd::WrapLog { lines } => cli_game_launch::run_wrap_log_command(ctx, lines, json)?,
         GamesCmd::List => cli_discovery::run_list(ctx, json)?,
         GamesCmd::Folder { action } => cli_discovery::run_games_folder(action, ctx, json)?,
         GamesCmd::Steam { action } => cli_discovery::run_games_steam(action, ctx, json)?,
