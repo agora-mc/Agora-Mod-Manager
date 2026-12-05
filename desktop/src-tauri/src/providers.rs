@@ -6,16 +6,16 @@
 
 use crate::error::LauncherResult;
 use agora_core::providers::{
-    self, install, ProjectDetail, ProviderDescriptor, ProviderRegistry, VersionsRequest,
-    VersionsResponse,
+    self, ProjectDetail, ProviderDescriptor, ProviderRegistry, VersionsRequest, VersionsResponse,
 };
+use agora_game_minecraft::providers::install;
 use tauri::AppHandle;
 
 /// The plugin service, when the user has plugins switched on. Providers work
 /// without it — the official ones need no plugin runtime at all.
 fn plugin_service(app: &AppHandle) -> Option<agora_core::plugins::PluginService> {
     let service = crate::plugins::service(app).ok()?;
-    service.is_enabled().then_some(service)
+    service.plugin_code_allowed().then_some(service)
 }
 
 /// Every provider this session knows about: Agora's own and any a plugin
@@ -114,14 +114,17 @@ pub async fn provider_install_preview(
 }
 
 /// Install a catalog entry that pins one version of a provider's pack.
-/// `accept_changed` is the user's answer to `ERR_PROVIDER_PACK_CHANGED`.
+/// `accept_changed` is the user's answer to `ERR_PROVIDER_PACK_CHANGED`;
+/// `allow_unverified` is the answer to `ERR_LOW_SECURITY_DISABLED` for this
+/// install.
 #[tauri::command]
 pub async fn install_catalog_provider_pack(
     app: AppHandle,
     item_id: String,
     accept_changed: bool,
     instance_name: Option<String>,
-) -> LauncherResult<agora_core::import::ImportResult> {
+    allow_unverified: Option<bool>,
+) -> LauncherResult<agora_game_minecraft::import::ImportResult> {
     let ctx = crate::core_context(&app)?;
     install::install_catalog_pack(
         &ctx,
@@ -129,6 +132,7 @@ pub async fn install_catalog_provider_pack(
         &item_id,
         accept_changed,
         instance_name.as_deref(),
+        allow_unverified.unwrap_or(false),
     )
     .await
 }
@@ -140,7 +144,8 @@ pub async fn provider_install_pack(
     item_id: String,
     version_id: Option<String>,
     instance_name: Option<String>,
-) -> LauncherResult<agora_core::import::ImportResult> {
+    allow_unverified: Option<bool>,
+) -> LauncherResult<agora_game_minecraft::import::ImportResult> {
     let ctx = crate::core_context(&app)?;
     install::install_pack(
         &ctx,
@@ -148,6 +153,96 @@ pub async fn provider_install_pack(
         &item_id,
         version_id.as_deref(),
         instance_name.as_deref(),
+        allow_unverified.unwrap_or(false),
     )
     .await
+}
+
+// ---------------------------------------------------------------------------
+// Phase: Rust-backed browse cache (Modrinth + registry, paginated)
+// ---------------------------------------------------------------------------
+
+/// Search browse items — the curated catalog plus every usable content
+/// provider, merged, ranked and cached in core. Returns the first page.
+///
+/// The orchestration lives in `agora_game_minecraft::providers::browse`; this command
+/// only supplies the provider registry and the shared cache.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn browse_search(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::state::LauncherState>,
+    query_key: String,
+    query: Option<String>,
+    content_type: Option<String>,
+    category: Option<String>,
+    sort: Option<String>,
+    mc_version: Option<String>,
+    loader: Option<String>,
+    // Only Agora catalog packs marked as Kits (MASTER_SPEC §34.1 item 5).
+    kits_only: Option<bool>,
+    provider_filters: Option<
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>,
+    >,
+) -> LauncherResult<agora_game_minecraft::providers::browse::BrowseResult> {
+    let ctx = crate::core_context(&app)?;
+    let registry = registry(&app)?;
+    let s = state.lock().await;
+    agora_game_minecraft::providers::browse::search(
+        &ctx,
+        &registry,
+        &s.browse_cache,
+        agora_game_minecraft::providers::browse::BrowseRequest {
+            query_key,
+            query,
+            content_type,
+            category,
+            sort,
+            mc_version,
+            loader,
+            kits_only: kits_only.unwrap_or(false),
+            provider_filters: provider_filters.unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+/// Load a specific page from the browse cache, asking providers for more
+/// when the requested page is not yet cached.
+#[tauri::command]
+pub async fn browse_load_more(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::state::LauncherState>,
+    query_key: String,
+    // The 0-indexed page the frontend wants to display next.
+    page_index: usize,
+) -> LauncherResult<agora_game_minecraft::providers::browse::BrowseResult> {
+    let ctx = crate::core_context(&app)?;
+    let registry = registry(&app)?;
+    let s = state.lock().await;
+    agora_game_minecraft::providers::browse::load_more(
+        &ctx,
+        &registry,
+        &s.browse_cache,
+        &query_key,
+        page_index,
+    )
+    .await
+}
+
+/// Get a specific page from the browse cache.
+#[tauri::command]
+pub async fn browse_page(
+    state: tauri::State<'_, crate::state::LauncherState>,
+    query_key: String,
+    page: usize,
+) -> LauncherResult<agora_game_minecraft::browse_cache::BrowsePage> {
+    let s = state.lock().await;
+    if s.browse_cache.read().await.query_key != query_key {
+        return Err(crate::error::LauncherError::Generic {
+            code: "ERR_BROWSE_STALE".into(),
+            message: "Browse query changed before pagination completed.".into(),
+        });
+    }
+    Ok(agora_game_minecraft::browse_cache::get_page(&s.browse_cache, page).await)
 }

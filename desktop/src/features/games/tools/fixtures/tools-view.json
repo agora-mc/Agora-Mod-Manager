@@ -1,0 +1,34 @@
+{
+  "instanceId": "sk-1",
+  "tools": [
+    {
+      "toolId": "nemesis",
+      "name": "Nemesis",
+      "declared": true,
+      "current": "generation-2",
+      "previous": "generation-1",
+      "status": "current",
+      "conflicts": false,
+      "outputKind": "generated_layer",
+      "outputFolder": null,
+      "installed": true,
+      "exe": "Data/Nemesis_Engine/Nemesis Unlimited Behavior Engine.exe",
+      "fromMod": "Nemesis Unlimited Behavior Engine",
+      "runOnly": false,
+      "scope": "instance",
+      "inputs": [
+        {
+          "id": "profile",
+          "label": "Profile",
+          "kind": "text",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "arg": null
+        }
+      ],
+      "inputValues": {}
+    }
+  ],
+  "known": ["Nemesis"]
+}

@@ -31,6 +31,7 @@ import {
   formatError,
   getSetting,
   listSnapshots,
+  errorItemId,
   parseLauncherError,
   restoreSnapshot,
 } from '../lib/tauri';
@@ -39,6 +40,8 @@ import { LoaderChooser } from './LoaderChooser';
 import { DatapackWorldsNote } from './DatapackWorldsNote';
 import { useControllerLayer } from '@/features/controller/useControllerLayer';
 import { cn, formatDateTime } from '@/lib/utils';
+import { useConfirm } from '@/components/ui/confirm';
+import { askUnverifiedInstall, LOW_SECURITY_CODE } from '@/lib/unverifiedConsent';
 
 // ---------------------------------------------------------------------------
 // User choices model
@@ -58,12 +61,12 @@ type FlowState =
   | { phase: 'review'; plan: ResolvedInstallPlan; choices: PlanChoices; dirty: boolean }
   | { phase: 'executing'; plan: ResolvedInstallPlan; progress: ProgressEvent }
   | { phase: 'result'; outcome: InstallOutcome }
-  | { phase: 'error'; message: string; retryable: boolean; code?: string }
+  | { phase: 'error'; message: string; retryable: boolean; code?: string; itemId?: string }
   | { phase: 'closed' };
 
 type FlowAction =
   | { type: 'resolved'; plan: ResolvedInstallPlan; choices?: PlanChoices }
-  | { type: 'resolve-error'; error: string; code?: string }
+  | { type: 'resolve-error'; error: string; code?: string; itemId?: string }
   | { type: 'patch-choice'; modJarId: string; included: boolean }
   | { type: 'resolve-conflict'; conflictId: string; resolution: string }
   | { type: 'confirm' }
@@ -86,7 +89,7 @@ function flowReducer(state: FlowState, action: FlowAction): FlowState {
       };
 
     case 'resolve-error':
-      return { phase: 'error', message: action.error, retryable: true, code: action.code };
+      return { phase: 'error', message: action.error, retryable: true, code: action.code, itemId: action.itemId };
 
     case 'patch-choice':
       if (state.phase !== 'review') return state;
@@ -195,10 +198,9 @@ function carryOptionalChoices(
   return choices;
 }
 
-function failedBatchItemId(intent: InstallIntent, message: string): string | undefined {
+/** The failed item, when it is one of this batch's: named by the error itself, never parsed. */
+function failedBatchItemId(intent: InstallIntent, itemId: string | undefined): string | undefined {
   if (intent.action.type !== 'batch-install') return undefined;
-  const match = message.match(/(?:curated|Modrinth|manual) item '([^']+)'/);
-  const itemId = match?.[1];
   return itemId && intent.action.items.some((item) => item.itemId === itemId)
     ? itemId
     : undefined;
@@ -206,11 +208,10 @@ function failedBatchItemId(intent: InstallIntent, message: string): string | und
 
 function failedBlockingBatchItemId(plan: ResolvedInstallPlan): string | undefined {
   if (plan.intent.action.type !== 'batch-install') return undefined;
-  const error = plan.blockingErrors.find((candidate) =>
-    candidate.code === 'ERR_HASH_UNAVAILABLE'
-    || candidate.message.includes('has no acceptable published hash'),
-  );
-  const itemId = error?.message.match(/^([^ ]+) has no acceptable published hash/)?.[1];
+  // The item is a field of the error, never a word parsed out of its sentence.
+  const itemId = plan.blockingErrors.find((candidate) =>
+    candidate.code === 'ERR_HASH_UNAVAILABLE' && candidate.itemId,
+  )?.itemId;
   return itemId && plan.intent.action.items.some((item) => item.itemId === itemId)
     ? itemId
     : undefined;
@@ -284,6 +285,7 @@ export function InstallFlow({
   const [state, dispatch] = useReducer(flowReducer, { phase: 'closed' } as FlowState);
   const panelRef = useRef<HTMLElement>(null);
   const [resolutionIntent, setResolutionIntent] = useState(intent);
+  const { confirm } = useConfirm();
   const [settingAutoConfirmClean, setSettingAutoConfirmClean] = useState(false);
   const [settingAlwaysAutoConfirm, setSettingAlwaysAutoConfirm] = useState(false);
   const initialPlanRef = useRef<ResolvedInstallPlan | null>(initialPlan ?? null);
@@ -375,7 +377,7 @@ export function InstallFlow({
             recheckChoicesRef.current = null;
             forceFinalReviewRef.current = false;
             const parsed = parseLauncherError(e);
-          dispatch({ type: 'resolve-error', error: parsed.message, code: parsed.code });
+          dispatch({ type: 'resolve-error', error: parsed.message, code: parsed.code, itemId: errorItemId(e) });
         }
       }
     })();
@@ -644,17 +646,36 @@ export function InstallFlow({
           outcome={state.outcome}
           instanceId={intent.targetInstance}
           onOpenInstance={() => onOpenInstance?.(intent.targetInstance)}
+          onInstallAnyway={() => {
+            setResolutionIntent((current) => ({
+              ...current,
+              overrides: {
+                ...current.overrides,
+                acceptHashConfirmation: true,
+              },
+            }));
+            dispatch({ type: 'retry' });
+          }}
           onClose={handleClose}
           focusPrimary={resultFocusInPanel}
         />;
       case 'error':
         {
-          const skippedItemId = initialError?.skipItemId ?? failedBatchItemId(resolutionIntent, state.message);
+          const skippedItemId = initialError?.skipItemId ?? failedBatchItemId(resolutionIntent, state.itemId);
         return <ErrorView
           message={state.message}
           retryable={state.retryable}
           onRetry={() => dispatch({ type: 'retry' })}
           canTryClosest={state.code === 'ERR_VERSION_NOT_FOUND'}
+          canInstallUnverified={state.code === LOW_SECURITY_CODE}
+          onInstallUnverified={async () => {
+            if (!await askUnverifiedInstall(confirm, state.message)) return;
+            setResolutionIntent((current) => ({
+              ...current,
+              overrides: { ...current.overrides, allowUnverified: true },
+            }));
+            dispatch({ type: 'retry' });
+          }}
           canSkip={Boolean(skippedItemId)}
           onSkip={() => {
             if (!skippedItemId) return;
@@ -1516,10 +1537,12 @@ function installPhaseLabel(phase: ProgressEvent['phase']): string {
   }
 }
 
-function ResultView({ outcome, instanceId, onOpenInstance, onClose, focusPrimary }: {
+function ResultView({ outcome, instanceId, onOpenInstance, onInstallAnyway, onClose, focusPrimary }: {
   outcome: InstallOutcome;
   instanceId: string;
   onOpenInstance: () => void;
+  /** Retry the plan with the user's confirmation for a download that did not match its pin. */
+  onInstallAnyway: () => void;
   onClose: () => void;
   /** Focus was in the panel the install ran in: keep it there, on the primary action. */
   focusPrimary: boolean;
@@ -1632,6 +1655,31 @@ function ResultView({ outcome, instanceId, onOpenInstance, onClose, focusPrimary
       {outcome.type === 'failed' && (
         <>
           <div className="rounded-lg bg-destructive/10 p-3 text-sm text-red-700 dark:text-red-300">{outcome.error}</div>
+          {outcome.hashConfirmation && (
+            <div className="space-y-2 rounded-lg border border-amber-500/50 p-3 text-sm">
+              <p>
+                {outcome.hashConfirmation.file}
+                {outcome.hashConfirmation.release ? ` (release ${outcome.hashConfirmation.release})` : ''} does not match the{' '}
+                {outcome.hashConfirmation.expectedFrom === 'curator_pin'
+                  ? 'checksum its curator pinned'
+                  : 'checksum recorded when it was installed before'}.
+              </p>
+              <p className="break-all font-mono text-xs text-muted-foreground">
+                expected {outcome.hashConfirmation.expected}
+                <br />
+                downloaded {outcome.hashConfirmation.actual}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Install it only if you have checked where it came from.
+              </p>
+              <button
+                onClick={onInstallAnyway}
+                className="rounded-lg border border-amber-500/60 px-3 py-1.5 text-sm font-medium hover:bg-amber-500/10"
+              >
+                Install anyway
+              </button>
+            </div>
+          )}
           {outcome.rollbackPerformed && (
             <p className="text-xs text-muted-foreground">The recovery snapshot was restored automatically.</p>
           )}
@@ -1679,7 +1727,7 @@ function ResultView({ outcome, instanceId, onOpenInstance, onClose, focusPrimary
   );
 }
 
-function ErrorView({ message, retryable, onRetry, canTryClosest, onTryClosest, canSkip, onSkip, onClose }: {
+function ErrorView({ message, retryable, onRetry, canTryClosest, onTryClosest, canSkip, onSkip, canInstallUnverified, onInstallUnverified, onClose }: {
   message: string;
   retryable: boolean;
   onRetry: () => void;
@@ -1687,6 +1735,9 @@ function ErrorView({ message, retryable, onRetry, canTryClosest, onTryClosest, c
   onTryClosest: () => void;
   canSkip: boolean;
   onSkip: () => void;
+  /** Core asked whether to install files with no integrity information. */
+  canInstallUnverified: boolean;
+  onInstallUnverified: () => void;
   onClose: () => void;
 }) {
   return (
@@ -1702,6 +1753,11 @@ function ErrorView({ message, retryable, onRetry, canTryClosest, onTryClosest, c
         {canSkip && (
           <button onClick={onSkip} className="rounded-lg border border-input px-4 py-2 text-sm font-medium hover:bg-accent">
             Skip This Mod
+          </button>
+        )}
+        {canInstallUnverified && (
+          <button onClick={onInstallUnverified} className="rounded-lg border border-destructive px-4 py-2 text-sm font-medium text-destructive hover:bg-destructive/10">
+            Install Anyway
           </button>
         )}
         {retryable && <button onClick={onRetry} className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90">Retry</button>}

@@ -11,6 +11,7 @@
 //! Existing free-path functions in [`crate::paths`] now delegate here.
 
 use crate::error::{LauncherError, LauncherResult};
+pub use agora_game_api::path::{is_safe_file_name, non_portable_name_problem};
 use std::path::{Path, PathBuf};
 
 /// The app data directory layout.
@@ -167,19 +168,145 @@ impl AppPaths {
         self.root.join("local_state.db")
     }
 
+    /// The short-lived record `games instance launch` leaves for `games wrap` to pick up.
+    pub fn pending_launch_path(&self) -> PathBuf {
+        self.root.join("pending-launch.json")
+    }
+
     /// Path to the cached read-only registry SQLite database.
     pub fn registry_db(&self) -> PathBuf {
         self.root.join("registry.db")
     }
 
     /// Path to the registry Ed25519 signature sidecar.
+    ///
+    /// Kept for reading a cache written before signed bundles. New installs
+    /// carry the signature inside [`Self::registry_bundle`].
     pub fn registry_signature(&self) -> PathBuf {
         self.root.join("registry.db.sig")
+    }
+
+    /// The signed catalog bundle: the database and its signature as one file.
+    pub fn registry_bundle(&self) -> PathBuf {
+        self.root.join("registry.bundle")
+    }
+
+    /// The previous verified bundle, kept so a crash during replacement leaves a
+    /// usable catalog behind.
+    pub fn registry_bundle_previous(&self) -> PathBuf {
+        self.root.join("registry.bundle.prev")
+    }
+
+    /// A verified catalog bundle written durably before it is published over
+    /// [`Self::registry_bundle`]. Its presence after a crash is how an
+    /// interrupted install is finished instead of being lost.
+    pub fn registry_bundle_staged(&self) -> PathBuf {
+        self.root.join("registry.bundle.staged")
+    }
+
+    /// The trust this client has learned from verified catalogs: introduced
+    /// keys and revocations. It only ever grows.
+    pub fn registry_trust_state(&self) -> PathBuf {
+        self.root.join("registry.trust")
     }
 
     /// Root directory for all instances (`instances/`).
     pub fn instances_root(&self) -> PathBuf {
         self.root.join("instances")
+    }
+
+    /// Root directory for pinned bases when placed in the data folder (`bases/`).
+    pub fn bases_dir(&self) -> PathBuf {
+        self.root.join("bases")
+    }
+
+    /// Directory for pinned base manifests (`bases/manifests/`).
+    pub fn base_manifests_dir(&self) -> PathBuf {
+        self.root.join("bases").join("manifests")
+    }
+
+    /// The bases roots outside the data folder that Agora created (`bases/roots.json`). Removal
+    /// only deletes base folders directly inside one of these or `bases_dir`.
+    pub fn base_roots_file(&self) -> PathBuf {
+        self.root.join("bases").join("roots.json")
+    }
+
+    /// Manifest path for a specific pinned base (`bases/manifests/<base_id>.json`).
+    pub fn base_manifest_path(&self, base_id: &str) -> PathBuf {
+        self.base_manifests_dir().join(format!("{base_id}.json"))
+    }
+
+    /// Root directory for the content store (`content/`).
+    pub fn content_root(&self) -> PathBuf {
+        self.root.join("content")
+    }
+
+    /// Root directory for content objects (`content/objects/`).
+    pub fn content_objects_dir(&self) -> PathBuf {
+        self.content_root().join("objects")
+    }
+
+    /// Path to a specific content object (`content/objects/<hh>/<sha256>`).
+    pub fn content_object_path(&self, sha256: &str) -> PathBuf {
+        let prefix = if sha256.len() >= 2 {
+            &sha256[..2]
+        } else {
+            "xx"
+        };
+        self.content_objects_dir().join(prefix).join(sha256)
+    }
+
+    /// Root directory for content item manifests (`content/items/`).
+    pub fn content_items_dir(&self) -> PathBuf {
+        self.content_root().join("items")
+    }
+
+    /// Path to a specific content item manifest (`content/items/<item_id>.json`).
+    pub fn content_item_path(&self, item_id: &str) -> PathBuf {
+        self.content_items_dir().join(format!("{item_id}.json"))
+    }
+
+    /// Root directory for content extraction staging (`content/staging/`).
+    pub fn content_staging_dir(&self) -> PathBuf {
+        self.content_root().join("staging")
+    }
+
+    /// Directory for the records an in-flight operation writes before it reuses or adds an object
+    /// (`content/pending/`), so a collection keeps those objects until the operation's own record
+    /// is published (MASTER_SPEC §32.8).
+    pub fn content_pending_dir(&self) -> PathBuf {
+        self.content_root().join("pending")
+    }
+
+    /// Root directory for user-file journaled swaps (`user-files/`).
+    pub fn user_files_root(&self) -> PathBuf {
+        self.root.join("user-files")
+    }
+
+    /// Session directory for a specific game and store (`user-files/<game>_<store>/`).
+    pub fn user_files_dir(&self, game: &str, store: &str) -> PathBuf {
+        self.user_files_root().join(format!("{game}_{store}"))
+    }
+
+    /// Journal path for a specific game and store (`user-files/<game>_<store>/journal.json`).
+    pub fn user_files_journal_path(&self, game: &str, store: &str) -> PathBuf {
+        self.user_files_dir(game, store).join("journal.json")
+    }
+
+    /// Backup directory for a specific game and store (`user-files/<game>_<store>/backup/`).
+    pub fn user_files_backup_dir(&self, game: &str, store: &str) -> PathBuf {
+        self.user_files_dir(game, store).join("backup")
+    }
+
+    /// Swap journals of tools that run on the real install folder (`tool-swaps/`).
+    pub fn tool_swaps_root(&self) -> PathBuf {
+        self.root.join("tool-swaps")
+    }
+
+    /// The swap journal of one game and store (`tool-swaps/<game>_<store>.json`), present only while
+    /// a tool run has the real install's `Data` folder swapped (MASTER_SPEC §26.9).
+    pub fn tool_swap_journal_path(&self, game: &str, store: &str) -> PathBuf {
+        self.tool_swaps_root().join(format!("{game}_{store}.json"))
     }
 
     /// Content-addressed cache of verified downloads shared by plan-time and
@@ -240,9 +367,16 @@ impl AppPaths {
         self.root.join("recently-deleted")
     }
 
+    /// Agora-managed holding area for deleted generic game instances
+    /// (`recently-deleted-games/`). Kept apart from Minecraft's area so each
+    /// list can be shown and cleaned up without knowing the other's entries.
+    pub fn recently_deleted_games_root(&self) -> PathBuf {
+        self.root.join("recently-deleted-games")
+    }
+
     /// Root directory for reusable instance templates (`templates/`).
     pub fn templates_root(&self) -> PathBuf {
-        crate::template_service::templates_root(&self.root)
+        self.root.join("templates")
     }
 
     /// Shared screenshot folder (`screenshots/`).
@@ -414,135 +548,9 @@ impl AppPaths {
 // ID / path-component validation
 // ---------------------------------------------------------------------------
 
-/// Validate a user-supplied path component (instance ID, resource name,
-/// fingerprint, version ID).
-///
-/// Rules:
-/// - Must not be empty.
-/// - Must not contain path separators (`/`, `\`).
-/// - Must not be `.` or `..`.
-/// - Must not be absolute (Unix `/` prefix or Windows drive-letter prefix
-///   like `C:` or UNC prefix like `\\`).
-/// - Must not be longer than 256 bytes.
-///
-/// Why a name cannot be used as a file or folder name on every OS, if it cannot.
-///
-/// Packs and manifests travel between operating systems, so the Windows rules
-/// apply everywhere: reserved device names (`CON`, `NUL`, `COM1`..., with any
-/// extension, any case) and names ending in a dot or space, which Windows
-/// strips so they land on a different file.
-pub fn non_portable_name_problem(name: &str) -> Option<&'static str> {
-    if name.ends_with('.') || name.ends_with(' ') {
-        return Some("Name must not end with a dot or a space.");
-    }
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
-    let upper = stem.to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.len() == 4
-            && matches!(upper.as_bytes()[3], b'1'..=b'9'));
-    if reserved {
-        return Some("Name is a reserved device name.");
-    }
-    None
-}
-
-/// A name that is safe to join onto a directory as a single file name, on any
-/// OS: non-empty, no separators, drive colons or NULs, no `..`, and portable
-/// (see [`non_portable_name_problem`]). The one check for every pack or
-/// manifest filename that becomes a path.
-pub fn is_safe_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && !name.contains(['/', '\\', '\0', ':'])
-        && !name.contains("..")
-        && non_portable_name_problem(name).is_none()
-}
-
-/// Spaces and Unicode are allowed — they are legitimate in version IDs
-/// (e.g. `"1.21 Release"`) and platform identifiers.
+/// Validate a path component before joining it to an app data directory.
 pub fn validate_path_component(id: &str) -> LauncherResult<()> {
-    if let Some(problem) = non_portable_name_problem(id) {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: problem.into(),
-        });
-    }
-    if id.is_empty() {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: "Path component must not be empty.".into(),
-        });
-    }
-    // A colon names an NTFS alternate data stream (`name:stream`) or a drive.
-    if id.contains(':') {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: "Path component must not contain ':'.".into(),
-        });
-    }
-    if id.len() > 256 {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: format!("Path component is too long ({} bytes, max 256)", id.len()),
-        });
-    }
-    if id.contains('/') || id.contains('\\') {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: "Path component must not contain path separators.".into(),
-        });
-    }
-    // Reject `.` and `..` (also `..` variants like `...` that resolve to `..` on some FS).
-    let trimmed = id.trim_matches(|c: char| c == '.' || c == ' ');
-    if trimmed.is_empty() {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: "Path component must not be composed only of dots or spaces.".into(),
-        });
-    }
-    if id == "." || id == ".." {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: "Path component must not be '.' or '..'.".into(),
-        });
-    }
-    if id.starts_with("..") {
-        return Err(LauncherError::Generic {
-            code: "ERR_INVALID_PATH_COMPONENT".into(),
-            message: "Path component must not start with '..'.".into(),
-        });
-    }
-
-    // Reject absolute paths.
-    if cfg!(windows) {
-        // Windows absolute: starts with drive letter + colon (e.g. "C:", "D:")
-        // or UNC path (starts with two backslashes, already caught by separator check)
-        if id.len() >= 2 && id.as_bytes()[0].is_ascii_alphabetic() && id.as_bytes()[1] == b':' {
-            return Err(LauncherError::Generic {
-                code: "ERR_INVALID_PATH_COMPONENT".into(),
-                message: "Path component must not start with a drive letter.".into(),
-            });
-        }
-        // UNC paths like \\server\share — the `\\` should be caught by the
-        // `contains('\\')` check above, but also check for leading `\0` or
-        // device namespace prefixes.
-        if id.starts_with("\\") || id.starts_with("//") {
-            return Err(LauncherError::Generic {
-                code: "ERR_INVALID_PATH_COMPONENT".into(),
-                message: "Path component must not be a UNC path.".into(),
-            });
-        }
-    } else {
-        // Unix absolute path (starts with `/`).
-        if id.starts_with('/') {
-            return Err(LauncherError::Generic {
-                code: "ERR_INVALID_PATH_COMPONENT".into(),
-                message: "Path component must not be an absolute path.".into(),
-            });
-        }
-    }
-    Ok(())
+    agora_game_api::path::validate_path_component(id).map_err(Into::into)
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +622,19 @@ mod tests {
         assert_eq!(p.snapshots_root(), Path::new("/base/snapshots"));
         assert_eq!(p.locks_root(), Path::new("/base/locks"));
         assert_eq!(p.staging_root(), Path::new("/base/staging"));
+        assert_eq!(p.user_files_root(), Path::new("/base/user-files"));
+        assert_eq!(
+            p.user_files_dir("skyrim-se", "steam"),
+            Path::new("/base/user-files/skyrim-se_steam")
+        );
+        assert_eq!(
+            p.user_files_journal_path("skyrim-se", "steam"),
+            Path::new("/base/user-files/skyrim-se_steam/journal.json")
+        );
+        assert_eq!(
+            p.user_files_backup_dir("skyrim-se", "steam"),
+            Path::new("/base/user-files/skyrim-se_steam/backup")
+        );
     }
 
     // ------------------------------------------------------------------
@@ -788,68 +809,6 @@ mod tests {
     fn test_minecraft_version_json_rejects_separators() {
         let p = AppPaths::from_root(PathBuf::from("/base"));
         assert!(p.minecraft_version_json("1.21/../evil").is_err());
-    }
-
-    // ------------------------------------------------------------------
-    // Validation function unit tests
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn test_validate_rejects_empty() {
-        assert!(validate_path_component("").is_err());
-    }
-
-    #[test]
-    fn test_validate_rejects_dot_dot() {
-        assert!(validate_path_component("..").is_err());
-        assert!(validate_path_component("../evil").is_err());
-    }
-
-    #[test]
-    fn test_validate_rejects_dot_only() {
-        assert!(validate_path_component(".").is_err());
-        assert!(validate_path_component("...").is_err());
-    }
-
-    #[test]
-    fn test_validate_rejects_separators() {
-        assert!(validate_path_component("a/b").is_err());
-        assert!(validate_path_component("a\\b").is_err());
-    }
-
-    #[test]
-    fn review_validate_rejects_windows_device_names() {
-        // A pack's instance id reaches this check unchanged (sanitize_id keeps
-        // letters). On Windows "CON" names the console device: mkdir reports
-        // success and nothing persists.
-        for name in ["CON", "nul", "COM1", "lpt9.txt", "AUX.json", "prn"] {
-            assert!(
-                validate_path_component(name).is_err(),
-                "{name} must be refused"
-            );
-        }
-    }
-
-    #[test]
-    fn test_validate_rejects_too_long() {
-        assert!(validate_path_component(&"a".repeat(257)).is_err());
-    }
-
-    #[test]
-    fn test_validate_accepts_spaces() {
-        assert!(validate_path_component("my instance 1").is_ok());
-        assert!(validate_path_component("1.21 Release").is_ok());
-    }
-
-    #[test]
-    fn test_validate_accepts_unicode() {
-        assert!(validate_path_component("café").is_ok());
-        assert!(validate_path_component("日本語").is_ok());
-    }
-
-    #[test]
-    fn test_validate_accepts_hyphens_and_underscores() {
-        assert!(validate_path_component("my-instance_42").is_ok());
     }
 
     #[test]

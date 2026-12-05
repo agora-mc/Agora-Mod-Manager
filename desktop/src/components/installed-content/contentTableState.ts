@@ -21,7 +21,15 @@ export function searchInstalledContent(rows: InstalledContentRow[], query: strin
   ].join(' ')).includes(normalized));
 }
 
-export function filterInstalledContent(rows: InstalledContentRow[], filters: ContentFilters): InstalledContentRow[] {
+/**
+ * The rows the filters keep. `packClaimantIdsForRow` answers which packs ship a
+ * row's file: the Pack filter needs it, and the other filters do not.
+ */
+export function filterInstalledContent(
+  rows: InstalledContentRow[],
+  filters: ContentFilters,
+  packClaimantIdsForRow?: (row: InstalledContentRow) => readonly string[],
+): InstalledContentRow[] {
   return rows.filter((row) => {
     if (filters.categories.length > 0 && !filters.categories.some((category) => row.categories.includes(category))) return false;
     if (filters.curation !== 'all' && row.curation_status !== filters.curation) return false;
@@ -29,6 +37,11 @@ export function filterInstalledContent(rows: InstalledContentRow[], filters: Con
     if (filters.enabled === 'enabled' && !row.enabled) return false;
     if (filters.enabled === 'disabled' && row.enabled) return false;
     if (filters.enabled === 'missing' && row.file_present) return false;
+    if (filters.pack !== 'all') {
+      // A file two packs ship belongs to both, so either one's filter shows it.
+      const claimants = packClaimantIdsForRow?.(row) ?? [];
+      if (filters.pack === 'yours' ? claimants.length > 0 : !claimants.includes(filters.pack)) return false;
+    }
     return true;
   });
 }
@@ -58,6 +71,7 @@ function sortValue(row: InstalledContentRow, column: SortColumn): string | numbe
     case 'enabled': return row.enabled ? 1 : 0;
     case 'agora_score': return row.agora_score;
     case 'modrinth_downloads': return row.modrinth_downloads;
+    case 'load_order': return null;
   }
 }
 
@@ -75,7 +89,16 @@ export function compareInstalledContent(a: InstalledContentRow, b: InstalledCont
   return filename !== 0 ? filename : a.key.localeCompare(b.key);
 }
 
-export function sortInstalledContent(rows: InstalledContentRow[], sort: SortState): InstalledContentRow[] {
+export function sortInstalledContent(
+  rows: InstalledContentRow[],
+  sort: SortState,
+  positionForRow?: (row: InstalledContentRow) => number,
+): InstalledContentRow[] {
+  if (sort.column === 'load_order') {
+    if (!positionForRow) return [...rows];
+    const direction = sort.direction === 'desc' ? -1 : 1;
+    return [...rows].sort((a, b) => (positionForRow(a) - positionForRow(b)) * direction);
+  }
   if (!sort.direction) return [...rows];
   const direction = sort.direction === 'asc' ? 1 : -1;
   return [...rows].sort((a, b) => {

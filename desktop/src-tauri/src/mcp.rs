@@ -264,7 +264,7 @@ async fn handle_tool_call(
     tool_name: &str,
     params: &serde_json::Value,
 ) -> serde_json::Value {
-    // Portable tools — route through agora_core::mcp_dispatcher (handles
+    // Portable tools — route through agora_game_minecraft::mcp_dispatcher (handles
     // approval for destructive tools internally).
     let portable_tools: &[&str] = &[
         "list_instances",
@@ -291,7 +291,7 @@ async fn handle_tool_call(
                 });
             }
         };
-        let dispatcher = agora_core::mcp_dispatcher::McpDispatcher::new(ctx);
+        let dispatcher = agora_game_minecraft::mcp_dispatcher::McpDispatcher::new(ctx);
         return dispatcher.call_tool(tool_name, params);
     }
 
@@ -323,7 +323,7 @@ async fn handle_mcp_method(
                     });
                 }
             };
-            let dispatcher = agora_core::mcp_dispatcher::McpDispatcher::new(ctx);
+            let dispatcher = agora_game_minecraft::mcp_dispatcher::McpDispatcher::new(ctx);
             dispatcher.initialize()
         }
         "tools/list" => {
@@ -335,7 +335,7 @@ async fn handle_mcp_method(
                     });
                 }
             };
-            let dispatcher = agora_core::mcp_dispatcher::McpDispatcher::new(ctx);
+            let dispatcher = agora_game_minecraft::mcp_dispatcher::McpDispatcher::new(ctx);
             let mut result = dispatcher.list_tools();
             // Append desktop-only tools
             if let Some(tools) = result["tools"].as_array_mut() {
@@ -358,7 +358,7 @@ async fn handle_mcp_method(
                     });
                 }
             };
-            let dispatcher = agora_core::mcp_dispatcher::McpDispatcher::new(ctx);
+            let dispatcher = agora_game_minecraft::mcp_dispatcher::McpDispatcher::new(ctx);
             dispatcher.handle_method(method, params)
         }
         _ => serde_json::json!({
@@ -1068,6 +1068,169 @@ pub async fn start_server(app: AppHandle) -> Result<McpServer, std::io::Error> {
         running,
         port,
     })
+}
+
+/// Current status of the MCP server.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpStatus {
+    pub running: bool,
+    pub url: String,
+}
+
+/// Start the MCP server if not already running.
+/// Checks the `ai_mcp_enabled` setting and delegates lifecycle ownership to
+/// the permanent MCP manager state.
+/// Returns the server URL.
+#[tauri::command]
+pub async fn start_mcp_server(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+) -> crate::error::LauncherResult<McpStatus> {
+    use tauri::Manager;
+    let ctx = crate::core_context(&app)?;
+    let svc = agora_core::settings::SettingsService::new(ctx);
+    let enabled = svc.get_bool("ai_mcp_enabled").unwrap_or(false);
+    if !enabled {
+        return Ok(McpStatus {
+            running: false,
+            url: String::new(),
+        });
+    }
+
+    let manager = app.state::<McpServerManager>();
+    let port =
+        manager
+            .start(app.clone())
+            .await
+            .map_err(|e| crate::error::LauncherError::Generic {
+                code: "ERR_MCP_START_FAILED".to_string(),
+                message: format!("Failed to start MCP server: {e}"),
+            })?;
+    Ok(McpStatus {
+        running: true,
+        url: format!("http://127.0.0.1:{port}"),
+    })
+}
+
+/// Stop the MCP server if running.
+#[tauri::command]
+pub async fn stop_mcp_server(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+) -> crate::error::LauncherResult<()> {
+    use tauri::Manager;
+    app.state::<McpServerManager>().stop().await;
+    Ok(())
+}
+
+/// Return the current MCP server status.
+#[tauri::command]
+pub async fn get_mcp_status(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+) -> crate::error::LauncherResult<McpStatus> {
+    use tauri::Manager;
+    if let Some(port) = app.state::<McpServerManager>().port().await {
+        return Ok(McpStatus {
+            running: true,
+            url: format!("http://127.0.0.1:{port}"),
+        });
+    }
+    Ok(McpStatus {
+        running: false,
+        url: String::new(),
+    })
+}
+
+/// Return the baked-in MCP skill guide content.
+#[tauri::command]
+pub fn get_mcp_skill_content() -> String {
+    MCP_SKILL_CONTENT.to_string()
+}
+
+/// Return the current MCP Bearer token and a ready-to-paste AI client config
+/// snippet.  Returns `""` when the MCP server has never been started.
+#[tauri::command]
+pub async fn get_mcp_token(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+) -> crate::error::LauncherResult<serde_json::Value> {
+    tokio::task::spawn_blocking(move || {
+        let ctx = crate::core_context(&app)?;
+        let svc = agora_core::settings::SettingsService::new(ctx);
+        match svc.get("mcp_bearer_token")? {
+            Some(v) => {
+                let token = v.as_str().unwrap_or("").to_string();
+                Ok(serde_json::json!({
+                    "token": token,
+                    "config_snippet": format!(
+                        r#"{{"mcpServers":{{"agora":{{"url":"http://127.0.0.1:39741/sse","headers":{{"Authorization":"Bearer {}"}}}}}}}}"#,
+                        token
+                    ),
+                }))
+            }
+            None => Ok(serde_json::json!({"token": "", "config_snippet": ""})),
+        }
+    })
+    .await
+    .map_err(|_| crate::error::LauncherError::LocalStateFailed)?
+}
+
+/// Generate a fresh MCP Bearer token, persist it, and return it (invalidates
+/// any prior token).
+#[tauri::command]
+pub async fn regenerate_mcp_token(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+) -> crate::error::LauncherResult<serde_json::Value> {
+    tokio::task::spawn_blocking(move || {
+        use rand::Rng;
+        let bytes: [u8; 32] = rand::thread_rng().gen();
+        let token = hex::encode(bytes);
+        let ctx = crate::core_context(&app)?;
+        let svc = agora_core::settings::SettingsService::new(ctx);
+        svc.set("mcp_bearer_token", &serde_json::Value::String(token.clone()))?;
+        // Write the token file
+        if let Ok(app_data) = paths::app_data_dir(&app) {
+            let path = app_data.join("mcp_token");
+            if let Ok(mut f) = std::fs::File::create(&path) {
+                let _ = std::io::Write::write_all(&mut f, token.as_bytes());
+            }
+        }
+        Ok(serde_json::json!({
+            "token": token,
+            "config_snippet": format!(
+                r#"{{"mcpServers":{{"agora":{{"url":"http://127.0.0.1:39741/sse","headers":{{"Authorization":"Bearer {}"}}}}}}}}"#,
+                token
+            ),
+        }))
+    })
+    .await
+    .map_err(|_| crate::error::LauncherError::LocalStateFailed)?
+}
+
+/// Record a user approval grant for an MCP tool + instance pair.
+/// `state` is one of: "always_allow", "always_deny", "session".
+#[tauri::command]
+pub async fn set_mcp_approval(
+    app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+    tool_name: String,
+    instance_id: String,
+    state: String,
+) -> crate::error::LauncherResult<()> {
+    let ctx =
+        crate::core_context(&app).map_err(|_| crate::error::LauncherError::LocalStateFailed)?;
+    tokio::task::spawn_blocking(move || {
+        agora_game_minecraft::mcp_dispatcher::set_approval_grant(
+            &ctx,
+            &tool_name,
+            &instance_id,
+            &state,
+        )
+    })
+    .await
+    .map_err(|_| crate::error::LauncherError::LocalStateFailed)?
 }
 
 // ---------------------------------------------------------------------------

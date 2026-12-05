@@ -1,34 +1,32 @@
-//! `agora instance updates`, `agora mod pin|unpin|changelog`, and
-//! `agora pack update-preview|update`.
+//! `agora instance updates` and `agora mod pin|unpin|changelog`.
 //!
 //! Each handler is an adapter. The update check and its cache, the batch plan,
 //! the registry changelogs and the pack merge are `agora-core` services that the
 //! desktop app calls too, so nothing here decides what counts as an update.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-
 use agora_core::ctx::Ctx;
-use agora_core::install_pipeline::{
+use agora_core::models::{InstalledMod, InstanceManifest};
+use agora_core::providers::ProviderRegistry;
+use agora_core::registry::RegistryService;
+use agora_game_minecraft::install_pipeline::{
     BatchUpdateItem, CancellationToken, InstallAction, InstallIntent, InstallOutcome,
     PlanOverrides, RequestSource,
 };
-use agora_core::install_service::InstallService;
-use agora_core::models::{InstalledMod, InstanceManifest};
-use agora_core::pack_merge::PlanActionKind;
-use agora_core::pack_update::{ConflictResolution, PackUpdateOutcome, PackUpdatePreview};
-use agora_core::providers::ProviderRegistry;
-use agora_core::registry::RegistryService;
-use agora_core::update_cache::{ItemErrorPolicy, UpdateCheckOptions, UpdateInfo};
+use agora_game_minecraft::install_service::InstallService;
+use agora_game_minecraft::update_cache::{ItemErrorPolicy, UpdateCheckOptions, UpdateInfo};
 
-use crate::{print_plan, print_table, report_unresolved_plan, SilentReporter};
+use crate::cli_mods::{
+    apply_conflict_overrides, install_service, print_plan, report_unresolved_plan,
+    resolve_optional_deps, ModsCmd, SilentReporter,
+};
+use crate::print_table;
 
 /// The content providers the desktop checks against: Agora's official ones plus
 /// any enabled plugin's. Refreshes the plugin list first, as the desktop does.
 fn provider_registry(ctx: &Ctx) -> anyhow::Result<ProviderRegistry> {
-    let service = crate::plugin_service(ctx);
+    let service = crate::cli_plugins::plugin_service(ctx);
     service.reload()?;
-    let plugins = service.is_enabled().then_some(&service);
+    let plugins = service.plugin_code_allowed().then_some(&service);
     Ok(ProviderRegistry::new(ctx, plugins))
 }
 
@@ -68,14 +66,21 @@ pub async fn instance_updates(
     instance: &str,
     apply: bool,
     yes: bool,
+    while_running: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let providers = provider_registry(ctx)?;
-    let service = InstallService::new(ctx.clone()).with_providers(providers.clone());
+    let service = if while_running {
+        InstallService::new(ctx.clone())
+            .with_providers(providers.clone())
+            .while_running()
+    } else {
+        InstallService::new(ctx.clone()).with_providers(providers.clone())
+    };
     // Refuse an unknown instance here, before any network work.
     service.load_instance(instance)?;
 
-    let updates = agora_core::update_cache::check_and_cache_instance_updates(
+    let updates = agora_game_minecraft::update_cache::check_and_cache_instance_updates(
         ctx,
         instance,
         UpdateCheckOptions {
@@ -171,7 +176,7 @@ async fn apply_batch(
                 .collect(),
         },
         target_instance: instance.to_string(),
-        optional_deps: crate::resolve_optional_deps(None, false),
+        optional_deps: resolve_optional_deps(None, false),
         requested_by: RequestSource::CLI,
         overrides: PlanOverrides {
             skip_health_scan: false,
@@ -332,7 +337,7 @@ pub async fn mod_changelog(
         anyhow::bail!("{file} is pinned, so update checks skip it. Unpin it to see its changelog.");
     }
 
-    let updates = agora_core::update_cache::check_single_instance_updates_with(
+    let updates = agora_game_minecraft::update_cache::check_single_instance_updates_with(
         ctx,
         instance,
         UpdateCheckOptions {
@@ -383,260 +388,460 @@ pub async fn mod_changelog(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// agora pack update-preview | update
-// ---------------------------------------------------------------------------
-
-/// Load the instance and build the offline preview of an .mrpack update.
-fn load_pack_preview(
+pub(crate) async fn run_mod_update_command(
+    action: ModsCmd,
     ctx: &Ctx,
-    instance: &str,
-    mrpack: &Path,
-) -> anyhow::Result<(PathBuf, PackUpdatePreview)> {
-    let load = InstallService::new(ctx.clone()).load_instance(instance)?;
-    let conn = agora_core::db::local_state_connection(&ctx.paths.local_state_db())?;
-    let sanitized = agora_core::paths::sanitize_id(instance);
-    let preview =
-        agora_core::pack_update::preview_pack_update(&conn, &sanitized, &load.instance_dir, mrpack)
-            .map_err(anyhow::Error::msg)?;
-    Ok((load.instance_dir, preview))
-}
-
-fn print_pack_preview(instance: &str, preview: &PackUpdatePreview) {
-    match &preview.pack_version_id {
-        Some(version) => println!(
-            "Pack update for '{instance}': {} ({version})",
-            preview.pack_name
-        ),
-        None => println!("Pack update for '{instance}': {}", preview.pack_name),
-    }
-    if preview.plan.baseline_missing {
-        println!(
-            "Warning: this instance has no record of what its pack installed, so every edited file shows as a conflict."
-        );
-    }
-
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for action in &preview.plan.actions {
-        if !matches!(action.kind, PlanActionKind::Keep) {
-            *counts.entry(action.kind.as_str()).or_default() += 1;
-        }
-    }
-    if counts.is_empty() {
-        println!("No file changes.");
-    } else {
-        println!("Changes:");
-        for (kind, count) in &counts {
-            println!("  {kind}: {count}");
-        }
-    }
-
-    println!(
-        "Downloads: {} file(s), {} bytes{}",
-        preview.files_needing_download,
-        preview.download_bytes,
-        if preview.size_unknown_count > 0 {
-            " (some sizes unknown)"
-        } else {
-            ""
-        }
-    );
-    if preview.content_uncertain() > 0 {
-        println!(
-            "Estimated: {} mod jar(s) are not fetched yet, so their content is checked when you apply.",
-            preview.content_uncertain()
-        );
-    }
-
-    if preview.plan.conflicts.is_empty() {
-        println!("Conflicts: none.");
-    } else {
-        println!("Conflicts (answer each with --keep-ours <KEY> or --take-theirs <KEY>):");
-        for conflict in &preview.plan.conflicts {
-            println!("  {}: {}", conflict.key, conflict.message);
-        }
-    }
-}
-
-/// Preview what a newer .mrpack would change. Changes nothing.
-pub fn pack_update_preview(
-    ctx: &Ctx,
-    instance: &str,
-    mrpack: &Path,
     json: bool,
 ) -> anyhow::Result<()> {
-    let (_, preview) = load_pack_preview(ctx, instance, mrpack)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&preview)?);
-    } else {
-        print_pack_preview(instance, &preview);
+    match action {
+        ModsCmd::Update {
+            instance,
+            item,
+            version,
+            install_anyway,
+            allow_unverified,
+            include_optional,
+            exclude_optional,
+            replace_conflicts,
+            abort_conflicts,
+            dry_run,
+            while_running,
+        } => {
+            let svc = install_service(ctx, while_running);
+            let target_version = version.clone().unwrap_or_else(|| "latest".into());
+            let optional_deps = resolve_optional_deps(include_optional, exclude_optional);
+            let intent = agora_game_minecraft::install_pipeline::InstallIntent {
+                action: agora_game_minecraft::install_pipeline::InstallAction::Update {
+                    item_id: item.clone(),
+                    target_version: target_version.clone(),
+                },
+                target_instance: instance.clone(),
+                optional_deps,
+                requested_by: agora_game_minecraft::install_pipeline::RequestSource::CLI,
+                overrides: agora_game_minecraft::install_pipeline::PlanOverrides {
+                    allow_replace: true,
+                    skip_health_scan: false,
+                    accept_hash_confirmation: install_anyway,
+                    allow_unverified,
+                    ..Default::default()
+                },
+            };
+
+            let reporter = SilentReporter;
+            let cancel = agora_game_minecraft::install_pipeline::CancellationToken::new();
+
+            let mut plan = svc
+                .resolve(intent, &reporter)
+                .await
+                .map_err(crate::cli_govniche::low_security_hint)?;
+
+            // Apply --replace-conflicts / --abort-conflicts override
+            apply_conflict_overrides(&mut plan, replace_conflicts, abort_conflicts)?;
+
+            // Dry-run: print the plan and exit
+            if dry_run {
+                print_plan(&plan, json)?;
+                return Ok(());
+            }
+
+            // Preview / error gate — fail closed on unresolved plans
+            if !plan.is_fully_resolved() {
+                let has_choices = !plan.pending_choices.is_empty()
+                    || plan
+                        .conflicts
+                        .iter()
+                        .any(|c| c.blocking && c.chosen.is_none());
+                report_unresolved_plan(&plan, json);
+                if has_choices {
+                    return Err(agora_core::error::LauncherError::UserDecisionRequired.into());
+                }
+                anyhow::bail!("Update blocked: unresolved errors, conflicts, or pending choices");
+            }
+
+            // Execute the update plan with snapshot, verifiable staging, and health gate
+            let outcome = svc.execute(&plan, &reporter, &cancel).await;
+
+            match outcome {
+                agora_game_minecraft::install_pipeline::InstallOutcome::Success {
+                    warnings,
+                    snapshot_id,
+                    installed_items,
+                    ..
+                } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "success",
+                                "itemId": item,
+                                "version": target_version,
+                                "snapshotId": snapshot_id,
+                                "installedItems": installed_items,
+                                "warnings": warnings,
+                            }))?
+                        );
+                    } else {
+                        println!("Updated {} ({})", item, target_version);
+                    }
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::HealthRollback {
+                    health_report,
+                    snapshot_id,
+                    warnings,
+                } => {
+                    if json {
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "health_rollback",
+                                "blockers": health_report.blockers,
+                                "snapshotId": snapshot_id,
+                                "warnings": warnings,
+                            }))?
+                        );
+                    } else {
+                        eprintln!(
+                            "Update completed but post-update health check found {} blocker(s) — install kept, snapshot {} kept for manual rollback.",
+                            health_report.blockers.len(),
+                            snapshot_id
+                        );
+                        for b in &health_report.blockers {
+                            eprintln!("  [BLOCK] {}", b.message);
+                            if let Some(action) = &b.suggested_action {
+                                eprintln!("    suggestion: {}", action);
+                            }
+                        }
+                        for w in &warnings {
+                            eprintln!("  [WARN] {}", w.message);
+                        }
+                    }
+                    anyhow::bail!(
+                        "Update has {} health blocker(s) (install kept; snapshot {} available for rollback)",
+                        health_report.blockers.len(),
+                        snapshot_id
+                    );
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::Cancelled {
+                    phase, ..
+                } => {
+                    anyhow::bail!("Update was cancelled during {}.", phase);
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::Failed {
+                    error,
+                    rollback_performed,
+                    hash_confirmation,
+                    ..
+                } => {
+                    if json {
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "failed",
+                                "error": error,
+                                "rollbackPerformed": rollback_performed,
+                            }))?
+                        );
+                    } else {
+                        eprintln!("Update failed: {}", error);
+                        if hash_confirmation.is_some() {
+                            eprintln!(
+                                "Pass --install-anyway to update to it anyway, once you have checked the file."
+                            );
+                        }
+                    }
+                    anyhow::bail!("Update failed and rolled back: {}", error);
+                }
+            }
+        }
+        ModsCmd::UpdateAll {
+            instance,
+            include_optional,
+            exclude_optional,
+            replace_conflicts,
+            abort_conflicts,
+            dry_run,
+            while_running,
+        } => {
+            let svc = install_service(ctx, while_running);
+            let load = svc.load_instance(&instance)?;
+
+            let items: Vec<agora_game_minecraft::install_pipeline::BatchUpdateItem> = load
+                .manifest
+                .mods
+                .iter()
+                .chain(load.manifest.resourcepacks.iter())
+                .chain(load.manifest.shaders.iter())
+                .chain(load.manifest.datapacks.iter())
+                .filter_map(|m| {
+                    m.registry_id
+                        .as_ref()
+                        .or(m.modrinth_id.as_ref())
+                        .or(m.mod_jar_id.as_ref())
+                        .map(
+                            |id| agora_game_minecraft::install_pipeline::BatchUpdateItem {
+                                item_id: id.clone(),
+                                target_version: "latest".into(),
+                            },
+                        )
+                })
+                .collect();
+
+            if items.is_empty() {
+                anyhow::bail!(
+                    "No installed items with a registry identity found in instance '{}'",
+                    instance
+                );
+            }
+
+            let optional_deps = resolve_optional_deps(include_optional, exclude_optional);
+            let intent = agora_game_minecraft::install_pipeline::InstallIntent {
+                action: agora_game_minecraft::install_pipeline::InstallAction::BatchUpdate {
+                    items,
+                },
+                target_instance: instance.clone(),
+                optional_deps,
+                requested_by: agora_game_minecraft::install_pipeline::RequestSource::CLI,
+                overrides: agora_game_minecraft::install_pipeline::PlanOverrides {
+                    skip_health_scan: false,
+                    ..Default::default()
+                },
+            };
+
+            let reporter = SilentReporter;
+            let cancel = agora_game_minecraft::install_pipeline::CancellationToken::new();
+
+            let mut plan = svc.resolve(intent, &reporter).await?;
+
+            // Apply --replace-conflicts / --abort-conflicts override
+            apply_conflict_overrides(&mut plan, replace_conflicts, abort_conflicts)?;
+
+            // Dry-run: print the plan and exit
+            if dry_run {
+                print_plan(&plan, json)?;
+                return Ok(());
+            }
+
+            // Preview / error gate — fail closed on unresolved plans.
+            // This ensures unsafe conflicts are never silently chosen.
+            if !plan.is_fully_resolved() {
+                let has_choices = !plan.pending_choices.is_empty()
+                    || plan
+                        .conflicts
+                        .iter()
+                        .any(|c| c.blocking && c.chosen.is_none());
+                report_unresolved_plan(&plan, json);
+                if has_choices {
+                    return Err(agora_core::error::LauncherError::UserDecisionRequired.into());
+                }
+                anyhow::bail!(
+                    "Batch update blocked: unresolved errors, conflicts, or pending choices"
+                );
+            }
+
+            // Execute the batch update plan with snapshot, verifiable staging, and health gate
+            let outcome = svc.execute(&plan, &reporter, &cancel).await;
+
+            match outcome {
+                agora_game_minecraft::install_pipeline::InstallOutcome::Success {
+                    warnings,
+                    snapshot_id,
+                    installed_items,
+                    ..
+                } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "success",
+                                "snapshotId": snapshot_id,
+                                "installedItems": installed_items,
+                                "warnings": warnings,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Batch update completed with {} updated items",
+                            installed_items.len()
+                        );
+                    }
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::HealthRollback {
+                    health_report,
+                    snapshot_id,
+                    warnings,
+                } => {
+                    if json {
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "health_rollback",
+                                "blockers": health_report.blockers,
+                                "snapshotId": snapshot_id,
+                                "warnings": warnings,
+                            }))?
+                        );
+                    } else {
+                        eprintln!(
+                            "Batch update completed but post-update health check found {} blocker(s) — install kept, snapshot {} kept for manual rollback.",
+                            health_report.blockers.len(),
+                            snapshot_id
+                        );
+                        for b in &health_report.blockers {
+                            eprintln!("  [BLOCK] {}", b.message);
+                            if let Some(action) = &b.suggested_action {
+                                eprintln!("    suggestion: {}", action);
+                            }
+                        }
+                        for w in &warnings {
+                            eprintln!("  [WARN] {}", w.message);
+                        }
+                    }
+                    anyhow::bail!(
+                        "Batch update has {} health blocker(s) (install kept; snapshot {} available for rollback)",
+                        health_report.blockers.len(),
+                        snapshot_id
+                    );
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::Cancelled {
+                    phase, ..
+                } => {
+                    anyhow::bail!("Batch update was cancelled during {}.", phase);
+                }
+                agora_game_minecraft::install_pipeline::InstallOutcome::Failed {
+                    error,
+                    rollback_performed,
+                    ..
+                } => {
+                    if json {
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "failed",
+                                "error": error,
+                                "rollbackPerformed": rollback_performed,
+                            }))?
+                        );
+                    } else {
+                        eprintln!("Batch update failed: {}", error);
+                    }
+                    anyhow::bail!("Batch update failed and rolled back: {}", error);
+                }
+            }
+        }
+        _ => unreachable!(),
     }
     Ok(())
 }
 
-/// Turn the `--keep-ours` / `--take-theirs` answers into one resolution per
-/// conflict. Every conflict must be answered, and an answer must name a real
-/// conflict, so a typo cannot silently leave a file for the merge to decide.
-fn pack_resolutions(
-    preview: &PackUpdatePreview,
-    keep_ours: &[String],
-    take_theirs: &[String],
-) -> anyhow::Result<BTreeMap<String, ConflictResolution>> {
-    let answers = keep_ours
-        .iter()
-        .map(|key| (key, ConflictResolution::KeepOurs))
-        .chain(
-            take_theirs
-                .iter()
-                .map(|key| (key, ConflictResolution::TakeTheirs)),
-        );
-    let mut resolutions = BTreeMap::new();
-    for (key, choice) in answers {
-        if key.trim().is_empty() {
-            anyhow::bail!("A conflict key cannot be empty.");
-        }
-        if resolutions.insert(key.clone(), choice).is_some() {
-            anyhow::bail!(
-                "'{key}' was answered more than once. Give each conflict one of --keep-ours or --take-theirs."
-            );
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::ModsCmd;
+    use crate::{Cli, Commands};
+    use clap::Parser;
 
-    let conflict_keys: BTreeSet<&str> = preview
-        .plan
-        .conflicts
-        .iter()
-        .map(|conflict| conflict.key.as_str())
-        .collect();
-    if let Some(unknown) = resolutions
-        .keys()
-        .find(|key| !conflict_keys.contains(key.as_str()))
-    {
-        anyhow::bail!(
-            "'{unknown}' is not a conflict in this pack update. Check the keys with `agora pack update-preview`."
-        );
-    }
-
-    let unanswered: Vec<&str> = conflict_keys
-        .iter()
-        .copied()
-        .filter(|key| !resolutions.contains_key(*key))
-        .collect();
-    if !unanswered.is_empty() {
-        anyhow::bail!(
-            "{} conflict(s) need an answer before anything is changed: {}. Answer each with --keep-ours <KEY> or --take-theirs <KEY>.",
-            unanswered.len(),
-            unanswered.join(", ")
-        );
-    }
-    Ok(resolutions)
-}
-
-/// Apply a newer .mrpack. Refuses unless every conflict is answered and `yes`
-/// is given.
-pub async fn pack_update(
-    ctx: &Ctx,
-    instance: &str,
-    mrpack: &Path,
-    keep_ours: &[String],
-    take_theirs: &[String],
-    yes: bool,
-    json: bool,
-) -> anyhow::Result<()> {
-    let (instance_dir, preview) = load_pack_preview(ctx, instance, mrpack)?;
-    let resolutions = pack_resolutions(&preview, keep_ours, take_theirs)?;
-
-    if !yes {
-        if json {
-            println!("{}", serde_json::to_string_pretty(&preview)?);
-        } else {
-            print_pack_preview(instance, &preview);
-        }
-        anyhow::bail!(
-            "Nothing was changed. Rerun with --yes to apply this pack update to '{instance}'."
-        );
-    }
-
-    // The merge hashes and downloads jars with blocking HTTP, so it must not run
-    // on the async runtime's thread.
-    let task_ctx = ctx.clone();
-    let instance_id = instance.to_string();
-    let mrpack = mrpack.to_path_buf();
-    let outcome = tokio::task::spawn_blocking(move || {
-        agora_core::pack_update::apply_pack_update(
-            &task_ctx,
-            &instance_id,
-            &instance_dir,
-            &mrpack,
-            &resolutions,
-        )
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("Pack update task failed: {e}"))?
-    .map_err(anyhow::Error::msg)?;
-    report_pack_outcome(instance, outcome, json)
-}
-
-fn report_pack_outcome(
-    instance: &str,
-    outcome: PackUpdateOutcome,
-    json: bool,
-) -> anyhow::Result<()> {
-    match outcome {
-        PackUpdateOutcome::Updated {
-            snapshot_id,
-            changed,
-            kept,
-            health,
-        } => {
-            let blockers = health.as_ref().map_or(0, |report| report.blockers.len());
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "status": "updated",
-                        "instanceId": instance,
-                        "snapshotId": snapshot_id,
-                        "changed": changed,
-                        "kept": kept,
-                        "healthBlockers": blockers,
-                    }))?
-                );
-            } else {
-                println!(
-                    "Updated '{instance}' to the new pack: {changed} file(s) changed, {kept} kept as they were. Snapshot {snapshot_id} can undo this."
-                );
-                if blockers > 0 {
-                    println!("The health check reports {blockers} blocker(s); run `agora health {instance}`.");
-                }
+    #[test]
+    fn mod_update_parses_with_version() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "mod",
+            "update",
+            "my-instance",
+            "sodium",
+            "--version",
+            "1.0.1",
+        ])
+        .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Mods {
+                action: ModsCmd::Update { .. }
             }
-            Ok(())
-        }
-        PackUpdateOutcome::HealthBlocked {
-            snapshot_id,
-            health,
-        } => {
-            for blocker in &health.blockers {
-                eprintln!("  [BLOCK] {}", blocker.message);
+        ));
+    }
+
+    #[test]
+    fn mod_update_parses_without_version() {
+        let cli = Cli::try_parse_from(["agora", "mod", "update", "my-instance", "sodium"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Mods {
+                action: ModsCmd::Update { .. }
             }
-            anyhow::bail!(
-                "Pack update kept with {} health blocker(s); snapshot {} can undo it.",
-                health.blockers.len(),
-                snapshot_id
-            )
+        ));
+    }
+
+    #[test]
+    fn mod_update_all_parses() {
+        let cli = Cli::try_parse_from(["agora", "mod", "update-all", "my-instance"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Mods {
+                action: ModsCmd::UpdateAll { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn mod_update_with_policy_flags_parses() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "mod",
+            "update",
+            "my-instance",
+            "sodium",
+            "--include-optional",
+            "fabric-api",
+            "--replace-conflicts",
+            "--dry-run",
+        ])
+        .expect("should parse");
+        match cli.command {
+            Commands::Mods {
+                action:
+                    ModsCmd::Update {
+                        include_optional,
+                        replace_conflicts,
+                        dry_run,
+                        ..
+                    },
+            } => {
+                assert_eq!(include_optional, Some("fabric-api".into()));
+                assert!(replace_conflicts);
+                assert!(dry_run);
+            }
+            _ => panic!("wrong variant"),
         }
-        PackUpdateOutcome::Failed {
-            phase,
-            error,
-            rolled_back,
-            ..
-        } => {
-            let rolled_back = if rolled_back {
-                " (restored to the snapshot)"
-            } else {
-                ""
-            };
-            anyhow::bail!("Pack update failed during {phase}{rolled_back}: {error}")
+    }
+
+    #[test]
+    fn mod_update_all_with_policy_flags_parses() {
+        let cli = Cli::try_parse_from([
+            "agora",
+            "mod",
+            "update-all",
+            "my-instance",
+            "--exclude-optional",
+            "--abort-conflicts",
+            "--dry-run",
+        ])
+        .expect("should parse");
+        match cli.command {
+            Commands::Mods {
+                action:
+                    ModsCmd::UpdateAll {
+                        exclude_optional,
+                        abort_conflicts,
+                        dry_run,
+                        ..
+                    },
+            } => {
+                assert!(exclude_optional);
+                assert!(abort_conflicts);
+                assert!(dry_run);
+            }
+            _ => panic!("wrong variant"),
         }
     }
 }

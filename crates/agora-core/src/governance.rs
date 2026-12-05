@@ -1002,6 +1002,51 @@ pub fn network_checks_unavailable(has_token: bool) -> Vec<DiagnosticCheck> {
 /// Run the network-based diagnostic checks (repo metadata, labels, triage
 /// category, issue templates).
 ///
+/// How a diagnostic GitHub API call failed: GitHub rejected the token (which earns one refresh and
+/// a retry), or anything else. Typed, so a "401" in a URL or a repository name is never a rejection.
+#[derive(Debug, PartialEq)]
+enum ApiFailure {
+    Unauthorized,
+    Other(String),
+}
+
+impl std::fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiFailure::Unauthorized => write!(
+                f,
+                "GitHub rejected the sign-in token (HTTP 401), and refreshing it did not help. \
+                 Sign in to GitHub again."
+            ),
+            ApiFailure::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl From<String> for ApiFailure {
+    fn from(message: String) -> Self {
+        ApiFailure::Other(message)
+    }
+}
+
+/// Run `call`; when GitHub rejects the token, `refresh` it once and run `call` again.
+async fn call_with_401_retry<T, F, Fut, R, RFut>(call: F, refresh: R) -> Result<T, String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ApiFailure>>,
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = bool>,
+{
+    let first = call().await;
+    if first.as_ref().err() == Some(&ApiFailure::Unauthorized) {
+        eprintln!("[governance] 401 on API call; attempting token refresh");
+        if refresh().await {
+            return call().await.map_err(|failure| failure.to_string());
+        }
+    }
+    first.map_err(|failure| failure.to_string())
+}
+
 /// All checks are read-only GitHub API calls.  Every API call that returns 401
 /// triggers exactly one refresh-and-retry before reporting a permanent failure.
 pub async fn run_network_diagnostics(ctx: &Ctx) -> Vec<DiagnosticCheck> {
@@ -1018,30 +1063,17 @@ pub async fn run_network_diagnostics(ctx: &Ctx) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
     let (owner, repo_name) = repo.split_once('/').unwrap_or(("", ""));
 
-    // ---- Helper: execute an API call with 401 refresh-and-retry ----
-    async fn call_with_401_retry<T, F, Fut>(failed_token: &str, f: F) -> Result<T, String>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<T, String>>,
-    {
-        let first = f().await;
-        match &first {
-            Err(msg) if msg.contains("401") => {
-                eprintln!("[governance] 401 on API call; attempting token refresh");
-                if crate::auth::try_refresh_after_401_with_token(failed_token)
-                    .await
-                    .is_ok()
-                {
-                    return f().await;
-                }
-                first
-            }
-            _ => first,
-        }
-    }
-
     // 5. repository_metadata_readable (also yields issues + discussions)
-    match call_with_401_retry(&diagnostic_token, || get_repo_meta(http_clients, &repo)).await {
+    match call_with_401_retry(
+        || get_repo_meta(http_clients, &repo),
+        || async {
+            crate::auth::try_refresh_after_401_with_token(&diagnostic_token)
+                .await
+                .is_ok()
+        },
+    )
+    .await
+    {
         Ok(meta) => {
             checks.push(DiagnosticCheck {
                 id: "repository_metadata_readable".into(),
@@ -1095,9 +1127,14 @@ pub async fn run_network_diagnostics(ctx: &Ctx) -> Vec<DiagnosticCheck> {
     }
 
     // 8. triage_category_exists
-    match call_with_401_retry(&diagnostic_token, || {
-        check_triage_category(http_clients, owner, repo_name)
-    })
+    match call_with_401_retry(
+        || check_triage_category(http_clients, owner, repo_name),
+        || async {
+            crate::auth::try_refresh_after_401_with_token(&diagnostic_token)
+                .await
+                .is_ok()
+        },
+    )
     .await
     {
         Ok(true) => checks.push(DiagnosticCheck {
@@ -1120,9 +1157,14 @@ pub async fn run_network_diagnostics(ctx: &Ctx) -> Vec<DiagnosticCheck> {
     }
 
     // 9-11. Label existence checks
-    let known_labels: Option<Vec<String>> = match call_with_401_retry(&diagnostic_token, || {
-        list_repo_labels(http_clients, owner, repo_name)
-    })
+    let known_labels: Option<Vec<String>> = match call_with_401_retry(
+        || list_repo_labels(http_clients, owner, repo_name),
+        || async {
+            crate::auth::try_refresh_after_401_with_token(&diagnostic_token)
+                .await
+                .is_ok()
+        },
+    )
     .await
     {
         Ok(labels) => Some(labels),
@@ -1178,10 +1220,17 @@ pub async fn run_network_diagnostics(ctx: &Ctx) -> Vec<DiagnosticCheck> {
             "mod-submission.yml",
         ),
     ] {
-        let tmpl_result = call_with_401_retry(&diagnostic_token, || {
-            let path = template_path.to_owned();
-            async move { check_template_exists(http_clients, owner, repo_name, &path).await }
-        })
+        let tmpl_result = call_with_401_retry(
+            || {
+                let path = template_path.to_owned();
+                async move { check_template_exists(http_clients, owner, repo_name, &path).await }
+            },
+            || async {
+                crate::auth::try_refresh_after_401_with_token(&diagnostic_token)
+                    .await
+                    .is_ok()
+            },
+        )
         .await;
         match tmpl_result {
             Ok(true) => checks.push(DiagnosticCheck {
@@ -1212,7 +1261,7 @@ pub async fn run_network_diagnostics(ctx: &Ctx) -> Vec<DiagnosticCheck> {
 pub fn github_headers(token: &str, accept: Option<&str>) -> Vec<(String, String)> {
     let mut headers = vec![
         ("Authorization".to_string(), format!("Bearer {token}")),
-        ("User-Agent".to_string(), "agora-launcher".to_string()),
+        ("User-Agent".to_string(), "agora-mod-manager".to_string()),
     ];
     if let Some(accept) = accept {
         headers.push(("Accept".to_string(), accept.to_string()));
@@ -1264,7 +1313,7 @@ struct RepoMeta {
 async fn get_repo_meta(
     http_clients: &crate::http_client::HttpClients,
     repo: &str,
-) -> Result<RepoMeta, String> {
+) -> Result<RepoMeta, ApiFailure> {
     let token = crate::auth::get_token().ok_or("No token available".to_string())?;
     let url = format!("https://api.github.com/repos/{}", repo);
     let resp = checked_github_get(http_clients, &url, &token)
@@ -1272,10 +1321,10 @@ async fn get_repo_meta(
         .map_err(|e| format!("Network error getting repo metadata: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("401".to_string());
+        return Err(ApiFailure::Unauthorized);
     }
     if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+        return Err(format!("GitHub API returned HTTP {}", resp.status()).into());
     }
 
     #[derive(serde::Deserialize)]
@@ -1302,7 +1351,7 @@ async fn check_triage_category(
     http_clients: &crate::http_client::HttpClients,
     owner: &str,
     repo: &str,
-) -> Result<bool, String> {
+) -> Result<bool, ApiFailure> {
     let token = crate::auth::get_token().ok_or("No token available".to_string())?;
     let query = serde_json::json!({
         "query": r#"
@@ -1322,10 +1371,10 @@ async fn check_triage_category(
         .map_err(|e| format!("Network error checking triage category: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("401".to_string());
+        return Err(ApiFailure::Unauthorized);
     }
     if !resp.status().is_success() {
-        return Err(format!("GraphQL query failed: HTTP {}", resp.status()));
+        return Err(format!("GraphQL query failed: HTTP {}", resp.status()).into());
     }
 
     #[derive(serde::Deserialize)]
@@ -1376,7 +1425,7 @@ async fn list_repo_labels(
     http_clients: &crate::http_client::HttpClients,
     owner: &str,
     repo: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, ApiFailure> {
     let token = crate::auth::get_token().ok_or("No token available".to_string())?;
     let url = format!("https://api.github.com/repos/{owner}/{repo}/labels?per_page=100");
     let resp = checked_github_get(http_clients, &url, &token)
@@ -1384,10 +1433,10 @@ async fn list_repo_labels(
         .map_err(|e| format!("Network error listing labels: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("401".to_string());
+        return Err(ApiFailure::Unauthorized);
     }
     if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+        return Err(format!("GitHub API returned HTTP {}", resp.status()).into());
     }
 
     #[derive(serde::Deserialize)]
@@ -1412,7 +1461,7 @@ async fn check_template_exists(
     owner: &str,
     repo: &str,
     path: &str,
-) -> Result<bool, String> {
+) -> Result<bool, ApiFailure> {
     let token = crate::auth::get_token().ok_or("No token available".to_string())?;
     let url = format!("https://api.github.com/repos/{owner}/{repo}/contents/{path}");
     let resp = checked_github_get(http_clients, &url, &token)
@@ -1420,20 +1469,73 @@ async fn check_template_exists(
         .map_err(|e| format!("Network error checking template: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("401".to_string());
+        return Err(ApiFailure::Unauthorized);
     }
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(false);
     }
     if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+        return Err(format!("GitHub API returned HTTP {}", resp.status()).into());
     }
     Ok(true)
 }
 
 #[cfg(test)]
+mod call_with_401_retry_tests {
+    use super::{call_with_401_retry, ApiFailure};
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn only_a_typed_401_refreshes_the_token_and_retries() {
+        let calls = Cell::new(0);
+        let refreshed = Cell::new(false);
+        let words = call_with_401_retry(
+            || async {
+                calls.set(calls.get() + 1);
+                Err::<(), _>(ApiFailure::Other(
+                    "repository agora-401-tools not found".into(),
+                ))
+            },
+            || async {
+                refreshed.set(true);
+                true
+            },
+        )
+        .await;
+        assert!(words.is_err());
+        assert!(!refreshed.get(), "a 401 in the words is not a rejection");
+        assert_eq!(calls.get(), 1);
+
+        let calls = Cell::new(0);
+        let retried = call_with_401_retry(
+            || async {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(ApiFailure::Unauthorized)
+                } else {
+                    Ok(7)
+                }
+            },
+            || async { true },
+        )
+        .await;
+        assert_eq!(retried, Ok(7));
+        assert_eq!(calls.get(), 2, "one refresh, one retry");
+
+        let refused = call_with_401_retry(
+            || async { Err::<(), _>(ApiFailure::Unauthorized) },
+            || async { false },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("Sign in to GitHub again"), "{refused}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_root::RemoveOnDrop;
 
     fn seed_schema7_registry(reg_path: &std::path::Path) {
         let conn = rusqlite::Connection::open(reg_path).unwrap();
@@ -2050,11 +2152,14 @@ mod tests {
     // GovernanceService tests
     // -----------------------------------------------------------------------
 
-    fn make_registry_svc(reg_path: &std::path::Path) -> RegistryService {
+    /// The guard that removes the data root, then the service. The guard comes first so that it
+    /// drops last, after the database handle the service holds.
+    fn make_registry_svc(reg_path: &std::path::Path) -> (RemoveOnDrop, RegistryService) {
         let root = std::env::temp_dir().join(format!("agora-gov-svc-{}", uuid::Uuid::new_v4()));
+        let guard = RemoveOnDrop::new(root.clone());
         let ctx = crate::ctx::Ctx::for_testing(root.clone());
         std::fs::copy(reg_path, ctx.paths.registry_db()).unwrap();
-        RegistryService::new(ctx)
+        (guard, RegistryService::new(ctx))
     }
 
     #[test]
@@ -2065,7 +2170,7 @@ mod tests {
         let reg_path = root.join("registry.db");
         seed_schema7_registry(&reg_path);
 
-        let reg_svc = make_registry_svc(&reg_path);
+        let (_root, reg_svc) = make_registry_svc(&reg_path);
         let svc = GovernanceService::new(reg_svc);
         let summary = svc.get_governance_summary("test-mod").unwrap();
         assert!(summary.is_some());
@@ -2082,7 +2187,7 @@ mod tests {
         let reg_path = root.join("registry.db");
         seed_schema7_registry(&reg_path);
 
-        let reg_svc = make_registry_svc(&reg_path);
+        let (_root, reg_svc) = make_registry_svc(&reg_path);
         let svc = GovernanceService::new(reg_svc);
         let events = svc.list_governance_events(Some("test-mod"), 10).unwrap();
         assert_eq!(events.len(), 2);
@@ -2097,7 +2202,7 @@ mod tests {
         let reg_path = root.join("registry.db");
         seed_schema6_registry(&reg_path);
 
-        let reg_svc = make_registry_svc(&reg_path);
+        let (_root, reg_svc) = make_registry_svc(&reg_path);
         let svc = GovernanceService::new(reg_svc);
 
         let summary = svc.get_governance_summary("test-mod").unwrap();

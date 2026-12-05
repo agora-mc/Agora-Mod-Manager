@@ -8,8 +8,6 @@
 //!
 //! This module is the **single authoritative home** for:
 //! - [`CancellationToken`] (formerly in `install_pipeline`)
-//! - [`ProgressEvent`] and [`ProgressPhase`] (merged from both `event_sink`
-//!   and `install_pipeline`)
 //! - [`ProgressSink`] (the progress sink trait)
 //! - [`EventSink`] for core events
 //!
@@ -17,7 +15,9 @@
 //! `ProgressReporter` is a **compatibility adapter** wrapping `ProgressSink`;
 //! new code should use `ProgressSink` directly.
 
-use serde::{Deserialize, Serialize};
+pub use agora_game_api::{
+    EventStatus, HostEvent as CoreEvent, ModAction, OperationId, ProgressEvent, ProgressPhase,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -52,184 +52,6 @@ impl Default for CancellationToken {
 }
 
 // ---------------------------------------------------------------------------
-// Operation identity
-// ---------------------------------------------------------------------------
-
-/// An opaque, transport-safe operation identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct OperationId(pub String);
-
-impl OperationId {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Progress events (merged model)
-// ---------------------------------------------------------------------------
-
-/// Phase of a multi-step operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProgressPhase {
-    Resolving,
-    Staging,
-    Verifying,
-    Snapshotting,
-    Applying,
-    Cleaning,
-    HealthScan,
-    Downloading,
-    Extracting,
-    Installing,
-    Done,
-    Failed,
-    Cancelled,
-    Idle,
-}
-
-/// Serializable progress event emitted during long-running operations.
-///
-/// Carries fields from both the original event_sink model (operation_id,
-/// sub_label, progress fraction) and the install_pipeline model (plan_id,
-/// step/total steps, bytes). Optional fields are `None` when not relevant
-/// for the current phase.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProgressEvent {
-    /// The operation this event belongs to (event_sink model).
-    pub operation_id: OperationId,
-    /// Current phase of the operation.
-    pub phase: ProgressPhase,
-    /// Human-readable label (e.g. "Downloading Sodium 0.5.8").
-    pub message: String,
-    /// Optional progress fraction (0.0 — 1.0, event_sink model).
-    pub progress: Option<f64>,
-    /// Optional sub-operation label (event_sink model).
-    pub sub_label: Option<String>,
-    /// Install-plan ID (install_pipeline model).
-    pub plan_id: Option<String>,
-    /// Current step number in multi-step plan (install_pipeline model).
-    pub step: Option<u32>,
-    /// Total steps in multi-step plan (install_pipeline model).
-    pub total_steps: Option<u32>,
-    /// Bytes downloaded so far (install_pipeline model).
-    pub bytes_downloaded: Option<u64>,
-    /// Total bytes to download (install_pipeline model).
-    pub bytes_total: Option<u64>,
-}
-
-impl ProgressEvent {
-    /// Create a minimal progress event with only operation_id, phase, and message.
-    pub fn new(
-        operation_id: OperationId,
-        phase: ProgressPhase,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            operation_id,
-            phase,
-            message: message.into(),
-            progress: None,
-            sub_label: None,
-            plan_id: None,
-            step: None,
-            total_steps: None,
-            bytes_downloaded: None,
-            bytes_total: None,
-        }
-    }
-
-    pub fn with_progress(mut self, progress: f64) -> Self {
-        self.progress = Some(progress.clamp(0.0, 1.0));
-        self
-    }
-
-    pub fn with_sub_label(mut self, label: impl Into<String>) -> Self {
-        self.sub_label = Some(label.into());
-        self
-    }
-
-    pub fn with_plan(mut self, plan_id: impl Into<String>, step: u32, total_steps: u32) -> Self {
-        self.plan_id = Some(plan_id.into());
-        self.step = Some(step);
-        self.total_steps = Some(total_steps);
-        self
-    }
-
-    pub fn with_bytes(mut self, downloaded: u64, total: u64) -> Self {
-        self.bytes_downloaded = Some(downloaded);
-        self.bytes_total = Some(total);
-        self
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Core events (notifications, not progress)
-// ---------------------------------------------------------------------------
-
-/// Significant events emitted by core operations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum CoreEvent {
-    RegistrySync {
-        status: EventStatus,
-        message: String,
-        new_tag: Option<String>,
-    },
-    Launch {
-        operation_id: OperationId,
-        instance_id: String,
-        status: EventStatus,
-        pid: Option<u32>,
-    },
-    Instance {
-        operation_id: OperationId,
-        instance_id: String,
-        status: EventStatus,
-        message: String,
-    },
-    ModOperation {
-        operation_id: OperationId,
-        instance_id: String,
-        action: ModAction,
-        status: EventStatus,
-        message: String,
-    },
-    JavaRuntime {
-        major: u32,
-        status: EventStatus,
-        message: String,
-    },
-    Warning {
-        message: String,
-        details: Option<String>,
-    },
-    Error {
-        code: String,
-        message: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EventStatus {
-    Started,
-    Progress,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ModAction {
-    Install,
-    Update,
-    Remove,
-    Disable,
-    Enable,
-}
-
-// ---------------------------------------------------------------------------
 // Sink traits
 // ---------------------------------------------------------------------------
 
@@ -257,40 +79,12 @@ pub trait EventSink: Send + Sync {
 /// `ProgressSink` without changing every call site. New code should use
 /// `ProgressSink` directly.
 pub struct ProgressReporterAdapter {
-    inner: Arc<dyn ProgressSink>,
+    pub inner: Arc<dyn ProgressSink>,
 }
 
 impl ProgressReporterAdapter {
     pub fn new(inner: Arc<dyn ProgressSink>) -> Self {
         Self { inner }
-    }
-}
-
-impl crate::install_pipeline::ProgressReporter for ProgressReporterAdapter {
-    fn report(&self, event: crate::install_pipeline::ProgressEvent) {
-        // Convert the install_pipeline event to the core progress event.
-        let event = ProgressEvent {
-            operation_id: OperationId::new(""),
-            phase: match event.phase {
-                crate::install_pipeline::ProgressPhase::Resolving => ProgressPhase::Resolving,
-                crate::install_pipeline::ProgressPhase::Staging => ProgressPhase::Staging,
-                crate::install_pipeline::ProgressPhase::Snapshotting => ProgressPhase::Snapshotting,
-                crate::install_pipeline::ProgressPhase::Applying => ProgressPhase::Applying,
-                crate::install_pipeline::ProgressPhase::HealthScan => ProgressPhase::HealthScan,
-                crate::install_pipeline::ProgressPhase::Done => ProgressPhase::Done,
-                crate::install_pipeline::ProgressPhase::Failed => ProgressPhase::Failed,
-                crate::install_pipeline::ProgressPhase::Cancelled => ProgressPhase::Cancelled,
-            },
-            message: event.message,
-            progress: None,
-            sub_label: None,
-            plan_id: Some(event.plan_id),
-            step: Some(event.step),
-            total_steps: Some(event.total_steps),
-            bytes_downloaded: Some(event.bytes_downloaded),
-            bytes_total: Some(event.bytes_total),
-        };
-        self.inner.report(event);
     }
 }
 
@@ -535,27 +329,5 @@ mod tests {
             let back: EventStatus = serde_json::from_str(&json).unwrap();
             assert_eq!(*status, back);
         }
-    }
-
-    #[test]
-    fn test_progress_reporter_adapter() {
-        use crate::install_pipeline::ProgressReporter as _;
-
-        let collector = Arc::new(CollectingProgressSink::new());
-        let adapter = ProgressReporterAdapter::new(collector.clone());
-        let old_event = crate::install_pipeline::ProgressEvent {
-            plan_id: "test-plan".into(),
-            phase: crate::install_pipeline::ProgressPhase::Staging,
-            step: 3,
-            total_steps: 5,
-            bytes_downloaded: 100,
-            bytes_total: 500,
-            message: "staging".into(),
-        };
-        adapter.report(old_event);
-        let events = collector.events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].phase, ProgressPhase::Staging);
-        assert_eq!(events[0].plan_id, Some("test-plan".into()));
     }
 }
