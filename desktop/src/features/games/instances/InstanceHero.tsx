@@ -357,7 +357,7 @@ export function LaunchResult({
     if (reply.pid === null) {
       return (
         <div role="status" className="space-y-2 rounded-lg border border-border p-3 text-sm">
-          <p className="font-medium">{reply.notice ?? 'Steam was asked to start this game through the Agora wrapper.'}</p>
+          <p className="font-medium">{reply.notice ?? 'Agora handed off the launch.'}</p>
         </div>
       );
     }

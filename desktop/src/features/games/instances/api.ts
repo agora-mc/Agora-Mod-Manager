@@ -532,6 +532,8 @@ export async function launchGameInstance(
     beforeLaunch?: Record<string, 'run' | 'launch_anyway'>;
     /** Launch without running any before-launch tool. */
     skipBeforeLaunch?: boolean;
+    /** Arm the instance and let the player start it in an external launcher. */
+    viaLauncher?: boolean;
   },
 ): Promise<LaunchReply> {
   const reply: unknown = await invoke<unknown>('games_instance_launch', {
@@ -540,6 +542,7 @@ export async function launchGameInstance(
     deployment: options.deployment ?? null,
     skipBeforeLaunch: options.skipBeforeLaunch ?? false,
     beforeLaunch: options.beforeLaunch ?? null,
+    ...(options.viaLauncher ? { viaLauncher: true } : {}),
   });
   if (!isLaunchReply(reply)) throw shapeError('games_instance_launch');
   return reply;

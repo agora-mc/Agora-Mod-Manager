@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::time::Duration;
 
@@ -91,26 +91,38 @@ fn make_test_install(install_dir: &Path, runtime: RuntimeIdentity) -> Identified
 
 #[test]
 fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
+    use agora_core::game_discovery::custom_folders;
     use agora_core::game_wrap::{self, LaunchPlatform, WrapError};
-    use std::sync::Mutex;
+    use agora_game_api::{GamePackage, PackageDefinition};
+    use std::sync::{Arc, Mutex};
 
-    #[derive(Default)]
-    struct FakeSteam(Mutex<Vec<String>>);
+    struct TestPackage(PackageDefinition);
+    impl GamePackage for TestPackage {
+        fn definition(&self) -> &PackageDefinition {
+            &self.0
+        }
+    }
+    struct FakeSteam {
+        root: PathBuf,
+        urls: Mutex<Vec<String>>,
+    }
     impl game_wrap::SteamLauncher for FakeSteam {
         fn start(&self, url: &str) -> std::io::Result<()> {
-            self.0.lock().unwrap().push(url.to_owned());
+            self.urls.lock().unwrap().push(url.to_owned());
             Ok(())
         }
 
         fn describe(&self) -> String {
             "fake steam".into()
         }
+
+        fn steam_roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
     }
 
     let tmp = TempDir::new().unwrap();
-    let ctx = agora_core::ctx::CoreContext::for_testing(tmp.path().join("data"));
-    agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
-    let def = make_test_definition(Some(LaunchRecipe {
+    let mut def = make_test_definition(Some(LaunchRecipe {
         executable: GamePath::Runtime {
             path: RelPath::new("Game.exe").unwrap(),
         },
@@ -120,7 +132,35 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
             path: RelPath::default(),
         },
     }));
-    let create = |store: &str| {
+    def.version_sources
+        .push(agora_game_api::VersionSource::Executable {
+            path: RelPath::new("Game.exe").unwrap(),
+        });
+    let mut games = agora_core::game_registry::GameRegistry::builder();
+    games
+        .add(
+            agora_core::game_registry::PackageSource::Compiled {
+                crate_name: "test-launch".into(),
+            },
+            Arc::new(TestPackage(PackageDefinition {
+                id: "test.launch".into(),
+                version: semver::Version::new(0, 1, 0),
+                api_range: semver::VersionReq::parse(">=0.1, <0.2").unwrap(),
+                parents: Vec::new(),
+                game_templates: BTreeMap::new(),
+                behaviours: None,
+                games: vec![def.clone()],
+                frameworks: Vec::new(),
+                tools: Vec::new(),
+            })),
+        )
+        .unwrap();
+    let clock = Arc::new(agora_core::ctx::TestClock::new(std::time::UNIX_EPOCH));
+    let ctx = agora_core::ctx::CoreContext::for_testing(tmp.path().join("data"))
+        .with_games(Arc::new(games.build()))
+        .with_clock(clock.clone());
+    agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+    let create = |store: &str, pinned: bool| {
         let install_dir = tmp.path().join(store).join("Stock Game");
         std::fs::create_dir_all(&install_dir).unwrap();
         std::fs::write(install_dir.join("Game.exe"), b"game").unwrap();
@@ -134,13 +174,25 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
             },
         );
         if store == "folder" {
-            install.discovered.product = install_dir.to_string_lossy().into_owned();
+            if pinned {
+                custom_folders::add_folder(&ctx.paths, &ctx.games, install_dir.to_str().unwrap())
+                    .unwrap();
+            }
+            let (mut folders, warnings) = custom_folders::discover_folders(&ctx.paths);
+            assert!(warnings.is_empty());
+            assert_eq!(folders.len(), 1);
+            install.discovered = folders.pop().unwrap();
+            install.install_id = agora_core::game_registry::make_install_id(
+                &install.discovered.store,
+                &install.discovered.product,
+            );
         }
+        install.discovered.capabilities.relocatable = pinned;
         agora_core::game_instance::create(
             &ctx,
             &install,
             &def,
-            store,
+            if pinned { store } else { "unpinned-folder" },
             None,
             BaseMode::Copied,
             &|_| {},
@@ -149,8 +201,11 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         .instance_id
     };
 
-    let launcher = FakeSteam::default();
-    let folder = create("folder");
+    let launcher = FakeSteam {
+        root: tmp.path().join("Steam"),
+        urls: Mutex::default(),
+    };
+    let folder = create("folder", true);
     assert!(matches!(
         game_wrap::start_via_steam_with(&ctx, &folder, &launcher, false),
         Err(WrapError::NotSteam(_))
@@ -160,15 +215,143 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         Err(WrapError::NotSteam(_))
     ));
     assert!(!ctx.paths.pending_launch_path().exists());
-    assert!(launcher.0.lock().unwrap().is_empty());
+    assert!(launcher.urls.lock().unwrap().is_empty());
 
-    let steam = create("steam");
+    let install = tmp.path().join("folder").join("Stock Game");
+    let file = launcher.root.join("userdata/123/config/shortcuts.vdf");
+    write_shortcuts(&file, &install, &[(0x89abcdef, "Wrong game", "Other.exe")]);
+    assert!(matches!(
+        game_wrap::start_via_steam_with(&ctx, &folder, &launcher, false),
+        Err(WrapError::NotSteam(_))
+    ));
+    #[cfg(target_os = "linux")]
+    {
+        write_shortcuts(&file, &install, &[(0x89abcdef, "Wrong case", "game.exe")]);
+        assert!(matches!(
+            game_wrap::start_via_steam_with(&ctx, &folder, &launcher, false),
+            Err(WrapError::NotSteam(_))
+        ));
+    }
+    write_shortcuts(&file, &install, &[(0x89abcdef, "A shortcut", "Game.exe")]);
+    let status = game_wrap::start_via_steam_with(&ctx, &folder, &launcher, true).unwrap();
+    assert_eq!(status.app_id, "2309737967");
+    assert_eq!(
+        status.configured.as_deref(),
+        Some("agora games wrap %command%")
+    );
+    assert!(status.wrapper_present);
+    assert_eq!(status.files.as_slice(), std::slice::from_ref(&file));
+    assert_eq!(
+        launcher.urls.lock().unwrap().pop().as_deref(),
+        Some("steam://rungameid/9920249030628081664")
+    );
+    let pending = game_wrap::take_pending(&ctx).unwrap();
+    assert_eq!(pending.instance_id, folder);
+    assert!(pending.plain);
+    assert_eq!(
+        pending.route,
+        game_wrap::PendingRoute::Shortcut {
+            app_id: 0x89abcdef,
+            steam_root: launcher.root.clone(),
+        }
+    );
+    let unpinned = create("folder", false);
+    let status = game_wrap::start_via_steam_with(&ctx, &unpinned, &launcher, false).unwrap();
+    assert_eq!(status.app_id, "2309737967");
+    assert_eq!(game_wrap::take_pending(&ctx).unwrap().instance_id, unpinned);
+    launcher.urls.lock().unwrap().clear();
+
+    write_shortcuts(
+        &file,
+        &install,
+        &[
+            (0x89abcdef, "A shortcut", "Game.exe"),
+            (0x89abcdee, "Another shortcut", "Game.exe"),
+        ],
+    );
+    let error = game_wrap::start_via_steam_with(&ctx, &folder, &launcher, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("A shortcut") && error.contains("Another shortcut"),
+        "{error}"
+    );
+    write_shortcuts(&file, &install, &[(0x89abcdef, "A shortcut", "Game.exe")]);
+    let other = launcher.root.join("userdata/456/config/shortcuts.vdf");
+    write_shortcuts(
+        &other,
+        &install,
+        &[(0x89abcdee, "Other account", "Game.exe")],
+    );
+    let error = game_wrap::start_via_steam_with(&ctx, &folder, &launcher, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("123") && error.contains("456"), "{error}");
+    assert!(!ctx.paths.pending_launch_path().exists());
+    assert!(launcher.urls.lock().unwrap().is_empty());
+
+    // An explicit launcher choice arms the folder independently of Steam's ambiguous state.
+    let expiry =
+        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, true).unwrap();
+    assert_eq!(expiry, 120_000);
+    let pending = game_wrap::take_pending(&ctx).unwrap();
+    assert_eq!(pending.instance_id, folder);
+    assert_eq!(pending.route, game_wrap::PendingRoute::Launcher);
+    assert!(pending.plain);
+    game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false).unwrap();
+    clock.advance(game_wrap::PENDING_WINDOW + std::time::Duration::from_secs(1));
+    assert!(game_wrap::take_pending(&ctx).is_none());
+
+    let steam = create("steam", true);
     let status = game_wrap::start_via_steam_with(&ctx, &steam, &launcher, true).unwrap();
     assert_eq!(status.app_id, "489830");
-    assert_eq!(*launcher.0.lock().unwrap(), ["steam://rungameid/489830"]);
+    assert_eq!(*launcher.urls.lock().unwrap(), ["steam://rungameid/489830"]);
     let pending = game_wrap::take_pending(&ctx).unwrap();
     assert_eq!(pending.instance_id, steam);
     assert!(pending.plain);
+}
+
+fn write_shortcuts(path: &Path, install: &Path, shortcuts: &[(u32, &str, &str)]) {
+    fn field(out: &mut Vec<u8>, kind: u8, key: &str, value: &[u8]) {
+        out.push(kind);
+        out.extend(key.as_bytes());
+        out.push(0);
+        out.extend(value);
+        if kind == 1 {
+            out.push(0);
+        }
+    }
+
+    let mut bytes = b"\x00shortcuts\x00".to_vec();
+    for (index, (appid, name, exe)) in shortcuts.iter().enumerate() {
+        field(&mut bytes, 0, &index.to_string(), &[]);
+        field(&mut bytes, 2, "appid", &appid.to_le_bytes());
+        field(&mut bytes, 1, "AppName", name.as_bytes());
+        field(
+            &mut bytes,
+            1,
+            "Exe",
+            format!("\"{}\"", install.join(exe).display()).as_bytes(),
+        );
+        field(
+            &mut bytes,
+            1,
+            "StartDir",
+            format!("\"{}\"", install.display()).as_bytes(),
+        );
+        field(
+            &mut bytes,
+            1,
+            "LaunchOptions",
+            b"agora games wrap %command%",
+        );
+        field(&mut bytes, 0, "tags", &[]);
+        field(&mut bytes, 1, "0", b"test");
+        bytes.extend([8, 8]);
+    }
+    bytes.extend([8, 8]);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
 }
 
 // ---------------------------------------------------------------------------

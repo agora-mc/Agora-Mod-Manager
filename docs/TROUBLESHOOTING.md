@@ -217,11 +217,12 @@ Steam starts the game, so Agora runs through the game's launch options:
    `agora games wrap %command%`.
 2. Run `agora games instance launch <ID>` once. It asks Steam to start the game (the `steam`
    command, or `flatpak run com.valvesoftware.Steam` when Steam is a Flatpak) and checks the
-   setting. When the wrapper is missing it prints the exact text to paste and the `localconfig.vdf`
-   files it read. Agora never writes Steam's files.
-3. To make a launch use one instance, run `agora games instance default <ID>`. Launching from
-   Steam uses the launch Agora recorded for two minutes, else that default, else Steam's command
-   runs untouched.
+   setting. Agora prints the exact wrapper text when it is missing and lists the Steam files it read.
+3. For a Steam store game, run `agora games instance default <ID>` to choose the instance Steam
+   launches when Agora has nothing pending.
+
+For a non-Steam shortcut or another Wine launcher, see the setup and prefix checks in
+[the CLI reference](CLI.md#games).
 
 Steam starts a Proton game as `<proton> waitforexitandrun <game exe>` (Valve's Proton README,
 <https://github.com/ValveSoftware/Proton>), so its command names the game's own executable and a

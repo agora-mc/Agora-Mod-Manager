@@ -95,7 +95,6 @@ pub fn local_config_files(steam_root: &Path) -> Vec<PathBuf> {
     files.sort();
     files
 }
-
 /// What Steam has in a game's launch options, read only. `problem` says why a file could not be
 /// read; it is never an empty result dressed up as success.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -106,7 +105,7 @@ pub struct SteamLaunchStatus {
     pub configured: Option<String>,
     /// True when the configured options run the Agora wrapper.
     pub wrapper_present: bool,
-    /// The `localconfig.vdf` files that were looked at.
+    /// The `localconfig.vdf` or `shortcuts.vdf` files that were looked at.
     pub files: Vec<PathBuf>,
     /// The command Agora used to ask Steam to start the game, when a launch asked it.
     #[serde(default)]
@@ -116,6 +115,24 @@ pub struct SteamLaunchStatus {
 }
 
 impl SteamLaunchStatus {
+    pub(super) fn new(
+        app_id: String,
+        configured: Option<String>,
+        files: Vec<PathBuf>,
+        problems: Vec<String>,
+    ) -> Self {
+        let wrapper_present = configured.as_deref().is_some_and(runs_wrapper);
+        Self {
+            app_id,
+            expected: WRAPPER_TEXT.to_string(),
+            configured,
+            wrapper_present,
+            files,
+            problems,
+            launcher: String::new(),
+        }
+    }
+
     /// The text to paste into Steam's launch options, when it is not already there.
     pub fn paste_text(&self) -> Option<&'static str> {
         (!self.wrapper_present).then_some(WRAPPER_TEXT)
@@ -146,16 +163,7 @@ pub fn launch_status(steam_roots: &[PathBuf], app_id: &str) -> SteamLaunchStatus
             }
         }
     }
-    let wrapper_present = configured.as_deref().is_some_and(runs_wrapper);
-    SteamLaunchStatus {
-        app_id: app_id.to_string(),
-        expected: WRAPPER_TEXT.to_string(),
-        configured,
-        wrapper_present,
-        files,
-        problems,
-        launcher: String::new(),
-    }
+    SteamLaunchStatus::new(app_id.to_string(), configured, files, problems)
 }
 
 /// Whether launch options contain the wrapper and pass Steam's command through it.

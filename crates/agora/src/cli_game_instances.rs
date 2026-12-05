@@ -66,6 +66,9 @@ pub(crate) enum GameInstanceCmd {
         /// missing or stale.
         #[arg(long)]
         skip_before_launch: bool,
+        /// On Linux, arm the instance for two minutes and start the game in your Wine or Proton launcher.
+        #[arg(long)]
+        via_launcher: bool,
     },
     /// Choose how an instance's game folder is deployed and run: virtual (under the virtual file
     /// system), links, copies, or auto (let Agora pick, and say if it uses a simpler mode).
@@ -478,6 +481,7 @@ pub(crate) fn run_game_instance_command(
             plain,
             fall_back,
             skip_before_launch,
+            via_launcher,
         } => cli_game_launch::run_instance_launch_command(
             ctx,
             cli_game_launch::InstanceLaunchArgs {
@@ -488,6 +492,7 @@ pub(crate) fn run_game_instance_command(
                 plain,
                 fall_back,
                 skip_before_launch,
+                via_launcher,
             },
             json,
         )?,

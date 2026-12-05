@@ -3927,12 +3927,13 @@ marker is rebuilt from scratch, never trusted. A one-mod change on that instance
 A farm whose `game` folder is missing is rebuilt. It used to be harvested as if every file had been
 deleted, which deleted the instance's writable files.
 
-**Linux (designed 2026-11-15; Phase 6).** Steam starts the game, so the view has to exist inside
-the process tree Steam starts. The player sets the game's Steam launch options once to
+**Linux (designed 2026-11-15; Phase 6).** The view has to exist inside the process tree the
+launcher starts. The player sets the game's Steam launch options once to
 `agora games wrap %command%` (Agora shows the exact text and checks it is there); this is how other
-Linux mod managers do it (Limo, Eidos). The wrapper:
+Linux mod managers do it (Limo, Eidos). Other launchers can run the same wrapper by setting their
+command prefix to `agora games wrap`. The wrapper:
 - finds the instance: the one `agora games instance launch` asked for in the last two minutes
-  (a short-lived pending-launch record), else the game's default instance, else it runs the game
+  (a short-lived pending-launch record), else the Steam store game's default instance, else it runs the game
   untouched and says why;
 - enters a new user and mount namespace (its own uid mapped), and mounts an overlay over the
   game's install folder there only: lower layers are a link tree of the instance's content (the
@@ -3940,14 +3941,18 @@ Linux mod managers do it (Limo, Eidos). The wrapper:
   pinned base, the upper layer is the instance's writable layer (copy-up gives write isolation).
   Kernel overlayfs with `userxattr` (Linux 5.11+, probed with a test mount, not trusted by
   version), else `fuse-overlayfs` when installed, else the links or copies deployment with the
-  step-down announced, as on Windows;
-- bind-mounts the instance's per-user files over the game's own inside the Proton prefix
-  (`steamapps/compatdata/<appid>/pfx/drive_c/users/steamuser/...`), so nothing is swapped and
+  step-down announced when the per-user paths can be recovered safely;
+- bind-mounts the instance's per-user files over the game's own inside the Wine or Proton prefix
+  (`drive_c/users/<user>/...`), so nothing is swapped and
   nothing needs restoring after a crash;
 - opens the session, runs the command, waits, finishes the session and diagnoses it, as
   `games instance launch --wait` does on Windows.
-`agora games instance launch` on Linux records the pending launch and asks Steam to start the game
-(`steam://rungameid/<appid>`). Launching through Proton is **not yet tested on real hardware**: the
+`agora games instance launch` on Linux records the pending launch and asks Steam to start the
+store app or matching non-Steam shortcut by its game ID. Several Steam accounts or matching
+shortcuts make the automatic hand-off ambiguous. `--via-launcher` explicitly arms the instance
+for two minutes and asks the player to start it from their own launcher. See the setup and prefix
+rules in [the CLI reference](docs/CLI.md#games).
+Launching through Wine or Proton is **not yet tested on real hardware**: the
 CLI and the desktop say so on every Linux launch until a real run on a Linux PC or Steam Deck
 removes the warning (owner decision, 2026-11-15). Deployment and the namespace are tested in WSL.
 

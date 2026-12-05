@@ -201,6 +201,7 @@ fn a_second_view_is_refused_by_the_first_ones_open_session() {
     agora_core::game_wrap::write_pending(
         &h.ctx,
         &agora_core::game_wrap::PendingLaunch {
+            route: agora_core::game_wrap::PendingRoute::Steam,
             instance_id: "live".to_string(),
             game: "skyrim-se".to_string(),
             created_unix_ms: std::time::SystemTime::now()
