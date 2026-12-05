@@ -17,14 +17,20 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { formatError, openExternalUrl, pickOpenFile } from '@/lib/tauri';
+import { showToast } from '@/components/Toast';
 import { isGamesError } from '../shared/types';
 import {
   COMPATIBILITY_REFUSAL,
   COMPATIBILITY_WARNING,
   installCatalogEntry,
+  lookupManualDownload,
   type CatalogEntry,
   type CatalogInstallReply,
+  type ManualDownloadFound,
 } from './api';
+
+/** How often the dialog asks the backend whether the file has landed, while it is looking. */
+const LOOK_INTERVAL_MS = 2000;
 
 /** The host a page is on, as the dialog names it. A leading `www.` is not part of the name. */
 export function pageHost(url: string): string {
@@ -55,8 +61,6 @@ interface ManualDownloadDialogProps {
   onOpenChange: (open: boolean) => void;
   gameId: string;
   instanceId: string;
-  /** Whether "Notice mod downloads" is on, so the dialog can say Agora will spot the file. */
-  watching: boolean;
   /** The page-level "Allow changed files" switch, for a curator-pin mismatch. */
   installAnyway: boolean;
   /** Called after an install so the Library can reload. */
@@ -69,14 +73,43 @@ export function ManualDownloadDialog({
   onOpenChange,
   gameId,
   instanceId,
-  watching,
   installAnyway,
   onInstalled,
 }: ManualDownloadDialogProps) {
   const [step, setStep] = useState<Step>({ kind: 'choose' });
+  // The look for the file in the Downloads folder, which "Open page" starts, and the file it found.
+  const [looking, setLooking] = useState(false);
+  const [found, setFound] = useState<ManualDownloadFound | null>(null);
   useEffect(() => {
-    if (open) setStep({ kind: 'choose' });
+    if (open) {
+      setStep({ kind: 'choose' });
+      setLooking(false);
+      setFound(null);
+    }
   }, [open]);
+
+  // While the dialog is open and the player has pressed Open page, ask the backend for the newest
+  // file this entry names in their Downloads folder. It stops once one is found: the dialog offers
+  // Install, and nothing is installed without that click. A folder Agora cannot read says nothing
+  // and the poll keeps its quiet rhythm.
+  useEffect(() => {
+    if (!open || !looking || found) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const hit = await lookupManualDownload({ gameId, entryId: entry.id });
+        if (!cancelled && hit) setFound(hit);
+      } catch {
+        // Nothing to show: the next poll asks again.
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), LOOK_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [open, looking, found, gameId, entry.id]);
 
   const pageUrl = entry.pageUrl ?? '';
   const host = pageHost(pageUrl);
@@ -103,7 +136,15 @@ export function ManualDownloadDialog({
       } else if (reply.state === 'wrong_file_name') {
         setStep({ kind: 'wrong-name', filePath, fileName: reply.fileName, options });
       } else {
-        setStep({ kind: 'done', reply, warnings: 'warnings' in reply ? reply.warnings : [] });
+        const warnings = 'warnings' in reply ? reply.warnings : [];
+        if (reply.state === 'placed' && warnings.length === 0) {
+          // Nothing left to say: the app's own toast says it, and the dialog gets out of the way.
+          showToast(`Installed ${entry.name}.`);
+          onInstalled();
+          onOpenChange(false);
+          return;
+        }
+        setStep({ kind: 'done', reply, warnings });
         onInstalled();
       }
     } catch (error) {
@@ -122,6 +163,13 @@ export function ManualDownloadDialog({
     await run(picked, { installAnyway: false, confirmNoChecksum: false });
   };
 
+  // The same install as choosing the file, because that is what it is: the path the look found.
+  const installFound = async (file: ManualDownloadFound) => {
+    setFound(null);
+    setLooking(false);
+    await run(file.path, { installAnyway: false, confirmNoChecksum: false });
+  };
+
   const busy = step.kind === 'installing';
 
   return (
@@ -137,11 +185,27 @@ export function ManualDownloadDialog({
 
         {hint && <p className="text-sm text-muted-foreground">{hint}</p>}
 
-        <p className="text-sm text-muted-foreground">
-          {watching
-            ? 'Agora will also spot it in your Downloads folder.'
-            : 'Turn on Notice mod downloads in Settings and Agora will spot it for you.'}
-        </p>
+        {!found && (
+          <p className="text-sm text-muted-foreground">
+            {looking
+              ? 'Looking in your Downloads folder…'
+              : 'Agora will look for it in your Downloads folder once you open the page.'}
+          </p>
+        )}
+
+        {found && (
+          <div className="rounded-lg border border-border bg-muted/40 p-3 text-sm" data-testid="manual-found">
+            <p>Found {found.fileName} in your Downloads folder.</p>
+            <Button
+              type="button"
+              className="mt-2"
+              onClick={() => void installFound(found)}
+              data-testid="manual-found-install"
+            >
+              Install
+            </Button>
+          </div>
+        )}
 
         {step.kind === 'checksum' && (
           <div className="rounded-lg border border-amber-500/60 bg-amber-500/10 p-3 text-sm" data-testid="manual-no-checksum">
@@ -191,7 +255,10 @@ export function ManualDownloadDialog({
           <Button
             type="button"
             variant="outline"
-            onClick={() => void openExternalUrl(pageUrl)}
+            onClick={() => {
+              setLooking(true);
+              void openExternalUrl(pageUrl);
+            }}
             data-testid="manual-open-page"
           >
             Open page

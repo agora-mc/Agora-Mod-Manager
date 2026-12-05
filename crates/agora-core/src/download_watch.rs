@@ -425,7 +425,6 @@ fn manual_link_match(ctx: &Ctx, game: &str, file_name: &str) -> Option<CatalogDo
     let entries = crate::registry::RegistryService::new(ctx.clone())
         .list_game_items(game)
         .ok()?;
-    let lower = file_name.to_ascii_lowercase();
     for entry in entries {
         let is_manual = entry
             .download_sources
@@ -434,9 +433,11 @@ fn manual_link_match(ctx: &Ctx, game: &str, file_name: &str) -> Option<CatalogDo
         if !is_manual {
             continue;
         }
+        // The same rule the install checks the player's chosen file by, so a name the browser
+        // saved with spaces or underscores is recognised here too.
         let matches = entry.game_compatibility.iter().any(|compat| {
             compat.asset.as_deref().is_some_and(|asset| {
-                agora_game_api::glob_match(&asset.to_ascii_lowercase(), &lower)
+                crate::catalog_install::manual_file_name_matches(asset, file_name)
             })
         });
         if matches {
@@ -718,6 +719,85 @@ pub fn scan_folder_now(ctx: &Ctx, folder: &Path) -> Result<Vec<ScannedDownload>,
         });
     }
     Ok(rows)
+}
+
+/// A file in the Downloads folder that is the one a `manual_link` entry names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundDownload {
+    pub file_name: String,
+    /// The file's path as the player's system spells it.
+    pub path: String,
+    pub size: u64,
+}
+
+/// A narrow look for one manual download: the player pressed "Open page" for one entry, so the
+/// folder is asked for the newest file that entry names, until the dialog closes.
+///
+/// It reads the names and sizes in one folder and nothing else: no subfolder, and no file is
+/// opened, moved or deleted. A file is only offered once two looks see the same size, so a browser
+/// still writing it is left alone, and a partial download is skipped by its extension. The
+/// "Notice mod downloads" setting does not have to be on: the player started this for one file.
+#[derive(Debug, Clone)]
+pub struct ManualDownloadLook {
+    folder: PathBuf,
+    /// The size each file that matched had at the previous look.
+    sizes: HashMap<String, u64>,
+}
+
+impl ManualDownloadLook {
+    /// Start in the folder chosen for "Notice mod downloads", or the platform Downloads folder.
+    pub fn start(ctx: &Ctx) -> Result<Self, DownloadsError> {
+        Ok(Self {
+            folder: folder(ctx)?,
+            sizes: HashMap::new(),
+        })
+    }
+
+    /// Look in `folder` rather than the setting's.
+    pub fn in_folder(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            sizes: HashMap::new(),
+        }
+    }
+
+    /// The folder being looked in.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The newest file `asset` names that is not still being written, if there is one. An
+    /// unreadable folder is an error, never "no file": the caller has to say it could not look.
+    pub fn look(&mut self, asset: &str) -> Result<Option<FoundDownload>, DownloadsError> {
+        let mut sizes = HashMap::new();
+        let mut newest: Option<(u128, FoundDownload)> = None;
+        for entry in read_folder(&self.folder)? {
+            if is_partial(&entry.name)
+                || !crate::catalog_install::manual_file_name_matches(asset, &entry.name)
+            {
+                continue;
+            }
+            // A file whose size cannot be read cannot be known to be complete.
+            let Some((size, modified)) = entry.marker else {
+                continue;
+            };
+            sizes.insert(entry.name.clone(), size);
+            if self.sizes.get(&entry.name) != Some(&size) {
+                // Still being written: not offered yet.
+                continue;
+            }
+            let found = FoundDownload {
+                file_name: entry.name,
+                path: entry.path,
+                size,
+            };
+            if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
+                newest = Some((modified, found));
+            }
+        }
+        self.sizes = sizes;
+        Ok(newest.map(|(_, found)| found))
+    }
 }
 
 /// The Nexus mod id a download name suggests (`<name>-<modId>-<version>-<unixTimestamp>.<ext>`).

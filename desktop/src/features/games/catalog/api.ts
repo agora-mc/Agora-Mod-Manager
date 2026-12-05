@@ -157,6 +157,14 @@ export interface CatalogInstallRequest {
 
 export const COMPATIBILITY_REFUSAL = 'ERR_CATALOG_NO_COMPATIBLE_ENTRY';
 export const COMPATIBILITY_WARNING = 'This mod lists other game versions or stores. It may not work with yours.';
+/** A file of the entry that is in the player's Downloads folder, offered for the player's click. */
+export interface ManualDownloadFound {
+  /** The file's name as the folder shows it. */
+  fileName: string;
+  /** The path to hand to the install as `filePath`. */
+  path: string;
+  size: number;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -204,4 +212,26 @@ export async function installCatalogEntry(request: CatalogInstallRequest): Promi
     throw new Error('games_catalog_install did not return an install result.');
   }
   return reply as unknown as CatalogInstallReply;
+}
+
+/**
+ * The newest file of this entry that is in the player's Downloads folder, or `null` when there is
+ * none yet. The desktop command reads names and sizes in that folder only: nothing is installed, and
+ * no file is opened, moved or deleted. The dialog asks every couple of seconds while it is open.
+ */
+export async function lookupManualDownload(request: {
+  gameId: string;
+  entryId: string;
+}): Promise<ManualDownloadFound | null> {
+  const reply: unknown = await invoke<unknown>('games_catalog_manual_download_lookup', { request });
+  if (reply === null) return null;
+  if (
+    !isRecord(reply)
+    || typeof reply.fileName !== 'string'
+    || typeof reply.path !== 'string'
+    || typeof reply.size !== 'number'
+  ) {
+    throw new Error('games_catalog_manual_download_lookup did not return a file.');
+  }
+  return reply as unknown as ManualDownloadFound;
 }

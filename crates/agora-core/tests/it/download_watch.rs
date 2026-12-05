@@ -1,16 +1,17 @@
 //! Download watching (MASTER_SPEC §26.7): recognition by contents, partial files, the baseline,
 //! ignoring, and adding without touching the player's file.
 
-use std::fs::File;
+use std::fs::{File, FileTimes};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use agora_core::content_store::{self, AddOutcome};
 use agora_core::ctx::Ctx;
 use agora_core::download_watch::{
-    self, AddDownloadOutcome, WatchState, DOWNLOADS_FOLDER_SETTING, IGNORED_DOWNLOADS_SETTING,
-    NOTICE_DOWNLOADS_SETTING,
+    self, AddDownloadOutcome, DownloadsError, ManualDownloadLook, WatchState,
+    DOWNLOADS_FOLDER_SETTING, IGNORED_DOWNLOADS_SETTING, NOTICE_DOWNLOADS_SETTING,
 };
 use agora_core::game_registry::{DeclarativePackage, GameRegistry, PackageSource};
 use agora_core::settings::SettingsService;
@@ -513,6 +514,29 @@ fn a_download_matching_a_manual_link_asset_names_its_catalog_entry() {
 }
 
 #[test]
+fn a_space_separated_browser_name_still_names_its_catalog_entry() {
+    // The browser saves the name with spaces where Nexus publishes hyphens. The entry's pattern is
+    // the identification, so the notice has to recognise the same file the manual install takes.
+    let (_tmp, ctx) = test_ctx();
+    write_manual_link_catalog(&ctx, "skse", "SKSE64", "*-30379-*");
+    let downloads = tempfile::tempdir().unwrap();
+    watch_folder(&ctx, downloads.path());
+    turn_on(&ctx);
+    let mut state = WatchState::start(&ctx).unwrap();
+
+    create_7z(
+        &downloads
+            .path()
+            .join("Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 1756313528.7z"),
+        &[("readme.txt", b"not game content")],
+    );
+
+    let added = scan_until_stable(&mut state, &ctx);
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(added[0].catalog_item_id.as_deref(), Some("skse"));
+}
+
+#[test]
 fn a_zip_the_reader_refuses_is_recorded_rather_than_dropped() {
     // `../escape.txt` is a name that leaves the archive: the store refuses the whole archive, and
     // that refusal used to be swallowed like a file that is not an archive at all. It is a notice of
@@ -560,4 +584,153 @@ fn a_file_that_is_not_an_archive_stays_quiet() {
     assert!(download_watch::scan_folder_now(&ctx, downloads.path())
         .unwrap()
         .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The narrow look the "download it yourself" dialog runs
+// ---------------------------------------------------------------------------
+
+/// A file the browser saved, with the modification time the folder reports for it.
+fn saved(path: &Path, bytes: &[u8], modified_unix: u64) {
+    std::fs::write(path, bytes).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(
+        FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(modified_unix)),
+    )
+    .unwrap();
+}
+
+/// The look offers a file only once two looks see the same size, exactly like the watcher.
+fn look_until_stable(
+    look: &mut ManualDownloadLook,
+    asset: &str,
+) -> Option<download_watch::FoundDownload> {
+    assert!(
+        look.look(asset).unwrap().is_none(),
+        "the first look only records the sizes it sees"
+    );
+    look.look(asset).unwrap()
+}
+
+#[test]
+fn the_look_finds_the_newest_file_the_entry_names() {
+    let downloads = tempfile::tempdir().unwrap();
+    let mut look = ManualDownloadLook::in_folder(downloads.path().to_path_buf());
+    saved(
+        &downloads.path().join("SKSE64-30379-2-2-6-1700000000.7z"),
+        b"older",
+        1_700_000_000,
+    );
+    saved(
+        &downloads
+            .path()
+            .join("Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 1756313528.7z"),
+        b"newer",
+        1_756_313_528,
+    );
+    // Not this entry's file, and not an archive the entry asks for.
+    saved(
+        &downloads
+            .path()
+            .join("Address Library-32444-1.6.1170-1700000000.7z"),
+        b"other mod",
+        1_760_000_000,
+    );
+
+    let found = look_until_stable(&mut look, "*-30379-*").expect("the newest SKSE file");
+    assert_eq!(
+        found.file_name,
+        "Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 1756313528.7z"
+    );
+    assert_eq!(found.size, 5);
+    assert_eq!(
+        std::path::Path::new(&found.path).file_name().unwrap(),
+        std::ffi::OsStr::new(&found.file_name),
+        "the path names the same file"
+    );
+}
+
+#[test]
+fn the_look_skips_partial_downloads_and_subfolders() {
+    let downloads = tempfile::tempdir().unwrap();
+    let mut look = ManualDownloadLook::in_folder(downloads.path().to_path_buf());
+    let name = "SKSE64-30379-2-3-1-1700000000.7z";
+    for partial in [
+        format!("{name}.crdownload"),
+        format!("{name}.part"),
+        "SKSE64-30379-2-3-1-1700000000.7z.tmp".to_string(),
+        "SKSE64-30379-2-3-1-1700000000.7z.download".to_string(),
+    ] {
+        saved(
+            &downloads.path().join(partial),
+            b"still coming",
+            1_700_000_000,
+        );
+    }
+    // A folder with a matching name is not a download.
+    std::fs::create_dir(downloads.path().join("SKSE64-30379-9-9-9-1700000000.7z")).unwrap();
+
+    assert_eq!(look_until_stable(&mut look, "*-30379-*"), None);
+}
+
+#[test]
+fn the_look_waits_until_a_file_stops_growing() {
+    let downloads = tempfile::tempdir().unwrap();
+    let mut look = ManualDownloadLook::in_folder(downloads.path().to_path_buf());
+    let path = downloads.path().join("SKSE64-30379-2-3-1-1700000000.7z");
+    saved(&path, b"first half", 1_700_000_000);
+
+    assert_eq!(
+        look.look("*-30379-*").unwrap(),
+        None,
+        "the first look records"
+    );
+    // The browser is still writing: the size changed since the look before.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b" and the rest").unwrap();
+    drop(file);
+    assert_eq!(
+        look.look("*-30379-*").unwrap(),
+        None,
+        "a file whose size changed is still being written"
+    );
+
+    let found = look.look("*-30379-*").unwrap().expect("the finished file");
+    assert_eq!(found.file_name, "SKSE64-30379-2-3-1-1700000000.7z");
+}
+
+#[test]
+fn an_unreadable_folder_is_an_error_not_nothing_found() {
+    // A path that is a file, not a folder: the platform refuses to list it, and the look says so
+    // rather than reporting that the player's file is not there.
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_folder = dir.path().join("Downloads");
+    std::fs::write(&not_a_folder, b"not a folder").unwrap();
+    let mut look = ManualDownloadLook::in_folder(not_a_folder);
+
+    let error = look.look("*-30379-*").expect_err("an unreadable folder");
+    assert!(
+        matches!(error, DownloadsError::Folder { .. }),
+        "expected the folder error, got {error:?}"
+    );
+}
+
+#[test]
+fn the_look_uses_the_folder_setting_without_notice_downloads_turned_on() {
+    let (_tmp, ctx) = test_ctx();
+    let downloads = tempfile::tempdir().unwrap();
+    watch_folder(&ctx, downloads.path());
+    // "Notice mod downloads" stays off: the player asked for this one file by pressing Open page.
+    let mut look = ManualDownloadLook::start(&ctx).unwrap();
+    assert_eq!(look.folder(), downloads.path());
+
+    saved(
+        &downloads.path().join("SKSE64-30379-2-3-1-1700000000.7z"),
+        b"the file",
+        1_700_000_000,
+    );
+    assert!(look_until_stable(&mut look, "*-30379-*").is_some());
 }

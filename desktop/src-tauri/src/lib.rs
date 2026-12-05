@@ -320,6 +320,7 @@ pub fn run() {
         .manage(mcp::McpServerManager::default())
         .manage(plugins::ManagedPlugins::default())
         .manage(downloads::DownloadsWatcher::default())
+        .manage(games::catalog::ManualDownloads::default())
         .manage(pack_merge::PackReviews::default())
         .manage(pending_cli_launch)
         .plugin(tauri_plugin_shell::init())
@@ -784,6 +785,7 @@ pub fn run() {
             games::import::games_import_vortex,
             games::catalog::games_catalog_list,
             games::catalog::games_catalog_install,
+            games::catalog::games_catalog_manual_download_lookup,
             games::user_files::games_user_files_status,
             games::user_files::games_user_files_restore,
             games::support::games_support_list,

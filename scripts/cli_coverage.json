@@ -270,6 +270,9 @@
     "games_catalog_list": {
       "cli": "games catalog list"
     },
+    "games_catalog_manual_download_lookup": {
+      "gui": "the Offer in the \"download it yourself\" dialog, while it is open"
+    },
     "games_content_add": {
       "cli": "games content add"
     },

@@ -3179,6 +3179,60 @@ async fn a_wrong_file_name_is_a_question_and_install_anyway_takes_it() {
     assert!(matches!(report.state, InstallState::Placed { .. }));
 }
 
+/// A browser saves the same file under a name that separates its parts with spaces or underscores
+/// (`Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 ...`), where Nexus publishes hyphens. That
+/// is the entry's file, so it is not refused as the wrong name because of the separator.
+#[tokio::test]
+async fn a_browser_name_with_spaces_or_underscores_is_still_the_entrys_file() {
+    let f = fixture(None, false);
+    let instance = f.instance("manual-separators");
+    for name in [
+        "Skyrim Script Extender (SKSE64) Steam-30379-2-3-1-1756313528.7z",
+        "Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 2026-08-27T16-52Z s6Og0dG94.7z",
+        "Skyrim_Script_Extender_(SKSE64)_Steam_30379_2_3_1_1756313528.7z",
+    ] {
+        let (_dir, file) = chosen_file(name);
+        let report = run_file(
+            &f,
+            &manual_entry("*-30379-*", vec![]),
+            &instance.instance_id,
+            &file,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(report.state, InstallState::NeedsChecksum { .. }),
+            "{name} was not taken as the entry's file: {:?}",
+            report.state
+        );
+    }
+
+    // Another mod's file is still refused, and a mod id inside a longer number is not this one.
+    for name in [
+        "Address Library-32444-1.6.1170-1756313528.7z",
+        "Skyrim Script Extender 130379 2-3-1-1756313528.7z",
+    ] {
+        let (_dir, file) = chosen_file(name);
+        let report = run_file(
+            &f,
+            &manual_entry("*-30379-*", vec![]),
+            &instance.instance_id,
+            &file,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(report.state, InstallState::WrongFileName { .. }),
+            "{name} was taken for the entry's file: {:?}",
+            report.state
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_curator_pin_is_checked_and_a_different_pin_stops_the_install() {
     let f = fixture(None, false);
