@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
+import { GAMES_CHANGED_EVENT } from '../discovery/api';
 import { GAME_SUPPORT_CHANGED_EVENT, type GameSupportRow } from '../support/api';
 import { useGameShell, visibleGames } from './useGameShell';
 import type { GameListing } from './types';
@@ -180,5 +181,81 @@ describe('useGameShell with the Game support list', () => {
       window.dispatchEvent(new Event(GAME_SUPPORT_CHANGED_EVENT));
     });
     await waitFor(() => expect(result.current.foundGames.map((g) => g.gameId)).toEqual(['skyrim-se']));
+  });
+});
+
+describe('useGameShell with the games found on this machine', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  /** Answers the shell's three reads; `games` is mutated by a test to answer the next reread. */
+  function answerWith(latest: { games: unknown }) {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'games_support_list') return [minecraftRow];
+      if (command === 'get_setting') return 'skyrim-se';
+      if (command === 'games_list') return latest.games;
+      return null;
+    });
+  }
+
+  it('follows a game folder being added: the change event rereads discovery', async () => {
+    const latest: { games: unknown } = { games: { games: [] } };
+    answerWith(latest);
+    const { result } = renderHook(() => useGameShell());
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    expect(result.current.foundGames).toEqual([]);
+    expect(result.current.switcherVisible).toBe(false);
+
+    latest.games = baseReplies.games_list;
+    await act(async () => {
+      window.dispatchEvent(new Event(GAMES_CHANGED_EVENT));
+    });
+    await waitFor(() => expect(result.current.foundGames.map((g) => g.gameId)).toEqual(['skyrim-se']));
+    expect(result.current.switcherVisible).toBe(true);
+  });
+
+  it('drops a game whose folder is gone when the change is announced', async () => {
+    const latest: { games: unknown } = { games: baseReplies.games_list };
+    answerWith(latest);
+    const { result } = renderHook(() => useGameShell());
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    expect(result.current.shownGame).toBe('skyrim-se');
+
+    latest.games = { games: [] };
+    await act(async () => {
+      window.dispatchEvent(new Event(GAMES_CHANGED_EVENT));
+    });
+    await waitFor(() => expect(result.current.foundGames).toEqual([]));
+    // A stored game that is no longer found falls back to Minecraft rather than dangling.
+    expect(result.current.shownGame).toBe('minecraft');
+  });
+
+  it('keeps showing the game while a reread is in flight', async () => {
+    let release: (value: unknown) => void = () => undefined;
+    let reads = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'games_support_list') return Promise.resolve([minecraftRow]);
+      if (command === 'get_setting') return Promise.resolve('skyrim-se');
+      reads += 1;
+      if (reads === 1) return Promise.resolve(baseReplies.games_list);
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
+    const { result } = renderHook(() => useGameShell());
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    expect(result.current.shownGame).toBe('skyrim-se');
+
+    act(() => {
+      window.dispatchEvent(new Event(GAMES_CHANGED_EVENT));
+    });
+    // The answer has not come back yet, and the player is not thrown back to Minecraft for it.
+    expect(result.current.ready).toBe(true);
+    expect(result.current.shownGame).toBe('skyrim-se');
+    await act(async () => {
+      release(baseReplies.games_list);
+    });
+    expect(result.current.shownGame).toBe('skyrim-se');
   });
 });
