@@ -15,6 +15,8 @@ import {
   gameWritesNote,
   linkedWarning,
   modeLabel,
+  offlineDriveText,
+  offlineUnverifiedNote,
   verifySummary,
 } from './basesText';
 
@@ -44,6 +46,12 @@ export function BaseCard({ base, onRemove }: BaseCardProps) {
   }
 
   const running = check.status === 'running';
+  // A base on a drive Agora cannot reach cannot be checked either: the backend would refuse, so
+  // the buttons say why before the click.
+  const offline = base.state === 'offline';
+  const checksDisabled = running || offline;
+  const offlineDrive = offlineDriveText(base);
+  const offlineUnverified = offlineUnverifiedNote(base);
 
   return (
     <article className="space-y-3 rounded-xl border border-border p-4" data-testid="base-card" aria-label={`${base.store} ${base.version} base`}>
@@ -53,7 +61,8 @@ export function BaseCard({ base, onRemove }: BaseCardProps) {
           {base.build ? ` (build ${base.build})` : ''}
         </h3>
         <Badge variant="secondary">{modeLabel(base.mode)}</Badge>
-        {!base.present && <Badge variant="destructive">Folder missing</Badge>}
+        {base.state === 'missing' && <Badge variant="destructive">Folder missing</Badge>}
+        {offline && <Badge variant="secondary">Drive not connected</Badge>}
       </header>
 
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
@@ -70,17 +79,38 @@ export function BaseCard({ base, onRemove }: BaseCardProps) {
         <dd>{describeUsers(base.usedBy)}</dd>
       </dl>
 
-      {!base.present && (
+      {offlineDrive !== null && (
+        <div className="space-y-1 text-sm" data-testid="base-offline">
+          <p>{offlineDrive}</p>
+          {offlineUnverified !== null && <p className="text-muted-foreground">{offlineUnverified}</p>}
+        </div>
+      )}
+
+      {base.state === 'missing' && (
         <p role="alert" className="text-sm text-destructive">
           The base folder is missing. Instances on it cannot launch until the base is built again.
         </p>
       )}
 
       <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" size="sm" disabled={running} onClick={() => runCheck(false)}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={checksDisabled}
+          title={offline ? 'Agora cannot check a base on a drive that is not connected.' : undefined}
+          onClick={() => runCheck(false)}
+        >
           Check base (quick)
         </Button>
-        <Button type="button" variant="outline" size="sm" disabled={running} onClick={() => runCheck(true)}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={checksDisabled}
+          title={offline ? 'Agora cannot check a base on a drive that is not connected.' : undefined}
+          onClick={() => runCheck(true)}
+        >
           Check every file (full)
         </Button>
         <Button

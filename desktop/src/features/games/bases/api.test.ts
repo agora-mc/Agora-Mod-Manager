@@ -14,6 +14,8 @@ const base = {
   mode: 'linked',
   location: 'D:/Games/AgoraBases/skyrim-se_steam_1.6.1170_nobuild',
   present: true,
+  state: 'present',
+  offlineRoot: null,
   fileCount: 117,
   linkedFileCount: 40,
   linkedBytes: 16_000_000_000,
@@ -62,6 +64,21 @@ describe('listBases', () => {
     await expect(listBases('skyrim-se')).resolves.toEqual({ bases: [], damaged: [withUser] });
   });
 
+  it('tells a base on a drive that is not connected apart from one that is gone', async () => {
+    const offline = {
+      ...base,
+      present: false,
+      state: 'offline',
+      offlineRoot: { path: 'E:/AgoraBases', unverified: true },
+    };
+    invokeMock.mockResolvedValueOnce({ bases: [offline], damaged: [] });
+    await expect(listBases('skyrim-se')).resolves.toEqual({ bases: [offline], damaged: [] });
+
+    const missing = { ...base, present: false, state: 'missing' };
+    invokeMock.mockResolvedValueOnce({ bases: [missing], damaged: [] });
+    await expect(listBases('skyrim-se')).resolves.toEqual({ bases: [missing], damaged: [] });
+  });
+
   // A reply that is not the documented shape must reject, never read as "no bases".
   it.each([
     ['null (an unmocked command answers this)', null],
@@ -72,6 +89,12 @@ describe('listBases', () => {
     ['a damaged list that is not a list', { bases: [], damaged: 'none' }],
     ['a base with a mode it does not know', { bases: [{ ...base, mode: 'hybrid' }], damaged: [] }],
     ['a base without its size', { bases: [{ ...base, copiedBytes: undefined }], damaged: [] }],
+    ['a base that says nothing about its state', { bases: [{ ...base, state: undefined }], damaged: [] }],
+    ['a base in a state the page does not know', { bases: [{ ...base, state: 'sleeping' }], damaged: [] }],
+    ['a base with no offline root answer', { bases: [{ ...base, offlineRoot: undefined }], damaged: [] }],
+    ['an offline root that is not one', { bases: [{ ...base, offlineRoot: 'E:/AgoraBases' }], damaged: [] }],
+    ['an offline root without its path', { bases: [{ ...base, state: 'offline', offlineRoot: { unverified: false } }], damaged: [] }],
+    ['an offline root that does not say whether the drive is verified', { bases: [{ ...base, state: 'offline', offlineRoot: { path: 'E:/AgoraBases' } }], damaged: [] }],
     ['a base whose users are not named', { bases: [{ ...base, usedBy: [{ instanceId: 'x' }] }], damaged: [] }],
     ['a size that is not a number', { bases: [{ ...base, linkedBytes: '16 GB' }], damaged: [] }],
     ['a damaged record without its file', { bases: [], damaged: [{ ...damagedRecord, manifestPath: undefined }] }],
@@ -185,6 +208,12 @@ describe('removeBase', () => {
       status: 'removed',
       warnings: [warning],
     });
+  });
+
+  it('asks to forget only the record when the drive is not connected', async () => {
+    invokeMock.mockResolvedValueOnce({ baseId: base.baseId, status: 'removed', warnings: [] });
+    await removeBase(base.baseId, { forgetOffline: true });
+    expect(invokeMock).toHaveBeenCalledWith('games_base_remove', { baseId: base.baseId, forgetOffline: true });
   });
 
   it.each([

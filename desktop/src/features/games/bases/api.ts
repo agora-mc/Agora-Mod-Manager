@@ -15,6 +15,18 @@ export const BUILD_PROGRESS_EVENT = 'games-base-progress';
 
 export type BaseMode = 'linked' | 'copied';
 
+/** Whether the base folder is available now: there, gone, or on a drive that is not connected. */
+export type BaseState = 'present' | 'missing' | 'offline';
+
+/**
+ * The root a base on a disconnected drive lives under. `unverified` is a root registered before
+ * Agora recorded device ids: the path cannot be told apart from a different drive using that letter.
+ */
+export interface OfflineBaseRoot {
+  path: string;
+  unverified: boolean;
+}
+
 export interface BaseUser {
   instanceId: string;
   name: string;
@@ -28,8 +40,11 @@ export interface BaseSummary {
   build: string | null;
   mode: BaseMode;
   location: string;
-  /** False when the base folder is gone. Instances on it cannot launch until it is rebuilt. */
+  /** False when the base folder is not available, for either reason `state` gives. */
   present: boolean;
+  state: BaseState;
+  /** Set when `state` is `offline`: the root the base is under, which Agora cannot reach. */
+  offlineRoot: OfflineBaseRoot | null;
   fileCount: number;
   linkedFileCount: number;
   linkedBytes: number;
@@ -131,6 +146,15 @@ const isBool = (value: unknown): value is boolean => typeof value === 'boolean';
 const isStrOrNull = (value: unknown): value is string | null => value === null || isStr(value);
 const isNumOrNull = (value: unknown): value is number | null => value === null || isNum(value);
 const isMode = (value: unknown): value is BaseMode => value === 'linked' || value === 'copied';
+const isState = (value: unknown): value is BaseState =>
+  value === 'present' || value === 'missing' || value === 'offline';
+
+/** Only an offline base has a root; every other state must say there is none, so a reply that
+ *  mixes them is rejected rather than read as one kind of trouble when it is the other. */
+function isOfflineRoot(value: unknown, state: unknown): value is OfflineBaseRoot | null {
+  if (value === null) return state !== 'offline';
+  return isObj(value) && isStr(value.path) && isBool(value.unverified);
+}
 
 function isBaseUser(value: unknown): value is BaseUser {
   return isObj(value) && isStr(value.instanceId) && isStr(value.name);
@@ -146,6 +170,8 @@ function isBaseSummary(value: unknown): value is BaseSummary {
     && isMode(value.mode)
     && isStr(value.location)
     && isBool(value.present)
+    && isState(value.state)
+    && isOfflineRoot(value.offlineRoot, value.state)
     && isNum(value.fileCount)
     && isNum(value.linkedFileCount)
     && isNum(value.linkedBytes)
@@ -255,9 +281,16 @@ export async function verifyBase(baseId: string, full: boolean): Promise<VerifyR
   return reply as VerifyReply;
 }
 
-/** Delete a base no instance uses. The backend refuses, and names the instances, while any uses it. */
-export async function removeBase(baseId: string): Promise<RemoveReply> {
-  const reply: unknown = await invoke<unknown>('games_base_remove', { baseId });
+/**
+ * Delete a base no instance uses. The backend refuses, and names the instances, while any uses it,
+ * and refuses a base on a drive that is not connected (`base_offline`) unless `forgetOffline` is
+ * set — which drops only Agora's record and never touches the files on that drive.
+ */
+export async function removeBase(baseId: string, options: { forgetOffline?: boolean } = {}): Promise<RemoveReply> {
+  const reply: unknown = await invoke<unknown>('games_base_remove', {
+    baseId,
+    ...(options.forgetOffline ? { forgetOffline: true } : {}),
+  });
   if (!isRemoveReply(reply)) reject('games_base_remove');
   return reply as RemoveReply;
 }

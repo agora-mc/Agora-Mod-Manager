@@ -67,6 +67,37 @@ export function diskText(base: BaseSummary): string {
   return `Holds ${formatBytes(base.copiedBytes)} of its own and shares ${formatBytes(base.linkedBytes)} with the store install, which takes no extra space.`;
 }
 
+/**
+ * The line a base on a drive Agora cannot reach shows, naming the drive root. Null for every
+ * other base: a base whose folder is simply gone is not on a disconnected drive.
+ */
+export function offlineDriveText(base: BaseSummary): string | null {
+  if (base.state !== 'offline' || base.offlineRoot === null) return null;
+  return `On a drive that isn't connected: ${base.offlineRoot.path}`;
+}
+
+/**
+ * A root registered before Agora recorded device ids cannot be told apart from another drive that
+ * now holds that letter, so the card says so rather than calling the drive the same one.
+ */
+export function offlineUnverifiedNote(base: BaseSummary): string | null {
+  if (base.state !== 'offline' || base.offlineRoot === null || !base.offlineRoot.unverified) return null;
+  return "Agora can't confirm this is the same drive.";
+}
+
+/** What forgetting a base on a disconnected drive does, and what it leaves behind. */
+export const FORGET_OFFLINE_BODY = 'Agora forgets this base. Its files stay on that drive; delete them yourself if '
+  + 'you want the space back.';
+
+/** What the confirmation says removal does. An unreachable drive keeps its files, so it cannot promise that. */
+export function removeConfirmBody(base: BaseSummary): string {
+  if (base.state === 'offline') {
+    return 'Agora cannot reach its folder while the drive is not connected, so it can only forget the record. '
+      + 'Its files stay on that drive.';
+  }
+  return 'Its folder and record are deleted. The game in your store is not touched, and you can build the base again later.';
+}
+
 /** What a problem with one file means, in plain words. */
 export function describeProblem(problem: BaseFileProblem): string {
   switch (problem.kind) {
