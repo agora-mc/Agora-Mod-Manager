@@ -239,6 +239,9 @@ const TRANSFER_MIN_TOTAL: Duration = Duration::from_secs(10 * 60);
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connection setup budget for a bulk transfer.
 const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The whole-exchange ceiling for a reply that is a document: an API response, metadata, a JSON
+/// document. It is also what a document request gets when its client carries a transfer budget.
+const API_REPLY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most Agora will read from one GitHub release asset.
 ///
@@ -297,6 +300,38 @@ fn too_large(category: ClientCategory, limit: u64, size: Option<u64>) -> Launche
     LauncherError::Generic {
         code: "ERR_RESPONSE_TOO_LARGE".into(),
         message,
+    }
+}
+
+/// Give a document request its own whole-exchange deadline.
+///
+/// `RequestBuilder::timeout` bounds this one request, from connecting to the last byte of the body,
+/// and overrides the client's own timeout (reqwest 0.12, `RequestBuilder::timeout`: the request
+/// "will be aborted if the response is not fully downloaded" within the timeout, and it "overrides
+/// the timeout of the `Client`"). The client carries the category's transfer budget, which is the
+/// right shape for a file and the wrong one for a small reply;
+/// `a_requests_own_timeout_overrides_the_clients` pins that contract for the version in
+/// `Cargo.lock`.
+fn with_reply_deadline(
+    request: reqwest::RequestBuilder,
+    category: ClientCategory,
+    kind: SizeCap,
+) -> reqwest::RequestBuilder {
+    match category.reply_deadline(kind) {
+        Some(deadline) => request.timeout(deadline),
+        None => request,
+    }
+}
+
+/// [`with_reply_deadline`] for the blocking client.
+fn with_blocking_reply_deadline(
+    request: reqwest::blocking::RequestBuilder,
+    category: ClientCategory,
+    kind: SizeCap,
+) -> reqwest::blocking::RequestBuilder {
+    match category.reply_deadline(kind) {
+        Some(deadline) => request.timeout(deadline),
+        None => request,
     }
 }
 
@@ -374,6 +409,28 @@ impl ClientCategory {
         SizeCap::ReleaseAsset.max_bytes(*self)
     }
 
+    /// The whole-exchange deadline a *document* request in this category gets on top of its client.
+    ///
+    /// GitHub serves its API and its release assets from one category, so that category's client
+    /// carries the transfer budget the assets need. A JSON reply is not a transfer: it gets the
+    /// 30-second whole-exchange deadline every document category's client has, set on the request
+    /// itself. A category that only ever fetches files returns `None` and keeps the client's budget.
+    fn document_deadline(&self) -> Option<Duration> {
+        match self {
+            ClientCategory::GitHub => Some(API_REPLY_TOTAL_TIMEOUT),
+            _ => None,
+        }
+    }
+
+    /// The deadline this reply gets on the request, or `None` to keep the client's own budget.
+    fn reply_deadline(&self, kind: SizeCap) -> Option<Duration> {
+        match kind {
+            SizeCap::Category => self.document_deadline(),
+            // A file is what the client's budget was built for.
+            SizeCap::ReleaseAsset => None,
+        }
+    }
+
     fn time_budget(&self) -> TimeBudget {
         if self.is_bulk_transfer() {
             let cap = self.max_transfer_bytes();
@@ -385,7 +442,7 @@ impl ClientCategory {
             };
         }
         TimeBudget::Request {
-            total: Duration::from_secs(30),
+            total: API_REPLY_TOTAL_TIMEOUT,
         }
     }
 
@@ -1355,6 +1412,16 @@ pub async fn checked_request_with_policy(
     url: &str,
     policy: HostPolicy<'_>,
 ) -> LauncherResult<reqwest::Response> {
+    checked_request_inner(clients, category, url, policy, SizeCap::Category).await
+}
+
+async fn checked_request_inner(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+    policy: HostPolicy<'_>,
+    kind: SizeCap,
+) -> LauncherResult<reqwest::Response> {
     // Authorization first: URL validation resolves the hostname, so checking
     // the gate afterwards would already have produced network activity under
     // Lockdown Mode.
@@ -1369,8 +1436,7 @@ pub async fn checked_request_with_policy(
     let mut current_url = url.to_string();
 
     loop {
-        let response = client
-            .get(&current_url)
+        let response = with_reply_deadline(client.get(&current_url), category, kind)
             .send()
             .await
             .map_err(transport_failure_from)?;
@@ -1443,7 +1509,9 @@ pub(crate) async fn checked_send_with_timeout(
 
     loop {
         let mut request = client.request(current_method.clone(), &current_url);
-        if let Some(timeout) = timeout {
+        // A caller's own bound, or the category's document deadline: a posted body is a document,
+        // never a file, so it never borrows a transfer budget.
+        if let Some(timeout) = timeout.or_else(|| category.document_deadline()) {
             request = request.timeout(timeout.min(category.timeout()));
         }
         if first_request {
@@ -1671,7 +1739,7 @@ async fn checked_get_bytes_inner<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    let mut response = checked_request_with_policy(clients, category, url, policy).await?;
+    let mut response = checked_request_inner(clients, category, url, policy, kind).await?;
 
     if !response.status().is_success() {
         log_response_error(&response, &format!("{category:?} GET"));
@@ -1790,7 +1858,7 @@ pub async fn checked_request_with_headers(
     let mut first = true;
 
     loop {
-        let mut req = client.get(&current_url);
+        let mut req = with_reply_deadline(client.get(&current_url), category, SizeCap::Category);
         if first {
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
@@ -1843,6 +1911,16 @@ pub fn blocking_checked_request_with_policy(
     url: &str,
     policy: HostPolicy<'_>,
 ) -> LauncherResult<reqwest::blocking::Response> {
+    blocking_checked_request_inner(clients, category, url, policy, SizeCap::Category)
+}
+
+fn blocking_checked_request_inner(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+    policy: HostPolicy<'_>,
+    kind: SizeCap,
+) -> LauncherResult<reqwest::blocking::Response> {
     clients.authorize(category)?;
     let _validated = clients.validate_url(category, url, policy)?;
 
@@ -1853,8 +1931,7 @@ pub fn blocking_checked_request_with_policy(
     let mut current_url = url.to_string();
 
     loop {
-        let response = client
-            .get(&current_url)
+        let response = with_blocking_reply_deadline(client.get(&current_url), category, kind)
             .send()
             .map_err(transport_failure_from)?;
         crate::connectivity::record_reachable();
@@ -3012,5 +3089,76 @@ mod size_cap_tests {
                 panic!("a GitHub asset download has a whole-exchange deadline of {total:?}")
             }
         }
+    }
+
+    /// The client carries the transfer budget so a 2 GiB asset can arrive; a document reply from
+    /// the same category gets the whole-exchange deadline back, on the request itself.
+    #[test]
+    fn github_api_replies_keep_a_whole_exchange_deadline() {
+        assert_eq!(API_REPLY_TOTAL_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(
+            ClientCategory::GitHub.reply_deadline(SizeCap::Category),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            ClientCategory::GitHub.reply_deadline(SizeCap::ReleaseAsset),
+            None,
+            "a file keeps the client's transfer budget"
+        );
+        // A category whose calls are all transfers is already bounded by its client, and one whose
+        // client is a 30-second exchange needs nothing per request.
+        for category in [
+            ClientCategory::MojangContent,
+            ClientCategory::Modpack,
+            ClientCategory::PinnedArtifact,
+            ClientCategory::MojangMetadata,
+        ] {
+            assert_eq!(
+                category.reply_deadline(SizeCap::Category),
+                None,
+                "{category:?}"
+            );
+            assert_eq!(
+                category.reply_deadline(SizeCap::ReleaseAsset),
+                None,
+                "{category:?}"
+            );
+        }
+    }
+
+    /// A fixture that writes a status line and headers, then holds the connection open with no
+    /// body until the client goes away: a stalled reply, which is what a deadline is for.
+    fn serve_stall(stream: &mut TcpStream) {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")
+            .unwrap();
+        let mut sink = [0u8; 64];
+        while matches!(stream.read(&mut sink), Ok(read) if read > 0) {}
+    }
+
+    /// `read_capped` and the document deadline both rest on this: a request's own timeout bounds
+    /// the whole exchange and overrides the client's. Pinned here because the deadline policy would
+    /// silently stop working if a reqwest upgrade changed it.
+    #[tokio::test]
+    async fn a_requests_own_timeout_overrides_the_clients() {
+        let url = serve(serve_stall);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let read = async {
+            let response = client
+                .get(&url)
+                .timeout(Duration::from_millis(250))
+                .send()
+                .await
+                .expect("the headers arrive; the body never does");
+            response.bytes().await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("the request's own 250 ms deadline never fired: the client's 60 s budget won");
+        let error = outcome.expect_err("a stalled body must end in a timeout");
+        assert!(error.is_timeout(), "{error}");
     }
 }
