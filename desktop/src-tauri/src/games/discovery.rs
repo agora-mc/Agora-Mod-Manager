@@ -6,6 +6,7 @@
 //! CLI cannot disagree about what is installed or which folders are searched.
 
 use agora_core::game_discovery::custom_folders::{self, AddedFolder, ListedFolder};
+use agora_core::game_discovery::steam::roots;
 use agora_core::game_discovery::DiscoveryWarning;
 use agora_core::game_registry::{GameInventory, GameRegistry};
 use serde::Serialize;
@@ -96,6 +97,46 @@ pub async fn games_remove_folder(
     })
     .await
     .map_err(|_| GamesError::new(TASK_FAILED, "Removing the game folder did not finish."))?
+}
+
+#[tauri::command]
+pub async fn games_steam_status(
+    app: tauri::AppHandle,
+) -> Result<Vec<roots::RootStatus>, GamesError> {
+    tokio::task::spawn_blocking(move || {
+        let ctx = crate::core_context(&app)?;
+        Ok(roots::status(&ctx.paths)?)
+    })
+    .await
+    .map_err(|_| GamesError::new(TASK_FAILED, "Checking Steam folders did not finish."))?
+}
+
+#[tauri::command]
+pub async fn games_steam_connect(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<Vec<roots::RootStatus>, GamesError> {
+    tokio::task::spawn_blocking(move || {
+        let ctx = crate::core_context(&app)?;
+        roots::connect(&ctx.paths, std::path::Path::new(&path))?;
+        Ok(roots::status(&ctx.paths)?)
+    })
+    .await
+    .map_err(|_| GamesError::new(TASK_FAILED, "Connecting Steam did not finish."))?
+}
+
+#[tauri::command]
+pub async fn games_steam_disconnect(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<Vec<roots::RootStatus>, GamesError> {
+    tokio::task::spawn_blocking(move || {
+        let ctx = crate::core_context(&app)?;
+        roots::disconnect(&ctx.paths, std::path::Path::new(&path))?;
+        Ok(roots::status(&ctx.paths)?)
+    })
+    .await
+    .map_err(|_| GamesError::new(TASK_FAILED, "Disconnecting Steam did not finish."))?
 }
 
 /// What a base built from this install would hold. `None` when the game is unknown or the folder

@@ -15,7 +15,7 @@ use agora_game_api::{InstallCapabilities, InstallKind, StoreId};
 use serde::{Deserialize, Serialize};
 
 use super::volume::VolumeDetector;
-use super::{discover_all, DiscoveredInstall, DiscoveryWarning};
+use super::{DiscoveredInstall, DiscoveryWarning};
 use crate::app_paths::AppPaths;
 use crate::error::{LauncherError, LauncherResult};
 use crate::game_registry::GameRegistry;
@@ -238,7 +238,7 @@ pub fn add_folder(
     registry: &GameRegistry,
     requested: &str,
 ) -> LauncherResult<AddedFolder> {
-    let store_installs = discover_all().installs;
+    let store_installs = super::discover_stores(paths).installs;
     add_folder_checked(paths, registry, requested, &store_installs)
 }
 

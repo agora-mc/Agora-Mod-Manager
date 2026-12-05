@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(windows)]
@@ -10,9 +12,7 @@ pub fn find_steam_root() -> Option<PathBuf> {
     find_steam_roots().into_iter().next()
 }
 
-/// Every Steam root on the current system, in the order they are preferred. Linux has more than
-/// one (`~/.local/share/Steam`, `~/.steam/steam`, and the Flatpak sandbox's own folder), and a
-/// machine can have more than one of them installed.
+/// Automatically detected Steam roots, in preference order.
 pub fn find_steam_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -70,18 +70,26 @@ fn find_steam_roots_linux() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
+    steam_roots_in_home(&home)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn steam_roots_in_home(home: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for candidate in [
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         home.join(".var/app/com.valvesoftware.Steam/.steam/steam"),
+        // Canonical's Steam snap sets XDG_DATA_HOME to SNAP_USER_COMMON/.local/share.
+        home.join("snap/steam/common/.local/share/Steam"),
+        home.join("snap/steam/common/.steam/steam"),
+        home.join(".snap/data/steam/common/.local/share/Steam"),
+        home.join(".snap/data/steam/common/.steam/steam"),
     ] {
-        if candidate.is_dir() && !roots.contains(&candidate) {
-            roots.push(candidate);
-        }
+        roots.extend(candidate.is_dir().then_some(candidate));
     }
-    roots
+    super::steam::roots::unique_roots(roots)
 }
 
 /// Find GOG registry entries on Windows.
@@ -296,4 +304,34 @@ fn find_microsoft_store_inputs_windows() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<Dis
     }
 
     (roots, package_folders, warnings)
+}
+
+#[cfg(test)]
+mod steam_root_tests {
+    use super::*;
+
+    #[test]
+    fn steam_roots_find_both_snap_layouts() {
+        for relative in [
+            "snap/steam/common/.local/share/Steam",
+            "snap/steam/common/.steam/steam",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let snap = home.path().join(relative);
+            std::fs::create_dir_all(&snap).unwrap();
+            assert_eq!(steam_roots_in_home(home.path()), vec![snap]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steam_roots_collapse_symlink_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let native = home.path().join(".local/share/Steam");
+        let aliases = home.path().join(".steam");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(&aliases).unwrap();
+        std::os::unix::fs::symlink(&native, aliases.join("steam")).unwrap();
+        assert_eq!(steam_roots_in_home(home.path()), vec![native]);
+    }
 }
