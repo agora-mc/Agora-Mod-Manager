@@ -742,3 +742,86 @@ fn a_vfs_failure_asks_and_names_the_next_rung_without_starting_anything() {
     assert_eq!(reply.reason.as_deref(), Some("the driver is missing"));
     assert!(reply.findings.is_empty());
 }
+
+/// The two replies the instance pages parse are pinned by fixtures both sides read
+/// (`desktop/src/features/games/instances/fixtures/instance-list.json` and
+/// `instance-detail.json`): these tests serialize a real reply and compare it with the file, and
+/// the TypeScript tests feed the same files to `listGameInstances` and `getGameInstance`. Both
+/// pages reject a reply whose shape they do not know, so a field either side changes alone fails
+/// here first.
+fn pinned_fixture(name: &str) -> serde_json::Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../src/features/games/instances/fixtures")
+        .join(name);
+    serde_json::from_str(
+        &std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+    )
+    .expect("the fixture is JSON")
+}
+
+fn pinned_capabilities() -> InstanceCapabilities {
+    InstanceCapabilities {
+        launch: true,
+        stop: false,
+        rename: true,
+        clone: true,
+        trash: true,
+        open_folder: true,
+        play_time: true,
+    }
+}
+
+#[test]
+fn the_instance_list_replies_in_the_shape_the_tab_parses() {
+    let list = InstanceList {
+        instances: vec![InstanceCard {
+            instance_id: "sky-1".into(),
+            game_id: "skyrim-se".into(),
+            name: "Skyrim One".into(),
+            store: Some("steam".into()),
+            version: Some("1.6.1170".into()),
+            pinned: true,
+            deployment: Some("virtual".into()),
+            last_launched_at: Some("2026-11-30T18:00:00Z".into()),
+            created_at: "2026-11-01 09:00:00".into(),
+            last_played_at: None,
+            play_time_ms: 7_200_000,
+            running: false,
+            capabilities: pinned_capabilities(),
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(list).expect("the reply serializes"),
+        pinned_fixture("instance-list.json")
+    );
+}
+
+#[test]
+fn the_instance_page_header_replies_in_the_shape_the_page_parses() {
+    let detail = InstanceDetail {
+        instance_id: "sky-1".into(),
+        game_id: "skyrim-se".into(),
+        game_name: "Skyrim Special Edition".into(),
+        name: "Skyrim One".into(),
+        pinned: true,
+        store: Some("steam".into()),
+        version: Some("1.6.1170".into()),
+        build: None,
+        base_id: Some("base-sky-1".into()),
+        install_id: None,
+        unpinned_reason: None,
+        deployment: Some("virtual".into()),
+        saves: "shared".into(),
+        created_at: "2026-11-01 09:00:00".into(),
+        last_launched_at: Some("2026-11-30T18:00:00Z".into()),
+        last_played_at: None,
+        play_time_ms: 7_200_000,
+        running: false,
+        capabilities: pinned_capabilities(),
+    };
+    assert_eq!(
+        serde_json::to_value(detail).expect("the reply serializes"),
+        pinned_fixture("instance-detail.json")
+    );
+}
