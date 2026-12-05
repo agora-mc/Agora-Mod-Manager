@@ -274,6 +274,9 @@ classified as a base game, add-on or tool (MASTER_SPEC §26.3), and manages pinn
 | `agora games folder add <path>` | Add a game folder the store scan did not find (MASTER_SPEC §26.3), such as a copy on another drive or a portable install. The folder must exist, must not be a store install or inside one, must not already be listed, and must hold the executable of exactly one game Agora knows; otherwise it is refused and the message says why. The folder is then searched by `games discover` and `games list` |
 | `agora games folder remove <path>` | Stop searching a folder added with `games folder add`. Its files are not touched; a folder that is gone from disk can still be removed |
 | `agora games folder list [--json]` | List the folders you added, and whether each is still on disk. A folder that is gone is listed, and is not searched |
+| `agora games steam status [--json]` | Show the Steam roots found automatically or connected in settings, and whether each has the expected layout |
+| `agora games steam connect <folder> [--json]` | Remember another Steam client folder and print the resulting status. The folder must resolve to a root with a `config` directory and a `steamapps/libraryfolders.vdf` file |
+| `agora games steam disconnect <folder> [--json]` | Forget a connected root and print the resulting status. Use the path from `steam status`. Steam files stay on disk and automatic discovery still applies |
 | `agora games catalog list <game> [--json]` | List the curated catalog entries for one game other than Minecraft, such as `skyrim-se`, with their stores, game versions and frameworks (MASTER_SPEC §26.8) |
 | `agora games catalog install <instance> <item> [--file <PATH>] [--install-anyway] [--allow-missing-frameworks] [--dry-run] [--json]` | Install a curated catalog entry into a game instance (MASTER_SPEC §26.8). The entry's compatibility entry must match the instance's store and version, and its required frameworks must be installed at `min_version` or newer (an unreadable framework version is a warning). A framework that is absent, too old, undetectable or not declared by the game refuses the install. `--allow-missing-frameworks` installs it anyway, and names each one and why (`plan.unmet_frameworks` in `--json`); the mod probably won't work until the framework is added, and `agora games instance check` keeps saying so. The file comes from the entry's GitHub release (the newest non-draft, non-prerelease release with a matching asset) or its `direct_hash` URL, and is checked against what its source published, with `--install-anyway` only overriding a curator pin or a hash remembered from an earlier install. A `manual_link` entry is never downloaded by Agora: without `--file` the command prints the page, the file-name pattern and any hint, changes nothing, and exits `71` (run it again with `--file <path>`). With `--file`, the chosen file is copied into the content store and never moved, changed or deleted; its name must match the entry's pattern (a mismatch prints the expected pattern, changes nothing and exits `71`; `--install-anyway` accepts it), and its SHA-256 is checked against a curator pin or an earlier install exactly like a downloaded file. The page usually publishes no checksum, so the report says the file is not verified and records its SHA-256; only install a file downloaded from the page shown. An archive with a FOMOD installer is imported but not added. That is an expected outcome, not an error: the command prints what to run next (`agora games content fomod install`, with `--defaults` or `--choose`), without an `Error:` prefix, and exits `71` (the decision code in the exit-code table) so a script can tell it did not install. With `--json` it prints the report (`state` `needs_installer`) and the same exit code. `--dry-run` shows the plan, names any unmet framework instead of refusing, and downloads nothing |
 | `agora games base build <install-id> [--mode linked\|copied] [--include-excluded]` | Build a pinned base from an identified install (default mode: linked). `--include-excluded` also copies the files the game definition leaves out of an instance. Replacing a damaged base refuses while a live or Recently deleted instance still pins it, or while an instance move holds the locations lock |
@@ -397,7 +400,19 @@ mount fails in that case because the swap journal can only recover store-derived
 instance for two minutes and asks Steam to start the game. Agora reports the options it read and
 the exact wrapper text to paste. Steam store apps use `localconfig.vdf`.
 
-For a folder added with `agora games folder add`, add the game's executable to Steam as a
+Agora searches native, Flatpak and Snap Steam roots on Linux. Snap uses
+`~/snap/steam/common/.local/share/Steam` and can expose it through
+`~/snap/steam/common/.steam/steam`. Agora also checks the relocated `~/.snap/data/steam/common`
+layout. Symlink aliases collapse to a single root. Connected roots are saved in local settings.
+[Canonical Steam Snap launcher](https://github.com/canonical/steam-snap/blob/HEAD/src/desktop-launch),
+[Steam Snap alias report](https://github.com/ValveSoftware/steam-for-linux/issues/11088),
+[relocated Snap data layout](https://github.com/canonical/steam-snap/issues/90).
+
+If a hand-added folder or pinned base source resolves to `steamapps/common/<installdir>` for an
+installed app in a Steam library, Agora uses the app ID from its `appmanifest_<appid>.acf` at
+launch. Discovery shows the Steam install and keeps the original folder in `games folder list`.
+
+For a folder outside Steam's library installs, add the game's executable to Steam as a
 non-Steam game, enable Proton in the shortcut's Compatibility settings, and start it once to
 initialize its prefix. Set the same launch options on the shortcut. Agora reads `shortcuts.vdf`
 and checks that **Target** names the declared game executable and **Start In** points at the

@@ -16,6 +16,11 @@ pub(crate) enum GamesCmd {
         #[command(subcommand)]
         action: cli_discovery::FolderCmd,
     },
+    /// Find and connect Steam client folders.
+    Steam {
+        #[command(subcommand)]
+        action: cli_discovery::SteamCmd,
+    },
     /// Manage pinned bases for games.
     Base {
         #[command(subcommand)]
@@ -87,6 +92,7 @@ pub(crate) async fn run_games_command(
         GamesCmd::Wrap { command } => cli_game_launch::run_wrap_command(ctx, command, json)?,
         GamesCmd::List => cli_discovery::run_list(ctx, json)?,
         GamesCmd::Folder { action } => cli_discovery::run_games_folder(action, ctx, json)?,
+        GamesCmd::Steam { action } => cli_discovery::run_games_steam(action, ctx, json)?,
         GamesCmd::Base { action } => cli_game_catalog::run_base_command(ctx, action, json)?,
         GamesCmd::Catalog { action } => {
             cli_game_catalog::run_catalog_command(ctx, action, json).await?
