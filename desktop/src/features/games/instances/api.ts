@@ -628,6 +628,48 @@ export async function getSteamLaunchInfo(instanceId: string): Promise<SteamLaunc
   return reply as SteamLaunchInfo;
 }
 
+/**
+ * What the last launch through `agora games wrap` did for an instance, and that run's log entry.
+ * Steam throws the game's standard error away, so this is the only place the page can learn that a
+ * launch had no mods and why. `at` is null when the wrapper has not run the instance yet, and
+ * `supported` is false on every platform the wrapper does not run on.
+ */
+export interface LastWrapInfo {
+  supported: boolean;
+  at: string | null;
+  modsApplied: boolean;
+  mechanism: string;
+  note: string | null;
+  entry: string | null;
+}
+
+function lastWrapMismatch(reply: unknown): Mismatch {
+  if (!isRecord(reply)) return 'the reply is not an object';
+  if (typeof reply.supported !== 'boolean') return 'supported is missing or not true/false';
+  if (!(reply.at === null || typeof reply.at === 'string')) {
+    return 'at is missing, not text and not null';
+  }
+  if (typeof reply.modsApplied !== 'boolean') {
+    return 'modsApplied is missing or not true/false';
+  }
+  if (typeof reply.mechanism !== 'string') return 'mechanism is missing or not text';
+  if (!(reply.note === null || typeof reply.note === 'string')) {
+    return 'note is missing, not text and not null';
+  }
+  if (!(reply.entry === null || typeof reply.entry === 'string')) {
+    return 'entry is missing, not text and not null';
+  }
+  return null;
+}
+
+/** Read the last wrapper launch for an instance, read only. Never starts anything. */
+export async function getLastWrap(instanceId: string): Promise<LastWrapInfo> {
+  const reply: unknown = await invoke<unknown>('games_instance_last_wrap', { instanceId });
+  const mismatch = lastWrapMismatch(reply);
+  if (mismatch !== null) throw shapeError('games_instance_last_wrap', mismatch);
+  return reply as LastWrapInfo;
+}
+
 export function onCreateProgress(handler: (progress: CreateProgress) => void): Promise<UnlistenFn> {
   return listen<CreateProgress>(CREATE_PROGRESS_EVENT, (event) => handler(event.payload));
 }

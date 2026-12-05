@@ -1,0 +1,8 @@
+{
+  "supported": true,
+  "at": "2026-12-03T19:20:00Z",
+  "modsApplied": true,
+  "mechanism": "kernel overlayfs with userxattr",
+  "note": null,
+  "entry": "2026-12-03T19:20:00Z agora games wrap\n  command: SkyrimSE.exe, 1 argument(s)\n  arguments: -test\n  instance: 'skyrim-se-1', a pending launch from 2s ago\n  route: Steam store app\n  loader: 'skse': SKSE is installed, so the game starts through its loader\n  result: view mounted (kernel overlayfs with userxattr)\n  exit: 0\n"
+}

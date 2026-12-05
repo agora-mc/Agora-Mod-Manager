@@ -19,6 +19,7 @@ import { useInstanceSession } from './instanceSession';
 import type { GameInstancePage } from '@/lib/useDestination';
 import { CrashAnswerOverview } from './CrashAnswerPanel';
 import { SteamLaunchPanel } from './SteamLaunchPanel';
+import { LastWrapLaunch } from './LastWrapLaunch';
 import { DeploymentActions } from './DeploymentActions';
 
 interface InstanceOverviewTabProps {
@@ -62,8 +63,9 @@ export function InstanceOverviewTab({ instanceId, onNavigatePage }: InstanceOver
 
   return (
     <div className="@container">
-      <div className="mb-6">
+      <div className="mb-6 space-y-3">
         <SteamLaunchPanel instanceId={instanceId} />
+        <LastWrapLaunch instanceId={instanceId} />
       </div>
       <div className="mb-6">
         <CrashAnswerOverview

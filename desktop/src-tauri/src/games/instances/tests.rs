@@ -831,3 +831,49 @@ fn the_instance_page_header_replies_in_the_shape_the_page_parses() {
         pinned_fixture("instance-detail.json")
     );
 }
+
+/// The last launch through the wrapper, as the Instances page shows it: one line and the run's own
+/// log entry. Both outcomes have a fixture, and the page's TypeScript test parses the same files, so
+/// a field one side adds without the other fails one of the two.
+#[test]
+fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
+    let mounted = LastWrap {
+        supported: true,
+        at: Some("2026-12-03T19:20:00Z".into()),
+        mods_applied: true,
+        mechanism: "kernel overlayfs with userxattr".into(),
+        note: None,
+        entry: Some("2026-12-03T19:20:00Z agora games wrap\n  command: SkyrimSE.exe, 1 argument(s)\n  arguments: -test\n  instance: 'skyrim-se-1', a pending launch from 2s ago\n  route: Steam store app\n  loader: 'skse': SKSE is installed, so the game starts through its loader\n  result: view mounted (kernel overlayfs with userxattr)\n  exit: 0\n".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&mounted).expect("the reply serializes"),
+        reply_fixture("last-wrap.json")
+    );
+
+    let untouched = LastWrap {
+        supported: true,
+        at: Some("2026-12-03T19:40:00Z".into()),
+        mods_applied: false,
+        mechanism: "untouched".into(),
+        note: Some("no pending launch and no default instance for this game".into()),
+        entry: Some("2026-12-03T19:40:00Z agora games wrap\n  command: SkyrimSE.exe, 1 argument(s)\n  arguments: -test\n  instance: none, no pending launch and no default instance for this game\n  result: ran untouched: no pending launch and no default instance for this game\n  exit: 0\n".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&untouched).expect("the reply serializes"),
+        reply_fixture("last-wrap-without-mods.json")
+    );
+
+    // Off Linux there is nothing to show, and the page hides the line on this flag alone.
+    assert_eq!(
+        serde_json::to_value(LastWrap::not_on_this_platform())
+            .expect("the reply serializes"),
+        serde_json::json!({
+            "supported": false,
+            "at": null,
+            "modsApplied": true,
+            "mechanism": "",
+            "note": null,
+            "entry": null,
+        })
+    );
+}

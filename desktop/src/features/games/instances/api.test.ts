@@ -15,6 +15,7 @@ import {
   gamesErrorMessage,
   getGameInstance,
   getGameInstanceIcon,
+  getLastWrap,
   getSteamLaunchInfo,
   launchGameInstance,
   listDeletedGameInstances,
@@ -37,6 +38,12 @@ import {
 function replyFixture(name: string): Record<string, Record<string, unknown>> {
   const path = resolve(process.cwd(), 'src/features/games/instances/fixtures', name);
   return JSON.parse(readFileSync(path, 'utf8')) as Record<string, Record<string, unknown>>;
+}
+
+/** A fixture that is one reply rather than a reply per key, such as the last wrapper launch. */
+function plainFixture(name: string): Record<string, unknown> {
+  const path = resolve(process.cwd(), 'src/features/games/instances/fixtures', name);
+  return JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
 }
 
 const capabilities = {
@@ -240,6 +247,33 @@ describe('the replies the Rust side serializes', () => {
       wrapperPresent: undefined,
     });
     await expect(getSteamLaunchInfo('skyrim-se-1')).rejects.toThrow(': appId is missing, not text and not null.');
+  });
+
+  it.each(['last-wrap.json', 'last-wrap-without-mods.json'])(
+    'reads the %s last wrapper launch',
+    async (name) => {
+      const reply = plainFixture(name);
+      invokeMock.mockResolvedValueOnce(reply);
+      await expect(getLastWrap('skyrim-se-1')).resolves.toEqual(reply);
+      expect(invokeMock).toHaveBeenCalledWith('games_instance_last_wrap', {
+        instanceId: 'skyrim-se-1',
+      });
+    },
+  );
+
+  it('rejects a last-launch reply that says nothing about the mods', async () => {
+    const reply = plainFixture('last-wrap.json');
+    invokeMock.mockResolvedValueOnce({ ...reply, mods_applied: reply.modsApplied, modsApplied: undefined });
+    await expect(getLastWrap('skyrim-se-1')).rejects.toThrow(
+      ': modsApplied is missing or not true/false.',
+    );
+  });
+
+  it('rejects a last-launch reply that is not an object rather than showing no launch', async () => {
+    invokeMock.mockResolvedValueOnce(null);
+    await expect(getLastWrap('skyrim-se-1')).rejects.toThrow(
+      'games_instance_last_wrap did not return what the Instances page expects',
+    );
   });
 });
 
