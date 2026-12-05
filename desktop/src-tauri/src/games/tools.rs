@@ -75,9 +75,40 @@ pub struct ToolRow {
     /// Whether the tool runs once for the instance or once per content item the player picks.
     pub scope: String,
     /// The values the tool asks the player for before it runs (MASTER_SPEC §30.12).
-    pub inputs: Vec<agora_game_api::ToolInput>,
+    pub inputs: Vec<ToolInputRow>,
     /// The values already saved for this instance, keyed by input id.
     pub input_values: std::collections::BTreeMap<String, String>,
+}
+
+/// One value a tool asks the player for, as the form reads it: `required`, `default`, `choices`
+/// and `arg` are always sent, `null` or empty when the game's package left them out of its JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInputRow {
+    pub id: String,
+    pub label: String,
+    pub kind: agora_game_api::ToolInputKind,
+    pub required: bool,
+    /// `None` when the input has no default to offer.
+    pub default: Option<String>,
+    /// The choices a `choice` input accepts. Empty for every other kind.
+    pub choices: Vec<String>,
+    /// The command-line argument the value is passed as, e.g. `--profile`.
+    pub arg: Option<String>,
+}
+
+impl From<&agora_game_api::ToolInput> for ToolInputRow {
+    fn from(input: &agora_game_api::ToolInput) -> Self {
+        Self {
+            id: input.id.clone(),
+            label: input.label.clone(),
+            kind: input.kind,
+            required: input.required,
+            default: input.default.clone(),
+            choices: input.choices.clone(),
+            arg: input.arg.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -468,7 +499,7 @@ fn view_of(ctx: &Ctx, instance_id: &str, game: &GameDefinition) -> Result<ToolsV
                 agora_game_api::ToolScope::Instance => "instance".to_string(),
                 agora_game_api::ToolScope::Item => "item".to_string(),
             };
-            row.inputs = tool.inputs.clone();
+            row.inputs = tool.inputs.iter().map(ToolInputRow::from).collect();
             row.input_values = stored.get(&row.tool_id).cloned().unwrap_or_default();
         }
     }
@@ -1429,5 +1460,57 @@ mod tests {
         let shown = interrupted_for(&pending, "skyrim-se", "sk-9").expect("unreadable is shown");
         assert_eq!(shown.tool, None);
         assert_eq!(shown.unreadable.as_deref(), Some("bad json"));
+    }
+
+    /// The tool list is pinned by a fixture both sides read
+    /// (`desktop/src/features/games/tools/fixtures/tools-view.json`): this test serializes a real
+    /// reply and compares it with the file, and the TypeScript test feeds the same file to
+    /// `listGameTools`. A declared input travels as the page reads it, every field present: the
+    /// form shows the choices and the default without asking whether they were sent, and the game
+    /// package's own JSON leaves them out when they are empty.
+    #[test]
+    fn the_tool_list_replies_in_the_shape_the_screen_parses() {
+        let input = agora_game_api::ToolInput {
+            id: "profile".to_string(),
+            label: "Profile".to_string(),
+            kind: agora_game_api::ToolInputKind::Text,
+            required: false,
+            default: None,
+            choices: Vec::new(),
+            arg: None,
+        };
+        let view = ToolsView {
+            instance_id: "sk-1".to_string(),
+            tools: vec![ToolRow {
+                tool_id: "nemesis".to_string(),
+                name: "Nemesis".to_string(),
+                declared: true,
+                current: Some("generation-2".to_string()),
+                previous: Some("generation-1".to_string()),
+                status: Some(OutputStatus::Current),
+                conflicts: false,
+                output_kind: OutputKind::GeneratedLayer,
+                output_folder: None,
+                installed: true,
+                exe: Some("Data/Nemesis_Engine/Nemesis Unlimited Behavior Engine.exe".to_string()),
+                from_mod: Some("Nemesis Unlimited Behavior Engine".to_string()),
+                run_only: false,
+                scope: "instance".to_string(),
+                inputs: vec![ToolInputRow::from(&input)],
+                input_values: std::collections::BTreeMap::new(),
+            }],
+            known: vec!["Nemesis".to_string()],
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/games/tools/fixtures/tools-view.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON");
+        assert_eq!(
+            serde_json::to_value(view).expect("the reply serializes"),
+            fixture
+        );
     }
 }

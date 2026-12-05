@@ -1,0 +1,27 @@
+{
+  "instances": [
+    {
+      "instanceId": "sky-1",
+      "gameId": "skyrim-se",
+      "name": "Skyrim One",
+      "store": "steam",
+      "version": "1.6.1170",
+      "pinned": true,
+      "deployment": "virtual",
+      "lastLaunchedAt": "2026-11-30T18:00:00Z",
+      "createdAt": "2026-11-01 09:00:00",
+      "lastPlayedAt": null,
+      "playTimeMs": 7200000,
+      "running": false,
+      "capabilities": {
+        "launch": true,
+        "stop": false,
+        "rename": true,
+        "clone": true,
+        "trash": true,
+        "openFolder": true,
+        "playTime": true
+      }
+    }
+  ]
+}
