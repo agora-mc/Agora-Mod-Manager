@@ -173,6 +173,15 @@ fn report(
     no_code_available: bool,
 ) -> anyhow::Result<()> {
     if json {
+        // Nothing was installed: a decision is needed, so `--json` gets what
+        // was asked for and the process ends with the decision code (71)
+        // instead of reporting a job that did not happen.
+        if let UpdateOutcome::NeedsConsent { preview } = &outcome {
+            crate::cli_plugins::stop_for_consent(
+                true,
+                crate::cli_plugins::consent_envelope(id, preview),
+            );
+        }
         let mut value = serde_json::to_value(&outcome)?;
         if matches!(outcome, UpdateOutcome::Installed { .. }) {
             if let serde_json::Value::Object(map) = &mut value {
@@ -232,6 +241,14 @@ fn report(
                     "Re-run with --yes to accept, once the person using this computer has agreed."
                 );
             }
+            // Not applied and not a fault of the package: it is fine, it just
+            // wants something the person using this computer has not agreed to
+            // yet. Stopping is the correct outcome, so the process ends with
+            // the decision code rather than success.
+            crate::cli_plugins::stop_for_consent(
+                false,
+                crate::cli_plugins::consent_envelope(id, &preview),
+            );
         }
     }
     Ok(())
@@ -269,11 +286,67 @@ fn print_code_question(preview: &InstallPreview) {
 
 #[cfg(test)]
 mod tests {
-    use super::install_verb;
+    use super::{install_verb, InstallPreview};
 
     #[test]
     fn a_local_package_replacing_an_installed_plugin_says_updated() {
         assert_eq!(install_verb(false), "Installed");
         assert_eq!(install_verb(true), "Updated");
+    }
+
+    /// The Creation Engine package in this repository asks for capabilities, a
+    /// host and code, so it is a real consent request with no network and no
+    /// catalog: exactly what `plugin official install` without `--yes` stops
+    /// on.
+    fn creation_engine_preview() -> InstallPreview {
+        let root =
+            std::env::temp_dir().join(format!("agora-official-consent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create data root");
+        let ctx = agora_core::ctx::CoreContext::for_testing(root.clone());
+        ctx.paths.create_required_dirs().expect("create dirs");
+        agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).expect("open db");
+        let service = crate::cli_plugins::plugin_service(&ctx);
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/official/creation-engine");
+        let preview = service
+            .preview_folder(&folder)
+            .expect("the Creation Engine package previews");
+        let _ = std::fs::remove_dir_all(&root);
+        preview
+    }
+
+    #[test]
+    fn a_consent_stop_says_so_with_the_decision_code_and_what_is_asked() {
+        let mut preview = creation_engine_preview();
+        assert!(
+            !preview.added_capabilities.is_empty(),
+            "the fixture must ask for something the person can agree to"
+        );
+
+        let envelope = crate::cli_plugins::consent_envelope("agora.creation-engine", &preview);
+        assert_eq!(
+            crate::cli_plugins::consent_exit_code(),
+            71,
+            "the decision code, docs/CLI.md"
+        );
+        assert_eq!(envelope["status"], "needs_consent");
+        assert_eq!(envelope["exitCode"], 71);
+        assert_eq!(envelope["pluginId"], "agora.creation-engine");
+        assert_eq!(envelope["action"], "install");
+        assert_eq!(
+            envelope["asked"]["capabilities"],
+            serde_json::json!(preview.added_capabilities)
+        );
+        assert_eq!(
+            envelope["asked"]["hosts"],
+            serde_json::json!(preview.added_hosts)
+        );
+        assert_eq!(envelope["asked"]["runsCode"], preview.runs_code);
+
+        // An update that widens what the installed copy may do says so.
+        preview.replaces_version = Some("0.0.9".into());
+        let envelope = crate::cli_plugins::consent_envelope("agora.creation-engine", &preview);
+        assert_eq!(envelope["action"], "update");
     }
 }

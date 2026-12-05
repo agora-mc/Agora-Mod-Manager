@@ -417,15 +417,10 @@ fn sign_update_document(
     Ok(key_id)
 }
 
-/// Ask before discarding data. Returns false in a non-interactive session,
-/// where a silent yes would be the worst possible default.
+/// Ask before discarding data. The caller has already checked that somebody is
+/// there to answer (`stdin` is a terminal); this only asks, and "no" leaves
+/// everything as it is.
 fn confirm_restore(id: &str) -> anyhow::Result<bool> {
-    if !std::io::stdin().is_terminal() {
-        eprintln!(
-            "Restoring plugin data needs an interactive terminal. Rerun with --yes only once the person using this computer has agreed."
-        );
-        return Ok(false);
-    }
     print!("Restore the saved copy of {id} data? [y/N]: ");
     std::io::stdout().flush()?;
     let mut input = String::new();
@@ -547,6 +542,66 @@ fn plugin_update_consent(yes: bool, allow_scripts: bool) -> agora_core::plugins:
         scripts: allow_scripts,
         previewed_digest: None,
     }
+}
+
+/// The exit status of a command that stopped because the person using this
+/// computer has not agreed yet: the decision code, `71`, which is
+/// `ERR_USER_DECISION_REQUIRED` (docs/CLI.md, "Exit codes").
+pub(crate) fn consent_exit_code() -> i32 {
+    crate::exit_code_from_launcher_error(&agora_core::error::LauncherError::UserDecisionRequired)
+}
+
+/// What a command that stopped for consent was asking for, in the form a script
+/// reads. The same facts the human text lists, plus the status and the code, so
+/// `--json` says "waiting for the person" without anyone grepping prose.
+pub(crate) fn consent_envelope(plugin_id: &str, preview: &InstallPreview) -> serde_json::Value {
+    fn asked(preview: &InstallPreview) -> serde_json::Value {
+        serde_json::json!({
+            "capabilities": preview.added_capabilities,
+            "hosts": preview.added_hosts,
+            "runsCode": preview.runs_code,
+        })
+    }
+    serde_json::json!({
+        "status": "needs_consent",
+        "exitCode": consent_exit_code(),
+        "pluginId": plugin_id,
+        "version": preview.manifest.version,
+        "action": if preview.replaces_version.is_some() { "update" } else { "install" },
+        "asked": asked(preview),
+        "alsoInstalls": preview
+            .also_installs
+            .iter()
+            .map(|extra| {
+                serde_json::json!({
+                    "pluginId": extra.manifest.id,
+                    "name": extra.manifest.name,
+                    "version": extra.manifest.version,
+                    "capabilities": extra.added_capabilities,
+                    "hosts": extra.added_hosts,
+                    "runsCode": extra.runs_code,
+                })
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Stop because nothing may be applied until the person using this computer
+/// agrees.
+///
+/// The caller has already printed what the package asks for. In `--json` mode
+/// one envelope goes to stderr — stdout carries a successful result only — and
+/// the process ends with the decision code, so a script can tell "waiting for
+/// the person" from "installed" without reading the text.
+pub(crate) fn stop_for_consent(json: bool, envelope: serde_json::Value) -> ! {
+    if json {
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&envelope).unwrap_or_default()
+        );
+    }
+    let _ = std::io::stdout().flush();
+    std::process::exit(consent_exit_code())
 }
 
 fn print_plugin_preview(
@@ -806,9 +861,30 @@ pub(crate) fn run_plugin_recovery(
         } else {
             "resolves the install while preserving both copies, including any legacy stash"
         };
-        println!("This {direction}.");
-        println!("Nothing was changed. Add --yes once the person using this computer has agreed.");
-        std::process::exit(1);
+        if !json {
+            println!("This {direction}.");
+            println!(
+                "Nothing was changed. Add --yes once the person using this computer has agreed."
+            );
+        }
+        stop_for_consent(
+            json,
+            serde_json::json!({
+                "status": "needs_consent",
+                "exitCode": consent_exit_code(),
+                "action": "recover",
+                "pluginId": id,
+                "resolution": if *restore {
+                    "restore"
+                } else if *discard {
+                    "discard"
+                } else {
+                    "keep-aside"
+                },
+                "asked": { "changesNothingUntilAgreed": true },
+                "message": format!("This {direction}. Nothing was changed."),
+            }),
+        );
     }
     let outcomes = agora_core::plugins::install::resolve_installs_at_startup(
         paths,
@@ -1130,36 +1206,36 @@ pub(crate) async fn run_plugin_command(
             let outcome = service
                 .apply_update(&plugin_id, plugin_update_consent(yes, allow_scripts))
                 .await?;
+            if let agora_core::plugins::UpdateOutcome::NeedsConsent { preview } = &outcome {
+                // Deliberately not applied: the release is fine, it just wants
+                // something the person using this computer has not agreed to,
+                // and they are the one who decides. Nothing changed, so this
+                // must not look like success to a script (exit 71).
+                if !json {
+                    println!(
+                        "Not updated. Version {} asks for more than {id} was granted:",
+                        preview.manifest.version
+                    );
+                    for capability in &preview.added_capabilities {
+                        println!("  - {capability}");
+                    }
+                    for host in &preview.added_hosts {
+                        println!("  - may contact {host}");
+                    }
+                    println!();
+                    println!("Re-run with --yes to accept capabilities, and --allow-scripts to allow its code, once the person using this computer has agreed.");
+                }
+                stop_for_consent(json, consent_envelope(&id, preview));
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
-            } else {
-                match outcome {
-                    agora_core::plugins::UpdateOutcome::Installed { plugin } => {
-                        println!("Updated plugin {} to v{}.", plugin.id, plugin.version);
-                        if plugin.runs_code && !plugin.scripts_allowed {
-                            println!(
-                                "Its code was not allowed to run. Allow it with `agora plugin scripts {} allow`, or re-run this update with --allow-scripts once the person using this computer has agreed.",
-                                plugin.id
-                            );
-                        }
-                    }
-                    // Deliberately not applied and deliberately not an error:
-                    // the release is fine, it just wants something the user
-                    // has not agreed to, and they are the one who decides.
-                    agora_core::plugins::UpdateOutcome::NeedsConsent { preview } => {
-                        println!(
-                            "Not updated. Version {} asks for more than {id} was granted:",
-                            preview.manifest.version
-                        );
-                        for capability in &preview.added_capabilities {
-                            println!("  - {capability}");
-                        }
-                        for host in &preview.added_hosts {
-                            println!("  - may contact {host}");
-                        }
-                        println!();
-                        println!("Re-run with --yes to accept capabilities, and --allow-scripts to allow its code, once the person using this computer has agreed.");
-                    }
+            } else if let agora_core::plugins::UpdateOutcome::Installed { plugin } = outcome {
+                println!("Updated plugin {} to v{}.", plugin.id, plugin.version);
+                if plugin.runs_code && !plugin.scripts_allowed {
+                    println!(
+                        "Its code was not allowed to run. Allow it with `agora plugin scripts {} allow`, or re-run this update with --allow-scripts once the person using this computer has agreed.",
+                        plugin.id
+                    );
                 }
             }
         }
@@ -1179,6 +1255,28 @@ pub(crate) async fn run_plugin_command(
                     checkpoint.entry_count, checkpoint.from_version, checkpoint.captured_at
                 );
                 println!("Anything the plugin has stored since then is discarded.");
+                // There is nobody to ask without a terminal, and a silent yes
+                // would be the worst possible default: stop, change nothing,
+                // and say what to run once the person has agreed.
+                if !std::io::stdin().is_terminal() {
+                    eprintln!(
+                        "Restoring plugin data needs an interactive terminal. Rerun with --yes only once the person using this computer has agreed."
+                    );
+                    stop_for_consent(
+                        json,
+                        serde_json::json!({
+                            "status": "needs_consent",
+                            "exitCode": consent_exit_code(),
+                            "action": "restore-data",
+                            "pluginId": id,
+                            "asked": {
+                                "entryCount": checkpoint.entry_count,
+                                "fromVersion": checkpoint.from_version,
+                                "capturedAt": checkpoint.captured_at,
+                            },
+                        }),
+                    );
+                }
                 if !confirm_restore(&id)? {
                     println!("Left as it is.");
                     return Ok(());
