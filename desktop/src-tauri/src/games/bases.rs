@@ -668,7 +668,21 @@ pub fn base_error(error: BaseError) -> GamesError {
         BaseError::NotFound(id) => {
             GamesError::new(BASE_NOT_FOUND, format!("Base {id} was not found. Refresh the list."))
         }
-        error @ BaseError::Offline(_) => GamesError::new(BASE_OFFLINE, error.to_string()),
+        // The core's message names the CLI flag; the app offers the same choice as a button.
+        BaseError::Offline(root) => GamesError::new(
+            BASE_OFFLINE,
+            if root.unverified {
+                format!(
+                    "This base is on a drive Agora can't confirm is connected ({}). Connect that drive, then try again.",
+                    root.path.display()
+                )
+            } else {
+                format!(
+                    "This base is on a drive that isn't connected ({}). Connect that drive, then try again.",
+                    root.path.display()
+                )
+            },
+        ),
         BaseError::FrameworkNotInstalled(name) => GamesError::new(
             BASE_FAILED,
             format!("{name} is not installed in this base, so there is nothing to repair."),
