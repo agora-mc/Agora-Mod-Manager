@@ -7,11 +7,13 @@ use agora_core::catalog_install::{
     self, CatalogPlan, FrameworkCheck, FrameworkProblem, HashReport, HttpTransport, InstallReport,
     InstallRequest, InstallState, PlannedSource, UnmetFramework,
 };
+use agora_core::download_watch::{self, ManualDownloadLook};
 use agora_core::game_registry::GameRegistry;
 use agora_core::github_release::GitHubAuth;
 use agora_core::registry::{GameCatalogItem, GameCompatibility, RegistryService};
 use agora_game_api::{FrameworkId, GameId};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 use super::error::{GamesError, CORE_FAILED, TASK_FAILED};
 
@@ -562,6 +564,155 @@ fn source_size(source: &PlannedSource) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
+// Looking for the file the player downloaded
+// ---------------------------------------------------------------------------
+
+/// Which entry's file to look for in the Downloads folder.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualDownloadLookupRequest {
+    pub game_id: String,
+    pub entry_id: String,
+}
+
+/// A file of the entry that is in the player's Downloads folder, offered for the player's click.
+/// Nothing is installed until they press Install, which runs the same install as choosing a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualDownloadFoundDto {
+    pub file_name: String,
+    /// The path to hand to the install as `filePath`.
+    pub path: String,
+    pub size: u64,
+}
+
+/// The look one open dialog is running: one entry at a time, holding the sizes seen at the previous
+/// poll so a browser still writing a file is not offered it. Asking for another entry starts a new
+/// look, which is what the dialog does each time the player presses "Open page".
+#[derive(Clone, Default)]
+pub struct ManualDownloads(Arc<Mutex<Option<ManualLook>>>);
+
+struct ManualLook {
+    entry_key: String,
+    /// `None` when the folder could not even be chosen; later polls try again.
+    look: Option<ManualDownloadLook>,
+    /// Set once, so a folder Agora cannot read is logged once rather than every two seconds.
+    logged: bool,
+}
+
+impl ManualLook {
+    /// One poll. A folder Agora cannot read says nothing was found; it is never "the file is not
+    /// there", and it is logged once.
+    fn step(&mut self, ctx: &agora_core::ctx::Ctx, asset: &str) -> Option<ManualDownloadFoundDto> {
+        if self.look.is_none() {
+            match ManualDownloadLook::start(ctx) {
+                Ok(started) => self.look = Some(started),
+                Err(error) => {
+                    self.report(&error);
+                    return None;
+                }
+            }
+        }
+        let look = self.look.as_mut().expect("started above");
+        match look.look(asset) {
+            Ok(found) => found.map(|found| ManualDownloadFoundDto {
+                file_name: found.file_name,
+                path: found.path,
+                size: found.size,
+            }),
+            Err(error) => {
+                self.report(&error);
+                None
+            }
+        }
+    }
+
+    fn report(&mut self, error: &download_watch::DownloadsError) {
+        if !self.logged {
+            eprintln!("[catalog] could not look in the Downloads folder: {error}");
+            self.logged = true;
+        }
+    }
+}
+
+impl ManualDownloads {
+    fn poll(
+        &self,
+        ctx: &agora_core::ctx::Ctx,
+        entry_key: &str,
+        asset: &str,
+    ) -> Result<Option<ManualDownloadFoundDto>, GamesError> {
+        let mut guard = self.0.lock().map_err(|_| {
+            GamesError::new(
+                TASK_FAILED,
+                "Looking in the Downloads folder is unavailable.",
+            )
+        })?;
+        if guard
+            .as_ref()
+            .is_none_or(|running| running.entry_key != entry_key)
+        {
+            *guard = Some(ManualLook {
+                entry_key: entry_key.to_string(),
+                look: None,
+                logged: false,
+            });
+        }
+        let running = guard.as_mut().expect("started above");
+        Ok(running.step(ctx, asset))
+    }
+}
+
+/// The newest file of a `manual_link` entry that is in the player's Downloads folder, for the
+/// dialog's offer while it is open. The folder is the "Notice mod downloads" folder when the player
+/// chose one, else their Downloads folder; that setting does not have to be on, because the player
+/// asked for this one file by pressing "Open page".
+///
+/// It reads names and sizes in that one folder, never its subfolders, and never opens, moves or
+/// deletes a file. A downloaded file is offered once two polls see the same size, so one still being
+/// written is left alone, and a partial download is skipped by its extension.
+#[tauri::command]
+pub async fn games_catalog_manual_download_lookup(
+    app: tauri::AppHandle,
+    looker: tauri::State<'_, ManualDownloads>,
+    request: ManualDownloadLookupRequest,
+) -> Result<Option<ManualDownloadFoundDto>, GamesError> {
+    let ctx = crate::core_context(&app)?;
+    let game = known_game(&ctx.games, &request.game_id)?;
+    let svc = RegistryService::new(ctx.clone());
+    let item = svc
+        .get_game_item_for_install(&request.entry_id)?
+        .ok_or_else(|| {
+            GamesError::new(
+                NO_ENTRY,
+                format!(
+                    "There is no catalog entry '{}'. Reload the Library to see the entries for this game.",
+                    request.entry_id
+                ),
+            )
+        })?;
+    if item.game != game {
+        return Err(GamesError::new(
+            BAD_GAME,
+            format!("'{}' is an entry for {}, not {game}.", item.id, item.game),
+        ));
+    }
+    let asset = catalog_install::manual_asset(&item)
+        .map_err(GamesError::from)?
+        .to_string();
+    let entry_key = format!("{game}\u{1}{}", item.id);
+    let looker = looker.inner().clone();
+    tokio::task::spawn_blocking(move || looker.poll(&ctx, &entry_key, &asset))
+        .await
+        .map_err(|_| {
+            GamesError::new(
+                TASK_FAILED,
+                "Looking in the Downloads folder did not finish.",
+            )
+        })?
+}
+
+// ---------------------------------------------------------------------------
 // Shared checks
 // ---------------------------------------------------------------------------
 
@@ -781,6 +932,49 @@ mod tests {
         .expect("the fixture is JSON");
         assert_eq!(
             serde_json::to_value(listing).expect("the reply serializes"),
+            fixture
+        );
+    }
+
+    /// A folder Agora cannot read is "nothing found" on the screen and never "the file is not on its
+    /// way"; the reason is logged once, however many polls follow.
+    #[test]
+    fn a_folder_that_cannot_be_read_says_nothing_was_found_and_is_logged_once() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = agora_core::ctx::Ctx::for_testing(root.path().to_path_buf());
+        let not_a_folder = root.path().join("Downloads");
+        std::fs::write(&not_a_folder, b"not a folder").unwrap();
+        let mut look = ManualLook {
+            entry_key: "skyrim-se\u{1}skse".into(),
+            look: Some(download_watch::ManualDownloadLook::in_folder(not_a_folder)),
+            logged: false,
+        };
+
+        assert_eq!(look.step(&ctx, "*-30379-*"), None);
+        assert!(look.logged, "the reason is logged");
+        assert_eq!(look.step(&ctx, "*-30379-*"), None, "and it stays quiet");
+    }
+
+    /// The Downloads offer is pinned the same way (`fixtures/manual-download-found.json`): a real
+    /// reply, and the file the TypeScript test parses with `lookupManualDownload`. A field the reply
+    /// renamed would reach the dialog as `undefined`.
+    #[test]
+    fn the_downloads_offer_replies_in_the_shape_the_dialog_parses() {
+        let name = "Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 1756313528.7z";
+        let found = ManualDownloadFoundDto {
+            file_name: name.to_string(),
+            path: format!("C:/Users/player/Downloads/{name}"),
+            size: 1245184,
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/games/catalog/fixtures/manual-download-found.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON");
+        assert_eq!(
+            serde_json::to_value(found).expect("the reply serializes"),
             fixture
         );
     }

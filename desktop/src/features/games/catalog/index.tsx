@@ -22,9 +22,8 @@ import { CuratedBadge } from '@/components/browse/BrowseContextLabels';
 import '@/components/browse/browse-cards.css';
 import { formatBytes } from '@/components/installed-content/contentTableState';
 import { Switch } from '@/components/ui/switch';
-import { formatError, getSetting, openExternalUrl } from '@/lib/tauri';
+import { formatError, openExternalUrl } from '@/lib/tauri';
 import { openSettingsSection } from '@/lib/settingsSection';
-import { SETTINGS } from '@/lib/useTypedSettings';
 import { isGamesError } from '../shared/types';
 import { runtimeText } from '../instances/instanceIdentity';
 import { FomodWizard } from '../fomod';
@@ -125,8 +124,6 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
   const [query, setQuery] = useState('');
   // The manual_link entry whose "download it yourself" dialog is open.
   const [manualEntry, setManualEntry] = useState<CatalogEntry | null>(null);
-  // Whether the Library will spot the downloaded file, for the dialog's offer.
-  const [watching, setWatching] = useState(false);
   // Only the newest list request may answer: a slow reply for the previous game must not land.
   const latest = useRef(0);
 
@@ -154,19 +151,6 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId]);
 
-  useEffect(() => {
-    // Read once when the page opens. Turning the setting on elsewhere updates
-    // the next time this page is shown, which is enough for a sentence of help.
-    let cancelled = false;
-    void getSetting(SETTINGS.noticeModDownloads.key)
-      .then((raw) => {
-        if (!cancelled) setWatching(SETTINGS.noticeModDownloads.parse(raw));
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const act = (
     entry: CatalogEntry,
@@ -412,7 +396,6 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
           }}
           gameId={gameId}
           instanceId={instanceId}
-          watching={watching}
           installAnyway={installAnyway}
           onInstalled={load}
         />

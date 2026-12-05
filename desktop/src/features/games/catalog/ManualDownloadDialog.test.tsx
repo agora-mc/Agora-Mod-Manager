@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const pickOpenFile = vi.hoisted(() => vi.fn());
 const openExternalUrl = vi.hoisted(() => vi.fn());
@@ -9,9 +9,11 @@ vi.mock('@/lib/tauri', async (importOriginal) => ({
   openExternalUrl,
 }));
 const installCatalogEntry = vi.hoisted(() => vi.fn());
+const lookupManualDownload = vi.hoisted(() => vi.fn());
 vi.mock('./api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./api')>()),
   installCatalogEntry,
+  lookupManualDownload,
 }));
 const showToast = vi.hoisted(() => vi.fn());
 vi.mock('@/components/Toast', () => ({ showToast }));
@@ -47,7 +49,6 @@ function renderDialog(props: Partial<Parameters<typeof ManualDownloadDialog>[0]>
       onOpenChange={() => undefined}
       gameId="skyrim-se"
       instanceId="inst-1"
-      watching={false}
       installAnyway={false}
       onInstalled={() => undefined}
       {...props}
@@ -60,7 +61,13 @@ describe('ManualDownloadDialog', () => {
     pickOpenFile.mockReset();
     openExternalUrl.mockReset();
     installCatalogEntry.mockReset();
+    lookupManualDownload.mockReset();
+    lookupManualDownload.mockResolvedValue(null);
     showToast.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('says where the mod is, what to do, and offers the page and the file picker', () => {
@@ -74,23 +81,10 @@ describe('ManualDownloadDialog', () => {
     expect(screen.getByRole('button', { name: 'Choose file…' })).toBeInTheDocument();
   });
 
-  it('tells the player how watching changes the offer', () => {
-    const { rerender } = renderDialog({ watching: true });
-    expect(screen.getByText('Agora will also spot it in your Downloads folder.')).toBeInTheDocument();
-    rerender(
-      <ManualDownloadDialog
-        entry={entry}
-        open
-        onOpenChange={() => undefined}
-        gameId="skyrim-se"
-        instanceId="inst-1"
-        watching={false}
-        installAnyway={false}
-        onInstalled={() => undefined}
-      />,
-    );
+  it('says Agora will look in Downloads once the page is open', () => {
+    renderDialog();
     expect(
-      screen.getByText('Turn on Notice mod downloads in Settings and Agora will spot it for you.'),
+      screen.getByText('Agora will look for it in your Downloads folder once you open the page.'),
     ).toBeInTheDocument();
   });
 
@@ -293,5 +287,91 @@ describe('ManualDownloadDialog', () => {
     expect(done).toHaveTextContent('The mod may not work with this game version.');
     expect(showToast).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('looks in Downloads only after the page is opened, then every two seconds', async () => {
+    vi.useFakeTimers();
+    renderDialog();
+
+    // Nothing is looked at until the player asks for the page.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(lookupManualDownload).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open page' }));
+    await act(async () => {});
+    expect(screen.getByText('Looking in your Downloads folder…')).toBeInTheDocument();
+    expect(lookupManualDownload).toHaveBeenCalledTimes(1);
+    expect(lookupManualDownload).toHaveBeenCalledWith({
+      gameId: 'skyrim-se',
+      entryId: 'address-library',
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(lookupManualDownload).toHaveBeenCalledTimes(2);
+  });
+
+  it('offers the file it finds, and installs it only when the player clicks Install', async () => {
+    vi.useFakeTimers();
+    lookupManualDownload.mockResolvedValue({
+      fileName: 'Address Library-32444-1.6.1170-1700000000.zip',
+      path: FILE,
+      size: 1024,
+    });
+    installCatalogEntry.mockResolvedValue({
+      state: 'needs_checksum',
+      itemId: entry.id,
+      itemName: entry.name,
+      pageUrl: entry.pageUrl,
+      asset: '*-32444-*.zip',
+      fileName: 'Address Library-32444-1.6.1170-1700000000.zip',
+      hint: null,
+    });
+    renderDialog();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open page' }));
+    await act(async () => {});
+
+    const found = screen.getByTestId('manual-found');
+    expect(found).toHaveTextContent(
+      'Found Address Library-32444-1.6.1170-1700000000.zip in your Downloads folder.',
+    );
+    // Nothing is installed by finding it.
+    expect(installCatalogEntry).not.toHaveBeenCalled();
+    // The look stops at the file it found.
+    const calls = lookupManualDownload.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(lookupManualDownload).toHaveBeenCalledTimes(calls);
+
+    fireEvent.click(screen.getByTestId('manual-found-install'));
+    await act(async () => {});
+    expect(installCatalogEntry).toHaveBeenCalledWith(
+      expect.objectContaining({ filePath: FILE, confirmNoChecksum: false, installAnyway: false }),
+    );
+    // The same install as choosing the file: the page publishes no checksum, so it asks.
+    expect(screen.getByTestId('manual-no-checksum')).toBeInTheDocument();
+  });
+
+  it('keeps looking quietly when the Downloads folder cannot be read', async () => {
+    vi.useFakeTimers();
+    lookupManualDownload.mockRejectedValue({
+      code: 'core_failed',
+      message: 'cannot read the downloads folder',
+    });
+    renderDialog();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open page' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+
+    expect(lookupManualDownload.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByTestId('manual-error')).not.toBeInTheDocument();
+    expect(screen.getByText('Looking in your Downloads folder…')).toBeInTheDocument();
   });
 });

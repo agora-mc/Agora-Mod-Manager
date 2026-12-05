@@ -740,19 +740,7 @@ pub fn import_manual_file(
                 format!("'{}' has no manual_link source.", item.id),
             )
         })?;
-    let compatibility = item
-        .game_compatibility
-        .iter()
-        .find(|compat| compat.asset.is_some())
-        .ok_or_else(|| {
-            generic(
-                "ERR_CATALOG_NO_ASSET_PATTERN",
-                format!(
-                    "'{}' names no file pattern for this manual download.",
-                    item.id
-                ),
-            )
-        })?;
+    let compatibility = manual_compatibility(item)?;
     let asset = compatibility
         .asset
         .clone()
@@ -1561,6 +1549,33 @@ pub fn version_matches(pattern: &str, version: &str) -> bool {
         }
     }
     version.next().is_none()
+}
+
+/// The compatibility entry a `manual_link` entry takes its file-name pattern from: the first one
+/// that names one. That is the pattern the dialog shows the player, and the one the file they bring
+/// is checked against.
+fn manual_compatibility(item: &GameCatalogItem) -> LauncherResult<&GameCompatibility> {
+    item.game_compatibility
+        .iter()
+        .find(|compat| compat.asset.is_some())
+        .ok_or_else(|| {
+            generic(
+                "ERR_CATALOG_NO_ASSET_PATTERN",
+                format!(
+                    "'{}' names no file pattern for this manual download.",
+                    item.id
+                ),
+            )
+        })
+}
+
+/// The file-name pattern a `manual_link` entry expects from the file the player brings. It is what
+/// [`manual_file_name_matches`] is given, and what the Downloads folder is searched for.
+pub fn manual_asset(item: &GameCatalogItem) -> LauncherResult<&str> {
+    Ok(manual_compatibility(item)?
+        .asset
+        .as_deref()
+        .expect("filtered for an asset"))
 }
 
 /// Whether `file_name` is the file a `manual_link` entry whose pattern is `asset` names.

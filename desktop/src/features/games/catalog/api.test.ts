@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
-import { installCatalogEntry, listCatalogEntries } from './api';
+import { installCatalogEntry, listCatalogEntries, lookupManualDownload } from './api';
 
 function fixture(name: string): unknown {
   return JSON.parse(readFileSync(resolve(process.cwd(), 'src/features/games/catalog/fixtures', name), 'utf8'));
@@ -59,5 +59,28 @@ describe('installCatalogEntry', () => {
   it('rejects a dry run with no unmet-framework list rather than reading it as none unmet', async () => {
     invokeMock.mockResolvedValueOnce({ state: 'dry_run', itemId: 'skyui', itemName: 'SkyUI' });
     await expect(installCatalogEntry(request)).rejects.toThrow('games_catalog_install did not return an install result.');
+  });
+});
+
+describe('lookupManualDownload', () => {
+  it('accepts the offer the desktop command really sends (fixtures/manual-download-found.json, pinned by a Rust test)', async () => {
+    const reply = fixture('manual-download-found.json');
+    invokeMock.mockResolvedValueOnce(reply);
+    await expect(lookupManualDownload({ gameId: 'skyrim-se', entryId: 'skse' })).resolves.toEqual(reply);
+    expect(invokeMock).toHaveBeenCalledWith('games_catalog_manual_download_lookup', {
+      request: { gameId: 'skyrim-se', entryId: 'skse' },
+    });
+  });
+
+  it('reads no file yet as nothing found', async () => {
+    invokeMock.mockResolvedValueOnce(null);
+    await expect(lookupManualDownload({ gameId: 'skyrim-se', entryId: 'skse' })).resolves.toBeNull();
+  });
+
+  it('rejects a reply that names no path rather than offering an install with none', async () => {
+    invokeMock.mockResolvedValueOnce({ fileName: 'SKSE64-30379-2-3-1.7z', size: 10 });
+    await expect(lookupManualDownload({ gameId: 'skyrim-se', entryId: 'skse' })).rejects.toThrow(
+      'games_catalog_manual_download_lookup did not return a file.',
+    );
   });
 });

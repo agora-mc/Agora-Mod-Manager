@@ -664,6 +664,9 @@ test.describe('Browse curated items', () => {
       {
         games_catalog_list: { entries: [manualEntry], instances: [{ instanceId: 'inst-1', name: 'Skyrim Main' }] },
         pick_open_file: DOWNLOADED_FILE,
+        // Nothing has landed in Downloads yet, which is what the look answers until it has.
+        games_catalog_manual_download_lookup: null,
+        open_external_url: null,
       },
     );
 
@@ -696,13 +699,20 @@ test.describe('Browse curated items', () => {
     });
     await page.screenshot({ path: '.shots/manual-download-dialog.png' });
 
+    // Open page starts the look in Downloads, and says so while it waits.
+    await dialog.getByRole('button', { name: 'Open page' }).click();
+    await expect(dialog).toContainText('Looking in your Downloads folder…');
+    await expect(dialog).toContainText('Choose file…');
+
     await dialog.getByRole('button', { name: 'Choose file…' }).click();
     const notice = page.getByTestId('manual-no-checksum');
     await expect(notice).toContainText("doesn't publish a checksum");
     await page.screenshot({ path: '.shots/manual-no-checksum.png' });
 
     await dialog.getByRole('button', { name: 'Install', exact: true }).click();
-    await expect(page.getByTestId('manual-installed')).toContainText('Installed Address Library for SKSE Plugins.');
+    // Nothing left to say, so the dialog closes and the app's own toast says it.
+    await expect(page.getByTestId('manual-download-dialog')).toHaveCount(0);
+    await expect(page.getByText('Installed Address Library for SKSE Plugins.')).toBeVisible();
   });
 
   test('the manual-link card fits its host at the narrowest window', async ({ page }) => {
@@ -774,7 +784,8 @@ test.describe('Browse curated items', () => {
     await page.screenshot({ path: '.shots/manual-wrong-name.png' });
 
     await page.getByRole('button', { name: 'Install anyway' }).click();
-    await expect(page.getByTestId('manual-installed')).toContainText('Installed Address Library for SKSE Plugins.');
+    await expect(page.getByTestId('manual-download-dialog')).toHaveCount(0);
+    await expect(page.getByText('Installed Address Library for SKSE Plugins.')).toBeVisible();
   });
 
   test('a missing framework stops the install, names it, and goes on only when asked', async ({ page }) => {
