@@ -526,3 +526,46 @@ test('a launch that starts names the process, how it runs, and what the page doe
   await expect(result).toContainText('The virtual file system is not set up, so this launch uses linked files.');
   await expect(page.getByRole('button', { name: 'Launch Grounded' })).toBeVisible();
 });
+
+test('the armed external-launcher launch shows the notice the backend sends, launcher prefix included', async ({ page }) => {
+  // The backend's own words for a launcher hand-off (agora-core `LAUNCHER_NEXT_STEP` plus
+  // `LAUNCHER_UNTESTED`): the page must show them, not a copy of its own.
+  const notice =
+    "Start the game from your launcher now. This instance is armed for two minutes and will use the launcher's "
+    + "Wine or Proton prefix. The launcher's command prefix must be 'agora games wrap'. "
+    + 'Launching through an external Wine or Proton launcher on Linux has not been tested on real hardware yet.';
+  await boot(page, {
+    games_instance_list: { instances: [grounded] },
+    games_instance_get: groundedDetail,
+    games_instance_check: cleanCheck,
+    games_instance_steam_status: {
+      supported: true,
+      appId: '489830',
+      expected: 'agora games wrap %command%',
+      configured: null,
+      wrapperPresent: true,
+      files: [],
+      problems: [],
+      note: 'Launching through Proton on Linux has not been tested on real hardware yet.',
+    },
+    games_instance_is_default: true,
+    games_instance_launch: {
+      status: 'launched',
+      pid: null,
+      deployment: null,
+      notice,
+      findings: [],
+      reason: null,
+      next: null,
+    },
+  });
+
+  await cardFor(page, 'Grounded').getByRole('button', { name: 'Edit Grounded' }).click();
+  const panel = page.getByTestId('steam-launch-panel');
+  await panel.getByRole('button', { name: 'Launch with another launcher' }).click();
+
+  const handOff = page.getByTestId('instance-hero').getByRole('status').filter({ hasText: 'armed for two minutes' });
+  await expect(handOff).toContainText("will use the launcher's Wine or Proton prefix");
+  await expect(handOff).toContainText("The launcher's command prefix must be 'agora games wrap'.");
+  await expect(handOff).toContainText('has not been tested on real hardware yet');
+});
