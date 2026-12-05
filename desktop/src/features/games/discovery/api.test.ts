@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -5,6 +7,23 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import { listInstalledGames } from './api';
 import { parseActiveGame } from '../shared/useGameShell';
+
+describe('the installs the Settings page and the switcher read', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  it('accepts the list the desktop command really sends (fixtures/games-list.json, pinned by a Rust test)', async () => {
+    const reply = JSON.parse(readFileSync(resolve(process.cwd(), 'src/features/games/discovery/fixtures/games-list.json'), 'utf8'));
+    invokeMock.mockResolvedValueOnce(reply);
+    await expect(listInstalledGames()).resolves.toEqual(reply);
+  });
+
+  it('rejects a game with no install list rather than showing it as having none', async () => {
+    invokeMock.mockResolvedValueOnce({ games: [{ gameId: 'skyrim-se', name: 'Skyrim SE' }] });
+    await expect(listInstalledGames()).rejects.toThrow('games_list did not return a list of games.');
+  });
+});
 
 describe('listInstalledGames', () => {
   beforeEach(() => {
