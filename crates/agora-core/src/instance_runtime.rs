@@ -1130,10 +1130,9 @@ fn instance_game_and_store(
     // The manifest is the instance's own record and needs no database row. It names the game and
     // store the user-files journal is keyed by.
     match crate::game_instance::get_manifest(ctx, instance_id) {
-        Ok(manifest) => Ok(
-            crate::game_instance::session_store(&manifest.base, &manifest)
-                .map(|store| (manifest.game.clone(), store)),
-        ),
+        Ok(manifest) => crate::game_instance::session_store(ctx, &manifest)
+            .map(|store| store.map(|store| (manifest.game, store)))
+            .map_err(|error| error.to_string()),
         Err(crate::game_instance::InstanceError::NotFound(_)) => Ok(None),
         Err(error) => {
             // A Minecraft manifest is not a generic instance manifest: it has no generic `base`

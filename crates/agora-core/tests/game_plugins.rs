@@ -1016,6 +1016,71 @@ fn a_store_the_mapping_does_not_cover_is_told_so_not_silently_skipped() {
     assert!(!h.copy_path(&inst).exists());
 }
 
+fn set_test_store(h: &mut Harness, store: StoreId) {
+    h.install.discovered.store = store.clone();
+    h.install.install_id = InstallId::new(format!("{store}:12345")).unwrap();
+    if let RuntimeResolution::Identified { runtime, .. } = &mut h.install.runtime {
+        runtime.store = store;
+    }
+}
+
+#[test]
+fn direct_plugin_store_uses_the_steam_library_for_deploy_and_swap() {
+    let mut h = Harness::new();
+    let root = h.tmp.path().join("Steam");
+    let install = root.join("steamapps/common/Fixture");
+    std::fs::create_dir_all(install.join("Data")).unwrap();
+    std::fs::copy(h.install_dir.join("Game.exe"), install.join("Game.exe")).unwrap();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(root.join("steamapps/libraryfolders.vdf"), r#""libraryfolders" {}"#).unwrap();
+    std::fs::write(root.join("steamapps/appmanifest_12345.acf"), r#""AppState" { "appid" "12345" "name" "Test Game" "StateFlags" "4" "installdir" "Fixture" }"#).unwrap();
+    agora_core::game_discovery::steam::roots::connect(&h.ctx.paths, &root).unwrap();
+    h.install = install_of(&install);
+    set_test_store(&mut h, StoreId::direct());
+    let inst = h.instance("direct-steam");
+    let item = h.item("mod", &[("Data/A.esp", b"a")]);
+    h.add(&inst, &item);
+    assert_eq!(h.deploy(&inst).plugins().unwrap().added, ["A.esp"]);
+    assert!(h.copy_text(&inst).contains("*A.esp"));
+
+    let store = agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap().unwrap();
+    assert_eq!(store, StoreId::steam());
+    let real = h.real_path();
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    std::fs::write(&real, "# original\n").unwrap();
+    agora_core::game_user_files::swap_in(&h.ctx, &inst.instance_id, &h.def, &store, &install).unwrap();
+    assert!(std::fs::read_to_string(real).unwrap().contains("*A.esp"));
+}
+
+#[test]
+fn direct_plugin_store_without_a_library_warns_at_launch_and_check() {
+    let mut h = Harness::new();
+    set_test_store(&mut h, StoreId::direct());
+    let inst = h.instance("direct-copy");
+    let item = h.item("mod", &[("Data/A.esp", b"a")]);
+    h.add(&inst, &item);
+    let message = "Agora can't tell where this copy of Test Game keeps its plugin list, so your plugins won't be switched on.";
+    let checks = agora_core::game_instance::launch_checks(&h.ctx, &inst, &h.def).unwrap();
+    let launch = h.prepare(&inst, false).unwrap();
+    assert!(checks.diagnostics.iter().any(|finding| finding.message == message));
+    assert!(launch.diagnostics.iter().any(|finding| finding.message == message));
+}
+
+#[test]
+fn declared_plugin_stores_still_activate_plugins() {
+    let mut def = definition();
+    def.user_files[0].stores.push(StoreId::gog());
+    let mut h = Harness::with_definition(def);
+    for store in [StoreId::steam(), StoreId::gog()] {
+        set_test_store(&mut h, store.clone());
+        let inst = h.instance(store.as_str());
+        let item = h.item(store.as_str(), &[("Data/A.esp", b"a")]);
+        h.add(&inst, &item);
+        assert_eq!(h.deploy(&inst).plugins().unwrap().added, ["A.esp"]);
+        assert!(h.copy_text(&inst).contains("*A.esp"));
+    }
+}
+
 #[test]
 fn toggling_an_unknown_plugin_or_a_missing_list_is_an_error() {
     let h = Harness::new();

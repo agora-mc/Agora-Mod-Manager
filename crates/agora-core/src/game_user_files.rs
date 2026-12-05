@@ -1978,7 +1978,7 @@ fn unreadable_session(
 fn unreadable_root_catch_up(ctx: &Ctx, instance_id: &str, error: String) -> FinishedRestore {
     let (game, store) = match crate::game_instance::get_manifest(ctx, instance_id) {
         Ok(manifest) => {
-            let store = crate::game_instance::session_store(&manifest.base, &manifest)
+            let store = crate::game_instance::recorded_store(&manifest)
                 .unwrap_or_else(|| StoreId::new("unknown").expect("valid fallback store id"));
             (manifest.game, store)
         }

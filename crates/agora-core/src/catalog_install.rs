@@ -1464,7 +1464,6 @@ fn compatibility_runtime(
     ctx: &Ctx,
     manifest: &GameInstanceManifest,
 ) -> LauncherResult<Option<RuntimeIdentity>> {
-    use crate::game_discovery::steam;
     use crate::game_wrap::instance_install;
 
     let Some(mut runtime) = instance_runtime(manifest) else {
@@ -1473,21 +1472,10 @@ fn compatibility_runtime(
     if runtime.store != StoreId::direct() {
         return Ok(Some(runtime));
     }
-    let roots = steam::roots::active(&ctx.paths)?;
-    let Ok((location, app_id)) = instance_install(ctx, manifest) else {
+    let Ok((location, _)) = instance_install(ctx, manifest) else {
         return Ok(Some(runtime));
     };
-    // An ambiguous answer (`Err`) means two Steam apps claim the folder: it is a Steam app
-    // either way, and a compatibility entry only needs the store. The app id picks which app a
-    // launch starts, which is `game_wrap`'s decision, not this one.
-    if !roots.is_empty()
-        && !matches!(
-            steam::adapter::app_at(&roots, &location, app_id.as_deref()),
-            Ok(None)
-        )
-    {
-        runtime.store = StoreId::steam();
-    }
+    runtime.store = crate::game_instance::effective_store(ctx, &runtime.store, &location)?;
     Ok(Some(runtime))
 }
 

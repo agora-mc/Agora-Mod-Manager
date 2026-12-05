@@ -1003,20 +1003,71 @@ pub fn is_minecraft_instance(ctx: &Ctx, id: &str) -> bool {
     .is_ok()
 }
 
-/// The store whose user-files session belongs to an instance: the pinned base's runtime, else the
-/// identity the manifest kept. Every check for "is this instance running" asks the same question,
-/// so a manifest without a runtime identity cannot hide a running game from one of them.
-pub(crate) fn session_store(
-    base: &BaseReference,
-    manifest: &GameInstanceManifest,
-) -> Option<agora_game_api::StoreId> {
-    match base {
+pub(crate) fn recorded_store(manifest: &GameInstanceManifest) -> Option<agora_game_api::StoreId> {
+    match &manifest.base {
         BaseReference::Pinned { runtime, .. } => Some(runtime.store.clone()),
         BaseReference::Unpinned { .. } => manifest
             .runtime_identity
             .as_ref()
             .map(|runtime| runtime.store.clone()),
     }
+}
+
+/// Use Steam for a folder-add install only if Steam lists the exact source directory. Two Steam
+/// apps claiming the directory still agree on the store; the hand-off resolves the app separately.
+pub fn effective_store(
+    ctx: &Ctx,
+    recorded: &agora_game_api::StoreId,
+    source: &Path,
+) -> crate::error::LauncherResult<agora_game_api::StoreId> {
+    use crate::game_discovery::steam;
+    use agora_game_api::StoreId;
+    if *recorded == StoreId::direct() {
+        let roots = steam::roots::active(&ctx.paths)?;
+        if !roots.is_empty() && !matches!(steam::adapter::app_at(&roots, source, None), Ok(None)) {
+            return Ok(StoreId::steam());
+        }
+    }
+    Ok(recorded.clone())
+}
+
+pub(crate) fn effective_instance_store(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+) -> Result<Option<agora_game_api::StoreId>, InstanceError> {
+    let store = recorded_store(manifest);
+    if let Some(recorded) = &store {
+        if *recorded == agora_game_api::StoreId::direct() {
+            // Keep the recorded identity when the source is unavailable, e.g. an unplugged drive.
+            if let Ok((source, _)) = crate::game_wrap::instance_install(ctx, manifest) {
+                return effective_store(ctx, recorded, &source)
+                    .map(Some)
+                    .map_err(|error| InstanceError::Other(error.to_string()));
+            }
+        }
+    }
+    Ok(store)
+}
+
+/// A stop or liveness query uses an existing journal's store even if the library was moved or
+/// the session predates store resolution. New sessions use the effective store.
+pub fn session_store(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+) -> Result<Option<agora_game_api::StoreId>, InstanceError> {
+    use agora_game_api::StoreId;
+    let recorded = recorded_store(manifest);
+    if recorded != Some(StoreId::direct()) {
+        return Ok(recorded);
+    }
+    for store in [StoreId::direct(), StoreId::steam()] {
+        if crate::game_user_files::status(ctx, &manifest.game, &store)?
+            .is_some_and(|session| session.instance == manifest.instance_id)
+        {
+            return Ok(Some(store));
+        }
+    }
+    effective_instance_store(ctx, manifest)
 }
 
 /// The Proton prefix an instance's game runs in, when it is a Steam game on Linux whose prefix
