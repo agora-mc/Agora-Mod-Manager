@@ -918,10 +918,9 @@ pub async fn run_backup(
 /// review it prints, because it is that command (MASTER_SPEC 34.7).
 ///
 /// The base member is the one the legacy three-way merge compared against: the
-/// instance's own pack baseline (§34.3). An instance with no member at all
-/// previews the first merge, which is what the older form of `pack update` does
-/// there; an instance whose base pack was detached has none to update, so the
-/// refusal names the command that does take a member.
+/// instance's own pack baseline (§34.3). An instance with no base — no pack at
+/// all, or only packs the player added — previews what `pack update
+/// <INSTANCE> <MRPACK>` does there, which is `pack add` of the archive.
 async fn pack_update_preview(
     ctx: &Ctx,
     instance: &str,
@@ -932,9 +931,13 @@ async fn pack_update_preview(
     if !dir.is_dir() {
         anyhow::bail!("Instance '{instance}' not found");
     }
-    let members = {
+    let base = {
         let conn = ctx.db_read_only()?;
-        agora_core::pack_state::read_instance(&dir, &conn, instance)?.members
+        agora_core::pack_state::read_instance(&dir, &conn, instance)?
+            .members
+            .into_iter()
+            .find(|member| member.role == agora_core::pack_state::PackRole::Base)
+            .map(|member| member.member_id)
     };
     let mut update = crate::cli_pack_merge::UpdateArgs {
         release: None,
@@ -942,25 +945,18 @@ async fn pack_update_preview(
         members: Vec::new(),
         file: None,
         allow_unverified: false,
+        local: Default::default(),
         change: crate::cli_pack_merge::ChangeFlags {
             dry_run: true,
             ..Default::default()
         },
     };
-    match members
-        .iter()
-        .find(|member| member.role == agora_core::pack_state::PackRole::Base)
-    {
+    match base {
         Some(base) => {
-            update.members = vec![base.member_id.clone()];
+            update.members = vec![base];
             update.file = Some(mrpack);
         }
-        None if members.is_empty() => update.members = vec![mrpack.display().to_string()],
-        None => anyhow::bail!(
-            "'{instance}' has no base pack whose update this could preview. Name the member: \
-             `agora pack update {instance} <MEMBER> --file {} --dry-run` (see `agora pack list {instance}`).",
-            mrpack.display()
-        ),
+        None => update.members = vec![mrpack.display().to_string()],
     }
     Box::pin(crate::cli_pack_merge::run(
         crate::cli_pack_merge::PackMergeCmd::Update(update),

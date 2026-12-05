@@ -3191,6 +3191,7 @@ export type PackIssue =
   | { kind: 'migrationUnavailable'; reason: string }
   | { kind: 'requiredDependency'; path: string; dependency: string; wrongVersion: boolean }
   | { kind: 'declaredIncompatibility'; path: string; incompatible: string }
+  | { kind: 'unverifiableIncompatibility'; path: string; incompatible: string }
   | { kind: 'cannotVerify'; path: string; dependency: string | null }
   | { kind: 'retainedDependency'; path: string; requiredBy: string; dependency: string }
   | { kind: 'providedIdCollision'; id: string; identities: ContentIdentity[] }

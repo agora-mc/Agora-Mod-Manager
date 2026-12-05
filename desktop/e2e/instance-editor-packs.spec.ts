@@ -94,6 +94,26 @@ function review(manyChanges: boolean, answered: boolean) {
   };
 }
 
+/** A review whose only problem is a declared break: `declaredIncompatibility` blocks
+ *  (the plan needs Apply anyway), `unverifiableIncompatibility` only warns. */
+function withBreak(
+  open: ReturnType<typeof review>,
+  kind: 'declaredIncompatibility' | 'unverifiableIncompatibility',
+  selected: boolean,
+) {
+  const blocking = kind === 'declaredIncompatibility';
+  return {
+    ...open,
+    plan: {
+      ...open.plan,
+      applicable: blocking ? selected : true,
+      broken: blocking,
+      issues: [{ kind, path: 'mods/sodium.jar', incompatible: 'iris' }],
+      decisions: blocking ? [{ kind: 'applyAnyway', selected }] : [],
+    },
+  };
+}
+
 interface MockOptions {
   members?: unknown;
   manyChanges?: boolean;
@@ -109,6 +129,8 @@ interface MockOptions {
   planDelayMs?: number;
   /** The plan also asks how to take a pack made for another version. */
   pinQuestion?: boolean;
+  /** The plan's only problem is this declared break. */
+  breakIssue?: 'declaredIncompatibility' | 'unverifiableIncompatibility';
   /** The rows the Mods list shows. */
   content?: unknown[];
   /** The catalog's packs, as Browse lists them. */
@@ -213,8 +235,8 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
             const reviewId = String(args.reviewId);
             const revision = (revisions.get(reviewId) ?? 0) + 1;
             revisions.set(reviewId, revision);
-            const choices = args.choices as { sameMod?: unknown[]; pinMismatch?: string };
-            const answered = (choices.sameMod ?? []).length > 0;
+            const choices = args.choices as { sameMod?: unknown[]; pinMismatch?: string; applyAnyway?: boolean };
+            const answered = (choices.sameMod ?? []).length > 0 || choices.applyAnyway === true;
             const base = answered ? params.reviews.answered : params.reviews.open;
             return Promise.resolve({ reviewId, revision, ...(withPin(base, choices.pinMismatch ?? null) as object) });
           }
@@ -257,7 +279,12 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
       detail: INSTANCE_DETAIL,
       members: options.members ?? MEMBERS,
       membersAfterApply: options.membersAfterApply ?? null,
-      reviews: { open: review(!!options.manyChanges, false), answered: review(!!options.manyChanges, true) },
+      reviews: options.breakIssue
+        ? {
+            open: withBreak(review(!!options.manyChanges, false), options.breakIssue, false),
+            answered: withBreak(review(!!options.manyChanges, false), options.breakIssue, true),
+          }
+        : { open: review(!!options.manyChanges, false), answered: review(!!options.manyChanges, true) },
       staleFirstApply: !!options.staleFirstApply,
       failFirstApply: !!options.failFirstApply,
       settingDelayMs: options.settingDelayMs ?? 0,
@@ -532,6 +559,32 @@ test.describe('more ways to update', () => {
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByRole('button', { name: 'Change it while the game runs' })).toBeVisible();
     await expect(dialog.getByRole('button', { name: 'Use them without a check' })).toHaveCount(0);
+  });
+
+  test('a break whose range holds is a problem the player must accept', async ({ page }) => {
+    await installPacksMock(page, { breakIssue: 'declaredIncompatibility' });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    const problems = dialog.getByTestId('pack-review-problems');
+    await expect(problems).toContainText('sodium.jar says it does not work with iris');
+    await expect(dialog.getByTestId('pack-review-apply')).toBeDisabled();
+    await problems.getByRole('checkbox', { name: /Apply anyway/ }).check();
+    await expect(dialog.getByTestId('pack-review-apply')).toBeEnabled();
+    const replans = await callsOf(page, 'pack_replan');
+    expect(replans[replans.length - 1].choices).toMatchObject({ applyAnyway: true });
+  });
+
+  test('a break Agora cannot check is a warning that never stops the change', async ({ page }) => {
+    await installPacksMock(page, { breakIssue: 'unverifiableIncompatibility' });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByTestId('pack-review-warnings')).toContainText(
+      "sodium.jar says it breaks some versions of iris. Agora can't tell whether yours is one of them.",
+    );
+    await expect(dialog.getByTestId('pack-review-problems')).toHaveCount(0);
+    await expect(dialog.getByTestId('pack-review-apply')).toBeEnabled();
   });
 
   test('a running game rules out moving the instance, and adapting still works', async ({ page }) => {

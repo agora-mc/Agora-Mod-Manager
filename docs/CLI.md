@@ -710,7 +710,7 @@ Minecraft only loads data packs from inside a world, so Agora copies enabled dat
 | `agora pack update <INSTANCE> <MEMBER> --file <ARCHIVE> [flags]` | Update one member from a local archive |
 | `agora pack remove <INSTANCE> <MEMBER> [flags]` | Remove a merged member, putting back the files it displaced |
 | `agora pack detach <INSTANCE> <MEMBER> [flags]` | Stop tracking a merged member but keep everything it installed |
-| `agora pack update <INSTANCE> <MRPACK> [flags]` | The older form: update the base pack from a newer .mrpack |
+| `agora pack update <INSTANCE> <MRPACK> [flags]` | The older form: update the base pack from a newer .mrpack, or add it exactly as `pack add` does when the instance has no base |
 | `agora migrate-data --from <PATH>` | Plan migration from an older CLI data root |
 | `agora migrate-data --from <PATH> --yes` | Execute the migration |
 
@@ -998,7 +998,7 @@ agora pack update <INSTANCE> <MRPACK> --yes
 
 `mod pin` keeps one installed file out of update checks, and `mod unpin` lets it be offered again. Pins are stored in the instance manifest. `mod changelog` prints what changed between the installed file and its pending update, from the signed registry. It reports when there is no newer version or when the source published no changelog.
 
-`pack update-preview` is the older name for `pack update <INSTANCE> <MEMBER> --file <MRPACK> --dry-run`: it prints that command's own review for the instance's base pack and changes nothing. An instance with no pack at all previews the first merge, which is what `pack update <INSTANCE> <MRPACK>` makes there; one whose base pack was detached has no base to preview, and the refusal names `pack update` and the member to give it. The review, its answers and the apply are the next section's.
+`pack update-preview` is the older name for `pack update <INSTANCE> <MEMBER> --file <MRPACK> --dry-run`: it prints that command's own review for the instance's base pack and changes nothing. An instance with no base — no pack at all, or only packs added later — previews what `pack update <INSTANCE> <MRPACK>` does there, which is `pack add` of the archive. The review, its answers and the apply are the next section's.
 
 ### Merging packs into an instance
 
@@ -1037,7 +1037,7 @@ When a local file has the same declared pack name as an installed local member, 
 
 Without `--yes` a changing command prints the review and writes nothing. Look-alike questions need `--same-mod`, and broken plans need `--allow-broken`. When an add or update changes the runtime pins, choose `--migrate` or `--adapt` to get an applicable review. A loader-family change offers only `--adapt`. A migration review includes pins and dependencies that could break other members or personal mods. Unavailable mods are omitted from an adapted member, and its later updates use the recorded target runtime.
 
-`pack update` replaces one member's baseline and runs the same merge for it. A catalog release member updates to the newest locked release, and a recipe member resolves the recipe again. Use `--release <R>` with one catalog member to choose a release, including when moving a recipe member to a release. Local members need `--file`. With no member named, `pack update` updates every member from its source. The older form `pack update <INSTANCE> <MRPACK>` updates the instance's base pack or adds it as the first pack. `pack update-preview <INSTANCE> <MRPACK>` prints that review for the base pack and changes nothing.
+`pack update` replaces one member's baseline and runs the same merge for it. A catalog release member updates to the newest locked release, and a recipe member resolves the recipe again. Use `--release <R>` with one catalog member to choose a release, including when moving a recipe member to a release. Local members need `--file`. With no member named, `pack update` updates every member from its source. The older form `pack update <INSTANCE> <MRPACK>` updates the instance's base pack; on an instance with no base it adds the archive exactly as `pack add` does, as a merged member it also asks its same-name question about, so `--update-member` and `--new-member` work there too. `pack update-preview <INSTANCE> <MRPACK>` prints that review for the base pack and changes nothing.
 
 `pack remove` drops a merged member: content no other member wants goes, and a path that two sources wrote gets its next layer back, from the bytes kept in the instance's `.agora-displaced/` folder. Only the pack an instance was created from is its base, so a pack added with `pack add` — including the first one on an instance with no packs — is a merged member `pack remove` takes back. The base pack cannot be removed; `pack detach` is how its content stays as the player's own — the member is dropped and everything it installed is kept.
 
