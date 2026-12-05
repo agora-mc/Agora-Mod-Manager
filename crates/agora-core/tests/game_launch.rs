@@ -161,7 +161,11 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         .with_clock(clock.clone());
     agora_core::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
     let create = |store: &str, pinned: bool| {
-        let install_dir = tmp.path().join(store).join("Stock Game");
+        let install_dir = if store == "direct" {
+            tmp.path().join("Library/steamapps/common/Stock Game")
+        } else {
+            tmp.path().join(store).join("Stock Game")
+        };
         std::fs::create_dir_all(&install_dir).unwrap();
         std::fs::write(install_dir.join("Game.exe"), b"game").unwrap();
         let mut install = make_test_install(
@@ -309,6 +313,102 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
     let pending = game_wrap::take_pending(&ctx).unwrap();
     assert_eq!(pending.instance_id, steam);
     assert!(pending.plain);
+
+    use agora_core::game_discovery::{self, steam::roots};
+
+    let direct = create("direct", true);
+    let install = tmp.path().join("Library/steamapps/common/Stock Game");
+    custom_folders::add_folder(&ctx.paths, &ctx.games, install.to_str().unwrap()).unwrap();
+    let invalid = tmp.path().join("not-steam");
+    std::fs::create_dir_all(invalid.join("config")).unwrap();
+    assert!(roots::connect(&ctx.paths, &invalid).is_err());
+
+    let steamapps = launcher.root.join("steamapps");
+    std::fs::create_dir_all(&steamapps).unwrap();
+    std::fs::create_dir_all(launcher.root.join("config")).unwrap();
+    let library = tmp.path().join("Library");
+    let library_path = library.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        steamapps.join("libraryfolders.vdf"),
+        format!(r#""libraryfolders" {{ "1" {{ "path" "{library_path}" }} }}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        library.join("steamapps/appmanifest_4250000042.acf"),
+        r#""AppState" { "appid" "4250000042" "name" "Stock Game" "StateFlags" "4" "installdir" "Stock Game" }"#,
+    )
+    .unwrap();
+    std::fs::remove_file(&other).unwrap();
+    let other_config = other.parent().unwrap();
+    std::fs::remove_dir(other_config).unwrap();
+    std::fs::remove_dir(other_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        file.with_file_name("localconfig.vdf"),
+        r#""UserLocalConfigStore" { "apps" { "4250000042" { "LaunchOptions" "agora games wrap %command%" } } }"#,
+    )
+    .unwrap();
+    roots::connect(&ctx.paths, &launcher.root).unwrap();
+    assert!(roots::status(&ctx.paths)
+        .unwrap()
+        .iter()
+        .any(|root| { root.source == roots::RootSource::Connected && root.valid }));
+    let detector = game_discovery::volume::VolumeDetector::new();
+    let fixture = game_discovery::steam::SteamAdapter::discover_from(&launcher.root, &detector);
+    assert_eq!(fixture.installs.len(), 1, "{:?}", fixture.warnings);
+    let inventory = game_discovery::discover_with_folders(&ctx.paths);
+    let stock: Vec<_> = inventory
+        .installs
+        .iter()
+        .filter(|entry| {
+            entry.name == "Stock Game"
+                && agora_core::game_user_files::paths_eq_exact(
+                    &entry.location.canonicalize().unwrap(),
+                    &install.canonicalize().unwrap(),
+                )
+        })
+        .collect();
+    assert_eq!(stock.len(), 1);
+    assert_eq!(stock[0].store, StoreId::steam());
+    let connected_launcher = FakeSteam {
+        root: invalid,
+        urls: Mutex::default(),
+    };
+    assert_eq!(
+        game_wrap::start_via_steam_with(&ctx, &folder, &connected_launcher, false)
+            .unwrap()
+            .app_id,
+        "2309737967"
+    );
+    assert_eq!(game_wrap::take_pending(&ctx).unwrap().instance_id, folder);
+    let status = game_wrap::launch_status(&ctx, &direct).unwrap();
+    assert_eq!(status.app_id, "4250000042");
+    assert!(status.wrapper_present);
+    connected_launcher.urls.lock().unwrap().clear();
+    game_wrap::start_via_steam_with(&ctx, &direct, &connected_launcher, false).unwrap();
+    assert_eq!(
+        *connected_launcher.urls.lock().unwrap(),
+        ["steam://rungameid/4250000042"]
+    );
+    assert_eq!(
+        game_wrap::take_pending(&ctx).unwrap().route,
+        game_wrap::PendingRoute::Steam
+    );
+
+    roots::disconnect(&ctx.paths, &launcher.root).unwrap();
+    assert!(matches!(
+        game_wrap::start_via_steam_with(&ctx, &folder, &connected_launcher, false),
+        Err(WrapError::NotSteam(_))
+    ));
+    assert!(matches!(
+        game_wrap::start_via_steam_with(&ctx, &direct, &connected_launcher, false),
+        Err(WrapError::NotSteam(_))
+    ));
+    assert!(!game_discovery::discover_with_folders(&ctx.paths)
+        .installs
+        .iter()
+        .any(|entry| entry.store == StoreId::steam() && entry.name == "Stock Game"));
+    custom_folders::remove_folder(&ctx.paths, install.to_str().unwrap()).unwrap();
+    assert!(install.join("Game.exe").is_file());
 }
 
 fn write_shortcuts(path: &Path, install: &Path, shortcuts: &[(u32, &str, &str)]) {

@@ -23,6 +23,7 @@ function answer(overrides: Record<string, unknown> = {}) {
     }
     if (command === 'games_support_list') return rows;
     if (command === 'games_list') return { games: [] };
+    if (command === 'games_steam_status') return [];
     if (command === 'list_official_plugins') return { plugins: [], unavailableReason: null };
     if (command === 'games_support_set_enabled') return null;
     if (command === 'get_setting') return null;

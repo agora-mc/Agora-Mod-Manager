@@ -170,6 +170,7 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
       // game's exe icon; null means "this game has none".
       const replies: Record<string, unknown> = {
         games_support_list: null,
+        games_steam_status: [],
         games_icon: null,
         // A game instance's own image; null means it has none and shows its generated tile.
         games_instance_icon: null,

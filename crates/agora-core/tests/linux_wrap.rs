@@ -219,13 +219,38 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_source(false)
+    }
+
+    fn with_source(direct: bool) -> Self {
         let tmp = tempfile::Builder::new()
             .prefix("agora-linux-wrap-")
             .tempdir_in("/tmp")
             .expect("a Linux temp folder under /tmp");
         let def = test_definition();
         let ctx = create_context(&tmp, &def);
-        let install = install_fixture(&tmp, &def);
+        let mut install = install_fixture(&tmp, &def);
+        if direct {
+            install.install_id = InstallId::new("direct:wrap-test").unwrap();
+            install.discovered.store = StoreId::direct();
+            install.discovered.product = "wrap-test".into();
+            if let RuntimeResolution::Identified { runtime, .. } = &mut install.runtime {
+                runtime.store = StoreId::direct();
+            }
+            let root = tmp.path().join("Steam");
+            std::fs::create_dir(root.join("config")).unwrap();
+            std::fs::write(
+                root.join("steamapps/libraryfolders.vdf"),
+                r#""libraryfolders" {}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("steamapps/appmanifest_4242.acf"),
+                r#""AppState" { "appid" "4242" "name" "Wrap Test Game" "StateFlags" "4" "installdir" "Wrap Test Game" }"#,
+            )
+            .unwrap();
+            agora_core::game_discovery::steam::roots::connect(&ctx.paths, &root).unwrap();
+        }
         let instance = create(
             &ctx,
             &install,
@@ -302,6 +327,23 @@ impl Fixture {
             instances: None,
         }
     }
+}
+
+#[test]
+fn the_wrapper_uses_the_steam_prefix_for_a_pinned_direct_base() {
+    let _serial = serial();
+    let fixture = Fixture::with_source(true);
+    fixture.pending();
+    std::fs::rename(&fixture.prefix, fixture.prefix.with_file_name("moved-pfx")).unwrap();
+    std::env::set_var("SteamAppId", "4242");
+    let host = QuickJsHost::new();
+    let live = fixture.live(&[], &[], &host);
+    let error = game_wrap::wrap(&fixture.ctx, &live, &["/bin/false".into()]).unwrap_err();
+    assert!(
+        matches!(error, WrapError::Prefix(ref reason)
+        if reason.contains("compatdata/4242/pfx") && reason.contains("missing")),
+        "{error}"
+    );
 }
 
 /// The CLI and the desktop share this dispatch. A Steam instance must be handed to Steam, with

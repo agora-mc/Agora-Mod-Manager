@@ -419,12 +419,7 @@ pub(crate) fn run_instance_launch_command(
             }
             agora_game_api::BaseReference::Unpinned { install, .. } => {
                 let report = agora_core::game_discovery::discover_with_folders(&ctx.paths);
-                let matching = report.installs.iter().find(|discovered| {
-                    agora_core::game_registry::make_install_id(
-                        &discovered.store,
-                        &discovered.product,
-                    ) == *install
-                });
+                let matching = report.install_for_id(&ctx.paths, install);
                 let Some(discovered) = matching else {
                     if json {
                         let out = serde_json::json!({

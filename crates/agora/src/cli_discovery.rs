@@ -3,6 +3,7 @@
 
 use agora_core::ctx::Ctx;
 use agora_core::game_discovery::custom_folders;
+use agora_core::game_discovery::steam::roots;
 use agora_game_api::InstallId;
 use clap::Subcommand;
 
@@ -20,6 +21,44 @@ pub enum FolderCmd {
     },
     /// List the folders you added, and whether each is still there.
     List,
+}
+
+#[derive(Subcommand)]
+pub enum SteamCmd {
+    /// Show found and connected Steam roots.
+    Status,
+    /// Remember an additional Steam client folder.
+    Connect { folder: std::path::PathBuf },
+    /// Forget a connected Steam client folder.
+    Disconnect { folder: std::path::PathBuf },
+}
+
+pub fn run_games_steam(action: SteamCmd, ctx: &Ctx, json: bool) -> anyhow::Result<()> {
+    match action {
+        SteamCmd::Status => {}
+        SteamCmd::Connect { folder } => roots::connect(&ctx.paths, &folder)?,
+        SteamCmd::Disconnect { folder } => roots::disconnect(&ctx.paths, &folder)?,
+    }
+    let status = roots::status(&ctx.paths)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else if status.is_empty() {
+        println!("Steam: not found");
+    } else {
+        for root in status {
+            let source = match root.source {
+                roots::RootSource::Found => "found",
+                roots::RootSource::Connected => "connected",
+            };
+            let layout = if root.valid {
+                "valid layout"
+            } else {
+                "missing Steam layout"
+            };
+            println!("{} ({source}, {layout})", root.path.display());
+        }
+    }
+    Ok(())
 }
 
 pub fn run_games_folder(action: FolderCmd, ctx: &Ctx, json: bool) -> anyhow::Result<()> {
