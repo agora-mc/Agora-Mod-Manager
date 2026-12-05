@@ -14,7 +14,17 @@ import { listBases, removeBase, type BaseSummary, type DamagedBaseSummary } from
 import { BaseCard } from './BaseCard';
 import { BuildBaseDialog } from './BuildBaseDialog';
 import { DamagedBaseCard } from './DamagedBaseCard';
-import { DAMAGED_REMOVE_BODY, DAMAGED_TITLE } from './basesText';
+import { DAMAGED_REMOVE_BODY, DAMAGED_TITLE, FORGET_OFFLINE_BODY, removeConfirmBody } from './basesText';
+
+/** A removal the backend refused with `base_offline`: the drive is not connected, so only the
+ *  record can go. The base's own card keeps saying which drive it is on. */
+const BASE_OFFLINE = 'base_offline';
+
+interface RemovedBase {
+  baseId: string;
+  store: string;
+  version: string;
+}
 
 type Load =
   | { status: 'loading' }
@@ -38,6 +48,9 @@ export function BasesSection({ gameId, gameName, frame }: BasesSectionProps) {
   const [load, setLoad] = useState<Load>({ status: 'loading' });
   const [notice, setNotice] = useState<string | null>(null);
   const [buildOpen, setBuildOpen] = useState(false);
+  /** The base whose removal was refused because its drive is not connected, if any. */
+  const [offlineOffer, setOfflineOffer] = useState<RemovedBase | null>(null);
+  const [forgetting, setForgetting] = useState(false);
   const latest = useRef(0);
   const { confirm } = useConfirm();
 
@@ -59,8 +72,17 @@ export function BasesSection({ gameId, gameName, frame }: BasesSectionProps) {
     refresh();
   }, [refresh]);
 
-  /** Asks first, then removes. The backend refuses, and names the instances, while any uses the base. */
-  async function remove(baseId: string, confirmation: { title: string; body: string }, done: string) {
+  /**
+   * Asks first, then removes. The backend refuses, and names the instances, while any uses the
+   * base; a base on a drive that is not connected is refused with `base_offline`, and the offer
+   * to forget only its record replaces the failure message.
+   */
+  async function remove(
+    baseId: string,
+    confirmation: { title: string; body: string },
+    done: string,
+    offline: RemovedBase | null = null,
+  ) {
     const ok = await confirm({
       title: confirmation.title,
       body: confirmation.body,
@@ -70,12 +92,34 @@ export function BasesSection({ gameId, gameName, frame }: BasesSectionProps) {
     if (!ok) return;
     try {
       const reply = await removeBase(baseId);
+      setOfflineOffer(null);
       // A warning is about what the removal could not check, not a failure: say both.
       setNotice([done, ...reply.warnings].join(' '));
       refresh();
     } catch (error: unknown) {
+      if (isGamesError(error) && error.code === BASE_OFFLINE) {
+        // The backend's message names the CLI flag for this; the offer says it in plain words.
+        setOfflineOffer(offline ?? { baseId, store: '', version: '' });
+        setNotice(null);
+        return;
+      }
       // The backend names the instances that still use the base; show its message as it is.
       setNotice(isGamesError(error) ? error.message : 'Agora could not remove the base. Try again.');
+    }
+  }
+
+  /** Drop Agora's record of a base on a disconnected drive. Its files are left on that drive. */
+  async function forgetOffline(base: RemovedBase) {
+    setForgetting(true);
+    try {
+      const reply = await removeBase(base.baseId, { forgetOffline: true });
+      setOfflineOffer(null);
+      setNotice([`Forgot the ${base.store} ${base.version} base. Its files stay on that drive.`, ...reply.warnings].join(' '));
+      refresh();
+    } catch (error: unknown) {
+      setNotice(isGamesError(error) ? error.message : 'Agora could not forget the base. Try again.');
+    } finally {
+      setForgetting(false);
     }
   }
 
@@ -84,9 +128,10 @@ export function BasesSection({ gameId, gameName, frame }: BasesSectionProps) {
       base.baseId,
       {
         title: `Remove the ${base.store} ${base.version} base?`,
-        body: 'Its folder and record are deleted. The game in your store is not touched, and you can build the base again later.',
+        body: removeConfirmBody(base),
       },
       `Removed the ${base.store} ${base.version} base.`,
+      { baseId: base.baseId, store: base.store, version: base.version },
     );
   }
 
@@ -115,6 +160,24 @@ export function BasesSection({ gameId, gameName, frame }: BasesSectionProps) {
           <p role="status" className="rounded-lg border border-border bg-muted/40 p-3 text-sm">
             {notice}
           </p>
+        )}
+
+        {offlineOffer !== null && (
+          <div
+            className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm"
+            data-testid="base-offline-offer"
+          >
+            <p>{FORGET_OFFLINE_BODY}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={forgetting}
+              onClick={() => void forgetOffline(offlineOffer)}
+            >
+              Forget it anyway
+            </Button>
+          </div>
         )}
 
         {load.status === 'loading' && (

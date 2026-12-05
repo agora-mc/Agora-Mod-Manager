@@ -8,10 +8,14 @@ import {
   describeProblem,
   describeUsers,
   diskText,
+  FORGET_OFFLINE_BODY,
   gameWritesNote,
   linkedWarning,
+  offlineDriveText,
+  offlineUnverifiedNote,
   progressPercent,
   progressText,
+  removeConfirmBody,
   verifySummary,
 } from './basesText';
 
@@ -24,6 +28,8 @@ const base: BaseSummary = {
   mode: 'linked',
   location: 'D:/AgoraBases/skyrim-se_steam_1.6.1170_nobuild',
   present: true,
+  state: 'present',
+  offlineRoot: null,
   fileCount: 117,
   linkedFileCount: 40,
   linkedBytes: 16 * 1024 ** 3,
@@ -74,6 +80,48 @@ describe('diskText', () => {
 
   it('says what a linked base shares with the store install', () => {
     expect(diskText(base)).toBe('Holds 200 MB of its own and shares 16 GB with the store install, which takes no extra space.');
+  });
+});
+
+describe('a base on a drive that is not connected', () => {
+  const offline: BaseSummary = {
+    ...base,
+    present: false,
+    state: 'offline',
+    offlineRoot: { path: 'E:/AgoraBases', unverified: false },
+  };
+  const missing: BaseSummary = { ...base, present: false, state: 'missing' };
+
+  it('names the drive the base is on, not a missing folder', () => {
+    expect(offlineDriveText(offline)).toBe("On a drive that isn't connected: E:/AgoraBases");
+  });
+
+  it('says nothing about a drive for a base that is present or gone from an online drive', () => {
+    expect(offlineDriveText(base)).toBeNull();
+    expect(offlineDriveText(missing)).toBeNull();
+  });
+
+  it("says Agora cannot confirm the drive when the root was registered before devices were recorded", () => {
+    expect(offlineUnverifiedNote(offline)).toBeNull();
+    expect(offlineUnverifiedNote({ ...offline, offlineRoot: { path: 'E:/AgoraBases', unverified: true } }))
+      .toBe("Agora can't confirm this is the same drive.");
+    expect(offlineUnverifiedNote(base)).toBeNull();
+  });
+
+  it('offers to forget the record, and says the files stay on that drive', () => {
+    expect(FORGET_OFFLINE_BODY).toBe(
+      'Agora forgets this base. Its files stay on that drive; delete them yourself if you want the space back.',
+    );
+  });
+
+  it('does not promise to delete a folder it cannot reach when removal is confirmed', () => {
+    expect(removeConfirmBody(base)).toBe(
+      'Its folder and record are deleted. The game in your store is not touched, and you can build the base again later.',
+    );
+    expect(removeConfirmBody(offline)).toBe(
+      'Agora cannot reach its folder while the drive is not connected, so it can only forget the record. '
+        + 'Its files stay on that drive.',
+    );
   });
 });
 

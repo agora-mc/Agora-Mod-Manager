@@ -62,6 +62,8 @@ const usedBase = {
   mode: 'linked',
   location: 'D:/AgoraBases/skyrim-se_steam_1.6.1170_nobuild',
   present: true,
+  state: 'present',
+  offlineRoot: null,
   fileCount: 117,
   linkedFileCount: 40,
   linkedBytes: 16 * GB,
@@ -81,6 +83,16 @@ const spareBase = {
   linkedFileCount: 0,
   skippedCount: 0,
   usedBy: [],
+};
+
+/** A base built on a drive that is not connected: Agora knows the folder, and cannot reach it. */
+const offlineBase = {
+  ...spareBase,
+  baseId: 'skyrim-se_steam_1.6.1170_nobuild_drive',
+  location: 'E:/AgoraBases/skyrim-se_steam_1.6.1170_nobuild_drive',
+  present: false,
+  state: 'offline',
+  offlineRoot: { path: 'E:/AgoraBases', unverified: false },
 };
 
 const cleanQuick = {
@@ -210,6 +222,74 @@ test('removing an unused base asks first, then removes it and says so', async ({
   await expect(dialog.getByText('Remove the steam 1.6.1170 base?')).toBeVisible();
   await dialog.getByRole('button', { name: 'Remove base' }).click();
   await expect(page.getByRole('status').filter({ hasText: 'Removed the steam 1.6.1170 base.' })).toBeVisible();
+});
+
+test('a base on a drive that is not connected names the drive, and its removal offers to forget the record', async ({ page }) => {
+  await boot(page, {
+    games_base_list: { bases: [offlineBase], damaged: [] },
+    games_base_remove: { baseId: offlineBase.baseId, status: 'removed', warnings: [] },
+  });
+  // The backend keeps a base it cannot reach unless the player asks to forget it, and says so.
+  await page.addInitScript(() => {
+    interface Internals {
+      invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+      __removes: Record<string, unknown>[];
+    }
+    const internals = (window as unknown as { __TAURI_INTERNALS__: Internals }).__TAURI_INTERNALS__;
+    const original = internals.invoke;
+    internals.__removes = [];
+    internals.invoke = (command, args) => {
+      if (command !== 'games_base_remove') return original(command, args);
+      internals.__removes.push(args ?? {});
+      if (args?.forgetOffline === true) return original(command, args);
+      return Promise.reject({
+        code: 'base_offline',
+        message: 'the base is on a drive that is not connected at E:/AgoraBases. '
+          + 'To forget only its record, run games base remove with --forget-offline',
+      });
+    };
+  });
+  await openBases(page);
+
+  const card = page.getByTestId('base-card');
+  await expect(card).toContainText("On a drive that isn't connected: E:/AgoraBases");
+  await expect(card).not.toContainText('The base folder is missing');
+  await expect(card.getByText('Folder missing')).toHaveCount(0);
+  // A base Agora cannot reach cannot be checked either.
+  await expect(card.getByRole('button', { name: 'Check base (quick)' })).toBeDisabled();
+  await expect(card.getByRole('button', { name: 'Check every file (full)' })).toBeDisabled();
+
+  await card.getByRole('button', { name: 'Remove base' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('can only forget the record');
+  await dialog.getByRole('button', { name: 'Remove base' }).click();
+
+  const offer = page.getByTestId('base-offline-offer');
+  await expect(offer).toContainText(
+    'Agora forgets this base. Its files stay on that drive; delete them yourself if you want the space back.',
+  );
+  // The desktop never tells a player to run a CLI command.
+  await expect(offer).not.toContainText('--forget-offline');
+  await offer.getByRole('button', { name: 'Forget it anyway' }).click();
+
+  await expect(page.getByRole('status').filter({ hasText: 'Forgot the steam 1.6.1170 base. Its files stay on that drive.' })).toBeVisible();
+  expect(
+    await page.evaluate(() => (window as unknown as { __TAURI_INTERNALS__: { __removes: unknown[] } }).__TAURI_INTERNALS__.__removes),
+  ).toEqual([{ baseId: offlineBase.baseId }, { baseId: offlineBase.baseId, forgetOffline: true }]);
+});
+
+test("an offline root registered before drives were recorded says Agora cannot confirm the drive", async ({ page }) => {
+  await boot(page, {
+    games_base_list: {
+      bases: [{ ...offlineBase, offlineRoot: { path: 'E:/AgoraBases', unverified: true } }],
+      damaged: [],
+    },
+  });
+  await openBases(page);
+
+  const card = page.getByTestId('base-card');
+  await expect(card).toContainText("On a drive that isn't connected: E:/AgoraBases");
+  await expect(card).toContainText("Agora can't confirm this is the same drive.");
 });
 
 test('cancelling the removal keeps the base', async ({ page }) => {

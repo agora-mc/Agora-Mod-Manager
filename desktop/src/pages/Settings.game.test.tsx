@@ -39,6 +39,8 @@ const skyrimBases = {
     mode: 'copied',
     location: 'E:/AgoraBases/skyrim-se-1',
     present: true,
+    state: 'present',
+    offlineRoot: null,
     fileCount: 3,
     linkedFileCount: 0,
     linkedBytes: 0,
