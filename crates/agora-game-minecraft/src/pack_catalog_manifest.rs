@@ -60,11 +60,10 @@ impl Sources for LiveSources<'_> {
     }
 
     fn fetch_overrides(&self, url: &str) -> LauncherResult<Vec<u8>> {
-        crate::host_http::blocking_checked_get_bytes(
-            self.0.http(),
-            crate::host_http::ClientCategory::GitHub,
-            url,
-        )
+        // An overrides archive is a release asset — the zip a pack author attached — not a
+        // document. It goes through the same file path as a mod, so it gets a file's size cap and
+        // a transfer's time budget instead of the 10 MiB a GitHub JSON reply is allowed.
+        self.fetch_mod(url)
     }
 }
 
@@ -342,4 +341,30 @@ fn stage_overrides(
 
 fn override_destination(name: &str) -> &str {
     name.strip_prefix("overrides/").unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An overrides archive is the same kind of thing as a mod file: a release asset, not a
+    /// document. The two routes refuse a bad URL in different places, so the error says which one
+    /// ran — the asset route refuses the URL before any policy (`ERR_UNTRUSTED_SOURCE`), the
+    /// document route refuses it inside the URL policy (`ERR_INVALID_URL`). No network is touched
+    /// either way, and a pack whose overrides archive is over 10 MiB is what this decides.
+    #[test]
+    fn the_overrides_archive_is_fetched_like_a_mod_file() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Ctx::for_testing(root.path().to_owned());
+        let sources = LiveSources(&ctx);
+        let bad = "not a url";
+        assert_eq!(
+            sources.fetch_overrides(bad).unwrap_err().code(),
+            "ERR_UNTRUSTED_SOURCE"
+        );
+        assert_eq!(
+            sources.fetch_mod(bad).unwrap_err().code(),
+            "ERR_UNTRUSTED_SOURCE"
+        );
+    }
 }
