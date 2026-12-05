@@ -13,6 +13,8 @@ vi.mock('./api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./api')>()),
   installCatalogEntry,
 }));
+const showToast = vi.hoisted(() => vi.fn());
+vi.mock('@/components/Toast', () => ({ showToast }));
 
 import { ManualDownloadDialog } from './ManualDownloadDialog';
 
@@ -58,6 +60,7 @@ describe('ManualDownloadDialog', () => {
     pickOpenFile.mockReset();
     openExternalUrl.mockReset();
     installCatalogEntry.mockReset();
+    showToast.mockReset();
   });
 
   it('says where the mod is, what to do, and offers the page and the file picker', () => {
@@ -127,7 +130,8 @@ describe('ManualDownloadDialog', () => {
         hash: { sha256: 'a'.repeat(64), verified: false, basis: 'not verified', confirmedPast: null },
       });
     const onInstalled = vi.fn();
-    renderDialog({ onInstalled });
+    const onOpenChange = vi.fn();
+    renderDialog({ onInstalled, onOpenChange });
 
     fireEvent.click(screen.getByRole('button', { name: 'Choose file…' }));
     const notice = await screen.findByTestId('manual-no-checksum');
@@ -139,7 +143,7 @@ describe('ManualDownloadDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Install' }));
-    await screen.findByTestId('manual-installed');
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(installCatalogEntry).toHaveBeenLastCalledWith(
       expect.objectContaining({ filePath: FILE, confirmNoChecksum: true }),
     );
@@ -175,7 +179,8 @@ describe('ManualDownloadDialog', () => {
         storedSize: 100,
         hash: { sha256: 'a'.repeat(64), verified: false, basis: 'not verified', confirmedPast: null },
       });
-    renderDialog();
+    const onOpenChange = vi.fn();
+    renderDialog({ onOpenChange });
 
     fireEvent.click(screen.getByRole('button', { name: 'Choose file…' }));
     const notice = await screen.findByTestId('manual-wrong-name');
@@ -184,7 +189,7 @@ describe('ManualDownloadDialog', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Install anyway' }));
-    await screen.findByTestId('manual-installed');
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(installCatalogEntry).toHaveBeenLastCalledWith(
       expect.objectContaining({ filePath: 'D:/Downloads/something-else.zip', installAnyway: true }),
     );
@@ -238,5 +243,55 @@ describe('ManualDownloadDialog', () => {
     await waitFor(() => expect(pickOpenFile).toHaveBeenCalled());
     expect(installCatalogEntry).not.toHaveBeenCalled();
     expect(screen.queryByTestId('manual-error')).not.toBeInTheDocument();
+  });
+
+  const placed = {
+    state: 'placed',
+    itemId: entry.id,
+    itemName: entry.name,
+    instanceId: 'inst-1',
+    source: `the page at ${entry.pageUrl}`,
+    fileName: 'Address Library-32444-1.6.1170-1700000000.zip',
+    release: null,
+    size: 100,
+    frameworks: [],
+    unmetFrameworks: [],
+    warnings: [] as string[],
+    contentItemId: 'content-1',
+    mountPath: 'Data',
+    storedSize: 100,
+    hash: { sha256: 'a'.repeat(64), verified: false, basis: 'not verified', confirmedPast: null },
+  };
+
+  it('closes the dialog and shows the app toast when the install has nothing to say', async () => {
+    pickOpenFile.mockResolvedValue(FILE);
+    installCatalogEntry.mockResolvedValueOnce(placed);
+    const onOpenChange = vi.fn();
+    const onInstalled = vi.fn();
+    renderDialog({ onOpenChange, onInstalled });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file…' }));
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(showToast).toHaveBeenCalledWith('Installed Address Library for SKSE Plugins.');
+    expect(onInstalled).toHaveBeenCalled();
+    expect(screen.queryByTestId('manual-installed')).not.toBeInTheDocument();
+  });
+
+  it('stays open to show the warnings an install carried', async () => {
+    pickOpenFile.mockResolvedValue(FILE);
+    installCatalogEntry.mockResolvedValueOnce({
+      ...placed,
+      warnings: ['The mod may not work with this game version.'],
+    });
+    const onOpenChange = vi.fn();
+    renderDialog({ onOpenChange });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file…' }));
+
+    const done = await screen.findByTestId('manual-installed');
+    expect(done).toHaveTextContent('The mod may not work with this game version.');
+    expect(showToast).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
 });

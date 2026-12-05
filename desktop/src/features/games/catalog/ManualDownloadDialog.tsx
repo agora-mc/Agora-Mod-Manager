@@ -17,6 +17,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { formatError, openExternalUrl, pickOpenFile } from '@/lib/tauri';
+import { showToast } from '@/components/Toast';
 import { isGamesError } from '../shared/types';
 import {
   COMPATIBILITY_REFUSAL,
@@ -103,7 +104,15 @@ export function ManualDownloadDialog({
       } else if (reply.state === 'wrong_file_name') {
         setStep({ kind: 'wrong-name', filePath, fileName: reply.fileName, options });
       } else {
-        setStep({ kind: 'done', reply, warnings: 'warnings' in reply ? reply.warnings : [] });
+        const warnings = 'warnings' in reply ? reply.warnings : [];
+        if (reply.state === 'placed' && warnings.length === 0) {
+          // Nothing left to say: the app's own toast says it, and the dialog gets out of the way.
+          showToast(`Installed ${entry.name}.`);
+          onInstalled();
+          onOpenChange(false);
+          return;
+        }
+        setStep({ kind: 'done', reply, warnings });
         onInstalled();
       }
     } catch (error) {
