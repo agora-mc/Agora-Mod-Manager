@@ -170,3 +170,25 @@ describe('the install prompt for a plugin with code', () => {
     expect(screen.queryByRole('button', { name: /without running code/ })).toBeNull();
   });
 });
+
+describe('removing a plugin', () => {
+  it('says a restart finishes removing a game the plugin defines, and says nothing extra otherwise', async () => {
+    const { showToast } = await import('@/components/Toast');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(true).mockReturnValueOnce(false);
+    mocks.plugins = [summary({ id: 'agora.skyrim-se', name: 'Skyrim Special Edition', capabilities: ['game:define'] })];
+    render(<PluginManager />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove plugin' }));
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(
+      'Skyrim Special Edition was removed; its data was kept. Restart Agora to finish removing its game.',
+    ));
+
+    vi.mocked(showToast).mockClear();
+    confirm.mockReturnValueOnce(true).mockReturnValueOnce(false);
+    mocks.plugins = [summary({ id: 'acme.tool', name: 'Tool', capabilities: [] })];
+    render(<PluginManager />);
+    const buttons = await screen.findAllByRole('button', { name: 'Remove plugin' });
+    fireEvent.click(buttons[buttons.length - 1]);
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith('Tool was removed; its data was kept.'));
+    confirm.mockRestore();
+  });
+});
