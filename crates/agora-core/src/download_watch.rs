@@ -114,7 +114,7 @@ pub struct DownloadRow {
 
 /// What adding a recognised download to the library did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum AddDownloadOutcome {
     Added {
         item_id: String,
