@@ -198,12 +198,17 @@ fn first_child_of(parent: u32) -> Option<(u32, u64)> {
         .map(|(pid, process)| (pid.as_u32(), process.start_time()))
 }
 
+/// Whether that process is still running, by the same check Stop uses: an exited process can stay
+/// in Windows' process list for a moment while something holds a handle to it, and that is not
+/// running (a stricter process-list check failed this test under load).
 fn is_alive(pid: u32, start_time: u64) -> bool {
-    let mut system = sysinfo::System::new();
-    system.refresh_process(sysinfo::Pid::from_u32(pid));
-    system
-        .process(sysinfo::Pid::from_u32(pid))
-        .is_some_and(|process| process.start_time() == start_time)
+    let identity = ProcessIdentity {
+        pid,
+        start_time,
+        expected_exe: None,
+        job: None,
+    };
+    process_identity::check(&identity) == process_identity::ProcessCheck::Alive
 }
 
 fn fake_trash() -> (game_instance::TrashFn, Arc<Mutex<Vec<PathBuf>>>) {
@@ -433,6 +438,10 @@ fn stop_ends_agoras_process_tree_and_not_an_unrelated_process() {
     std::thread::sleep(std::time::Duration::from_millis(250));
     let identity = live_identity(&game);
     let child = first_child_of(game.id());
+    // The liveness check can see a running child, so its "not running" after Stop means something.
+    if let Some((pid, start_time)) = child {
+        assert!(is_alive(pid, start_time), "the game's child runs before Stop");
+    }
     let mut innocent = spawn_sleeper();
     let innocent_identity = live_identity(&innocent);
 
