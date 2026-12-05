@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod proton;
+pub(crate) mod shortcuts;
 pub mod vdf_binary;
 pub mod vdf_text;
 

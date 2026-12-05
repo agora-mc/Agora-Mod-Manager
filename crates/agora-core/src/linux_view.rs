@@ -20,6 +20,7 @@
 //! reports the view as unavailable rather than pretending it ran. No game knowledge
 //! is in this module.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
@@ -48,7 +49,7 @@ pub const REFUSE_KERNEL_OVERLAY_ENV: &str = "AGORA_LINUX_VIEW_REFUSE_KERNEL_OVER
 pub struct CommandSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
-    pub environment: Option<Vec<(String, String)>>,
+    pub environment: Option<Vec<(OsString, OsString)>>,
     pub working_directory: Option<PathBuf>,
 }
 
@@ -361,26 +362,21 @@ mod linux_impl {
                     })?,
                 );
             }
-            let envp = match &request.command.environment {
-                Some(environment) => environment
-                    .iter()
-                    .map(|(key, value)| {
-                        CString::new(format!("{key}={value}")).map_err(|_| {
-                            ViewError::Setup("an environment value contains a NUL".into())
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                None => std::env::vars_os()
-                    .map(|(key, value)| {
-                        let mut bytes = key.as_bytes().to_vec();
-                        bytes.push(b'=');
-                        bytes.extend_from_slice(value.as_bytes());
-                        CString::new(bytes).map_err(|_| {
-                            ViewError::Setup("an environment value contains a NUL".into())
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            };
+            let environment = request
+                .command
+                .environment
+                .clone()
+                .unwrap_or_else(|| std::env::vars_os().collect());
+            let envp = environment
+                .iter()
+                .map(|(key, value)| {
+                    let mut bytes = key.as_bytes().to_vec();
+                    bytes.push(b'=');
+                    bytes.extend_from_slice(value.as_bytes());
+                    CString::new(bytes)
+                        .map_err(|_| ViewError::Setup("an environment value contains a NUL".into()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let per_user = request
                 .per_user_files
                 .iter()

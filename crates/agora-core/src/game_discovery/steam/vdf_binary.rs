@@ -112,6 +112,7 @@ pub fn parse_appinfo_vdf(
             is_v29,
             string_table.as_deref(),
             0,
+            false,
         )?;
 
         let meta = extract_metadata(app_id, &kv);
@@ -155,13 +156,25 @@ fn parse_string_table(data: &[u8], offset: usize) -> Result<Vec<String>, AppInfo
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-enum BinaryKvValue {
+pub(super) enum BinaryKvValue {
     Object(Vec<(String, BinaryKvValue)>),
     String(String),
     Int32(i32),
     Float32(f32),
     UInt64(u64),
     Int64(i64),
+}
+
+/// Steam's shortcuts use inline binary KeyValues, with a closing byte for the outer object too.
+pub(super) fn parse_shortcut_kv(
+    data: &[u8],
+) -> Result<Vec<(String, BinaryKvValue)>, AppInfoParseError> {
+    let mut cursor = 0;
+    let entries = parse_binary_kv_object(data, &mut cursor, data.len(), false, None, 0, true)?;
+    if cursor != data.len() {
+        return Err(AppInfoParseError("trailing data after shortcuts".into()));
+    }
+    Ok(entries)
 }
 
 fn parse_binary_kv_object(
@@ -171,6 +184,7 @@ fn parse_binary_kv_object(
     is_v29: bool,
     string_table: Option<&[String]>,
     depth: usize,
+    strict: bool,
 ) -> Result<Vec<(String, BinaryKvValue)>, AppInfoParseError> {
     if depth > MAX_DEPTH {
         return Err(AppInfoParseError(format!(
@@ -206,15 +220,22 @@ fn parse_binary_kv_object(
                 .iter()
                 .position(|&b| b == 0)
                 .ok_or_else(|| AppInfoParseError("unterminated key string".to_string()))?;
-            let s = String::from_utf8_lossy(&data[start..start + nul_pos]).to_string();
+            let s = binary_string(&data[start..start + nul_pos], strict)?;
             *cursor = start + nul_pos + 1;
             s
         };
 
         let val = match type_byte {
             0x00 => {
-                let nested =
-                    parse_binary_kv_object(data, cursor, end, is_v29, string_table, depth + 1)?;
+                let nested = parse_binary_kv_object(
+                    data,
+                    cursor,
+                    end,
+                    is_v29,
+                    string_table,
+                    depth + 1,
+                    strict,
+                )?;
                 BinaryKvValue::Object(nested)
             }
             0x01 => {
@@ -223,7 +244,7 @@ fn parse_binary_kv_object(
                     .iter()
                     .position(|&b| b == 0)
                     .ok_or_else(|| AppInfoParseError("unterminated value string".to_string()))?;
-                let s = String::from_utf8_lossy(&data[start..start + nul_pos]).to_string();
+                let s = binary_string(&data[start..start + nul_pos], strict)?;
                 *cursor = start + nul_pos + 1;
                 BinaryKvValue::String(s)
             }
@@ -269,7 +290,21 @@ fn parse_binary_kv_object(
         entries.push((key, val));
     }
 
-    Ok(entries)
+    if strict {
+        Err(AppInfoParseError("missing end of binary KV object".into()))
+    } else {
+        Ok(entries)
+    }
+}
+
+fn binary_string(bytes: &[u8], strict: bool) -> Result<String, AppInfoParseError> {
+    if strict {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|error| AppInfoParseError(format!("invalid UTF-8 in binary KV: {error}")))
+    } else {
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 fn extract_metadata(app_id: u32, entries: &[(String, BinaryKvValue)]) -> SteamAppMetadata {

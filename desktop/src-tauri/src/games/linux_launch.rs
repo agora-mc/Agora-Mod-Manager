@@ -1,0 +1,128 @@
+use agora_core::ctx::Ctx;
+use agora_core::game_wrap::{self, LaunchPlatform, PlatformLaunch};
+use serde::Serialize;
+
+use super::error::GamesError;
+use super::instances::{core_failed, LaunchReply};
+
+/// The Steam launch-options status the Linux instance page shows: whether the Agora wrapper is
+/// in the game's launch options, and the exact text to paste when it is not. On other platforms
+/// `supported` is false and the page shows nothing.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteamLaunchInfo {
+    pub supported: bool,
+    pub app_id: Option<String>,
+    pub expected: String,
+    pub configured: Option<String>,
+    pub wrapper_present: bool,
+    pub files: Vec<String>,
+    pub problems: Vec<String>,
+    pub note: String,
+}
+
+pub(super) fn steam_status(
+    app: &tauri::AppHandle,
+    instance_id: &str,
+) -> Result<SteamLaunchInfo, GamesError> {
+    if !cfg!(target_os = "linux") {
+        return Ok(SteamLaunchInfo {
+            supported: false,
+            app_id: None,
+            expected: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
+            configured: None,
+            wrapper_present: false,
+            files: Vec::new(),
+            problems: Vec::new(),
+            note: String::new(),
+        });
+    }
+    let ctx = crate::core_context(app)?;
+    let status = match game_wrap::launch_status(&ctx, instance_id) {
+        Ok(status) => status,
+        Err(error @ (game_wrap::WrapError::NotSteam(_) | game_wrap::WrapError::Shortcut(_))) => {
+            return Ok(SteamLaunchInfo {
+                supported: true,
+                app_id: None,
+                expected: agora_core::game_discovery::steam::WRAPPER_TEXT.to_string(),
+                configured: None,
+                wrapper_present: false,
+                files: Vec::new(),
+                problems: vec![error.to_string()],
+                note: game_wrap::PROTON_UNTESTED.to_string(),
+            });
+        }
+        Err(error) => return Err(core_failed(error.to_string())),
+    };
+    Ok(SteamLaunchInfo {
+        supported: true,
+        app_id: Some(status.app_id),
+        expected: status.expected,
+        configured: status.configured,
+        wrapper_present: status.wrapper_present,
+        files: status
+            .files
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect(),
+        problems: status.problems,
+        note: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
+    })
+}
+
+pub(super) fn handoff(
+    ctx: &Ctx,
+    instance_id: &str,
+    via_launcher: bool,
+) -> Result<Option<LaunchReply>, GamesError> {
+    if via_launcher {
+        game_wrap::arm_launcher_launch(ctx, instance_id, LaunchPlatform::Native, false)
+            .map_err(core_failed)?;
+        return Ok(Some(handoff_launch_reply(format!(
+            "{} {}",
+            game_wrap::LAUNCHER_NEXT_STEP,
+            game_wrap::LAUNCHER_UNTESTED
+        ))));
+    }
+    match game_wrap::dispatch_launch(ctx, instance_id, LaunchPlatform::Native, false)
+        .map_err(core_failed)?
+    {
+        PlatformLaunch::Steam(status) => Ok(Some(steam_launch_reply(&status))),
+        PlatformLaunch::Ordinary => Ok(None),
+    }
+}
+
+/// A Steam hand-off is reported as a launch with a notice. The wrapper opened the session and
+/// will diagnose it and put the player's files back when the game closes, so this side starts no
+/// process and spawns no exit watch.
+pub(super) fn steam_launch_reply(
+    status: &agora_core::game_discovery::steam::SteamLaunchStatus,
+) -> LaunchReply {
+    let mut notice = format!(
+        "Steam was asked to start this game through the Agora wrapper (app {}).",
+        status.app_id
+    );
+    if !status.wrapper_present {
+        notice.push_str(&format!(
+            " Set Steam's launch options to '{}' before the game starts.",
+            status.expected
+        ));
+    }
+    notice.push(' ');
+    notice.push_str(agora_core::game_wrap::PROTON_UNTESTED);
+    handoff_launch_reply(notice)
+}
+
+fn handoff_launch_reply(notice: String) -> LaunchReply {
+    LaunchReply {
+        status: "launched",
+        pid: None,
+        deployment: None,
+        notice: Some(notice),
+        findings: Vec::new(),
+        reason: None,
+        next: None,
+        before_launch: Vec::new(),
+        before_launch_failure: None,
+    }
+}
