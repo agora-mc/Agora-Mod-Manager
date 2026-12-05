@@ -145,6 +145,7 @@ export interface CatalogInstallRequest {
   entryId: string;
   /** Accept a file that differs from a curator pin or an earlier install. Frameworks are separate. */
   installAnyway: boolean;
+  ignoreCompatibility?: boolean;
   /** Install although a required framework is unmet, as the user chose. */
   allowMissingFrameworks: boolean;
   dryRun: boolean;
@@ -153,6 +154,9 @@ export interface CatalogInstallRequest {
   /** The player has seen the no-checksum notice and chose to install. */
   confirmNoChecksum?: boolean;
 }
+
+export const COMPATIBILITY_REFUSAL = 'ERR_CATALOG_NO_COMPATIBLE_ENTRY';
+export const COMPATIBILITY_WARNING = 'This mod lists other game versions or stores. It may not work with yours.';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

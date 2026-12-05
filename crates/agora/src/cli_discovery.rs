@@ -56,6 +56,9 @@ pub fn run_games_steam(action: SteamCmd, ctx: &Ctx, json: bool) -> anyhow::Resul
                 "missing Steam layout"
             };
             println!("{} ({source}, {layout})", root.path.display());
+            if let Some(warning) = root.sandbox_warning {
+                println!("  {warning}");
+            }
         }
     }
     Ok(())

@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agora_game_api::{
-    BaseReference, FrameworkId, GameDefinition, GameId, LayerSource, RuntimeIdentity,
+    BaseReference, FrameworkId, GameDefinition, GameId, LayerSource, RuntimeIdentity, StoreId,
 };
 use async_trait::async_trait;
 use serde::Serialize;
@@ -94,6 +94,8 @@ pub struct InstallRequest<'a> {
     /// does not match the entry's `asset` pattern. Never accepts a published hash that differs, and
     /// never overrides a framework refusal: that is `allow_missing_frameworks`.
     pub install_anyway: bool,
+    /// Use a listed compatibility entry despite a store or version mismatch.
+    pub ignore_compatibility: bool,
     /// Install although a framework the entry requires is unmet, as the user chose. The plan names
     /// every such requirement. It changes nothing about how the file's hash is checked.
     pub allow_missing_frameworks: bool,
@@ -494,17 +496,7 @@ pub async fn install(
                 }))
     });
 
-    let mut plan = plan(
-        ctx,
-        &manifest,
-        definition,
-        request.item,
-        request.instance_id,
-        manual,
-        transport,
-        request.dry_run || request.allow_missing_frameworks,
-    )
-    .await?;
+    let mut plan = plan(ctx, &manifest, definition, &request, manual, transport).await?;
 
     if let Some(installed) = installed_release(ctx, &manifest, &request.item.id)? {
         let same_release = installed.as_deref() == plan.source.release();
@@ -1003,27 +995,27 @@ fn manual_hash_report(
 }
 
 /// The plan: the compatibility entry, the frameworks, and the file. Makes no change. An unmet
-/// framework refuses here, before any network access, unless `keep_unmet`.
-#[allow(clippy::too_many_arguments)]
+/// framework refuses here, before any network access, unless the request allows it.
 async fn plan(
     ctx: &Ctx,
     manifest: &GameInstanceManifest,
     definition: &GameDefinition,
-    item: &GameCatalogItem,
-    instance_id: &str,
+    request: &InstallRequest<'_>,
     manual: Option<&DownloadSource>,
     transport: &dyn CatalogTransport,
-    keep_unmet: bool,
 ) -> LauncherResult<CatalogPlan> {
-    let runtime = instance_runtime(manifest).ok_or_else(|| {
+    let item = request.item;
+    let instance_id = request.instance_id;
+    let runtime = compatibility_runtime(ctx, manifest)?.ok_or_else(|| {
         generic(
             "ERR_CATALOG_NO_RUNTIME",
             format!("Instance '{instance_id}' has no runtime version, so no entry can be matched to it."),
         )
     })?;
-    let (compatibility_index, compatibility) = choose_compatibility(item, &runtime)?;
+    let (compatibility_index, compatibility, warning) =
+        choose_compatibility(item, &runtime, request.ignore_compatibility)?;
 
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<_> = warning.into_iter().collect();
     let mut frameworks = Vec::new();
     let mut unmet_frameworks = Vec::new();
     for requirement in &compatibility.requires {
@@ -1042,7 +1034,7 @@ async fn plan(
             RequirementOutcome::Unmet(unmet) => unmet_frameworks.push(unmet),
         }
     }
-    if !keep_unmet {
+    if !request.dry_run && !request.allow_missing_frameworks {
         if let Some(refusal) = refuse_unmet(&unmet_frameworks, item, instance_id, &manifest.game) {
             return Err(refusal);
         }
@@ -1337,8 +1329,15 @@ pub fn requirement_findings(
     if installed.is_empty() {
         return Vec::new();
     }
-    let Some(runtime) = instance_runtime(&manifest) else {
-        return Vec::new();
+    let runtime = match compatibility_runtime(ctx, &manifest) {
+        Ok(Some(runtime)) => runtime,
+        Ok(None) => return Vec::new(),
+        Err(error) => {
+            return vec![RequirementFinding::NotChecked {
+                needed_by: installed.into_iter().map(|(_, name)| name).collect(),
+                reason: error.to_string(),
+            }];
+        }
     };
     let connection = match RegistryService::new(ctx.clone()).connection() {
         Ok(connection) => connection,
@@ -1362,7 +1361,8 @@ pub fn requirement_findings(
                 continue;
             }
         };
-        let Ok((_, compatibility)) = choose_compatibility(&item, &runtime) else {
+        // An enabled mod can have been installed with the compatibility override.
+        let Ok((_, compatibility, _)) = choose_compatibility(&item, &runtime, true) else {
             continue;
         };
         for requirement in &compatibility.requires {
@@ -1453,62 +1453,116 @@ pub(crate) fn instance_runtime(manifest: &GameInstanceManifest) -> Option<Runtim
         })
 }
 
-/// The first compatibility entry whose stores include the runtime's store and whose game versions
-/// include its version.
+/// A folder-add runtime keeps its recorded version and uses Steam only when Steam lists that
+/// exact source directory as an app. Resolving it any other way would guess a store the install
+/// does not have: a GOG build and a Steam build of the same game carry store-specific binaries.
+///
+/// This is the resolution the launch uses ([`crate::game_wrap`]), not a second one. When the
+/// source folder cannot be found at all, the recorded identity stands: refusing would fail a
+/// catalog install over a drive that is only unplugged, and Steam is never assumed.
+fn compatibility_runtime(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+) -> LauncherResult<Option<RuntimeIdentity>> {
+    use crate::game_discovery::steam;
+    use crate::game_wrap::instance_install;
+
+    let Some(mut runtime) = instance_runtime(manifest) else {
+        return Ok(None);
+    };
+    if runtime.store != StoreId::direct() {
+        return Ok(Some(runtime));
+    }
+    let roots = steam::roots::active(&ctx.paths)?;
+    let Ok((location, app_id)) = instance_install(ctx, manifest) else {
+        return Ok(Some(runtime));
+    };
+    // An ambiguous answer (`Err`) means two Steam apps claim the folder: it is a Steam app
+    // either way, and a compatibility entry only needs the store. The app id picks which app a
+    // launch starts, which is `game_wrap`'s decision, not this one.
+    if !roots.is_empty()
+        && !matches!(
+            steam::adapter::app_at(&roots, &location, app_id.as_deref()),
+            Ok(None)
+        )
+    {
+        runtime.store = StoreId::steam();
+    }
+    Ok(Some(runtime))
+}
+
+/// The first exact match. An override prefers an entry for the same store because its asset may
+/// contain store-specific binaries, then uses the first listed entry if no store matches.
 fn choose_compatibility(
     item: &GameCatalogItem,
     runtime: &RuntimeIdentity,
-) -> LauncherResult<(usize, GameCompatibility)> {
+    ignore_compatibility: bool,
+) -> LauncherResult<(usize, GameCompatibility, Option<String>)> {
     let store = runtime.store.as_str();
-    let found = item
+    let matches_store = |compat: &GameCompatibility| compat.stores.iter().any(|s| s == store);
+    if let Some((index, compat)) = item
         .game_compatibility
         .iter()
         .enumerate()
         .find(|(_, compat)| {
-            compat.stores.iter().any(|s| s == store)
+            matches_store(compat)
                 && compat
                     .game_versions
                     .iter()
                     .any(|pattern| version_matches(pattern, &runtime.version))
-        });
-    match found {
-        Some((index, compat)) => Ok((index, compat.clone())),
-        None => {
-            let supported: Vec<String> = item
-                .game_compatibility
-                .iter()
-                .map(|compat| {
-                    format!(
-                        "{} on {}",
-                        compat.game_versions.join(", "),
-                        compat.stores.join("/")
-                    )
-                })
-                .collect();
-            Err(generic(
-                "ERR_CATALOG_NO_COMPATIBLE_ENTRY",
-                format!(
-                    "'{}' supports {}. This instance is {} {} on {}, which none of those matches.",
-                    item.id,
-                    supported.join("; "),
-                    runtime.game.as_str(),
-                    runtime.version,
-                    store
-                ),
-            ))
+        })
+    {
+        return Ok((index, compat.clone(), None));
+    }
+    let supported: Vec<String> = item
+        .game_compatibility
+        .iter()
+        .map(|compat| {
+            format!(
+                "{} on {}",
+                compat.game_versions.join(", "),
+                compat.stores.join("/")
+            )
+        })
+        .collect();
+    let mismatch = format!(
+        "'{}' supports {}. This instance is {} {} on {}, which none of those matches.",
+        item.id,
+        supported.join("; "),
+        runtime.game.as_str(),
+        runtime.version,
+        store
+    );
+    if ignore_compatibility {
+        let choices = &item.game_compatibility;
+        let index = choices.iter().position(matches_store).unwrap_or(0);
+        if let Some(compat) = choices.get(index) {
+            return Ok((
+                index,
+                compat.clone(),
+                Some(format!("{mismatch} The mod may not work.")),
+            ));
         }
     }
+    Err(generic("ERR_CATALOG_NO_COMPATIBLE_ENTRY", mismatch))
 }
 
-/// Whether `version` matches `pattern`: the same, or a `*` on whole dot-separated components.
+/// A wildcard matches one whole component, or one or more components when it ends the pattern.
 pub fn version_matches(pattern: &str, version: &str) -> bool {
-    let pattern_parts: Vec<&str> = pattern.split('.').collect();
-    let version_parts: Vec<&str> = version.split('.').collect();
-    pattern_parts.len() == version_parts.len()
-        && pattern_parts
-            .iter()
-            .zip(&version_parts)
-            .all(|(p, v)| *p == "*" || p == v)
+    let mut pattern = pattern.split('.').peekable();
+    let mut version = version.split('.');
+    while let Some(part) = pattern.next() {
+        let Some(component) = version.next() else {
+            return false;
+        };
+        if part == "*" && pattern.peek().is_none() {
+            return true;
+        }
+        if part != "*" && part != component {
+            return false;
+        }
+    }
+    version.next().is_none()
 }
 
 /// The file to fetch, from the entry's first download source that core can use.
@@ -2236,6 +2290,18 @@ mod tests {
         assert!(!version_matches("1.6.1170.*", "1.6.1170"));
         assert!(!version_matches("1.6.11", "1.6.1170.0"));
         assert!(!version_matches("1.6.1179.0", "1.6.1179.0.1"));
+    }
+
+    /// The curated Skyrim entries list `1.5.*`, `1.6.*` and `1.7.*` for runtimes that report four
+    /// components (`1.7.104.0`), so a wildcard that ends the pattern has to cover what is left.
+    #[test]
+    fn a_trailing_wildcard_covers_the_components_after_it() {
+        assert!(version_matches("1.7.*", "1.7.104.0"));
+        assert!(version_matches("1.6.*", "1.6.1179.0"));
+        assert!(version_matches("1.6.1170.*", "1.6.1170.0.1"));
+        assert!(version_matches("*", "1.7.104.0"));
+        assert!(!version_matches("1.7.*", "1.6.1179.0"));
+        assert!(!version_matches("1.7.*", "1.7"));
     }
 
     #[test]

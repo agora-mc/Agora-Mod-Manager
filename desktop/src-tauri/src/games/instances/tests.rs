@@ -10,6 +10,7 @@ fn a_steam_hand_off_is_reported_as_a_launch_with_a_notice() {
         wrapper_present: false,
         files: Vec::new(),
         problems: Vec::new(),
+        sandbox_warning: None,
         launcher: "fake steam".into(),
     };
     let reply = linux_launch::steam_launch_reply(&status);
@@ -192,6 +193,7 @@ fn a_steam_install_replies_in_the_shape_the_instances_page_parses() {
             "/home/player/.steam/steam/userdata/12345678/config/localconfig.vdf",
         )],
         problems: Vec::new(),
+        sandbox_warning: None,
         launcher: String::new(),
     };
     let findings = vec![diagnostic_finding(&agora_game_api::Diagnostic {

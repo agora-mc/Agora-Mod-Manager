@@ -29,6 +29,8 @@ import { isGamesError } from '../shared/types';
 import { runtimeText } from '../instances/instanceIdentity';
 import { FomodWizard } from '../fomod';
 import {
+  COMPATIBILITY_REFUSAL,
+  COMPATIBILITY_WARNING,
   installCatalogEntry,
   listCatalogEntries,
   type CatalogEntry,
@@ -71,16 +73,21 @@ type ListState =
   | { status: 'error'; message: string }
   | { status: 'loaded'; listing: CatalogListing };
 
+interface InstallOverrides {
+  anyway?: boolean;
+  allowMissingFrameworks?: boolean;
+  ignoreCompatibility?: boolean;
+}
+
 type EntryState =
   | { status: 'busy'; dryRun: boolean }
   | {
       status: 'error';
       message: string;
-      canInstallAnyway: boolean;
-      /** Whether this attempt had already been told to go on past an unmet framework. */
-      allowMissingFrameworks: boolean;
+      retry: 'changed-file' | 'compatibility' | null;
+      overrides: InstallOverrides;
     }
-  | { status: 'done'; reply: CatalogInstallReply };
+  | { status: 'done'; reply: CatalogInstallReply; overrides: InstallOverrides };
 
 /** Scroll to a card and put focus on it: the link from a mod to the framework it needs. */
 interface RevealedEntry {
@@ -164,7 +171,7 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
   const act = (
     entry: CatalogEntry,
     dryRun: boolean,
-    { anyway = installAnyway, allowMissingFrameworks = false } = {},
+    { anyway = installAnyway, allowMissingFrameworks = false, ignoreCompatibility = false }: InstallOverrides = {},
   ) => {
     const key = resultKey(instanceId, entry.id);
     const settle = (state: EntryState) => setResults((current) => ({ ...current, [key]: state }));
@@ -174,18 +181,25 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
       entryId: entry.id,
       installAnyway: anyway,
       allowMissingFrameworks,
+      ignoreCompatibility,
       dryRun,
     };
-    const fail = (error: unknown, message = formatError(error)) =>
+    const overrides = { anyway, allowMissingFrameworks, ignoreCompatibility };
+    const done = (reply: CatalogInstallReply) => settle({ status: 'done', reply, overrides });
+    const fail = (error: unknown, message = formatError(error)) => {
+      const code = isGamesError(error) ? error.coreCode : null;
       settle({
         status: 'error',
         message,
-        canInstallAnyway: isGamesError(error) && error.coreCode === NEEDS_INSTALL_ANYWAY,
-        allowMissingFrameworks,
+        retry: code === COMPATIBILITY_REFUSAL && !ignoreCompatibility
+          ? 'compatibility'
+          : code === NEEDS_INSTALL_ANYWAY && !anyway ? 'changed-file' : null,
+        overrides,
       });
+    };
     settle({ status: 'busy', dryRun });
     installCatalogEntry(request)
-      .then((reply) => settle({ status: 'done', reply }))
+      .then(done)
       .catch((error: unknown) => {
         if (!(isGamesError(error) && error.coreCode && FRAMEWORK_REFUSALS.has(error.coreCode))) {
           fail(error);
@@ -195,7 +209,7 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
         // everything unmet, and shows whether anything else stands in the way: only a plan that
         // comes back may offer "Install anyway".
         installCatalogEntry({ ...request, dryRun: true })
-          .then((reply) => settle({ status: 'done', reply }))
+          .then(done)
           .catch((second: unknown) => fail(second, `${formatError(error)} ${formatError(second)}`));
       });
   };
@@ -369,14 +383,17 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
                   onPreview={() => act(entry, true)}
                   onInstall={() => act(entry, false)}
                   onGet={() => setManualEntry(entry)}
-                  onInstallAnyway={() =>
-                    act(entry, false, {
-                      anyway: true,
-                      // Past a framework already, on purpose: the changed file must not undo that.
-                      allowMissingFrameworks: result?.status === 'error' && result.allowMissingFrameworks,
-                    })
-                  }
-                  onInstallWithoutFrameworks={() => act(entry, false, { allowMissingFrameworks: true })}
+                  onInstallAnyway={() => {
+                    if (result?.status !== 'error') return;
+                    const retry = result.retry === 'compatibility'
+                      ? { ignoreCompatibility: true }
+                      : { anyway: true };
+                    act(entry, false, { ...result.overrides, ...retry });
+                  }}
+                  onInstallWithoutFrameworks={() => act(entry, false, {
+                    ...(result?.status === 'done' ? result.overrides : {}),
+                    allowMissingFrameworks: true,
+                  })}
                   onDismiss={() => dismiss(entry)}
                   onOpenEntry={reveal}
                 />
@@ -414,7 +431,7 @@ interface CatalogCardProps {
   onGet: () => void;
   /** Set when the page asked to bring this card into view; changes with each request. */
   revealRequest: number | null;
-  /** Install this one past a changed file (the answer to "it differs from the curator's pin"). */
+  /** Retry this entry after accepting the refusal shown on its card. */
   onInstallAnyway: () => void;
   /** Install this one past an unmet framework (the answer to "this mod needs..."). */
   onInstallWithoutFrameworks: () => void;
@@ -541,11 +558,11 @@ function CatalogCard({
       {result?.status === 'error' && (
         <div role="alert" className="mt-3 space-y-2 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-sm">
           <p className="text-destructive">Not installed: {result.message}</p>
-          {result.canInstallAnyway && (
+          {result.retry && (
             <>
               <p className="text-muted-foreground">
-                The file has changed since the Agora team checked it, or since you last installed it. Install it only if
-                you trust where it came from.
+                {result.retry === 'compatibility' ? COMPATIBILITY_WARNING
+                  : 'The file has changed since the Agora team checked it, or since you last installed it. Install it only if you trust where it came from.'}
               </p>
               <button
                 type="button"
@@ -695,6 +712,7 @@ function CatalogResult({ reply, onInstallWithoutFrameworks, onDismiss, onOpenEnt
               ? `Already in this instance${reply.installedRelease ? ` (version ${reply.installedRelease})` : ''}. Nothing changed.`
               : `This instance has version ${reply.installedRelease ?? 'an earlier one'}; the catalog offers ${reply.release ?? 'another version'}. Nothing changed.`}
           </p>
+          {warnings.length > 0 && <ul className="space-y-1">{warnings}</ul>}
           <UnmetFrameworks unmet={reply.unmetFrameworks} onOpenEntry={onOpenEntry} />
         </div>
       );
@@ -724,6 +742,7 @@ function CatalogResult({ reply, onInstallWithoutFrameworks, onDismiss, onOpenEnt
           <p>
             {reply.itemName} has an installer with questions. Answer them to finish the install. {reply.reason}
           </p>
+          {warnings.length > 0 && <ul className="space-y-1">{warnings}</ul>}
           <UnmetFrameworks unmet={reply.unmetFrameworks} onOpenEntry={onOpenEntry} />
           {wizard === 'open' && (
             <FomodWizard
