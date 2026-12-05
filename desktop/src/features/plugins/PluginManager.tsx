@@ -337,7 +337,9 @@ export function PluginManager() {
       try {
         await uninstallPlugin(plugin.id, purge);
         await refresh();
-        showToast(purge ? `${plugin.name} and its data were removed.` : `${plugin.name} was removed; its data was kept.`);
+        const removed = purge ? `${plugin.name} and its data were removed.` : `${plugin.name} was removed; its data was kept.`;
+        // A game a plugin defines stays loaded until Agora restarts, as adding one needs a restart.
+        showToast(plugin.capabilities.includes('game:define') ? `${removed} Restart Agora to finish removing its game.` : removed);
       } catch (e) {
         showToast(formatError(e), 'error');
       }
