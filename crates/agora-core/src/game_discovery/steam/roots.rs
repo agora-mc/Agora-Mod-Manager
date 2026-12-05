@@ -289,3 +289,83 @@ fn refused(code: ErrorCode, message: String) -> LauncherError {
         message,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The layouts a packaged Steam keeps its client in: Snap under `~/snap/steam/<rev>` (every
+    /// revision, not one number) or `~/.snap/data/steam`, Flatpak under its app id.
+    #[test]
+    fn a_root_inside_a_snap_or_flatpak_home_is_that_package() {
+        let home = tempfile::tempdir().unwrap();
+        for (layout, package) in [
+            ("snap/steam/123/.local/share/Steam", SandboxedSteam::Snap),
+            ("snap/steam/common/.steam/steam", SandboxedSteam::Snap),
+            (
+                ".snap/data/steam/common/.local/share/Steam",
+                SandboxedSteam::Snap,
+            ),
+            (
+                ".var/app/com.valvesoftware.Steam/data/Steam",
+                SandboxedSteam::Flatpak,
+            ),
+        ] {
+            let root = home.path().join(layout);
+            assert_eq!(
+                SandboxedSteam::at(&root, Some(home.path())),
+                Some(package),
+                "{layout}"
+            );
+        }
+    }
+
+    /// A native Steam is not a packaged one, whatever a folder further up is called, and with no
+    /// home to compare against the answer is "not sandboxed" rather than a guess.
+    #[test]
+    fn a_native_root_is_not_sandboxed() {
+        let home = tempfile::tempdir().unwrap();
+        for layout in [
+            ".local/share/Steam",
+            ".steam/steam",
+            "archives/snap/steam/common/.local/share/Steam",
+            ".var/app/com.valvesoftware.Steam-old/data/Steam",
+        ] {
+            assert_eq!(
+                SandboxedSteam::at(&home.path().join(layout), Some(home.path())),
+                None,
+                "{layout}"
+            );
+        }
+        let snap = home.path().join("snap/steam/123/.local/share/Steam");
+        assert_eq!(SandboxedSteam::at(&snap, None), None);
+    }
+
+    /// What `games steam status` and the settings panel print for a sandboxed root.
+    #[test]
+    fn a_sandboxed_root_status_names_the_package_and_what_to_do() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("snap/steam/123/.local/share/Steam");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("steamapps")).unwrap();
+        std::fs::write(root.join("steamapps/libraryfolders.vdf"), b"x").unwrap();
+
+        let status = RootStatus::new(root.clone(), RootSource::Found, Some(home.path()));
+        assert!(status.valid);
+        let warning = status.sandbox_warning.expect("a Snap root says so");
+        assert!(warning.contains("This Steam is the Snap version"), "{warning}");
+        assert!(
+            warning.contains("runs games in a sandbox Agora's wrapper can't reach yet"),
+            "{warning}"
+        );
+        assert!(warning.contains("sudo apt install steam-installer"), "{warning}");
+        assert!(warning.contains("other-launcher route"), "{warning}");
+
+        let native = RootStatus::new(
+            home.path().join(".local/share/Steam"),
+            RootSource::Found,
+            Some(home.path()),
+        );
+        assert_eq!(native.sandbox_warning, None);
+    }
+}
