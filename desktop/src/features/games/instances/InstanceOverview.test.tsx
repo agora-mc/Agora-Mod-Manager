@@ -104,7 +104,7 @@ it('retries a sandboxed Steam launch only after the player chooses to launch wit
     });
   render(<InstanceOverviewTab gameId="skyrim-se" instanceId="grounded-1" />);
 
-  fireEvent.click(await screen.findByRole('button', { name: 'Launch', exact: true }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Launch Grounded' }));
   const retry = await screen.findByRole('button', { name: 'Launch without mods' });
   expect(retry.closest('[role="alert"]')).toHaveTextContent("Your mods won't load");
   expect(launchGameInstance).toHaveBeenCalledTimes(1);
