@@ -140,7 +140,7 @@ export function Home({
 
       const [crash, lkgResults] = await Promise.all([crashPromise, lkgPromise]);
       if (crash) {
-        setLastCrash({ instanceId: launched[0].instance_id, name: launched[0].name, headline: crash.headline });
+        setLastCrash({ instanceId: launched[0].instance_id, name: launched[0].name, headline: crash.headline ?? undefined });
       } else {
         setLastCrash(null);
       }

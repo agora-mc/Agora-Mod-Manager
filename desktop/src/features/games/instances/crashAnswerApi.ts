@@ -167,11 +167,11 @@ export interface CrashAnswerSummary {
   endedAt: string | null;
   createdAt: string;
   status: AnswerStatus;
-  /** `null` when the answer did not run. The desktop command always sends these fields. */
-  headline: string | null;
-  level: CrashLevel | null;
-  cause: CrashCause | null;
-  reason: string | null;
+  /** `null` when the answer did not run. The desktop command sends these fields; absence is ok. */
+  headline?: string | null;
+  level?: CrashLevel | null;
+  cause?: CrashCause | null;
+  reason?: string | null;
 }
 
 export interface CrashAnswerList {
