@@ -42,7 +42,8 @@ pub(crate) enum PackCmd {
         /// Name for the new instance (with --provider).
         #[arg(long, requires = "provider")]
         name: Option<String>,
-        /// Install provider files that publish no integrity information, for this command only. Agora cannot tell whether they were changed on the way; the Allow low security downloads setting answers this for every install.
+        /// For this command, accept missing provider digests or pack archives outside the
+        /// provider's declared download hosts.
         #[arg(long, requires = "provider")]
         allow_unverified: bool,
         #[command(flatten)]

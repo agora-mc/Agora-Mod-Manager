@@ -343,7 +343,8 @@ pub enum PackParityCmd {
             help = "Install although the provider's pack no longer matches what the catalog pinned"
         )]
         accept_changed: bool,
-        /// Install provider files that publish no integrity information, for this command only.
+        /// For this command, accept missing provider digests or pack archives outside the
+        /// provider's declared download hosts.
         #[arg(long)]
         allow_unverified: bool,
     },

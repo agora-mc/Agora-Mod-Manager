@@ -35,6 +35,9 @@ pub(crate) enum BaseCmd {
     Remove {
         /// Base ID to remove.
         base_id: String,
+        /// Forget the record of an offline base, leaving its files on the drive.
+        #[arg(long)]
+        forget_offline: bool,
     },
     /// Copy a framework's declared required files from the source install into an existing base.
     #[command(name = "repair-framework")]
@@ -226,8 +229,6 @@ pub(crate) fn run_base_command(
             }
         }
         BaseCmd::List => {
-            // A damaged record is listed with the reason, not skipped: the user needs to see
-            // it to remove it. JSON entries carry a `state` of `readable` or `damaged`.
             let entries = agora_core::game_base::list_bases(&ctx.paths)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
@@ -253,6 +254,9 @@ pub(crate) fn run_base_command(
                                 d.base_id, d.error, d.base_id
                             );
                         }
+                        agora_core::game_base::BaseEntry::Offline(base) => {
+                            println!("{} ({})", base.manifest.base_id, base.root);
+                        }
                     }
                 }
             }
@@ -273,6 +277,7 @@ pub(crate) fn run_base_command(
             }
             let content = std::fs::read_to_string(&manifest_path)?;
             let manifest: agora_core::game_base::BaseManifest = serde_json::from_str(&content)?;
+            agora_core::game_base::require_online_base(&ctx.paths, &manifest)?;
             let depth = if full {
                 agora_core::game_base::VerifyDepth::Full
             } else {
@@ -312,8 +317,15 @@ pub(crate) fn run_base_command(
                 std::process::exit(1);
             }
         }
-        BaseCmd::Remove { base_id } => {
-            match agora_core::game_base::remove_base(&ctx.paths, &base_id) {
+        BaseCmd::Remove {
+            base_id,
+            forget_offline,
+        } => {
+            match agora_core::game_base::remove_base_with_options(
+                &ctx.paths,
+                &base_id,
+                forget_offline,
+            ) {
                 Ok(removal) => {
                     if json {
                         let out = serde_json::json!({

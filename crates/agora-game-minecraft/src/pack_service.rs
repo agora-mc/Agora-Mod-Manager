@@ -1480,6 +1480,21 @@ impl Prepared {
                 self.warnings.extend(pack.archive_warnings.iter().cloned());
                 let bytes = fetcher.fetch_provider_pack_file(&archive_plan.archive, pack)?;
                 let hash = sha2_256_hex(&bytes);
+                if let Some(previous) = prior {
+                    if previous.revision.version_id.as_deref()
+                        == Some(archive_plan.version_id.as_str())
+                        && previous
+                            .revision
+                            .archive_sha256
+                            .as_ref()
+                            .is_some_and(|old| old != &hash)
+                    {
+                        self.warnings.push(format!(
+                            "The source changed this release without a new version. Review {} ({} release {}).",
+                            previous.source.display_name, pack.provider_title, archive_plan.version_id
+                        ));
+                    }
+                }
                 let (mut theirs, excluded_files) = read_mrpack_bytes(&bytes).map_err(error)?;
                 if theirs.files.is_empty() && excluded_files {
                     return Err(no_installable_archive_files());
