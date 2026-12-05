@@ -1453,9 +1453,8 @@ pub(crate) fn instance_runtime(manifest: &GameInstanceManifest) -> Option<Runtim
         })
 }
 
-/// A folder-add runtime keeps its recorded version and uses Steam only when Steam lists that
-/// exact source directory as an app. Resolving it any other way would guess a store the install
-/// does not have: a GOG build and a Steam build of the same game carry store-specific binaries.
+/// A folder-add runtime keeps its recorded version and uses the same store evidence as launch:
+/// an exact Steam library match, then the game's declared markers.
 ///
 /// This is the resolution the launch uses ([`crate::game_wrap`]), not a second one. When the
 /// source folder cannot be found at all, the recorded identity stands: refusing would fail a
@@ -1475,7 +1474,8 @@ fn compatibility_runtime(
     let Ok((location, _)) = instance_install(ctx, manifest) else {
         return Ok(Some(runtime));
     };
-    runtime.store = crate::game_instance::effective_store(ctx, &runtime.store, &location)?;
+    runtime.store =
+        crate::game_instance::effective_store(ctx, &manifest.game, &runtime.store, &location)?;
     Ok(Some(runtime))
 }
 

@@ -2292,6 +2292,7 @@ fn sync_view_orders_from(
         .collect();
     let store = crate::game_instance::effective_store(
         ctx,
+        &definition.id,
         &target.base_manifest.runtime.store,
         &target.base_manifest.source_location,
     )
@@ -2389,6 +2390,7 @@ fn activate_plugins(
     let mut all = crate::game_plugins::PluginSyncReport::default();
     let store = crate::game_instance::effective_store(
         ctx,
+        &definition.id,
         &base_manifest.runtime.store,
         &base_manifest.source_location,
     )

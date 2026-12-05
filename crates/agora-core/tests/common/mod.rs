@@ -85,10 +85,12 @@ pub fn skyrim_definition() -> GameDefinition {
             StoreIdentifier {
                 store: StoreId::steam(),
                 product: "489830".into(),
+                install_markers: Vec::new(),
             },
             StoreIdentifier {
                 store: StoreId::gog(),
                 product: "1711230643".into(),
+                install_markers: Vec::new(),
             },
         ],
         version_sources: vec![],

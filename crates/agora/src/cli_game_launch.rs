@@ -418,6 +418,7 @@ pub(crate) fn run_instance_launch_command(
                     serde_json::from_str(&text)?;
                 let store = agora_core::game_instance::effective_store(
                     ctx,
+                    &record.game,
                     &base_manifest.runtime.store,
                     &base_manifest.source_location,
                 )?;
@@ -446,6 +447,7 @@ pub(crate) fn run_instance_launch_command(
                 };
                 let store = agora_core::game_instance::effective_store(
                     ctx,
+                    &record.game,
                     &discovered.store,
                     &discovered.location,
                 )?;

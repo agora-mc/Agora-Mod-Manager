@@ -54,6 +54,7 @@ fn dummy_game(id: &str, stores: Vec<(&str, &str)>) -> GameDefinition {
             .map(|(s, p)| StoreIdentifier {
                 store: StoreId::new(s).unwrap(),
                 product: p.to_string(),
+                install_markers: Vec::new(),
             })
             .collect(),
         version_sources: vec![VersionSource::StoreRecord],
@@ -428,10 +429,12 @@ fn spike_machine_skyrim_steam_and_gog_identification() {
             StoreIdentifier {
                 store: StoreId::steam(),
                 product: "489830".into(),
+                install_markers: Vec::new(),
             },
             StoreIdentifier {
                 store: StoreId::gog(),
                 product: "1711230643".into(),
+                install_markers: Vec::new(),
             },
         ],
         version_sources: vec![
@@ -591,6 +594,7 @@ fn unreadable_executable_falls_back_to_store_record_and_nothing_usable_gives_uni
         stores: vec![StoreIdentifier {
             store: StoreId::microsoft_store(),
             product: "prod1".into(),
+            install_markers: Vec::new(),
         }],
         version_sources: vec![
             VersionSource::Executable {

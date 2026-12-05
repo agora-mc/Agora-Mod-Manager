@@ -285,6 +285,7 @@ fn definition() -> GameDefinition {
         stores: vec![StoreIdentifier {
             store: StoreId::steam(),
             product: "12345".into(),
+            install_markers: Vec::new(),
         }],
         version_sources: vec![],
         deployment: DeploymentStrategy::VirtualFileSystem,
@@ -1031,7 +1032,7 @@ fn set_test_store(h: &mut Harness, store: StoreId) {
 
 #[test]
 fn direct_plugin_store_uses_the_steam_library_for_deploy_and_swap() {
-    let mut h = Harness::new();
+    let mut h = Harness::with_definition(store_marker_definition());
     let root = h.tmp.path().join("Steam");
     let install = root.join("steamapps/common/Fixture");
     std::fs::create_dir_all(install.join("Data")).unwrap();
@@ -1054,6 +1055,11 @@ fn direct_plugin_store_uses_the_steam_library_for_deploy_and_swap() {
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::write(copy, "# my list\n").unwrap();
 
+    std::fs::write(install.join("Galaxy64.dll"), b"fixture").unwrap();
+    assert_eq!(
+        agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap(),
+        Some(StoreId::gog())
+    );
     agora_core::game_discovery::steam::roots::connect(&h.ctx.paths, &root).unwrap();
     let redeployed = h.deploy(&inst);
     assert!(matches!(redeployed, DeployOutcome::UpToDate { .. }));
@@ -1081,6 +1087,8 @@ fn direct_plugin_store_uses_the_steam_library_for_deploy_and_swap() {
 #[test]
 fn direct_plugin_store_without_a_library_warns_at_launch_and_check() {
     let mut h = Harness::new();
+    // A package with no markers still makes no guess, even if a familiar DLL is present.
+    std::fs::write(h.install_dir.join("steam_api64.dll"), b"fixture").unwrap();
     set_test_store(&mut h, StoreId::direct());
     let inst = h.instance("direct-copy");
     let item = h.item("mod", &[("Data/A.esp", b"a")]);
@@ -1102,6 +1110,120 @@ fn direct_plugin_store_without_a_library_warns_at_launch_and_check() {
         .diagnostics
         .iter()
         .any(|finding| finding.message == message));
+}
+
+fn store_marker_definition() -> GameDefinition {
+    let mut def = definition();
+    def.stores = serde_json::from_value(serde_json::json!([
+        { "store": "steam", "product": "12345", "install_markers": ["steam_api64.dll"] },
+        { "store": "gog", "product": "54321", "install_markers": ["Galaxy64.dll"] }
+    ]))
+    .unwrap();
+    let mut gog = def.user_files[0].clone();
+    gog.stores = vec![StoreId::gog()];
+    gog.source = GamePath::UserData {
+        location: UserDataLocation::LocalAppData,
+        path: RelPath::new("Test Game GOG/Plugins.txt").unwrap(),
+    };
+    def.user_files.push(gog);
+    def
+}
+
+#[test]
+fn direct_plugin_store_uses_unique_install_markers_and_their_mapping() {
+    for (marker, store, subdir) in [
+        ("steam_api64.dll", StoreId::steam(), "Test Game"),
+        ("Galaxy64.dll", StoreId::gog(), "Test Game GOG"),
+    ] {
+        let mut h = Harness::with_definition(store_marker_definition());
+        set_test_store(&mut h, StoreId::direct());
+        std::fs::write(h.install_dir.join(marker), b"fixture").unwrap();
+        let inst = h.instance("direct-with-marker");
+        let item = h.item("mod", &[("Data/A.esp", b"a")]);
+        h.add(&inst, &item);
+        let list = h
+            .user_data
+            .path()
+            .join("local")
+            .join(subdir)
+            .join("Plugins.txt");
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(list, format!("# {subdir}\n")).unwrap();
+
+        assert_eq!(
+            agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap(),
+            Some(store)
+        );
+        assert_eq!(h.deploy(&inst).plugins().unwrap().added, ["A.esp"]);
+        assert_eq!(
+            h.lines(&inst),
+            [format!("# {subdir}"), "*A.esp".to_string()]
+        );
+    }
+}
+
+#[test]
+fn direct_plugin_store_needs_every_marker_in_the_store_entry() {
+    let mut def = store_marker_definition();
+    def.stores[0]
+        .install_markers
+        .push(agora_game_api::path::StrictRelPath::new("support/steam.txt").unwrap());
+    let mut h = Harness::with_definition(def);
+    set_test_store(&mut h, StoreId::direct());
+    std::fs::write(h.install_dir.join("steam_api64.dll"), b"fixture").unwrap();
+    let inst = h.instance("direct-all-markers");
+    let store = || agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap();
+    assert_eq!(store(), Some(StoreId::direct()));
+    std::fs::create_dir(h.install_dir.join("support")).unwrap();
+    std::fs::write(h.install_dir.join("support/steam.txt"), b"fixture").unwrap();
+    assert_eq!(store(), Some(StoreId::steam()));
+}
+
+#[test]
+fn direct_plugin_store_warns_when_install_markers_do_not_choose_a_store() {
+    for markers in [&[][..], &["steam_api64.dll", "Galaxy64.dll"][..]] {
+        let mut h = Harness::with_definition(store_marker_definition());
+        set_test_store(&mut h, StoreId::direct());
+        for marker in markers {
+            std::fs::write(h.install_dir.join(marker), b"fixture").unwrap();
+        }
+        let inst = h.instance("direct-uncertain");
+        assert_eq!(
+            agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap(),
+            Some(StoreId::direct())
+        );
+        let checks = agora_core::game_instance::launch_checks(&h.ctx, &inst, &h.def).unwrap();
+        assert!(checks.diagnostics.iter().any(|finding| finding
+            .message
+            .contains("your plugins won't be switched on")));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn direct_plugin_store_warns_when_another_marker_cannot_be_read() {
+    let mut h = Harness::with_definition(store_marker_definition());
+    set_test_store(&mut h, StoreId::direct());
+    std::fs::write(h.install_dir.join("steam_api64.dll"), b"fixture").unwrap();
+    let inst = h.instance("direct-unreadable-marker");
+    let item = h.item("mod", &[("Data/A.esp", b"a")]);
+    h.add(&inst, &item);
+
+    let hits = h
+        .ctx
+        .test_seams
+        .deny_store_marker_probe(h.install_dir.join("Galaxy64.dll"));
+    let store = agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap();
+    assert!(
+        hits.load(Ordering::Relaxed) > 0,
+        "probe must see the unreadable marker"
+    );
+    assert_eq!(store, Some(StoreId::direct()));
+    let prepared = h.prepare(&inst, false).unwrap();
+    assert!(prepared.diagnostics.iter().any(|finding| finding
+        .message
+        .contains("your plugins won't be switched on")));
+    assert!(!h.copy_path(&inst).exists());
 }
 
 #[test]

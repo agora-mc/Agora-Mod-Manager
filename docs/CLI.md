@@ -478,10 +478,15 @@ Launching through Proton or an external Wine launcher has yet to be tested on re
 Every `games instance plugins` command takes `--list <id>` to name one of a game's load orders, when its plugin declares more than one. Without it, the game's first list is used.
 
 For an instance created by `games folder add`, Agora uses Steam's per-user file and plugin-list
-locations when Steam lists the exact source folder. Existing instances pick this up the next time
-they deploy or launch. A copy with no applicable plugin-list mapping is flagged by `games instance
-check` and `games instance launch`. Launch warnings go to stderr, including with `--json`. On
-Linux, the wrapper reports warnings it encounters while syncing the list.
+locations when Steam lists the exact source folder. Otherwise, Agora checks the game's declared
+install markers. Skyrim Special Edition uses `steam_api64.dll` for Steam and `Galaxy64.dll` for
+GOG. Exactly one complete match selects the store. With no match, multiple matches, or a marker
+path Agora cannot inspect, the install stays `direct`. If the game has no applicable plugin-list
+mapping, `games instance check` and `games instance launch` warn that Agora can't tell where the
+copy keeps its plugin list and its plugins won't be switched on. Launch warnings go to stderr,
+including with `--json`. On Linux, the wrapper reports warnings it encounters while syncing the
+list. [CommonLibSSE NG's Steam detection](https://github.com/CharmedBaryon/CommonLibSSE-NG/blob/HEAD/src/SKSE/Logger.cpp) ·
+[libloadorder's GOG detection](https://github.com/Ortham/libloadorder/blob/master/src/game_settings.rs).
 
 For games that keep a plugin list (Skyrim's `Plugins.txt`), deploying an instance adds the
 plugins its content layers provide to the instance's own copy of the list, active, and removes

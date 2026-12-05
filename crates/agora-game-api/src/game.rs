@@ -1,7 +1,7 @@
 use crate::condition::{Condition, ConditionFacts, Truth};
 use crate::id::{FrameworkId, GameId, InstallId, LayerId, StoreId, ToolId};
 use crate::package::GameContext;
-use crate::path::RelPath;
+use crate::path::{RelPath, StrictRelPath};
 use crate::scope::SnapshotScope;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,6 +190,9 @@ pub struct GameInstall {
 pub struct StoreIdentifier {
     pub store: StoreId,
     pub product: String,
+    /// Paths relative to a folder-added install, all required as evidence for this store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_markers: Vec<StrictRelPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1013,22 +1013,60 @@ pub(crate) fn recorded_store(manifest: &GameInstanceManifest) -> Option<agora_ga
     }
 }
 
-/// Use Steam for a folder-add install only if Steam lists the exact source directory. Two Steam
-/// apps claiming the directory still agree on the store; the hand-off resolves the app separately.
+/// An exact Steam library match takes precedence over marker evidence. Two Steam apps claiming
+/// the directory still agree on the store; the hand-off resolves the app separately.
 pub fn effective_store(
     ctx: &Ctx,
+    game: &GameId,
     recorded: &agora_game_api::StoreId,
     source: &Path,
 ) -> crate::error::LauncherResult<agora_game_api::StoreId> {
     use crate::game_discovery::steam;
     use agora_game_api::StoreId;
-    if *recorded == StoreId::direct() {
-        let roots = steam::roots::active(&ctx.paths)?;
-        if !roots.is_empty() && !matches!(steam::adapter::app_at(&roots, source, None), Ok(None)) {
-            return Ok(StoreId::steam());
+    if *recorded != StoreId::direct() {
+        return Ok(recorded.clone());
+    }
+    let roots = steam::roots::active(&ctx.paths)?;
+    if !matches!(steam::adapter::app_at(&roots, source, None), Ok(None)) {
+        return Ok(StoreId::steam());
+    }
+    Ok(store_from_markers(ctx, game, source).unwrap_or_else(|| recorded.clone()))
+}
+
+fn marker_stores<'a>(
+    ctx: &'a Ctx,
+    game: &GameId,
+) -> impl Iterator<Item = &'a agora_game_api::StoreIdentifier> {
+    ctx.games
+        .game(game)
+        .into_iter()
+        .flat_map(|definition| &definition.stores)
+        .filter(|entry| !entry.install_markers.is_empty())
+}
+
+fn store_from_markers(ctx: &Ctx, game: &GameId, source: &Path) -> Option<agora_game_api::StoreId> {
+    use agora_game_api::probe::Probe;
+    let mut matched = None;
+    for entry in marker_stores(ctx, game) {
+        let mut all_present = true;
+        for marker in &entry.install_markers {
+            match ctx
+                .test_seams
+                .probe_store_marker(&source.join(marker.as_str()))
+            {
+                Probe::Present(_) => {}
+                Probe::Absent => all_present = false,
+                Probe::CantTell(_) => return None,
+            }
+        }
+        if all_present {
+            if matched.is_some_and(|store| store != &entry.store) {
+                return None;
+            }
+            matched = Some(&entry.store);
         }
     }
-    Ok(recorded.clone())
+    matched.cloned()
 }
 
 pub(crate) fn effective_instance_store(
@@ -1040,7 +1078,7 @@ pub(crate) fn effective_instance_store(
         if *recorded == agora_game_api::StoreId::direct() {
             // Keep the recorded identity when the source is unavailable, e.g. an unplugged drive.
             if let Ok((source, _)) = crate::game_wrap::instance_install(ctx, manifest) {
-                return effective_store(ctx, recorded, &source)
+                return effective_store(ctx, &manifest.game, recorded, &source)
                     .map(Some)
                     .map_err(|error| InstanceError::Other(error.to_string()));
             }
@@ -1060,11 +1098,15 @@ pub fn session_store(
     if recorded != Some(StoreId::direct()) {
         return Ok(recorded);
     }
-    for store in [StoreId::direct(), StoreId::steam()] {
-        if crate::game_user_files::status(ctx, &manifest.game, &store)?
+    let known = [StoreId::direct(), StoreId::steam()];
+    let marker_stores = marker_stores(ctx, &manifest.game)
+        .map(|entry| &entry.store)
+        .filter(|store| !known.contains(store));
+    for store in known.iter().chain(marker_stores) {
+        if crate::game_user_files::status(ctx, &manifest.game, store)?
             .is_some_and(|session| session.instance == manifest.instance_id)
         {
-            return Ok(Some(store));
+            return Ok(Some(store.clone()));
         }
     }
     effective_instance_store(ctx, manifest)
@@ -2133,6 +2175,7 @@ pub fn prepare_launch_with(
                 // Layers removed since the last deploy take their plugin lines with them.
                 let store = effective_store(
                     ctx,
+                    &definition.id,
                     &base_manifest.runtime.store,
                     &base_manifest.source_location,
                 )
@@ -2657,6 +2700,7 @@ pub fn launch_with(
             let base_manifest: crate::game_base::BaseManifest = serde_json::from_str(&text)?;
             let store = effective_store(
                 ctx,
+                &definition.id,
                 &base_manifest.runtime.store,
                 &base_manifest.source_location,
             )
@@ -2675,8 +2719,9 @@ pub fn launch_with(
             let Some(discovered) = matching else {
                 return Err(InstanceError::InstallNotFound(install.to_string()));
             };
-            let store = effective_store(ctx, &discovered.store, &discovered.location)
-                .map_err(|error| InstanceError::Other(error.to_string()))?;
+            let store =
+                effective_store(ctx, &definition.id, &discovered.store, &discovered.location)
+                    .map_err(|error| InstanceError::Other(error.to_string()))?;
             (store, discovered.location.clone())
         }
     };

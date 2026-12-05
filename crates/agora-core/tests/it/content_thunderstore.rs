@@ -39,6 +39,7 @@ fn valheim_definition() -> GameDefinition {
         stores: vec![StoreIdentifier {
             store: StoreId::new("steam").unwrap(),
             product: "892970".into(),
+            install_markers: Vec::new(),
         }],
         version_sources: vec![],
         deployment: DeploymentStrategy::Redirect,

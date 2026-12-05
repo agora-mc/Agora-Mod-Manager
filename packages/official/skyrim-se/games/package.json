@@ -17,11 +17,13 @@
       "stores": [
         {
           "store": "steam",
-          "product": "489830"
+          "product": "489830",
+          "install_markers": ["steam_api64.dll"]
         },
         {
           "store": "gog",
-          "product": "1711230643"
+          "product": "1711230643",
+          "install_markers": ["Galaxy64.dll"]
         }
       ],
       "version_sources": [

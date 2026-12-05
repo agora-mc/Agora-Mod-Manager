@@ -940,7 +940,7 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
     let manifest = game_instance::get_manifest(ctx, &instance_id)?;
     let (install, app_id) = instance_install(ctx, &manifest)?;
     let recorded = game_instance::recorded_store(&manifest).unwrap_or_else(StoreId::direct);
-    let store = game_instance::effective_store(ctx, &recorded, &install)?;
+    let store = game_instance::effective_store(ctx, &manifest.game, &recorded, &install)?;
 
     if !cfg!(target_os = "linux") {
         return Ok(run_passthrough(
@@ -2029,6 +2029,7 @@ mod tests {
             stores: vec![StoreIdentifier {
                 store: StoreId::steam(),
                 product: "4242".into(),
+                install_markers: Vec::new(),
             }],
             version_sources: vec![VersionSource::Executable {
                 path: RelPath::new("SkyrimSE.exe").unwrap(),

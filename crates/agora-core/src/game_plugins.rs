@@ -1075,9 +1075,14 @@ pub fn instance_store(ctx: &Ctx, instance_id: &str) -> Result<Option<StoreId>, P
                     source,
                 })?;
             let base: crate::game_base::BaseManifest = serde_json::from_str(&text)?;
-            crate::game_instance::effective_store(ctx, &base.runtime.store, &base.source_location)
-                .map(Some)
-                .map_err(|error| PluginListError::Other(error.to_string()))
+            crate::game_instance::effective_store(
+                ctx,
+                &manifest.game,
+                &base.runtime.store,
+                &base.source_location,
+            )
+            .map(Some)
+            .map_err(|error| PluginListError::Other(error.to_string()))
         }
         agora_game_api::BaseReference::Unpinned { .. } => {
             crate::game_instance::effective_instance_store(ctx, &manifest)
