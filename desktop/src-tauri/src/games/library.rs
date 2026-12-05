@@ -37,6 +37,9 @@ pub struct LibraryRow {
     pub icon_sha256: Option<String>,
     pub source_kind: String,
     pub source_label: String,
+    /// The catalog strategy behind the item, when it came from a catalog entry. `manual_link`
+    /// means Agora cannot check the page for new versions.
+    pub catalog_strategy: Option<String>,
     pub instances: Vec<LibraryInstanceRow>,
     pub file_count: usize,
     pub total_size: u64,
@@ -179,6 +182,7 @@ pub async fn games_library_list(app: tauri::AppHandle) -> Result<LibraryListing,
                 icon_sha256: item.icon_sha256,
                 source_kind: item.source_kind.to_string(),
                 source_label: item.source_label,
+                catalog_strategy: item.catalog_strategy,
                 instances: item
                     .instances
                     .into_iter()
@@ -335,4 +339,59 @@ pub async fn games_library_cache_icon(
         matched,
         icon_data_url: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The listing the Library page parses (desktop/src/features/library/api.ts) is pinned by one
+    /// fixture both sides read: this test serializes a real reply and compares it with the file,
+    /// and the TypeScript test feeds the same file to the page's parser. A field one side adds
+    /// without the other fails one of the two (the page once required `catalogStrategy`, which
+    /// this command never sent, so every non-empty library failed to load).
+    #[test]
+    fn the_library_listing_replies_in_the_shape_the_page_parses() {
+        let listing = LibraryListing {
+            items: vec![LibraryRow {
+                item_id: "skyui".into(),
+                name: "SkyUI".into(),
+                description: None,
+                version: Some("5.2".into()),
+                game_id: Some("skyrim-se".into()),
+                game_ids: vec!["skyrim-se".into()],
+                page_url: None,
+                icon_sha256: None,
+                source_kind: "catalog".into(),
+                source_label: "Catalog entry: SkyUI".into(),
+                catalog_strategy: Some("manual_link".into()),
+                instances: vec![LibraryInstanceRow {
+                    instance_id: "sky1".into(),
+                    name: "Skyrim One".into(),
+                    game_id: "skyrim-se".into(),
+                }],
+                file_count: 3,
+                total_size: 1024,
+                added_at_unix_ms: 1_764_806_400_000,
+                plugin_files: vec!["SkyUI_SE.esp".into()],
+                has_installer: false,
+            }],
+            damaged: vec![DamagedLibraryRow {
+                item_id: "broken".into(),
+                message: "the record could not be read".into(),
+            }],
+            warnings: vec!["an instance manifest could not be read".into()],
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/library/fixtures/library-listing.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON");
+        assert_eq!(
+            serde_json::to_value(listing).expect("the reply serializes"),
+            fixture
+        );
+    }
 }

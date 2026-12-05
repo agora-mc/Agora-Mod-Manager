@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -73,6 +75,12 @@ describe('listLibrary', () => {
     invokeMock.mockResolvedValueOnce(listing);
     await expect(listLibrary()).resolves.toEqual(listing);
     expect(invokeMock).toHaveBeenCalledWith('games_library_list');
+  });
+
+  it('accepts the listing the desktop command really sends (fixtures/library-listing.json, pinned by a Rust test)', async () => {
+    const listing = JSON.parse(readFileSync(resolve(process.cwd(), 'src/features/library/fixtures/library-listing.json'), 'utf8'));
+    invokeMock.mockResolvedValueOnce(listing);
+    await expect(listLibrary()).resolves.toEqual(listing);
   });
 
   it('rejects a reply that is not a library listing rather than showing an empty one', async () => {

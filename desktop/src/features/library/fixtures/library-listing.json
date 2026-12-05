@@ -1,0 +1,25 @@
+{
+  "items": [
+    {
+      "itemId": "skyui",
+      "name": "SkyUI",
+      "description": null,
+      "version": "5.2",
+      "gameId": "skyrim-se",
+      "gameIds": ["skyrim-se"],
+      "pageUrl": null,
+      "iconSha256": null,
+      "sourceKind": "catalog",
+      "sourceLabel": "Catalog entry: SkyUI",
+      "catalogStrategy": "manual_link",
+      "instances": [{ "instanceId": "sky1", "name": "Skyrim One", "gameId": "skyrim-se" }],
+      "fileCount": 3,
+      "totalSize": 1024,
+      "addedAtUnixMs": 1764806400000,
+      "pluginFiles": ["SkyUI_SE.esp"],
+      "hasInstaller": false
+    }
+  ],
+  "damaged": [{ "itemId": "broken", "message": "the record could not be read" }],
+  "warnings": ["an instance manifest could not be read"]
+}
