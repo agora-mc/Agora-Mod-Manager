@@ -395,7 +395,7 @@ function NextStepButton({
   const label = nextStepLabel(answer);
   if (label === null) return null;
   return (
-    <Button type="button" onClick={() => onNext?.(answer.next.kind, answer.next.keys)}>
+    <Button type="button" onClick={() => onNext?.(answer.next.kind, answer.next.keys ?? [])}>
       {label}
     </Button>
   );
