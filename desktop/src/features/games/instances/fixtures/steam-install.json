@@ -1,0 +1,36 @@
+{
+  "steamStatus": {
+    "supported": true,
+    "appId": "489830",
+    "expected": "agora games wrap %command%",
+    "configured": null,
+    "wrapperPresent": false,
+    "files": [
+      "/home/player/.steam/steam/userdata/12345678/config/localconfig.vdf"
+    ],
+    "problems": [],
+    "note": "Launching through Proton on Linux has not been tested on real hardware yet."
+  },
+  "check": {
+    "instanceId": "skyrim-se-1",
+    "checked": true,
+    "status": "warnings",
+    "findings": [
+      {
+        "kind": "setting",
+        "blocks": false,
+        "title": "Game setting",
+        "detail": "uGridsToLoad is 11, but this game version expects 5.",
+        "why": "A setting the game expects differently can crash the game or break saves. This is a warning, and the game still starts.",
+        "repair": null
+      }
+    ],
+    "passed": [
+      {
+        "kind": "framework",
+        "title": "Script extender",
+        "detail": "Found skse64_1_5_97.dll, which matches this game version."
+      }
+    ]
+  }
+}

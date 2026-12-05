@@ -67,7 +67,7 @@ export interface InstanceDetail {
   capabilities: InstanceCapabilities;
 }
 
-export type FindingKind = 'framework' | 'load_order' | 'tool' | 'base' | 'setting';
+export type FindingKind = 'framework' | 'load_order' | 'tool' | 'base' | 'setting' | 'diagnostic';
 
 export interface CheckFinding {
   kind: FindingKind;
@@ -212,7 +212,7 @@ const INSTANCE_EXITED_EVENT = 'games-instance-exited';
 
 const DEPLOYMENTS: readonly string[] = ['virtual', 'links', 'copies'];
 const LAUNCH_STATUSES: readonly string[] = ['launched', 'refused', 'vfs_unavailable', 'before_launch_needed', 'before_launch_failed'];
-const FINDING_KINDS: readonly string[] = ['framework', 'load_order', 'tool', 'base', 'diagnostic'];
+const FINDING_KINDS: readonly string[] = ['framework', 'load_order', 'tool', 'base', 'setting', 'diagnostic'];
 const CHECK_STATUSES: readonly string[] = ['ok', 'warnings', 'findings'];
 
 /** The sentence a page shows for a rejected command. A rejection that is not ours is said plainly. */
@@ -229,6 +229,25 @@ export function gamesErrorCode(error: unknown): string | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * What a reply got wrong, naming the field, or null when it is what the page reads. A bare
+ * "did not return what the page expects" leaves the next mismatch as hard to find as the first.
+ */
+type Mismatch = string | null;
+
+/** The first element `each` rejects, named by its position (`findings[0]: kind …`). */
+function listMismatch(
+  list: unknown[],
+  each: (value: unknown) => Mismatch,
+  name: string,
+): Mismatch {
+  for (let index = 0; index < list.length; index += 1) {
+    const problem = each(list[index]);
+    if (problem !== null) return `${name}[${index}]: ${problem}`;
+  }
+  return null;
 }
 
 function isOptionalString(value: unknown): boolean {
@@ -273,23 +292,31 @@ function isDeletedEntry(value: unknown): value is DeletedEntry {
     && typeof value.sizeBytes === 'number';
 }
 
-function isFinding(value: unknown): value is CheckFinding {
-  if (!isRecord(value)) return false;
-  return typeof value.kind === 'string'
-    && FINDING_KINDS.includes(value.kind)
-    && typeof value.blocks === 'boolean'
-    && typeof value.title === 'string'
-    && typeof value.detail === 'string'
-    && typeof value.why === 'string'
-    && isOptionalString(value.repair);
+/** What is wrong with one finding, or null when it is one. */
+function findingMismatch(value: unknown): Mismatch {
+  if (!isRecord(value)) return 'it is not an object';
+  if (typeof value.kind !== 'string') return 'kind is missing or not text';
+  if (!FINDING_KINDS.includes(value.kind)) return `kind "${value.kind}" is not one the page knows`;
+  if (typeof value.blocks !== 'boolean') return 'blocks is missing or not true/false';
+  if (typeof value.title !== 'string') return 'title is missing or not text';
+  if (typeof value.detail !== 'string') return 'detail is missing or not text';
+  if (typeof value.why !== 'string') return 'why is missing or not text';
+  if (!isOptionalString(value.repair)) return 'repair is not text or null';
+  return null;
 }
 
-function isPassed(value: unknown): value is PassedCheck {
-  if (!isRecord(value)) return false;
-  return typeof value.kind === 'string'
-    && FINDING_KINDS.includes(value.kind)
-    && typeof value.title === 'string'
-    && typeof value.detail === 'string';
+function isFinding(value: unknown): value is CheckFinding {
+  return findingMismatch(value) === null;
+}
+
+/** What is wrong with one passed check, or null when it is one. */
+function passedMismatch(value: unknown): Mismatch {
+  if (!isRecord(value)) return 'it is not an object';
+  if (typeof value.kind !== 'string') return 'kind is missing or not text';
+  if (!FINDING_KINDS.includes(value.kind)) return `kind "${value.kind}" is not one the page knows`;
+  if (typeof value.title !== 'string') return 'title is missing or not text';
+  if (typeof value.detail !== 'string') return 'detail is missing or not text';
+  return null;
 }
 
 function isBeforeLaunchNeed(value: unknown): value is BeforeLaunchNeed {
@@ -325,8 +352,9 @@ function isLaunchReply(value: unknown): value is LaunchReply {
       || isBeforeLaunchFailure(value.beforeLaunchFailure));
 }
 
-function shapeError(command: string): Error {
-  return new Error(`${command} did not return what the Instances page expects.`);
+function shapeError(command: string, mismatch: Mismatch = null): Error {
+  const rejected = mismatch === null ? '' : `: ${mismatch}`;
+  return new Error(`${command} did not return what the Instances page expects${rejected}.`);
 }
 
 /** The instances of one game. Rejects if the reply is not a list. */
@@ -492,21 +520,26 @@ export async function purgeDeletedGameInstances(gameId: string, entryId?: string
   return reply as unknown as PurgedDeleted;
 }
 
+/** What is wrong with one instance check reply, or null when it is what the page reads. */
+function checkMismatch(reply: unknown): Mismatch {
+  if (!isRecord(reply)) return 'the reply is not an object';
+  if (typeof reply.instanceId !== 'string') return 'instanceId is missing or not text';
+  if (typeof reply.checked !== 'boolean') return 'checked is missing or not true/false';
+  if (typeof reply.status !== 'string') return 'status is missing or not text';
+  if (!CHECK_STATUSES.includes(reply.status)) {
+    return `status "${reply.status}" is not one the page knows`;
+  }
+  if (!Array.isArray(reply.findings)) return 'findings is missing or not a list';
+  const finding = listMismatch(reply.findings, findingMismatch, 'findings');
+  if (finding !== null) return finding;
+  if (!Array.isArray(reply.passed)) return 'passed is missing or not a list';
+  return listMismatch(reply.passed, passedMismatch, 'passed');
+}
+
 export async function checkGameInstance(instanceId: string): Promise<InstanceCheck> {
   const reply: unknown = await invoke<unknown>('games_instance_check', { instanceId });
-  if (
-    !isRecord(reply)
-    || typeof reply.instanceId !== 'string'
-    || typeof reply.checked !== 'boolean'
-    || typeof reply.status !== 'string'
-    || !CHECK_STATUSES.includes(reply.status)
-    || !Array.isArray(reply.findings)
-    || !reply.findings.every(isFinding)
-    || !Array.isArray(reply.passed)
-    || !reply.passed.every(isPassed)
-  ) {
-    throw shapeError('games_instance_check');
-  }
+  const mismatch = checkMismatch(reply);
+  if (mismatch !== null) throw shapeError('games_instance_check', mismatch);
   return reply as unknown as InstanceCheck;
 }
 
@@ -565,23 +598,32 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
-function isSteamLaunchInfo(value: unknown): value is SteamLaunchInfo {
-  return isRecord(value)
-    && typeof value.supported === 'boolean'
-    && (value.appId === null || typeof value.appId === 'string')
-    && typeof value.expected === 'string'
-    && (value.configured === null || typeof value.configured === 'string')
-    && typeof value.wrapperPresent === 'boolean'
-    && isStringArray(value.files)
-    && isStringArray(value.problems)
-    && typeof value.note === 'string';
+/** What is wrong with one Steam status reply, or null when it is what the panel reads. */
+function steamLaunchInfoMismatch(reply: unknown): Mismatch {
+  if (!isRecord(reply)) return 'the reply is not an object';
+  if (typeof reply.supported !== 'boolean') return 'supported is missing or not true/false';
+  if (!(reply.appId === null || typeof reply.appId === 'string')) {
+    return 'appId is missing, not text and not null';
+  }
+  if (typeof reply.expected !== 'string') return 'expected is missing or not text';
+  if (!(reply.configured === null || typeof reply.configured === 'string')) {
+    return 'configured is missing, not text and not null';
+  }
+  if (typeof reply.wrapperPresent !== 'boolean') {
+    return 'wrapperPresent is missing or not true/false';
+  }
+  if (!isStringArray(reply.files)) return 'files is missing or not a list of paths';
+  if (!isStringArray(reply.problems)) return 'problems is missing or not a list of text';
+  if (typeof reply.note !== 'string') return 'note is missing or not text';
+  return null;
 }
 
 /** Read Steam's launch options for an instance, read only. Never edits Steam's files. */
 export async function getSteamLaunchInfo(instanceId: string): Promise<SteamLaunchInfo> {
   const reply: unknown = await invoke<unknown>('games_instance_steam_status', { instanceId });
-  if (!isSteamLaunchInfo(reply)) throw shapeError('games_instance_steam_status');
-  return reply;
+  const mismatch = steamLaunchInfoMismatch(reply);
+  if (mismatch !== null) throw shapeError('games_instance_steam_status', mismatch);
+  return reply as SteamLaunchInfo;
 }
 
 export function onCreateProgress(handler: (progress: CreateProgress) => void): Promise<UnlistenFn> {

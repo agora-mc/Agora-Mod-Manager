@@ -12,7 +12,8 @@ use crate::{
 pub(crate) enum GameInstanceCmd {
     /// Create a game instance from an install.
     Create {
-        /// Install ID of the game to create an instance for.
+        /// Install ID to create the instance from, or a game id when that game has exactly one
+        /// install with a version Agora recognises.
         install_id: String,
         /// Name of the instance (defaults to game name).
         #[arg(long)]
@@ -268,21 +269,20 @@ pub(crate) fn run_game_instance_command(
             allow_version_mismatch,
         } => {
             let inventory = agora_core::game_registry::installed_games(ctx);
-            let install = inventory
-                .installs
-                .iter()
-                .find(|i| i.install_id.as_str() == install_id);
-            let Some(install) = install else {
-                if json {
-                    let out = serde_json::json!({
-                        "error": format!("Install '{install_id}' not found."),
-                        "exitCode": 1,
-                    });
-                    eprintln!("{}", serde_json::to_string_pretty(&out)?);
-                } else {
-                    eprintln!("Error: Install '{install_id}' not found.");
+            let install = match resolve_install(&inventory, &install_id) {
+                Ok(install) => install,
+                Err(message) => {
+                    if json {
+                        let out = serde_json::json!({
+                            "error": message,
+                            "exitCode": 1,
+                        });
+                        eprintln!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        eprintln!("Error: {message}");
+                    }
+                    std::process::exit(1);
                 }
-                std::process::exit(1);
             };
             let game_def = ctx
                 .games
@@ -1378,4 +1378,212 @@ pub(crate) fn diagnostic_lines(diagnostics: &[agora_game_api::Diagnostic]) -> Ve
             format!("- {label}: {}", diagnostic.message)
         })
         .collect()
+}
+
+/// The install `games instance create` names. A real install id always wins. A game id is taken
+/// only when exactly one identified install of that game exists: with several there is nothing
+/// safe to guess, so the refusal lists them (id, folder, version) to copy.
+pub(crate) fn resolve_install<'a>(
+    inventory: &'a agora_core::game_registry::GameInventory,
+    wanted: &str,
+) -> Result<&'a agora_core::game_registry::IdentifiedInstall, String> {
+    if let Some(found) = inventory
+        .installs
+        .iter()
+        .find(|install| install.install_id.as_str() == wanted)
+    {
+        return Ok(found);
+    }
+    let named: Vec<&agora_core::game_registry::IdentifiedInstall> = inventory
+        .installs
+        .iter()
+        .filter(|install| install.game.as_str() == wanted)
+        .collect();
+    if named.is_empty() {
+        return Err(format!(
+            "Install '{wanted}' not found. Run `agora games discover` to see the install ids Agora found."
+        ));
+    }
+    let identified: Vec<&agora_core::game_registry::IdentifiedInstall> = named
+        .iter()
+        .copied()
+        .filter(|install| {
+            matches!(
+                install.runtime,
+                agora_core::game_registry::RuntimeResolution::Identified { .. }
+            )
+        })
+        .collect();
+    match identified.as_slice() {
+        [only] => Ok(only),
+        [] => Err(format!(
+            "None of the installs of {wanted} has a version Agora recognises, so a game id cannot pick one. \
+Create the instance from an install id and state the version with --game-version:{}",
+            install_lines(&named)
+        )),
+        _ => Err(format!(
+            "{wanted} has {} installs with a version Agora recognises, so a game id cannot pick one. \
+Create the instance from the install id you want:{}",
+            identified.len(),
+            install_lines(&identified)
+        )),
+    }
+}
+
+/// One line per install: its id, its folder and its version, so the reader can copy an id.
+fn install_lines(installs: &[&agora_core::game_registry::IdentifiedInstall]) -> String {
+    installs
+        .iter()
+        .map(|install| {
+            let version = match &install.runtime {
+                agora_core::game_registry::RuntimeResolution::Identified { runtime, .. } => {
+                    runtime.version.clone()
+                }
+                agora_core::game_registry::RuntimeResolution::Unidentified { .. } => {
+                    "version unknown".to_string()
+                }
+            };
+            format!(
+                "\n  - {}: {} ({version})",
+                install.install_id,
+                install.discovered.location.display()
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_install;
+    use agora_core::game_discovery::{DiscoveredInstall, InstallKind};
+    use agora_core::game_registry::{
+        make_install_id, GameInventory, IdentifiedInstall, RuntimeResolution,
+    };
+    use agora_game_api::{GameId, InstallCapabilities, RuntimeIdentity, StoreId};
+
+    /// One install as discovery reports it, without touching a file.
+    fn install(
+        store: &str,
+        product: &str,
+        folder: &str,
+        version: Option<&str>,
+    ) -> IdentifiedInstall {
+        let store = StoreId::new(store).expect("a store id");
+        let game = GameId::new("skyrim-se").expect("a game id");
+        IdentifiedInstall {
+            game: game.clone(),
+            install_id: make_install_id(&store, product),
+            discovered: DiscoveredInstall {
+                store: store.clone(),
+                product: product.to_string(),
+                name: "Skyrim Special Edition".to_string(),
+                kind: InstallKind::BaseGame,
+                parent_product: None,
+                location: std::path::PathBuf::from(folder),
+                store_version: None,
+                store_build: None,
+                executables: vec!["SkyrimSE.exe".to_string()],
+                capabilities: InstallCapabilities {
+                    executables_readable: true,
+                    accepts_new_files: true,
+                    relocatable: false,
+                },
+                volume: None,
+            },
+            add_ons: Vec::new(),
+            runtime: match version {
+                Some(version) => RuntimeResolution::Identified {
+                    runtime: RuntimeIdentity {
+                        game,
+                        store,
+                        version: version.to_string(),
+                        build: None,
+                    },
+                    source: "executable".to_string(),
+                },
+                None => RuntimeResolution::Unidentified {
+                    reasons: vec!["the executable states no version".to_string()],
+                },
+            },
+        }
+    }
+
+    fn inventory(installs: Vec<IdentifiedInstall>) -> GameInventory {
+        GameInventory {
+            installs,
+            unsupported: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_install_id_is_taken_as_it_is_even_when_unidentified() {
+        let all = inventory(vec![
+            install("steam", "489830", "/games/skyrim", Some("1.6.1170.0")),
+            install("direct", "/games/copy", "/games/copy", None),
+        ]);
+        let by_id = resolve_install(&all, "steam:489830").expect("a real install id");
+        assert_eq!(by_id.install_id.as_str(), "steam:489830");
+        // A real install id still works when its version is unknown: creating says so, and
+        // `--game-version` is how the player states it.
+        let unknown = resolve_install(&all, all.installs[1].install_id.as_str())
+            .expect("an install id needs no identified version");
+        assert_eq!(unknown.install_id, all.installs[1].install_id);
+    }
+
+    #[test]
+    fn a_game_id_picks_the_one_identified_install() {
+        let all = inventory(vec![
+            install("steam", "489830", "/games/skyrim", Some("1.6.1170.0")),
+            install("direct", "/games/copy", "/games/copy", None),
+        ]);
+        let chosen = resolve_install(&all, "skyrim-se").expect("one identified install fits");
+        assert_eq!(chosen.install_id.as_str(), "steam:489830");
+    }
+
+    #[test]
+    fn a_game_id_with_several_installs_is_refused_with_each_one_named() {
+        let all = inventory(vec![
+            install("steam", "489830", "/games/skyrim", Some("1.6.1170.0")),
+            install("gog", "1234", "/games/copy", Some("1.5.97.0")),
+        ]);
+        let message = resolve_install(&all, "skyrim-se").expect_err("two installs fit");
+        assert!(message.contains("cannot pick one"), "{message}");
+        for install in &all.installs {
+            assert!(
+                message.contains(install.install_id.as_str()),
+                "the refusal names {}: {message}",
+                install.install_id
+            );
+            assert!(
+                message.contains(install.discovered.location.to_str().unwrap()),
+                "the refusal names the folder of {}: {message}",
+                install.install_id
+            );
+        }
+        assert!(message.contains("1.6.1170.0"), "{message}");
+        assert!(message.contains("1.5.97.0"), "{message}");
+    }
+
+    #[test]
+    fn a_game_id_with_no_identified_install_asks_for_the_install_id_and_version() {
+        let all = inventory(vec![install("direct", "/games/copy", "/games/copy", None)]);
+        let message = resolve_install(&all, "skyrim-se").expect_err("nothing identified");
+        assert!(message.contains("--game-version"), "{message}");
+        assert!(message.contains("direct:"), "{message}");
+        assert!(message.contains("/games/copy"), "{message}");
+    }
+
+    #[test]
+    fn a_name_that_is_neither_an_install_nor_a_game_says_where_to_look() {
+        let all = inventory(vec![install(
+            "steam",
+            "489830",
+            "/games/skyrim",
+            Some("1.6.1170.0"),
+        )]);
+        let message = resolve_install(&all, "0").expect_err("not an install or a game");
+        assert!(message.contains("'0' not found"), "{message}");
+        assert!(message.contains("games discover"), "{message}");
+    }
 }

@@ -1,0 +1,19 @@
+{
+  "steamStatus": {
+    "supported": false,
+    "appId": null,
+    "expected": "Launching through Proton on Linux has not been tested on real hardware yet.",
+    "configured": null,
+    "wrapperPresent": false,
+    "files": [],
+    "problems": [],
+    "note": ""
+  },
+  "check": {
+    "instanceId": "skyrim-se-2",
+    "checked": false,
+    "status": "ok",
+    "findings": [],
+    "passed": []
+  }
+}

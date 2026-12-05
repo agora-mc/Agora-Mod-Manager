@@ -239,6 +239,13 @@ def check_orphaned_modules() -> None:
     for p in DESKTOP_SRC.rglob("*.rs"):
         if p.name in ("lib.rs", "main.rs", "mod.rs"):
             continue
+        # A file in `games/instances/` may be declared by `games/instances.rs` (the layout Rust
+        # allows beside `mod.rs`), as `mod name;`, `pub mod name;` or `#[cfg(test)] mod name;`.
+        parent_module = p.parent.parent / f"{p.parent.name}.rs"
+        if p.parent != DESKTOP_SRC and parent_module.exists():
+            parent_text = parent_module.read_text(encoding="utf-8")
+            if re.search(rf"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(p.stem)}\s*;", parent_text, re.MULTILINE):
+                continue
         found_files.add(p.stem)
 
     orphaned = found_files - declared

@@ -5806,7 +5806,9 @@ Mod files live in `content/objects` with its own sweep, and snapshots keep a sec
   under both, so an instance cannot leave one list for the other while the answers disagree.
   Automatic snapshot retention holds it for a whole round and, if it is still busy after a short
   wait, skips that round without deleting anything and without failing. A user-requested delete
-  waits briefly before refusing. Acquire this lock after any instance, base or content-store locks,
+  waits briefly before refusing. A read-only listing (the library, its unused items) waits the
+  same short bound rather than refusing: a page can list twice, and two reads cannot spoil each
+  other. Acquire this lock after any instance, base or content-store locks,
   and acquire nothing while holding it. A take that breaks that order is refused with
   `ERR_LOCK_ORDER` naming both locks, in release as in test builds: the take is the one lock the
   deadlock waits for. The hold is the thread's — a lock held on another thread is that
