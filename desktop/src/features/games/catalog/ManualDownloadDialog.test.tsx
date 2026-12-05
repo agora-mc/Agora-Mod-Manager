@@ -190,6 +190,47 @@ describe('ManualDownloadDialog', () => {
     );
   });
 
+  it('offers Install anyway when the entry does not list this instance’s store or version', async () => {
+    pickOpenFile.mockResolvedValue(FILE);
+    installCatalogEntry
+      .mockRejectedValueOnce({
+        code: 'core_failed',
+        message:
+          "'address-library' supports 1.5.*, 1.6.*, 1.7.* on steam/gog. This instance is skyrim-se 1.7.104.0 on direct, which none of those matches.",
+        coreCode: 'ERR_CATALOG_NO_COMPATIBLE_ENTRY',
+      })
+      .mockResolvedValueOnce({
+        state: 'placed',
+        itemId: entry.id,
+        itemName: entry.name,
+        instanceId: 'inst-1',
+        source: `the page at ${entry.pageUrl}`,
+        fileName: 'Address Library-32444-1.6.1170-1700000000.zip',
+        release: null,
+        size: 100,
+        frameworks: [],
+        unmetFrameworks: [],
+        warnings: ["'address-library' supports 1.6.* on steam. This instance is skyrim-se 1.7.104.0 on direct, which none of those matches. The mod may not work."],
+        contentItemId: 'content-1',
+        mountPath: 'Data',
+        storedSize: 100,
+        hash: { sha256: 'a'.repeat(64), verified: false, basis: 'not verified', confirmedPast: null },
+      });
+    renderDialog();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file…' }));
+    const notice = await screen.findByTestId('manual-compatibility');
+    expect(notice).toHaveTextContent('This instance is skyrim-se 1.7.104.0 on direct');
+    expect(notice).toHaveTextContent('This mod lists other game versions or stores. It may not work with yours.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Install anyway' }));
+    await screen.findByTestId('manual-installed');
+    expect(installCatalogEntry).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filePath: FILE, ignoreCompatibility: true }),
+    );
+    expect(screen.getByTestId('manual-installed')).toHaveTextContent('The mod may not work.');
+  });
+
   it('shows a cancelled picker as nothing, not an error', async () => {
     pickOpenFile.mockResolvedValue(null);
     renderDialog();

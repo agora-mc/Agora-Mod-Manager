@@ -174,6 +174,59 @@ describe('GameBrowsePage', () => {
     expect(within(alert).queryByRole('button', { name: 'Install anyway' })).not.toBeInTheDocument();
   });
 
+  it('offers Install anyway on a store or version mismatch, in one plain sentence', async () => {
+    invokeMock.mockImplementation(async (command: string, args: { request?: { ignoreCompatibility?: boolean } }) => {
+      if (command === 'games_catalog_list') return twoEntries;
+      if (command === 'games_catalog_install') {
+        if (args.request?.ignoreCompatibility) {
+          return {
+            state: 'placed',
+            itemId: 'skse',
+            itemName: 'SKSE64',
+            instanceId: 'inst-1',
+            source: 'GitHub a/b release 1',
+            fileName: 'skse.7z',
+            release: '1',
+            size: 10,
+            frameworks: [],
+            unmetFrameworks: [],
+            warnings: ['The mod may not work.'],
+            contentItemId: 'c-1',
+            mountPath: 'Data',
+            storedSize: 10,
+            hash: { sha256: 'ab'.repeat(32), verified: true, basis: 'GitHub published it.', confirmedPast: null },
+          };
+        }
+        throw {
+          code: 'core_failed',
+          message: "'skse' supports 1.5.*, 1.6.* on steam/gog. This instance is skyrim-se 1.7.104.0 on direct, which none of those matches.",
+          coreCode: 'ERR_CATALOG_NO_COMPATIBLE_ENTRY',
+        };
+      }
+      return null;
+    });
+    render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
+    const [first] = await screen.findAllByTestId('catalog-entry');
+
+    fireEvent.click(within(first).getByRole('button', { name: 'Install' }));
+    const alert = await within(first).findByRole('alert');
+    expect(alert).toHaveTextContent('This instance is skyrim-se 1.7.104.0 on direct');
+    expect(alert).toHaveTextContent('This mod lists other game versions or stores. It may not work with yours.');
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Install anyway' }));
+    await waitFor(() => {
+      const calls = invokeMock.mock.calls.filter(([command]) => command === 'games_catalog_install');
+      expect(calls).toHaveLength(2);
+      expect(calls[1][1].request).toMatchObject({
+        entryId: 'skse',
+        installAnyway: false,
+        ignoreCompatibility: true,
+        dryRun: false,
+      });
+    });
+    expect(await within(first).findByText('The mod may not work.')).toBeInTheDocument();
+  });
+
   describe('a required framework that is unmet', () => {
     const skseUnmet = {
       framework: 'skse',

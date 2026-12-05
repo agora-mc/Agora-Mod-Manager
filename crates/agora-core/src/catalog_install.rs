@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agora_game_api::{
-    BaseReference, FrameworkId, GameDefinition, GameId, LayerSource, RuntimeIdentity,
+    BaseReference, FrameworkId, GameDefinition, GameId, LayerSource, RuntimeIdentity, StoreId,
 };
 use async_trait::async_trait;
 use serde::Serialize;
@@ -1454,27 +1454,39 @@ pub(crate) fn instance_runtime(manifest: &GameInstanceManifest) -> Option<Runtim
 }
 
 /// A folder-add runtime keeps its recorded version and uses Steam only when Steam lists that
-/// exact source directory as an app. The base's persisted identity is still used to look it up.
+/// exact source directory as an app. Resolving it any other way would guess a store the install
+/// does not have: a GOG build and a Steam build of the same game carry store-specific binaries.
+///
+/// This is the resolution the launch uses ([`crate::game_wrap`]), not a second one. When the
+/// source folder cannot be found at all, the recorded identity stands: refusing would fail a
+/// catalog install over a drive that is only unplugged, and Steam is never assumed.
 fn compatibility_runtime(
     ctx: &Ctx,
     manifest: &GameInstanceManifest,
 ) -> LauncherResult<Option<RuntimeIdentity>> {
+    use crate::game_discovery::steam;
+    use crate::game_wrap::instance_install;
+
     let Some(mut runtime) = instance_runtime(manifest) else {
         return Ok(None);
     };
-    if runtime.store == agora_game_api::StoreId::direct() {
-        use crate::game_discovery::steam;
-        let roots = steam::roots::active(&ctx.paths)?;
-        if !roots.is_empty() {
-            let (location, app_id) = crate::game_wrap::instance_install(ctx, manifest)
-                .map_err(|error| generic("ERR_CATALOG_NO_RUNTIME", error))?;
-            if steam::adapter::app_at(&roots, &location, app_id.as_deref())
-                .map_err(|error| generic("ERR_CATALOG_NO_RUNTIME", error))?
-                .is_some()
-            {
-                runtime.store = agora_game_api::StoreId::steam();
-            }
-        }
+    if runtime.store != StoreId::direct() {
+        return Ok(Some(runtime));
+    }
+    let roots = steam::roots::active(&ctx.paths)?;
+    let Ok((location, app_id)) = instance_install(ctx, manifest) else {
+        return Ok(Some(runtime));
+    };
+    // An ambiguous answer (`Err`) means two Steam apps claim the folder: it is a Steam app
+    // either way, and a compatibility entry only needs the store. The app id picks which app a
+    // launch starts, which is `game_wrap`'s decision, not this one.
+    if !roots.is_empty()
+        && !matches!(
+            steam::adapter::app_at(&roots, &location, app_id.as_deref()),
+            Ok(None)
+        )
+    {
+        runtime.store = StoreId::steam();
     }
     Ok(Some(runtime))
 }
@@ -2278,6 +2290,18 @@ mod tests {
         assert!(!version_matches("1.6.1170.*", "1.6.1170"));
         assert!(!version_matches("1.6.11", "1.6.1170.0"));
         assert!(!version_matches("1.6.1179.0", "1.6.1179.0.1"));
+    }
+
+    /// The curated Skyrim entries list `1.5.*`, `1.6.*` and `1.7.*` for runtimes that report four
+    /// components (`1.7.104.0`), so a wildcard that ends the pattern has to cover what is left.
+    #[test]
+    fn a_trailing_wildcard_covers_the_components_after_it() {
+        assert!(version_matches("1.7.*", "1.7.104.0"));
+        assert!(version_matches("1.6.*", "1.6.1179.0"));
+        assert!(version_matches("1.6.1170.*", "1.6.1170.0.1"));
+        assert!(version_matches("*", "1.7.104.0"));
+        assert!(!version_matches("1.7.*", "1.6.1179.0"));
+        assert!(!version_matches("1.7.*", "1.7"));
     }
 
     #[test]
