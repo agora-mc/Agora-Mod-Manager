@@ -9,8 +9,10 @@
  * load-order mode adds positions, Move up/down and drag-and-drop.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { cn } from '@/lib/utils';
 import {
   Dialog,
   DialogContent,
@@ -81,6 +83,8 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   const [store, setStore] = useState<LibraryItem[] | null>(null);
   const [storeError, setStoreError] = useState<string | null>(null);
   const [pickedId, setPickedId] = useState('');
+  const [query, setQuery] = useState('');
+  const listRef = useRef<HTMLDivElement | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -119,6 +123,7 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
     setNotice(null);
     setActionError(null);
     setPickedId('');
+    setQuery('');
     setItemToolsError(null);
     void refresh();
     void refreshLibrary();
@@ -129,6 +134,14 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
         setItemToolsError(errorMessage(error));
       });
   }, [instanceId, refresh, refreshLibrary]);
+
+  // A row picked with the arrow keys may be out of view in a long list.
+  useEffect(() => {
+    const chosen = listRef.current?.querySelector('[aria-selected="true"]');
+    if (chosen instanceof HTMLElement && typeof chosen.scrollIntoView === 'function') {
+      chosen.scrollIntoView({ block: 'nearest' });
+    }
+  }, [pickedId]);
 
   const items = content?.items ?? [];
   const panelRows = useMemo(() => toPanelRows(items), [items]);
@@ -322,6 +335,33 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   const inInstance = new Set(items.map((row) => row.itemId));
   const forThisGame = itemsForInstanceOf(store ?? [], gameId);
   const addable = forThisGame.filter((item) => !inInstance.has(item.itemId));
+  // Every item for this game, narrowed by the search box. Items this instance already has stay
+  // listed, muted, so that their absence from the choices is explained rather than silent. A row
+  // matches on what it shows — its name, version and source — and not on the descriptions and
+  // plugin files the Library page's own search reads, which a finding-the-mod search here does not
+  // need and which would make almost every row match a word like "sky".
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matching = words.length === 0 ? forThisGame : forThisGame.filter((item) => {
+    const shown = `${item.name} ${item.version ?? ''} ${item.sourceLabel}`.toLowerCase();
+    return words.every((word) => shown.includes(word));
+  });
+  const picked = addable.find((item) => item.itemId === pickedId) ?? null;
+
+  // Arrow keys walk the rows from the search box and wrap at either end; Enter picks the first row
+  // when nothing is picked yet. The rows are buttons, so Tab and Space work as well.
+  const movePick = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Enter') return;
+    if (event.key === 'Enter' && pickedId !== '') return;
+    const selectable = matching.filter((item) => !inInstance.has(item.itemId));
+    if (selectable.length === 0) return;
+    event.preventDefault();
+    const current = selectable.findIndex((item) => item.itemId === pickedId);
+    const step = event.key === 'ArrowUp' ? -1 : 1;
+    const next = current === -1
+      ? (step > 0 ? 0 : selectable.length - 1)
+      : (current + step + selectable.length) % selectable.length;
+    setPickedId(selectable[next].itemId);
+  };
 
   return (
     <section className="space-y-4" data-testid="instance-content">
@@ -411,31 +451,71 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
         {storeError && (
           <p role="alert" className="text-sm">Your library could not be read, so nothing can be added: {storeError}</p>
         )}
-        {!storeError && store !== null && addable.length === 0 && (
+        {!storeError && store !== null && forThisGame.length === 0 && (
           <p className="text-sm text-muted-foreground">
-            {forThisGame.length === 0
-              ? 'Your library has nothing for this game yet. Add an archive or folder on the Library tab first.'
-              : 'Everything in your library for this game is already in this instance.'}
+            Your library has nothing for this game yet. Add an archive or folder on the Library tab first.
           </p>
         )}
-        {addable.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="sr-only" htmlFor="instance-content-add">Choose an item to add</label>
-            <select
-              id="instance-content-add"
-              className="h-10 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-sm"
-              value={pickedId}
-              onChange={(event) => setPickedId(event.target.value)}
-            >
-              <option value="">Choose an item…</option>
-              {addable.map((item) => (
-                <option key={item.itemId} value={item.itemId}>{item.name}</option>
-              ))}
-            </select>
-            <Button onClick={() => void addSelected()} disabled={pickedId === '' || busy !== null}>
+        {!storeError && store !== null && forThisGame.length > 0 && addable.length === 0 && (
+          <p className="text-sm text-muted-foreground">
+            Everything in your library for this game is already in this instance.
+          </p>
+        )}
+        {!storeError && addable.length > 0 && (
+          <>
+            <Input
+              value={query}
+              onChange={(event) => {
+                // A pick the new text hides would let Add send an item the user cannot see.
+                setQuery(event.target.value);
+                setPickedId('');
+              }}
+              onKeyDown={movePick}
+              placeholder="Search your library…"
+              aria-label="Search your library"
+            />
+            {matching.length === 0 ? (
+              <p className="text-sm text-muted-foreground">Nothing in your library matches “{query}”.</p>
+            ) : (
+              <div
+                ref={listRef}
+                role="listbox"
+                aria-label="Library items for this game"
+                className="max-h-64 space-y-0.5 overflow-y-auto overflow-x-hidden rounded-lg border border-border p-1"
+              >
+                {matching.map((item) => {
+                  const added = inInstance.has(item.itemId);
+                  const chosen = !added && item.itemId === pickedId;
+                  return (
+                    <button
+                      key={item.itemId}
+                      type="button"
+                      role="option"
+                      aria-selected={chosen}
+                      disabled={added}
+                      onClick={() => setPickedId(item.itemId)}
+                      className={cn(
+                        'block w-full rounded-md px-2 py-1.5 text-left text-sm wrap-anywhere transition-colors',
+                        added && 'text-muted-foreground',
+                        chosen && 'bg-accent text-accent-foreground',
+                        !added && !chosen && 'hover:bg-accent',
+                      )}
+                    >
+                      <span className="block" data-testid="library-choice-name">{item.name}</span>
+                      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                        {item.version && <span>{item.version}</span>}
+                        {item.sourceLabel !== '' && <span>{item.sourceLabel}</span>}
+                        {added && <span>Already added</span>}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <Button onClick={() => void addSelected()} disabled={picked === null || busy !== null}>
               Add to instance
             </Button>
-          </div>
+          </>
         )}
       </div>
 

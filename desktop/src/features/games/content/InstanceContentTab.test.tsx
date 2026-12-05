@@ -44,7 +44,7 @@ const rowB = {
 };
 
 /** A row of `games_library_list`, tied to no game unless the test says otherwise. */
-function libraryRow(itemId: string, name: string, gameIds: string[] = []) {
+function libraryRow(itemId: string, name: string, gameIds: string[] = [], extra: Record<string, unknown> = {}) {
   return {
     itemId,
     name,
@@ -63,6 +63,7 @@ function libraryRow(itemId: string, name: string, gameIds: string[] = []) {
     addedAtUnixMs: 1,
     pluginFiles: [],
     hasInstaller: false,
+    ...extra,
   };
 }
 
@@ -80,9 +81,16 @@ function mountTab() {
   );
 }
 
-function addChoices(): string[] {
-  const select = screen.getByLabelText<HTMLSelectElement>('Choose an item to add');
-  return Array.from(select.options).map((option) => option.text).filter((text) => text !== 'Choose an item…');
+const PICKER = 'Library items for this game';
+
+/** The rows of the "Add from your library" picker, in the order they are shown. */
+function addChoices(): HTMLElement[] {
+  return within(screen.getByRole('listbox', { name: PICKER })).getAllByRole('option');
+}
+
+/** The names on the picker's rows, in the order they are shown. */
+function addChoiceNames(): string[] {
+  return screen.getAllByTestId('library-choice-name').map((node) => node.textContent ?? '');
 }
 
 describe('the "Add from your library" list', () => {
@@ -104,8 +112,8 @@ describe('the "Add from your library" list', () => {
       libraryRow('b1', 'Both Games', ['minecraft', 'skyrim-se']),
     );
     mountTab();
-    await screen.findByLabelText('Choose an item to add');
-    expect(addChoices()).toEqual(['alternate Start', 'Both Games', 'My Textures', 'zEnhanced Camera']);
+    await screen.findByLabelText('Search your library');
+    expect(addChoiceNames()).toEqual(['alternate Start', 'Both Games', 'My Textures', 'zEnhanced Camera']);
   });
 
   it('shows no leak on the Minecraft side either: a game-only item stays out', async () => {
@@ -118,16 +126,123 @@ describe('the "Add from your library" list', () => {
         <InstanceContentTab gameId="minecraft" instanceId="inst-1" />
       </ConfirmProvider>,
     );
-    await screen.findByLabelText('Choose an item to add');
-    expect(addChoices()).toEqual(['Sodium']);
+    await screen.findByLabelText('Search your library');
+    expect(addChoiceNames()).toEqual(['Sodium']);
   });
 
   it('says the library has nothing for this game, not that it is empty or all added', async () => {
     replies.games_library_list = () => libraryReply(libraryRow('m1', 'Sodium', ['minecraft']));
     mountTab();
     expect(await screen.findByText(/Your library has nothing for this game yet/)).toBeInTheDocument();
-    expect(screen.queryByLabelText('Choose an item to add')).toBeNull();
+    expect(screen.queryByLabelText('Search your library')).toBeNull();
     expect(screen.queryByText(/already in this instance/)).toBeNull();
+  });
+
+  it('narrows the list to what was typed, ignoring case', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se'], { sourceLabel: 'Archive: ui.7z' }),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { sourceLabel: 'Archive: camera.7z' }),
+      libraryRow('s3', 'Skyrim Sewers', ['skyrim-se'], { sourceLabel: 'Archive: sewers.7z' }),
+    );
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    fireEvent.change(search, { target: { value: 'SKY' } });
+    expect(addChoiceNames()).toEqual(['Skyrim Sewers', 'SkyUI']);
+  });
+
+  it('matches the version and the source a row shows, as well as its name', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se'], { version: '6.2.1', sourceLabel: 'Archive: ui.7z' }),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: '1.4.2', sourceLabel: 'Archive: camera.7z' }),
+    );
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    fireEvent.change(search, { target: { value: '1.4' } });
+    expect(addChoiceNames()).toEqual(['Enhanced Camera']);
+    fireEvent.change(search, { target: { value: 'camera.7z' } });
+    expect(addChoiceNames()).toEqual(['Enhanced Camera']);
+  });
+
+  it('shows each row’s version and kind, muted, when the row has them', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se'], { version: '6.2.1' }),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: null }),
+    );
+    mountTab();
+    const withVersion = await screen.findByRole('option', { name: /^SkyUI/ });
+    const line = within(withVersion).getByText('6.2.1');
+    expect(line.parentElement).toHaveClass('text-muted-foreground');
+    expect(within(withVersion).getByText('Archive: sky.7z')).toBeInTheDocument();
+    const withoutVersion = screen.getByRole('option', { name: /^Enhanced Camera/ });
+    expect(within(withoutVersion).queryByText('null')).toBeNull();
+    expect(within(withoutVersion).getByText('Archive: sky.7z')).toBeInTheDocument();
+  });
+
+  it('says nothing matches rather than showing an empty box', async () => {
+    replies.games_library_list = () => libraryReply(libraryRow('s1', 'SkyUI', ['skyrim-se']));
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    fireEvent.change(search, { target: { value: 'zzz' } });
+    expect(screen.getByText('Nothing in your library matches “zzz”.')).toBeInTheDocument();
+    expect(screen.queryByRole('listbox', { name: PICKER })).toBeNull();
+  });
+
+  it('moves through the rows with the arrow keys, selects with Enter, and adds the selected row', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => ({
+      status: 'added',
+      itemId: args.itemId,
+      layerId: `content:${String(args.itemId)}`,
+      mountPath: 'Data',
+      sourcePath: '',
+      placementReason: null,
+      thunderstore: null,
+    });
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
+
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    expect(addChoices()[1]).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(search, { key: 'ArrowUp' });
+    expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add to instance' }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('games_instance_content_add', {
+      instanceId: 'inst-1',
+      itemId: 's1',
+    }));
+  });
+
+  it('wraps round the rows with the arrow keys instead of stopping at the end', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    fireEvent.keyDown(search, { key: 'ArrowUp' });
+    expect(addChoices()[1]).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('forgets a selection the new search text hides, so Add cannot add an unseen item', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se']),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se']),
+    );
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    fireEvent.click(await screen.findByRole('option', { name: /^SkyUI/ }));
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
+    fireEvent.change(search, { target: { value: 'camera' } });
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
   });
 });
 
@@ -219,8 +334,23 @@ describe('InstanceContentTab', () => {
   it('offers only library items the instance does not already have', async () => {
     mountTab();
     await screen.findAllByTestId('instance-content-row');
-    const options = Array.from(screen.getByLabelText<HTMLSelectElement>('Choose an item to add').querySelectorAll('option')).map((o) => o.textContent);
-    expect(options).toEqual(['Choose an item…', 'Sky Mod']);
+    expect(addChoiceNames()).toEqual(['Sky Mod']);
+  });
+
+  it('shows a library item this instance already has, muted and not selectable', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('aaaa1111', 'Odin Patch', ['skyrim-se']),
+      libraryRow('cccc3333', 'Sky Mod', ['skyrim-se']),
+    );
+    mountTab();
+    await screen.findAllByTestId('instance-content-row');
+    const added = await screen.findByRole('option', { name: /^Odin Patch/ });
+    expect(added).toHaveTextContent('Already added');
+    expect(added).toBeDisabled();
+    expect(added).toHaveAttribute('aria-selected', 'false');
+    fireEvent.click(added);
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
+    expect(screen.getByRole('option', { name: /^Sky Mod/ })).toBeEnabled();
   });
 
   it('shows the note under the Unknown placement prompt when a rule could not be judged', async () => {
@@ -231,7 +361,7 @@ describe('InstanceContentTab', () => {
     });
     mountTab();
     await screen.findAllByTestId('instance-content-row');
-    fireEvent.change(screen.getByLabelText('Choose an item to add'), { target: { value: 'cccc3333' } });
+    fireEvent.click(await screen.findByRole('option', { name: /^Sky Mod/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Add to instance' }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('Agora cannot tell where these files go');
@@ -314,7 +444,7 @@ describe('InstanceContentTab', () => {
     });
     mountTab();
     await screen.findAllByTestId('instance-content-row');
-    fireEvent.change(screen.getByLabelText('Choose an item to add'), { target: { value: 'cccc3333' } });
+    fireEvent.click(await screen.findByRole('option', { name: /^Sky Mod/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Add to instance' }));
     expect(await screen.findByTestId('fomod-wizard')).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith('games_instance_content_add', {
