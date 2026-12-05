@@ -42,6 +42,7 @@ import {
   optionLabel,
   pathVersionLabel,
   CHANGED_REFUSAL,
+  HOST_UNDECLARED_REFUSAL,
   NO_OVERRIDES,
   pinsText,
   RUNNING_REFUSAL,
@@ -305,6 +306,15 @@ export function PackReviewDialog({ instanceId, title, request, onClose, onApplie
                 ones the pack's author published. Use them only if you trust where this pack comes from.
               </p>
               <Button variant="outline" size="sm" onClick={() => override('allowUnverified')}>Use them without a check</Button>
+            </div>
+          )}
+          {!preview && busy === null && error && refusal === HOST_UNDECLARED_REFUSAL
+            && takesUnverified(request) && !overrides.allowUnverified && (
+            <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm space-y-2">
+              <p>
+                This pack's download comes from a site its source didn't list. Continue only if you trust it.
+              </p>
+              <Button variant="outline" size="sm" onClick={() => override('allowUnverified')}>Use it anyway</Button>
             </div>
           )}
           {!preview && busy === null && error && refusal === CHANGED_REFUSAL

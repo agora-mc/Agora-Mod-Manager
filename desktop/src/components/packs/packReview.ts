@@ -320,6 +320,8 @@ export const NO_OVERRIDES: PackOverrides = { allowUnverified: false, allowWhileR
 
 /** The refusal codes the review offers an override for. */
 export const UNVERIFIED_REFUSAL = 'ERR_LOW_SECURITY_DISABLED';
+/** A modpack archive from a host its provider did not declare: `allowUnverified` accepts it. */
+export const HOST_UNDECLARED_REFUSAL = 'ERR_PROVIDER_ARCHIVE_HOST_UNDECLARED';
 export const RUNNING_REFUSAL = 'ERR_INSTANCE_RUNNING';
 export const CHANGED_REFUSAL = 'ERR_PROVIDER_PACK_CHANGED';
 

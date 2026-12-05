@@ -3,12 +3,14 @@ import type { PackDecision, PackPlanPreview } from '@/lib/tauri';
 import {
   groupChanges,
   groupOf,
+  HOST_UNDECLARED_REFUSAL,
   identityName,
   issueSeverity,
   issueText,
   openQuestions,
   optionLabel,
   summaryLine,
+  UNVERIFIED_REFUSAL,
   withAllFiles,
   withAllVersions,
   withOverrides,
@@ -130,8 +132,21 @@ describe('bulk answers', () => {
   });
 });
 
-describe('overrides', () => {
-  it('adds allow-unverified only to operations that download from a source', () => {
+describe('refusal codes', () => {
+  it('names the refusal an archive from an undeclared host gets, which a review can be retried past', () => {
+    expect(HOST_UNDECLARED_REFUSAL).toBe('ERR_PROVIDER_ARCHIVE_HOST_UNDECLARED');
+    expect(HOST_UNDECLARED_REFUSAL).not.toBe(UNVERIFIED_REFUSAL);
+  });
+
+  it('retries that refusal with allow-unverified, which is the only override it takes', () => {
+    const request = { operation: { kind: 'updateMembers' as const, members: ['k'] } };
+    expect(withOverrides(request, { allowUnverified: true, allowWhileRunning: false, acceptChanged: false })).toEqual({
+      operation: { kind: 'updateMembers', members: ['k'], allowUnverified: true },
+    });
+  });
+});
+
+describe('overrides', () => {  it('adds allow-unverified only to operations that download from a source', () => {
     const both = { allowUnverified: true, allowWhileRunning: true, acceptChanged: false };
     expect(withOverrides({ operation: { kind: 'updateMembers', members: ['k'] } }, both)).toEqual({
       operation: { kind: 'updateMembers', members: ['k'], allowUnverified: true },
