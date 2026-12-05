@@ -1,0 +1,30 @@
+{
+  "answers": [
+    {
+      "sessionId": "session-1",
+      "instanceId": "inst",
+      "verdict": { "kind": "crashed", "how": "pid" },
+      "endedAt": "2026-11-12T21:14:00Z",
+      "createdAt": "2026-11-12T21:15:00Z",
+      "status": "analyzed",
+      "headline": "The game crashed, and Example Mod is likely the cause.",
+      "level": "likely",
+      "cause": null,
+      "reason": null
+    },
+    {
+      "sessionId": "session-2",
+      "instanceId": "inst",
+      "verdict": { "kind": "closed_unknown" },
+      "endedAt": null,
+      "createdAt": "2026-11-13T09:00:00Z",
+      "status": "nothing_to_read",
+      "headline": null,
+      "level": null,
+      "cause": null,
+      "reason": "No crash log or other evidence for this session could be read."
+    }
+  ],
+  "latestVerdict": { "kind": "crashed", "how": "pid" },
+  "retainedCrashes": 20
+}

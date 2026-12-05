@@ -166,10 +166,11 @@ export interface CrashAnswerSummary {
   endedAt: string | null;
   createdAt: string;
   status: AnswerStatus;
-  headline?: string;
-  level?: CrashLevel;
-  cause?: CrashCause;
-  reason?: string;
+  /** `null` when the answer did not run. The desktop command always sends these fields. */
+  headline: string | null;
+  level: CrashLevel | null;
+  cause: CrashCause | null;
+  reason: string | null;
 }
 
 export interface CrashAnswerList {
@@ -371,10 +372,10 @@ function isSummary(value: unknown): value is CrashAnswerSummary {
     && typeof value.createdAt === 'string'
     && typeof value.status === 'string'
     && STATUSES.includes(value.status)
-    && (value.headline === undefined || typeof value.headline === 'string')
-    && (value.level === undefined || isLevel(value.level))
-    && (value.cause === undefined || isCause(value.cause))
-    && (value.reason === undefined || typeof value.reason === 'string');
+    && (value.headline === undefined || isOptionalString(value.headline))
+    && (value.level === undefined || value.level === null || isLevel(value.level))
+    && (value.cause === undefined || value.cause === null || isCause(value.cause))
+    && (value.reason === undefined || isOptionalString(value.reason));
 }
 
 function shapeError(command: string): Error {
