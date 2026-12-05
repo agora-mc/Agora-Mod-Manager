@@ -139,9 +139,9 @@ impl Planner<'_> {
                             incompatible,
                         });
                     } else if cannot_tell {
-                        issues.push(Issue::CannotVerify {
+                        issues.push(Issue::UnverifiableIncompatibility {
                             path: path.clone(),
-                            dependency: Some(incompatible),
+                            incompatible,
                         });
                     }
                 }

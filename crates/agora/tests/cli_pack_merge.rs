@@ -368,6 +368,31 @@ fn fabric_jar(id: &str, version: &str) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+/// A Fabric jar that also declares what it `breaks`, which is where a review's
+/// declared incompatibilities come from.
+fn fabric_jar_breaking(id: &str, version: &str, breaks: &[(&str, &str)]) -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+    let breaks: serde_json::Map<String, serde_json::Value> = breaks
+        .iter()
+        .map(|(id, range)| ((*id).to_string(), serde_json::json!(range)))
+        .collect();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("fabric.mod.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(
+        serde_json::json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": version,
+            "breaks": breaks,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 /// A real .mrpack whose listed files are embedded in the archive, so staging
 /// never needs the network. Pins match [`create_instance`]'s runtime exactly.
 fn build_mrpack(dir: &Path, name: &str, files: &[PackFile]) -> PathBuf {
@@ -951,6 +976,101 @@ fn pack_add_refuses_a_broken_plan_without_allow_broken() {
         .exists());
 }
 
+/// Owner decision 2026-12-04: a hard break whose range holds stops the game
+/// from starting, so the CLI blocks it exactly like a broken dependency and
+/// needs `--allow-broken`; a version outside the range is no finding at all.
+#[test]
+fn pack_add_refuses_a_break_that_holds_without_allow_broken() {
+    for (iris, blocked) in [("1.7.0", true), ("1.8.0-beta.3+mc1.21.1", false)] {
+        let (_tmp, data_dir) = temp_data_dir();
+        create_instance(&data_dir, "breaks", &[installed("mods/base.jar", "base")]);
+        let sodium = fabric_jar_breaking("sodium", "0.6.0-beta.1", &[("iris", "<=1.7.3")]);
+        let iris = fabric_jar("iris", iris);
+        let pack = build_mrpack(
+            &data_dir,
+            "breaks-pack",
+            &[
+                pack_file("mods/sodium.jar", &sodium, None),
+                pack_file("mods/iris.jar", &iris, None),
+            ],
+        );
+
+        let output = run_agora(&data_dir, &["pack", "add", "breaks", &arg(&pack), "--yes"]);
+        let dir = instance_dir(&data_dir, "breaks");
+        if blocked {
+            assert!(
+                !output.status.success(),
+                "a break that holds must refuse\nstdout:\n{}\nstderr:\n{}",
+                stdout_of(&output),
+                stderr_of(&output)
+            );
+            let stderr = stderr_of(&output);
+            assert!(stderr.contains("--allow-broken"), "{stderr}");
+            assert!(stderr.contains("declares itself incompatible"), "{stderr}");
+            assert!(stderr.contains("iris"), "{stderr}");
+            assert!(!dir.join("mods/iris.jar").exists());
+
+            let applied = run_agora(
+                &data_dir,
+                &[
+                    "pack",
+                    "add",
+                    "breaks",
+                    &arg(&pack),
+                    "--yes",
+                    "--allow-broken",
+                ],
+            );
+            assert_success(&applied);
+            assert!(dir.join("mods/iris.jar").exists());
+        } else {
+            assert_success(&output);
+            assert!(dir.join("mods/iris.jar").exists());
+        }
+    }
+}
+
+/// A break Agora cannot evaluate says so in its own words and never blocks: the
+/// text names the break, not a missing dependency (owner decision 2026-12-04).
+#[test]
+fn pack_add_reports_a_break_it_cannot_check_without_blocking() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "unknown-break",
+        &[installed("mods/base.jar", "base")],
+    );
+    let sodium = fabric_jar_breaking("sodium", "0.6.0-beta.1", &[("iris", ">1.x")]);
+    let iris = fabric_jar("iris", "1.8.0-beta.3+mc1.21.1");
+    let pack = build_mrpack(
+        &data_dir,
+        "unknown-break-pack",
+        &[
+            pack_file("mods/sodium.jar", &sodium, None),
+            pack_file("mods/iris.jar", &iris, None),
+        ],
+    );
+
+    let output = run_agora_json(
+        &data_dir,
+        &["pack", "add", "unknown-break", &arg(&pack), "--yes"],
+    );
+    assert_success(&output);
+    let review = parse_json(&output);
+    let issue = review["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .find(|issue| issue["kind"] == "unverifiable_incompatibility")
+        .unwrap_or_else(|| panic!("no unverifiable break in {review}"));
+    assert_eq!(issue["incompatible"], "iris");
+    assert_eq!(issue["path"], "mods/sodium.jar");
+    assert_eq!(review["status"], "applied", "{review}");
+    assert!(instance_dir(&data_dir, "unknown-break")
+        .join("mods/iris.jar")
+        .exists());
+}
+
 #[test]
 fn pack_add_without_yes_prints_the_review_and_changes_nothing() {
     let (_tmp, data_dir) = temp_data_dir();
@@ -1465,6 +1585,108 @@ fn pack_update_with_an_archive_positional_still_updates_the_base_pack() {
         .exists());
 }
 
+/// Owner decision 2026-12-04: the older `pack update <INSTANCE> <MRPACK>` form on
+/// an instance with no base adds the archive exactly as `pack add` does, so the
+/// member it makes is a merged one the player can remove.
+#[test]
+fn pack_update_of_a_pack_free_instance_adds_a_removable_merged_member() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "legacy-add",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let archive = build_mrpack(
+        &data_dir,
+        "legacy-first",
+        &[pack_file("config/first.toml", b"first = true", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "update", "legacy-add", &arg(&archive), "--yes"],
+    ));
+
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "legacy-add"]));
+    let members = listed["members"].as_array().expect("members array");
+    assert_eq!(members.len(), 1, "{listed}");
+    assert_eq!(members[0]["role"], "merged", "{listed}");
+    assert_success(&run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "remove",
+            "legacy-add",
+            &last_member(&listed),
+            "--yes",
+        ],
+    ));
+    let listed = parse_json(&run_agora_json(&data_dir, &["pack", "list", "legacy-add"]));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 0, "{listed}");
+}
+
+/// The same form one run later: a local member already has the archive's declared
+/// name, so `pack add`'s update-or-separate question applies and its flags answer it.
+#[test]
+fn pack_update_of_a_pack_free_instance_matches_a_local_member_by_name() {
+    let (_tmp, data_dir) = temp_data_dir();
+    create_instance(
+        &data_dir,
+        "legacy-named",
+        &[installed("mods/sodium.jar", "sodium")],
+    );
+    let first = build_mrpack(
+        &data_dir,
+        "Example Kit",
+        &[pack_file("config/kit.toml", b"first", None)],
+    );
+    assert_success(&run_agora(
+        &data_dir,
+        &["pack", "update", "legacy-named", &arg(&first), "--yes"],
+    ));
+    let member = last_member(&parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "list", "legacy-named"],
+    )));
+    let second = build_mrpack(
+        &data_dir,
+        "Example Kit",
+        &[pack_file("config/kit.toml", b"second", None)],
+    );
+
+    let asked = run_agora(
+        &data_dir,
+        &["pack", "update", "legacy-named", &arg(&second), "--yes"],
+    );
+    assert!(!asked.status.success(), "the question has no default");
+    assert!(
+        stderr_of(&asked).contains("--update-member"),
+        "{}",
+        stderr_of(&asked)
+    );
+
+    assert_success(&run_agora(
+        &data_dir,
+        &[
+            "pack",
+            "update",
+            "legacy-named",
+            &arg(&second),
+            "--update-member",
+            "--yes",
+        ],
+    ));
+    let listed = parse_json(&run_agora_json(
+        &data_dir,
+        &["pack", "list", "legacy-named"],
+    ));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(last_member(&listed), member, "the same member was updated");
+    assert_eq!(
+        std::fs::read(instance_dir(&data_dir, "legacy-named").join("config/kit.toml")).unwrap(),
+        b"second"
+    );
+}
+
 #[test]
 fn pack_update_with_file_needs_exactly_one_member() {
     let (_tmp, data_dir) = temp_data_dir();
@@ -1659,10 +1881,11 @@ fn pack_update_preview_of_an_instance_without_a_pack_previews_the_first_merge() 
     );
 }
 
-/// Pack members exist but the base pack was detached: there is no base pack
-/// whose update to preview, and the refusal names the command to use instead.
+/// Pack members exist but no base: the older update form adds the archive as
+/// `pack add` does there, and the preview is that same review (owner decision
+/// 2026-12-04: only the pack an instance was created from is its base).
 #[test]
-fn pack_update_preview_without_a_base_member_names_the_merge_command() {
+fn pack_update_preview_without_a_base_member_previews_the_add() {
     let (_tmp, data_dir) = temp_data_dir();
     create_instance(
         &data_dir,
@@ -1697,20 +1920,23 @@ fn pack_update_preview_without_a_base_member_names_the_merge_command() {
     );
     let before = folder_snapshot(&instance_dir(&data_dir, "prev-detached"));
 
-    let output = run_agora(
+    let preview = run_agora(
         &data_dir,
         &["pack", "update-preview", "prev-detached", &arg(&newer)],
     );
-    assert!(!output.status.success());
-    assert!(
-        stderr_of(&output).contains("pack update"),
-        "the refusal should name the command to use instead:\n{}",
-        stderr_of(&output)
+    assert_success(&preview);
+    assert_eq!(
+        stdout_of(&preview),
+        stdout_of(&run_agora(
+            &data_dir,
+            &["pack", "update", "prev-detached", &arg(&newer), "--dry-run"]
+        )),
+        "with no base, the preview is the same add `pack update` makes"
     );
     assert_eq!(
         before,
         folder_snapshot(&instance_dir(&data_dir, "prev-detached")),
-        "a refusal must write nothing"
+        "a preview must write nothing"
     );
 }
 

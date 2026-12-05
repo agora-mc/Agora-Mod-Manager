@@ -289,6 +289,13 @@ pub enum Issue {
         path: String,
         incompatible: String,
     },
+    /// A jar says it breaks some versions of another mod, and Agora cannot tell
+    /// whether the installed or incoming one is among them: not broken, and
+    /// never reported as a missing dependency.
+    UnverifiableIncompatibility {
+        path: String,
+        incompatible: String,
+    },
     CannotVerify {
         path: String,
         dependency: Option<String>,
@@ -813,19 +820,24 @@ pub fn plan_pack_change(
         matches!(issue, Issue::PackPinNotMet { member_id, path: None, .. }
             if transition.artifacts(member_id).is_some())
     };
-    planner.plan.broken = planner.plan.issues.iter().any(|issue| {
+    // A break whose range holds stops the loader from starting the game, so it
+    // blocks like a broken dependency and needs the same explicit apply anyway
+    // (owner decision 2026-12-04). A break Agora cannot evaluate does not.
+    let blocks = |issue: &Issue| {
         matches!(
             issue,
-            Issue::RequiredDependency { .. } | Issue::PackPinNotMet { .. }
+            Issue::RequiredDependency { .. }
+                | Issue::PackPinNotMet { .. }
+                | Issue::DeclaredIncompatibility { .. }
         )
-    });
-    if planner.plan.issues.iter().any(|issue| {
-        !incoming_pin(issue)
-            && matches!(
-                issue,
-                Issue::RequiredDependency { .. } | Issue::PackPinNotMet { .. }
-            )
-    }) {
+    };
+    planner.plan.broken = planner.plan.issues.iter().any(blocks);
+    if planner
+        .plan
+        .issues
+        .iter()
+        .any(|issue| !incoming_pin(issue) && blocks(issue))
+    {
         planner.plan.decisions.push(Decision::ApplyAnyway {
             selected: choices.apply_anyway,
         });
