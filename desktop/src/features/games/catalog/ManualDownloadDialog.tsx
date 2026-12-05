@@ -17,7 +17,14 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { formatError, openExternalUrl, pickOpenFile } from '@/lib/tauri';
-import { installCatalogEntry, type CatalogEntry, type CatalogInstallReply } from './api';
+import { isGamesError } from '../shared/types';
+import {
+  COMPATIBILITY_REFUSAL,
+  COMPATIBILITY_WARNING,
+  installCatalogEntry,
+  type CatalogEntry,
+  type CatalogInstallReply,
+} from './api';
 
 /** The host a page is on, as the dialog names it. A leading `www.` is not part of the name. */
 export function pageHost(url: string): string {
@@ -28,10 +35,16 @@ export function pageHost(url: string): string {
   }
 }
 
+interface FileInstallOptions {
+  installAnyway: boolean;
+  confirmNoChecksum: boolean;
+  ignoreCompatibility?: boolean;
+}
+
 type Step =
   | { kind: 'choose' }
-  | { kind: 'checksum'; filePath: string; fileName: string }
-  | { kind: 'wrong-name'; filePath: string; fileName: string }
+  | { kind: 'checksum' | 'wrong-name'; filePath: string; fileName: string; options: FileInstallOptions }
+  | { kind: 'compatibility'; filePath: string; message: string; options: FileInstallOptions }
   | { kind: 'installing'; filePath: string }
   | { kind: 'done'; reply: CatalogInstallReply }
   | { kind: 'error'; message: string; filePath: string | null };
@@ -72,7 +85,7 @@ export function ManualDownloadDialog({
 
   const run = async (
     filePath: string,
-    options: { installAnyway: boolean; confirmNoChecksum: boolean },
+    options: FileInstallOptions,
   ) => {
     setStep({ kind: 'installing', filePath });
     try {
@@ -80,22 +93,26 @@ export function ManualDownloadDialog({
         gameId,
         instanceId,
         entryId: entry.id,
-        installAnyway: options.installAnyway,
+        ...options,
         allowMissingFrameworks: false,
         dryRun: false,
         filePath,
-        confirmNoChecksum: options.confirmNoChecksum,
       });
       if (reply.state === 'needs_checksum') {
-        setStep({ kind: 'checksum', filePath, fileName: reply.fileName });
+        setStep({ kind: 'checksum', filePath, fileName: reply.fileName, options });
       } else if (reply.state === 'wrong_file_name') {
-        setStep({ kind: 'wrong-name', filePath, fileName: reply.fileName });
+        setStep({ kind: 'wrong-name', filePath, fileName: reply.fileName, options });
       } else {
         setStep({ kind: 'done', reply });
         onInstalled();
       }
     } catch (error) {
-      setStep({ kind: 'error', message: formatError(error), filePath });
+      const message = formatError(error);
+      if (isGamesError(error) && error.coreCode === COMPATIBILITY_REFUSAL && !options.ignoreCompatibility) {
+        setStep({ kind: 'compatibility', filePath, message, options });
+      } else {
+        setStep({ kind: 'error', message, filePath });
+      }
     }
   };
 
@@ -150,14 +167,24 @@ export function ManualDownloadDialog({
           </p>
         )}
 
+        {step.kind === 'compatibility' && (
+          <div role="alert" className="rounded-lg border border-amber-500/60 bg-amber-500/10 p-3 text-sm">
+            <p>{step.message}</p>
+            <p>{COMPATIBILITY_WARNING}</p>
+          </div>
+        )}
+
         {step.kind === 'done' && (
-          <p role="status" className="rounded-lg border border-border bg-muted/40 p-3 text-sm" data-testid="manual-installed">
-            {step.reply.state === 'already_installed'
-              ? `${entry.name} is already in this instance. Nothing changed.`
-              : step.reply.state === 'needs_installer'
-                ? `${entry.name} is in your library. Its installer has questions to answer.`
-                : `Installed ${entry.name}.`}
-          </p>
+          <div role="status" className="rounded-lg border border-border bg-muted/40 p-3 text-sm" data-testid="manual-installed">
+            <p>
+              {step.reply.state === 'already_installed'
+                ? `${entry.name} is already in this instance. Nothing changed.`
+                : step.reply.state === 'needs_installer'
+                  ? `${entry.name} is in your library. Its installer has questions to answer.`
+                  : `Installed ${entry.name}.`}
+            </p>
+            {step.reply.warnings.map((warning) => <p key={warning}>{warning}</p>)}
+          </div>
         )}
 
         <DialogFooter className="flex flex-row flex-wrap items-center justify-between gap-2 sm:justify-between">
@@ -176,7 +203,7 @@ export function ManualDownloadDialog({
               </Button>
               <Button
                 type="button"
-                onClick={() => void run(step.filePath, { installAnyway, confirmNoChecksum: true })}
+                onClick={() => void run(step.filePath, { ...step.options, installAnyway, confirmNoChecksum: true })}
                 data-testid="manual-install"
               >
                 Install
@@ -190,13 +217,21 @@ export function ManualDownloadDialog({
               <Button
                 type="button"
                 onClick={() =>
-                  void run(step.filePath, { installAnyway: true, confirmNoChecksum: true })
+                  void run(step.filePath, { ...step.options, installAnyway: true, confirmNoChecksum: true })
                 }
                 data-testid="manual-install-anyway"
               >
                 Install anyway
               </Button>
             </div>
+          ) : step.kind === 'compatibility' ? (
+            <Button
+              type="button"
+              className="ml-auto"
+              onClick={() => void run(step.filePath, { ...step.options, ignoreCompatibility: true })}
+            >
+              Install anyway
+            </Button>
           ) : step.kind === 'done' ? (
             <Button type="button" className="ml-auto" onClick={() => onOpenChange(false)}>
               Close

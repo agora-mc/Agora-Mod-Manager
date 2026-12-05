@@ -34,6 +34,58 @@ pub struct RootStatus {
     pub path: PathBuf,
     pub source: RootSource,
     pub valid: bool,
+    pub sandbox_warning: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SandboxedSteam {
+    Snap,
+    Flatpak,
+}
+
+impl SandboxedSteam {
+    pub(crate) fn at(root: &Path, home: Option<&Path>) -> Option<Self> {
+        let home = home?;
+        let classify = |root: &Path, home: &Path| {
+            [
+                ("snap/steam", Self::Snap),
+                (".snap/data/steam", Self::Snap),
+                (".var/app/com.valvesoftware.Steam", Self::Flatpak),
+            ]
+            .into_iter()
+            .find_map(|(layout, package)| {
+                let sandbox = home.join(layout);
+                root.ancestors()
+                    .any(|ancestor| paths_eq_exact(ancestor, &sandbox))
+                    .then_some(package)
+            })
+        };
+        match (root.canonicalize(), home.canonicalize()) {
+            (Ok(root), Ok(home)) => classify(&root, &home),
+            _ => classify(root, home),
+        }
+    }
+
+    pub(crate) fn warning(self) -> String {
+        let package = match self {
+            Self::Snap => "Snap",
+            Self::Flatpak => "Flatpak",
+        };
+        format!(
+            "This Steam is the {package} version, which runs games in a sandbox Agora's wrapper can't reach yet. Install Steam from Valve's package (on Ubuntu: `sudo apt install steam-installer`), or use the other-launcher route."
+        )
+    }
+}
+
+impl RootStatus {
+    fn new(path: PathBuf, source: RootSource, home: Option<&Path>) -> Self {
+        Self {
+            valid: valid_root(&path),
+            sandbox_warning: SandboxedSteam::at(&path, home).map(SandboxedSteam::warning),
+            path,
+            source,
+        }
+    }
 }
 
 /// A connected Steam client must have its config directory and a library list file.
@@ -139,20 +191,13 @@ fn save_connected(paths: &AppPaths, roots: Vec<PathBuf>) -> LauncherResult<()> {
 
 pub fn status(paths: &AppPaths) -> LauncherResult<Vec<RootStatus>> {
     let connected = read_connected(paths)?;
+    let home = dirs::home_dir();
     let mut status: Vec<RootStatus> = platform::find_steam_roots()
         .into_iter()
-        .map(|path| RootStatus {
-            valid: valid_root(&path),
-            path,
-            source: RootSource::Found,
-        })
+        .map(|path| RootStatus::new(path, RootSource::Found, home.as_deref()))
         .collect();
     for path in connected {
-        let entry = RootStatus {
-            valid: valid_root(&path),
-            path,
-            source: RootSource::Connected,
-        };
+        let entry = RootStatus::new(path, RootSource::Connected, home.as_deref());
         if let Some(previous) = status
             .iter_mut()
             .find(|previous| same_root(&previous.path, &entry.path))

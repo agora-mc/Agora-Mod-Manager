@@ -7,6 +7,7 @@ interface SteamRoot {
   path: string;
   source: 'found' | 'connected';
   valid: boolean;
+  sandbox_warning?: string | null;
 }
 
 /** The Steam roots from the backend, or an error naming what was wrong: a reply of another shape
@@ -16,10 +17,13 @@ export function parseSteamRoots(value: unknown): SteamRoot[] {
   return value.map((entry, index) => {
     const root = entry as Partial<SteamRoot> | null;
     if (!root || typeof root.path !== 'string' || typeof root.valid !== 'boolean'
-      || (root.source !== 'found' && root.source !== 'connected')) {
+      || (root.source !== 'found' && root.source !== 'connected')
+      || (root.sandbox_warning != null && typeof root.sandbox_warning !== 'string')) {
       throw new Error(`Agora could not read where Steam is: entry ${index + 1} is not a Steam folder.`);
     }
-    return { path: root.path, source: root.source, valid: root.valid };
+    return root.sandbox_warning
+      ? { path: root.path, source: root.source, valid: root.valid, sandbox_warning: root.sandbox_warning }
+      : { path: root.path, source: root.source, valid: root.valid };
   });
 }
 
@@ -80,6 +84,7 @@ export function SteamSettings({ onChange }: { onChange?: () => void }) {
                 Disconnect
               </Button>
             )}
+            {root.sandbox_warning && <p className="basis-full text-foreground">{root.sandbox_warning}</p>}
           </div>
         ))}
       </div>
