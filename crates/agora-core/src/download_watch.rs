@@ -425,7 +425,6 @@ fn manual_link_match(ctx: &Ctx, game: &str, file_name: &str) -> Option<CatalogDo
     let entries = crate::registry::RegistryService::new(ctx.clone())
         .list_game_items(game)
         .ok()?;
-    let lower = file_name.to_ascii_lowercase();
     for entry in entries {
         let is_manual = entry
             .download_sources
@@ -434,9 +433,11 @@ fn manual_link_match(ctx: &Ctx, game: &str, file_name: &str) -> Option<CatalogDo
         if !is_manual {
             continue;
         }
+        // The same rule the install checks the player's chosen file by, so a name the browser
+        // saved with spaces or underscores is recognised here too.
         let matches = entry.game_compatibility.iter().any(|compat| {
             compat.asset.as_deref().is_some_and(|asset| {
-                agora_game_api::glob_match(&asset.to_ascii_lowercase(), &lower)
+                crate::catalog_install::manual_file_name_matches(asset, file_name)
             })
         });
         if matches {

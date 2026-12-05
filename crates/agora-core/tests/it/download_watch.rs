@@ -513,6 +513,29 @@ fn a_download_matching_a_manual_link_asset_names_its_catalog_entry() {
 }
 
 #[test]
+fn a_space_separated_browser_name_still_names_its_catalog_entry() {
+    // The browser saves the name with spaces where Nexus publishes hyphens. The entry's pattern is
+    // the identification, so the notice has to recognise the same file the manual install takes.
+    let (_tmp, ctx) = test_ctx();
+    write_manual_link_catalog(&ctx, "skse", "SKSE64", "*-30379-*");
+    let downloads = tempfile::tempdir().unwrap();
+    watch_folder(&ctx, downloads.path());
+    turn_on(&ctx);
+    let mut state = WatchState::start(&ctx).unwrap();
+
+    create_7z(
+        &downloads
+            .path()
+            .join("Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 1756313528.7z"),
+        &[("readme.txt", b"not game content")],
+    );
+
+    let added = scan_until_stable(&mut state, &ctx);
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(added[0].catalog_item_id.as_deref(), Some("skse"));
+}
+
+#[test]
 fn a_zip_the_reader_refuses_is_recorded_rather_than_dropped() {
     // `../escape.txt` is a name that leaves the archive: the store refuses the whole archive, and
     // that refusal used to be swallowed like a file that is not an archive at all. It is a notice of

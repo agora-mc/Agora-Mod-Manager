@@ -541,9 +541,7 @@ pub async fn install(
             })?;
         // A name that does not match is a question, not a refusal: the player
         // may have a differently named build of the right file.
-        if !agora_game_api::glob_match(&asset.to_ascii_lowercase(), &file_name.to_ascii_lowercase())
-            && !request.install_anyway
-        {
+        if !manual_file_name_matches(&asset, &file_name) && !request.install_anyway {
             return Ok(InstallReport {
                 plan,
                 state: InstallState::WrongFileName {
@@ -769,7 +767,7 @@ pub fn import_manual_file(
                 format!("The chosen file '{}' has no usable name.", file.display()),
             )
         })?;
-    if !agora_game_api::glob_match(&asset.to_ascii_lowercase(), &file_name.to_ascii_lowercase()) {
+    if !manual_file_name_matches(&asset, &file_name) {
         return Err(generic(
             "ERR_CATALOG_WRONG_FILE_NAME",
             format!(
@@ -1565,6 +1563,32 @@ pub fn version_matches(pattern: &str, version: &str) -> bool {
     version.next().is_none()
 }
 
+/// Whether `file_name` is the file a `manual_link` entry whose pattern is `asset` names.
+///
+/// Nexus publishes names that separate their parts with hyphens
+/// (`Skyrim Script Extender (SKSE64) Steam-30379-2-3-1-1756313528.7z`), but the browser saves the
+/// name it is given, and one it has to sanitise comes back with spaces or underscores in their
+/// place. Only the separator differs, so the name matches when the pattern matches it as it is, or
+/// after its spaces and underscores are read as `-`. Case does not decide either.
+///
+/// The pattern is not loosened: `*-30379-*` still needs `-30379-`, so a mod id inside a longer
+/// number (`-130379-`) is a different entry's file.
+pub fn manual_file_name_matches(asset: &str, file_name: &str) -> bool {
+    let asset = asset.to_ascii_lowercase();
+    let name = file_name.to_ascii_lowercase();
+    if agora_game_api::glob_match(&asset, &name) {
+        return true;
+    }
+    let folded: String = name
+        .chars()
+        .map(|character| match character {
+            ' ' | '_' => '-',
+            other => other,
+        })
+        .collect();
+    agora_game_api::glob_match(&asset, &folded)
+}
+
 /// The file to fetch, from the entry's first download source that core can use.
 async fn plan_source(
     item: &GameCatalogItem,
@@ -2281,6 +2305,35 @@ fn generic(code: &str, error: impl std::fmt::Display) -> LauncherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser saves the file under a name that separates its parts with spaces or underscores
+    /// where Nexus publishes hyphens, and that is the same file. Another mod's name is still
+    /// refused, and so is this mod's id inside a longer number.
+    #[test]
+    fn a_manual_file_name_matches_with_hyphens_spaces_or_underscores() {
+        let asset = "*-30379-*";
+        for name in [
+            "Skyrim Script Extender (SKSE64) Steam-30379-2-3-1-1756313528.7z",
+            "Skyrim Script Extender (SKSE64) Steam 30379 2.3.1 1756313528.7z",
+            "Skyrim_Script_Extender_(SKSE64)_Steam_30379_2_3_1_1756313528.7z",
+            "skse64-30379-2-3-1.7z",
+        ] {
+            assert!(manual_file_name_matches(asset, name), "{name}");
+        }
+        // Case does not decide either, and a name the pattern matches as it is stays a match.
+        assert!(manual_file_name_matches(
+            "SkyUI_5_2_SE.zip",
+            "skyui_5_2_se.zip"
+        ));
+
+        for name in [
+            "Address Library-32444-1.6.1170-1756313528.7z",
+            "Address Library 32444 1.6.1170 1756313528.7z",
+            "Skyrim Script Extender (SKSE64) Steam 130379 2.3.1 1756313528.7z",
+        ] {
+            assert!(!manual_file_name_matches(asset, name), "{name}");
+        }
+    }
 
     #[test]
     fn a_version_pattern_matches_exactly_or_by_whole_components() {
