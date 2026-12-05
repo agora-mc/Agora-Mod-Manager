@@ -106,7 +106,8 @@ export interface CrashTrustNote {
 
 export interface CrashNextStep {
   kind: NextStepKind;
-  keys: string[];
+  /** Who to try first. The core type leaves this out when it has nothing to name. */
+  keys?: string[];
 }
 
 export interface CrashArtifact {
@@ -258,6 +259,10 @@ function isOptionalString(value: unknown): boolean {
   return value === null || value === undefined || typeof value === 'string';
 }
 
+function isStringArray(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
 function isText(value: unknown): boolean {
   return isRecord(value) && typeof value.en === 'string';
 }
@@ -357,7 +362,8 @@ function isAnswer(value: unknown): value is CrashAnswer {
     && isRecord(value.next)
     && typeof value.next.kind === 'string'
     && NEXT_STEPS.includes(value.next.kind)
-    && Array.isArray(value.next.keys)
+    // The core type leaves `keys` out when it is empty, so absence is the common case.
+    && (value.next.keys === undefined || isStringArray(value.next.keys))
     && (value.actions === undefined || (Array.isArray(value.actions) && value.actions.every(isActionOffer)))
     && Array.isArray(value.artifacts)
     && value.artifacts.every(isArtifact);
