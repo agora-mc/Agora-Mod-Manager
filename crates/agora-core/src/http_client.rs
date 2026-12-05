@@ -243,23 +243,24 @@ const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The most Agora will read from one GitHub release asset.
 ///
 /// GitHub's own limit for a single release asset, so nothing a maintainer can legitimately upload
-/// is left undownloadable. It is separate from the category's cap because one category carries two
+/// is left undownloadable. It is separate from the category's cap because a category can carry two
 /// kinds of reply: API documents, which are small, and the files a player installs, which are not.
 const RELEASE_ASSET_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Which size cap a response is read under.
 ///
 /// A category's cap is sized for what that category mostly carries, and it is a security bound on
-/// a category rather than on a call: a caller cannot widen it. The one place where one category
-/// legitimately carries both a small document and a large file is GitHub, whose API and release
-/// assets share it. So the kind of response is named at the call site, and only the asset kind gets
+/// a category rather than on a call: a caller cannot widen it. Two categories carry both a small
+/// document and a large file: GitHub, whose API and release assets share one category, and
+/// `PinnedArtifact`, whose 100 MiB was sized for a fetched artifact rather than for the archive a
+/// Skyrim mod ships. So the kind of response is named at the call site, and only the asset kind gets
 /// the larger cap — GitHub API and auth replies keep the category's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SizeCap {
     /// The category's cap: an API reply, metadata, a document.
     Category,
-    /// A file the player asked to install. Only GitHub raises it; every other category a file
-    /// download reaches is already sized for files, and keeps its own cap.
+    /// A file the player asked to install. GitHub and a curator-pinned artifact raise it; every
+    /// other category a file download reaches is already sized for files, and keeps its own cap.
     ReleaseAsset,
 }
 
@@ -268,7 +269,7 @@ impl SizeCap {
         match self {
             SizeCap::Category => category.max_response_bytes().unwrap_or(10 * 1024 * 1024),
             SizeCap::ReleaseAsset => match category {
-                ClientCategory::GitHub => RELEASE_ASSET_MAX_BYTES,
+                ClientCategory::GitHub | ClientCategory::PinnedArtifact => RELEASE_ASSET_MAX_BYTES,
                 other => other.max_response_bytes().unwrap_or(10 * 1024 * 1024),
             },
         }
@@ -1590,6 +1591,24 @@ pub async fn checked_get_asset_bytes(
         category,
         url,
         HostPolicy::Allowlist,
+        SizeCap::ReleaseAsset,
+        |_downloaded, _total| {},
+    )
+    .await
+}
+
+/// [`checked_get_asset_bytes`] under an explicit host-authorization [`HostPolicy`].
+pub async fn checked_get_asset_bytes_with_policy(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+    policy: HostPolicy<'_>,
+) -> LauncherResult<Vec<u8>> {
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        policy,
         SizeCap::ReleaseAsset,
         |_downloaded, _total| {},
     )
@@ -2922,7 +2941,7 @@ mod size_cap_tests {
 
     /// Only GitHub serves both kinds from one category, so only GitHub's asset cap differs.
     #[test]
-    fn only_a_github_asset_gets_the_larger_cap() {
+    fn only_a_file_download_gets_the_larger_cap() {
         assert_eq!(
             SizeCap::Category.max_bytes(ClientCategory::GitHub),
             10 * MIB
@@ -2931,8 +2950,21 @@ mod size_cap_tests {
             SizeCap::ReleaseAsset.max_bytes(ClientCategory::GitHub),
             RELEASE_ASSET_MAX_BYTES
         );
+        // A curated `direct_hash` entry is a file too, pinned by the curator's SHA-256; its
+        // category's 100 MiB was never a statement that a Skyrim mod is under 100 MiB.
+        assert_eq!(
+            SizeCap::Category.max_bytes(ClientCategory::PinnedArtifact),
+            100 * MIB
+        );
+        assert_eq!(
+            SizeCap::ReleaseAsset.max_bytes(ClientCategory::PinnedArtifact),
+            RELEASE_ASSET_MAX_BYTES
+        );
         for category in ClientCategory::ALL {
-            if category == ClientCategory::GitHub {
+            if matches!(
+                category,
+                ClientCategory::GitHub | ClientCategory::PinnedArtifact
+            ) {
                 continue;
             }
             assert_eq!(
@@ -2941,6 +2973,27 @@ mod size_cap_tests {
                 "{category:?}: naming a download an asset changes no other category's cap"
             );
         }
+    }
+
+    /// The same 12 MiB body the GitHub test reads, on the other category that carries files and
+    /// documents: a pinned artifact must be readable at a size its own cap refused.
+    #[tokio::test]
+    async fn a_pinned_artifact_over_the_cap_it_used_to_have_is_read() {
+        // One MiB past the category's own 100 MiB: the size a Skyrim mod that ships an archive
+        // reaches, and the size the category's cap used to refuse.
+        let len = 101 * MIB;
+        let url = serve(move |stream| write_body(stream, &length_headed(len), len));
+        let mut response = fetch(&url).await;
+        let limit = SizeCap::ReleaseAsset.max_bytes(ClientCategory::PinnedArtifact);
+        let bytes = read_capped(
+            &mut response,
+            ClientCategory::PinnedArtifact,
+            limit,
+            &mut |_downloaded, _total| {},
+        )
+        .await
+        .expect("a curator-pinned artifact is a file a player installs");
+        assert_eq!(bytes.len() as u64, len);
     }
 
     /// The cap is only half the bound: a 218 MB asset is 14 minutes at the transfer floor, which a

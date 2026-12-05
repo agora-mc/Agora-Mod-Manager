@@ -89,7 +89,10 @@ pub async fn download_pinned_bytes(
     if pinned_host.trim().is_empty() {
         return Err(LauncherError::UntrustedSource);
     }
-    http_client::checked_get_bytes_with_policy(
+    // A pinned artifact is the file a curated `direct_hash` entry installs, so it is read as a
+    // file: the category's 100 MiB was sized for a fetched artifact, and the curator's pin is what
+    // makes the larger one safe.
+    http_client::checked_get_asset_bytes_with_policy(
         clients,
         ClientCategory::PinnedArtifact,
         url,
