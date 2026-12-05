@@ -353,12 +353,18 @@ mod tests {
         let status = RootStatus::new(root.clone(), RootSource::Found, Some(home.path()));
         assert!(status.valid);
         let warning = status.sandbox_warning.expect("a Snap root says so");
-        assert!(warning.contains("This Steam is the Snap version"), "{warning}");
+        assert!(
+            warning.contains("This Steam is the Snap version"),
+            "{warning}"
+        );
         assert!(
             warning.contains("runs games in a sandbox Agora's wrapper can't reach yet"),
             "{warning}"
         );
-        assert!(warning.contains("sudo apt install steam-installer"), "{warning}");
+        assert!(
+            warning.contains("sudo apt install steam-installer"),
+            "{warning}"
+        );
         assert!(warning.contains("other-launcher route"), "{warning}");
 
         let native = RootStatus::new(
