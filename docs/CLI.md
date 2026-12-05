@@ -428,7 +428,7 @@ multiple clients list a game's library, a native client takes priority and Agora
 Flatpak directory. Settings show package warnings for client trees. The instance shows the warning
 and launch options for the selected client.
 [Valve client layout](https://github.com/ValveSoftware/steam-for-linux/issues/11709),
-[Canonical bootstrap](https://github.com/canonical/steam-snap/blob/main/src/steam-snap.sh),
+[Canonical bootstrap](https://github.com/canonical/steam-snap/blob/HEAD/src/steam-snap.sh),
 [Flatpak bootstrap package](https://github.com/flathub/com.valvesoftware.Steam/blob/master/com.valvesoftware.Steam.yml).
 
 If a hand-added folder or pinned base source resolves to `steamapps/common/<installdir>` for an
