@@ -401,6 +401,50 @@ impl Fixture {
         .expect("create instance")
     }
 
+    fn folder_instance(&self) -> GameInstanceRecord {
+        let mut install = self.identified_install();
+        install.discovered.store = StoreId::direct();
+        install.install_id = InstallId::new("direct:test-folder").unwrap();
+        let RuntimeResolution::Identified { runtime, .. } = &mut install.runtime else {
+            panic!("fixture has no runtime");
+        };
+        runtime.store = StoreId::direct();
+        runtime.version = "1.7.104.0".into();
+        game_instance::create(
+            &self.ctx,
+            &install,
+            &self.definition,
+            "Folder install",
+            None,
+            BaseMode::Linked,
+            &|_| {},
+        )
+        .expect("create folder instance")
+    }
+
+    /// Move the install folder into a Steam library as that app's install dir, and connect the
+    /// root, so the folder is one `games folder add` saw before Steam's own listing hid it.
+    fn move_into_steam_library(&mut self) {
+        let steam = self._tmp.path().join("Steam");
+        let steamapps = steam.join("steamapps");
+        let install = steamapps.join("common/Test Game");
+        std::fs::create_dir_all(install.parent().unwrap()).unwrap();
+        std::fs::rename(&self.install_dir, &install).unwrap();
+        self.install_dir = install;
+        std::fs::create_dir_all(steam.join("config")).unwrap();
+        std::fs::write(
+            steamapps.join("libraryfolders.vdf"),
+            r#""libraryfolders" {}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            steamapps.join("appmanifest_12345.acf"),
+            r#""AppState" { "appid" "12345" "name" "Test Game" "StateFlags" "4" "installdir" "Test Game" }"#,
+        )
+        .unwrap();
+        agora_core::game_discovery::steam::roots::connect(&self.ctx.paths, &steam).unwrap();
+    }
+
     fn content_items(&self) -> Vec<agora_core::content_store::ContentItem> {
         content_store::list_items(&self.ctx)
             .unwrap()
@@ -514,6 +558,7 @@ async fn run(
             instance_id,
             item,
             install_anyway,
+            ignore_compatibility: false,
             allow_missing_frameworks: false,
             dry_run,
             file: None,
@@ -540,6 +585,7 @@ async fn run_past_frameworks(
             instance_id,
             item,
             install_anyway,
+            ignore_compatibility: false,
             allow_missing_frameworks: true,
             dry_run,
             file: None,
@@ -560,6 +606,119 @@ fn plain_archive() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Compatibility
 // ---------------------------------------------------------------------------
+
+fn compatibility_archive() -> (GameCatalogItem, FakeTransport) {
+    let mut item = standard_entry(vec![]);
+    item.game_compatibility[0].game_versions = vec!["1.7.*".into()];
+    let archive = plain_archive();
+    let assets = [Asset {
+        name: "CrashLogger-test.zip",
+        bytes: &archive,
+        digest: Digest::Matching,
+    }];
+    let transport = FakeTransport::new(
+        vec![vec![release("v1", "2026-01-01", false, false, &assets)]],
+        files_of(&[("v1", &assets)]),
+    );
+    (item, transport)
+}
+
+#[tokio::test]
+async fn a_folder_matching_a_steam_app_uses_steam_compatibility_only() {
+    let mut f = fixture(None, false);
+    f.move_into_steam_library();
+
+    let instance = f.folder_instance();
+    let (item, transport) = compatibility_archive();
+    let report = run(&f, &transport, &item, &instance.instance_id, false, true)
+        .await
+        .unwrap();
+    assert!(matches!(report.state, InstallState::DryRun));
+    assert!(report.plan.warnings.is_empty());
+}
+
+/// The install is a Steam app, but the entry only names GOG: nothing was resolved by guessing,
+/// and the override is the only way past it.
+#[tokio::test]
+async fn a_gog_only_entry_refuses_a_folder_steam_lists_as_an_app() {
+    let mut f = fixture(None, false);
+    f.move_into_steam_library();
+
+    let instance = f.folder_instance();
+    let (mut item, transport) = compatibility_archive();
+    item.game_compatibility[0].stores = vec!["gog".into()];
+    let error = run(&f, &transport, &item, &instance.instance_id, false, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ERR_CATALOG_NO_COMPATIBLE_ENTRY");
+    assert!(error.to_string().contains("1.7.104.0 on steam"), "{error}");
+    assert_eq!(transport.fetch_count(), 0);
+
+    let mut announced = Vec::new();
+    let report = install(
+        &f.ctx,
+        &transport,
+        InstallRequest {
+            instance_id: &instance.instance_id,
+            item: &item,
+            install_anyway: false,
+            ignore_compatibility: true,
+            allow_missing_frameworks: false,
+            dry_run: false,
+            file: None,
+            confirm_no_checksum: false,
+        },
+        &mut |plan| announced.clone_from(&plan.warnings),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(report.state, InstallState::Placed { .. }));
+    assert!(announced.iter().any(|warning| {
+        warning.contains("gog") && warning.contains("on steam") && warning.contains("may not work")
+    }));
+}
+
+/// A folder outside every Steam library keeps the store it was added with, so a Steam-only entry
+/// is never guessed at: a GOG build and a Steam build of one game differ.
+#[tokio::test]
+async fn a_folder_outside_steam_requires_explicit_compatibility_override() {
+    let f = fixture(None, false);
+    let instance = f.folder_instance();
+    let (mut item, transport) = compatibility_archive();
+    item.game_compatibility[0].game_versions = vec!["1.6.*".into()];
+    let error = run(&f, &transport, &item, &instance.instance_id, true, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ERR_CATALOG_NO_COMPATIBLE_ENTRY");
+    assert!(error.to_string().contains("1.7.104.0 on direct"), "{error}");
+    assert_eq!(transport.fetch_count(), 0);
+
+    let mut announced = Vec::new();
+    let report = install(
+        &f.ctx,
+        &transport,
+        InstallRequest {
+            instance_id: &instance.instance_id,
+            item: &item,
+            install_anyway: false,
+            ignore_compatibility: true,
+            allow_missing_frameworks: false,
+            dry_run: false,
+            file: None,
+            confirm_no_checksum: false,
+        },
+        &mut |plan| announced.clone_from(&plan.warnings),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(report.state, InstallState::Placed { .. }));
+    assert!(announced.iter().any(|warning| {
+        warning.contains("1.6.* on steam")
+            && warning.contains("1.7.104.0 on direct")
+            && warning.contains("may not work")
+    }));
+    assert_eq!(f.layer_count(&instance.instance_id), 1);
+}
 
 #[tokio::test]
 async fn a_store_mismatch_refuses_and_says_what_the_entry_supports() {
@@ -2807,6 +2966,7 @@ async fn the_install_names_its_source_before_a_download_starts() {
             instance_id: &instance.instance_id,
             item: &github_fixture_item(),
             install_anyway: false,
+            ignore_compatibility: false,
             allow_missing_frameworks: false,
             dry_run: false,
             file: None,
@@ -2864,6 +3024,7 @@ async fn run_file(
             instance_id,
             item,
             install_anyway,
+            ignore_compatibility: false,
             allow_missing_frameworks: false,
             dry_run: false,
             file: Some(file),
@@ -3074,6 +3235,7 @@ async fn a_manual_link_dry_run_names_the_page_without_touching_anything() {
             instance_id: &instance.instance_id,
             item: &manual_entry("Manual-*-*.zip", vec![]),
             install_anyway: false,
+            ignore_compatibility: false,
             allow_missing_frameworks: false,
             dry_run: true,
             file: None,

@@ -4071,6 +4071,17 @@ What changes, all additive so existing manifests keep compiling unchanged:
   run names every unmet requirement instead of refusing, so a preview can show it. A published hash
   that differs still has no override. The instance's launch check goes on reporting the requirement,
   as a warning that does not stop the launch, for as long as it is unmet.
+- **A store or version mismatch is a refusal the user can go past, and names what did not match.**
+  The entry used is the first one whose `stores` include the instance's store and whose
+  `game_versions` include its version. A wildcard that ends the pattern covers the components after
+  it, so `1.7.*` matches `1.7.104.0`. A mismatch refuses with `ERR_CATALOG_NO_COMPATIBLE_ENTRY`,
+  naming every entry the mod lists; `--ignore-compatibility` ("Install anyway" in the desktop app,
+  with one plain sentence that the mod lists other game versions or stores) installs it anyway and
+  prefers an entry for the instance's store. The instance's store is the one its base records,
+  except that a game added as a folder inside a Steam library is that Steam app: it is resolved
+  through the same location-to-app lookup a launch uses, never a second one. A folder Steam does
+  not list stays `direct` rather than being guessed as Steam, because a GOG build and a Steam build
+  of one game carry different binaries.
 
 Governance (known conflicts, quarantine, crash signatures) gains a game scope. A catalog for a game
 is created when that game's support is, not before.

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::crash_live::LivePacks;
 use crate::ctx::Ctx;
 use crate::game_deploy::DeployMode;
-use crate::game_discovery::steam;
+use crate::game_discovery::steam::{self, roots::SandboxedSteam};
 use crate::game_instance;
 use crate::game_launch::{AppliedAlternative, LaunchRoots, ResolvedLaunch};
 use crate::linux_view::{self, CommandSpec, PerUserMount, ViewOutcome, ViewRequest};
@@ -102,6 +102,8 @@ pub enum WrapError {
     SteamMissing,
     #[error("Steam could not be asked to start the game: {0}")]
     SteamStart(String),
+    #[error("{0}")]
+    SandboxedSteam(String),
     #[error("the instance's view could not run: {0}")]
     View(#[from] crate::linux_view::ViewError),
     #[error("the per-user file '{}' cannot be used: {reason}", path.display())]
@@ -368,13 +370,19 @@ enum SteamTarget<'a> {
 }
 
 impl SteamTarget<'_> {
-    fn status(self, roots: &[PathBuf]) -> steam::SteamLaunchStatus {
+    fn status(&self, roots: &[PathBuf]) -> steam::SteamLaunchStatus {
         match self {
             Self::Store { app_id, root } => match root {
-                Some(root) => steam::launch_status(&[root.to_path_buf()], &app_id),
-                None => steam::launch_status(roots, &app_id),
+                Some(root) => steam::launch_status(&[root.to_path_buf()], app_id),
+                None => steam::launch_status(roots, app_id),
             },
-            Self::Shortcut(shortcut) => shortcut.status,
+            Self::Shortcut(shortcut) => {
+                let mut status = shortcut.status.clone();
+                status.sandbox_warning =
+                    SandboxedSteam::at(&shortcut.steam_root, dirs::home_dir().as_deref())
+                        .map(SandboxedSteam::warning);
+                status
+            }
         }
     }
 }
@@ -484,11 +492,23 @@ fn start_steam_launch(
             Some(shortcut.steam_root.as_path()),
         ),
     };
+    let mut status = target.status(&roots);
+    if let Some(warning) = status.sandbox_warning.take() {
+        return Err(WrapError::SandboxedSteam(warning));
+    }
     let native;
     let launcher = match launcher {
         Some(launcher) => launcher,
         None => {
             native = native_steam_launcher(&roots, matched_root).ok_or(WrapError::SteamMissing)?;
+            let sandbox = match native {
+                StoreSteamLauncher::Snap(_) => Some(SandboxedSteam::Snap),
+                StoreSteamLauncher::Flatpak(_) => Some(SandboxedSteam::Flatpak),
+                StoreSteamLauncher::Native(_) => None,
+            };
+            if let Some(sandbox) = sandbox {
+                return Err(WrapError::SandboxedSteam(sandbox.warning()));
+            }
             &native
         }
     };
@@ -505,7 +525,6 @@ fn start_steam_launch(
         return Err(WrapError::SteamStart(error.to_string()));
     }
     drop(lock);
-    let mut status = target.status(&roots);
     status.launcher = launcher.describe();
     Ok(status)
 }
@@ -610,20 +629,26 @@ fn native_steam_launcher(
         return Some(StoreSteamLauncher::Native(PathBuf::from(program)));
     }
     let path = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    let sandbox = |root: &Path| SandboxedSteam::at(root, home.as_deref());
     if let Some(root) = matched_root {
-        if is_flatpak_root(root) {
-            return find_executable(path.as_deref(), "flatpak").map(StoreSteamLauncher::Flatpak);
-        }
-        if is_snap_root(root) {
-            return find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap);
-        }
-        return find_executable(path.as_deref(), "steam").map(StoreSteamLauncher::Native);
+        return match sandbox(root) {
+            Some(SandboxedSteam::Flatpak) => {
+                find_executable(path.as_deref(), "flatpak").map(StoreSteamLauncher::Flatpak)
+            }
+            Some(SandboxedSteam::Snap) => {
+                find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap)
+            }
+            None => find_executable(path.as_deref(), "steam").map(StoreSteamLauncher::Native),
+        };
     }
-    let flatpak_root = roots.iter().any(|root| is_flatpak_root(root));
+    let flatpak_root = roots
+        .iter()
+        .any(|root| sandbox(root) == Some(SandboxedSteam::Flatpak));
     launcher_in(path.as_deref(), flatpak_root).or_else(|| {
         roots
             .iter()
-            .any(|root| is_snap_root(root))
+            .any(|root| sandbox(root) == Some(SandboxedSteam::Snap))
             .then(|| find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap))
             .flatten()
     })
@@ -677,22 +702,6 @@ impl SteamLauncher for StoreSteamLauncher {
     fn describe(&self) -> String {
         self.label().to_string()
     }
-}
-
-fn is_flatpak_root(root: &Path) -> bool {
-    root.components()
-        .any(|part| part.as_os_str() == "com.valvesoftware.Steam")
-}
-
-fn is_snap_root(root: &Path) -> bool {
-    [
-        "snap/steam/common/.local/share/Steam",
-        "snap/steam/common/.steam/steam",
-        ".snap/data/steam/common/.local/share/Steam",
-        ".snap/data/steam/common/.steam/steam",
-    ]
-    .iter()
-    .any(|suffix| root.ends_with(suffix))
 }
 
 /// `steam` when it is on `PATH`; `flatpak` when only a Flatpak Steam root exists. A machine with
@@ -1265,7 +1274,7 @@ fn identify_game(ctx: &Ctx, program: &Path, app_id: Option<&str>) -> Option<Game
 }
 
 /// The stock install folder and its store app id, when it is a Steam store install.
-fn instance_install(
+pub(crate) fn instance_install(
     ctx: &Ctx,
     manifest: &game_instance::GameInstanceManifest,
 ) -> Result<(PathBuf, Option<String>), WrapError> {
@@ -2124,16 +2133,6 @@ exit 0
         );
         assert_eq!(launcher_in(Some(&path), false), None);
         assert_eq!(launcher_in(None, true), None);
-    }
-
-    #[test]
-    fn a_flatpak_root_is_recognised_from_its_sandbox_folder() {
-        assert!(is_flatpak_root(Path::new(
-            "/home/player/.var/app/com.valvesoftware.Steam/.local/share/Steam"
-        )));
-        assert!(!is_flatpak_root(Path::new(
-            "/home/player/.local/share/Steam"
-        )));
     }
 
     #[test]

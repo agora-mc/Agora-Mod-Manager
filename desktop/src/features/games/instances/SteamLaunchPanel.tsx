@@ -16,7 +16,7 @@ import { startGameLaunch, useGameLaunch } from './launchController';
 
 function hasSteamStoreApp(info: SteamLaunchInfo): boolean {
   // Shortcut app IDs have the high bit set, and use a pending launch to select an instance.
-  return info.appId !== null && Number(info.appId) < 0x80000000;
+  return !info.sandboxWarning && info.appId !== null && Number(info.appId) < 0x80000000;
 }
 
 export function SteamLaunchPanel({ instanceId }: { instanceId: string }) {
@@ -99,8 +99,8 @@ export function SteamLaunchPanel({ instanceId }: { instanceId: string }) {
       data-testid="steam-launch-panel"
     >
       <h3 id="steam-launch-heading" className="text-lg font-semibold">Linux launch</h3>
-      <p role="note" className="text-sm">{info.note}</p>
-      {info.appId !== null && (
+      <p role="note" className="text-sm">{info.sandboxWarning ?? info.note}</p>
+      {info.appId !== null && !info.sandboxWarning && (
         <>
           <p className="text-sm text-muted-foreground">
             Paste this into the game's Properties → Launch Options in Steam.

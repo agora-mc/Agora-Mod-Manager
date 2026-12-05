@@ -34,6 +34,58 @@ pub struct RootStatus {
     pub path: PathBuf,
     pub source: RootSource,
     pub valid: bool,
+    pub sandbox_warning: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SandboxedSteam {
+    Snap,
+    Flatpak,
+}
+
+impl SandboxedSteam {
+    pub(crate) fn at(root: &Path, home: Option<&Path>) -> Option<Self> {
+        let home = home?;
+        let classify = |root: &Path, home: &Path| {
+            [
+                ("snap/steam", Self::Snap),
+                (".snap/data/steam", Self::Snap),
+                (".var/app/com.valvesoftware.Steam", Self::Flatpak),
+            ]
+            .into_iter()
+            .find_map(|(layout, package)| {
+                let sandbox = home.join(layout);
+                root.ancestors()
+                    .any(|ancestor| paths_eq_exact(ancestor, &sandbox))
+                    .then_some(package)
+            })
+        };
+        match (root.canonicalize(), home.canonicalize()) {
+            (Ok(root), Ok(home)) => classify(&root, &home),
+            _ => classify(root, home),
+        }
+    }
+
+    pub(crate) fn warning(self) -> String {
+        let package = match self {
+            Self::Snap => "Snap",
+            Self::Flatpak => "Flatpak",
+        };
+        format!(
+            "This Steam is the {package} version, which runs games in a sandbox Agora's wrapper can't reach yet. Install Steam from Valve's package (on Ubuntu: `sudo apt install steam-installer`), or use the other-launcher route."
+        )
+    }
+}
+
+impl RootStatus {
+    fn new(path: PathBuf, source: RootSource, home: Option<&Path>) -> Self {
+        Self {
+            valid: valid_root(&path),
+            sandbox_warning: SandboxedSteam::at(&path, home).map(SandboxedSteam::warning),
+            path,
+            source,
+        }
+    }
 }
 
 /// A connected Steam client must have its config directory and a library list file.
@@ -139,20 +191,13 @@ fn save_connected(paths: &AppPaths, roots: Vec<PathBuf>) -> LauncherResult<()> {
 
 pub fn status(paths: &AppPaths) -> LauncherResult<Vec<RootStatus>> {
     let connected = read_connected(paths)?;
+    let home = dirs::home_dir();
     let mut status: Vec<RootStatus> = platform::find_steam_roots()
         .into_iter()
-        .map(|path| RootStatus {
-            valid: valid_root(&path),
-            path,
-            source: RootSource::Found,
-        })
+        .map(|path| RootStatus::new(path, RootSource::Found, home.as_deref()))
         .collect();
     for path in connected {
-        let entry = RootStatus {
-            valid: valid_root(&path),
-            path,
-            source: RootSource::Connected,
-        };
+        let entry = RootStatus::new(path, RootSource::Connected, home.as_deref());
         if let Some(previous) = status
             .iter_mut()
             .find(|previous| same_root(&previous.path, &entry.path))
@@ -242,5 +287,91 @@ fn refused(code: ErrorCode, message: String) -> LauncherError {
     LauncherError::Generic {
         code: code.as_str().to_owned(),
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The layouts a packaged Steam keeps its client in: Snap under `~/snap/steam/<rev>` (every
+    /// revision, not one number) or `~/.snap/data/steam`, Flatpak under its app id.
+    #[test]
+    fn a_root_inside_a_snap_or_flatpak_home_is_that_package() {
+        let home = tempfile::tempdir().unwrap();
+        for (layout, package) in [
+            ("snap/steam/123/.local/share/Steam", SandboxedSteam::Snap),
+            ("snap/steam/common/.steam/steam", SandboxedSteam::Snap),
+            (
+                ".snap/data/steam/common/.local/share/Steam",
+                SandboxedSteam::Snap,
+            ),
+            (
+                ".var/app/com.valvesoftware.Steam/data/Steam",
+                SandboxedSteam::Flatpak,
+            ),
+        ] {
+            let root = home.path().join(layout);
+            assert_eq!(
+                SandboxedSteam::at(&root, Some(home.path())),
+                Some(package),
+                "{layout}"
+            );
+        }
+    }
+
+    /// A native Steam is not a packaged one, whatever a folder further up is called, and with no
+    /// home to compare against the answer is "not sandboxed" rather than a guess.
+    #[test]
+    fn a_native_root_is_not_sandboxed() {
+        let home = tempfile::tempdir().unwrap();
+        for layout in [
+            ".local/share/Steam",
+            ".steam/steam",
+            "archives/snap/steam/common/.local/share/Steam",
+            ".var/app/com.valvesoftware.Steam-old/data/Steam",
+        ] {
+            assert_eq!(
+                SandboxedSteam::at(&home.path().join(layout), Some(home.path())),
+                None,
+                "{layout}"
+            );
+        }
+        let snap = home.path().join("snap/steam/123/.local/share/Steam");
+        assert_eq!(SandboxedSteam::at(&snap, None), None);
+    }
+
+    /// What `games steam status` and the settings panel print for a sandboxed root.
+    #[test]
+    fn a_sandboxed_root_status_names_the_package_and_what_to_do() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("snap/steam/123/.local/share/Steam");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("steamapps")).unwrap();
+        std::fs::write(root.join("steamapps/libraryfolders.vdf"), b"x").unwrap();
+
+        let status = RootStatus::new(root.clone(), RootSource::Found, Some(home.path()));
+        assert!(status.valid);
+        let warning = status.sandbox_warning.expect("a Snap root says so");
+        assert!(
+            warning.contains("This Steam is the Snap version"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("runs games in a sandbox Agora's wrapper can't reach yet"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("sudo apt install steam-installer"),
+            "{warning}"
+        );
+        assert!(warning.contains("other-launcher route"), "{warning}");
+
+        let native = RootStatus::new(
+            home.path().join(".local/share/Steam"),
+            RootSource::Found,
+            Some(home.path()),
+        );
+        assert_eq!(native.sandbox_warning, None);
     }
 }

@@ -66,6 +66,9 @@ pub(crate) enum CatalogCmd {
         /// overrides a published hash that differs, nor a framework refusal.
         #[arg(long)]
         install_anyway: bool,
+        /// Install despite a game version or store mismatch. The mod may not work.
+        #[arg(long)]
+        ignore_compatibility: bool,
         /// Install although a framework the entry requires is absent, too old, undetectable or
         /// not declared by the game. The mod probably won't work until the framework is added.
         #[arg(long)]
@@ -464,6 +467,7 @@ pub(crate) async fn run_catalog_command(
             instance_id,
             item_id,
             install_anyway,
+            ignore_compatibility,
             allow_missing_frameworks,
             dry_run,
             file,
@@ -482,6 +486,7 @@ pub(crate) async fn run_catalog_command(
                 instance_id: &instance_id,
                 item: &item,
                 install_anyway,
+                ignore_compatibility,
                 allow_missing_frameworks,
                 dry_run,
                 file: file.as_deref(),
@@ -506,6 +511,11 @@ pub(crate) async fn run_catalog_command(
         )
         .await
         .inspect_err(|error| {
+            if !json && error.code() == "ERR_CATALOG_NO_COMPATIBLE_ENTRY" && !ignore_compatibility {
+                eprintln!(
+                    "Pass --ignore-compatibility to install despite the mismatch. The mod may not work."
+                );
+            }
             if !json
                 && agora_core::catalog_install::is_framework_refusal(&error.code())
             {
