@@ -1436,7 +1436,7 @@ pub fn swap_in_locked(
     std::fs::create_dir_all(&backup_dir)?;
     // A Windows game run through Proton keeps its user folders in the prefix, not in the
     // Linux home folder. `None` on every other platform, store and native Linux game.
-    let prefix = crate::game_instance::proton_prefix_checked(ctx, instance_id)
+    let prefix = crate::game_instance::proton_prefix_for_store_checked(ctx, instance_id, store)
         .map_err(|e| UserFilesError::Other(e.to_string()))?;
 
     // 3. Settle the mappings before anything else. Two mappings for one real file, or two that
@@ -2756,8 +2756,12 @@ fn restore_journal_internal(
     let prefix = if journal.files.is_empty() {
         None
     } else {
-        crate::game_instance::proton_prefix_checked(ctx, &journal.instance_id)
-            .map_err(|e| UserFilesError::Other(e.to_string()))?
+        crate::game_instance::proton_prefix_for_store_checked(
+            ctx,
+            &journal.instance_id,
+            &journal.store,
+        )
+        .map_err(|e| UserFilesError::Other(e.to_string()))?
     };
 
     // 3. Pre-validate all journal entries BEFORE modifying or deleting any file on disk.

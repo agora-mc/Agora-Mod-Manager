@@ -953,6 +953,56 @@ fn a_plugin_edit_during_a_launch_start_does_not_restore_the_session() {
 }
 
 #[test]
+fn plugin_order_edit_checks_the_store_that_opened_the_session() {
+    let mut h = Harness::with_definition(store_marker_definition());
+    set_test_store(&mut h, StoreId::direct());
+    let steam_marker = h.install_dir.join("steam_api64.dll");
+    std::fs::write(&steam_marker, b"fixture").unwrap();
+    let inst = h.instance("store-changed");
+    let real = h.real_path();
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    std::fs::write(&real, "*UserOnly.esp\n").unwrap();
+    let copy = h.copy_path(&inst);
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, "*Instance.esp\n").unwrap();
+    let steam = StoreId::steam();
+    agora_core::game_user_files::swap_in(&h.ctx, &inst.instance_id, &h.def, &steam, &h.install_dir)
+        .unwrap();
+    assert!(
+        agora_core::game_user_files::status(&h.ctx, &h.def.id, &steam)
+            .unwrap()
+            .unwrap()
+            .running
+    );
+
+    std::fs::remove_file(steam_marker).unwrap();
+    std::fs::write(h.install_dir.join("Galaxy64.dll"), b"fixture").unwrap();
+    assert_eq!(
+        agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap(),
+        Some(StoreId::gog())
+    );
+    let _lock = h
+        .ctx
+        .lock_manager
+        .acquire(
+            agora_core::lock_manager::LockResource::Instance(inst.instance_id.clone()),
+            "test plugin order edit",
+        )
+        .unwrap();
+    let result = agora_core::game_plugins::write_order_locked(
+        &h.ctx,
+        &inst.instance_id,
+        &h.def,
+        &[("Instance.esp".into(), false)],
+    );
+    assert!(
+        matches!(result, Err(PluginListError::InstanceRunning(_))),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "*Instance.esp\n");
+}
+
+#[test]
 fn an_unreadable_instance_copy_fails_the_deploy_instead_of_reading_as_empty() {
     let h = Harness::new();
     let inst = h.instance("unreadable");

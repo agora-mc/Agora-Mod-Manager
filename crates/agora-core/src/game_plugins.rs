@@ -503,7 +503,8 @@ fn starting_contents(
         );
         return Ok(blank_doc(rule));
     }
-    let prefix = crate::game_instance::proton_prefix(ctx, instance_id);
+    let prefix = crate::game_instance::proton_prefix_for_store_checked(ctx, instance_id, store)
+        .map_err(|error| PluginListError::Other(error.to_string()))?;
     let real =
         crate::game_user_files::resolve_user_file_source_in(prefix.as_deref(), &mapping.source)?;
     Ok(match read_optional(&real)? {
@@ -1060,12 +1061,19 @@ pub fn list_in(
     })
 }
 
-/// The store an instance runs under, when it can be told.
-pub fn instance_store(ctx: &Ctx, instance_id: &str) -> Result<Option<StoreId>, PluginListError> {
-    let manifest = crate::game_instance::get_manifest(ctx, instance_id).map_err(|e| match e {
+fn instance_manifest(
+    ctx: &Ctx,
+    instance_id: &str,
+) -> Result<crate::game_instance::GameInstanceManifest, PluginListError> {
+    crate::game_instance::get_manifest(ctx, instance_id).map_err(|e| match e {
         crate::game_instance::InstanceError::NotFound(id) => PluginListError::InstanceNotFound(id),
         other => PluginListError::Other(other.to_string()),
-    })?;
+    })
+}
+
+/// The store an instance runs under, when it can be told.
+pub fn instance_store(ctx: &Ctx, instance_id: &str) -> Result<Option<StoreId>, PluginListError> {
+    let manifest = instance_manifest(ctx, instance_id)?;
     match &manifest.base {
         agora_game_api::BaseReference::Pinned { id, .. } => {
             let path = ctx.paths.base_manifest_path(id);
@@ -1209,7 +1217,10 @@ fn ensure_copy_editable(
     instance_id: &str,
     definition: &GameDefinition,
 ) -> Result<(), PluginListError> {
-    if let Some(store) = instance_store(ctx, instance_id)? {
+    let manifest = instance_manifest(ctx, instance_id)?;
+    let store = crate::game_instance::session_store(ctx, &manifest)
+        .map_err(|error| PluginListError::Other(error.to_string()))?;
+    if let Some(store) = store {
         recover_stale_session(ctx, definition, &store)?;
         // A running session of this instance rewrites its copy of the list when it ends.
         if let Some(status) = crate::game_user_files::status(ctx, &definition.id, &store)? {

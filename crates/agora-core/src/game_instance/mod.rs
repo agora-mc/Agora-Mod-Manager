@@ -1093,23 +1093,35 @@ pub fn session_store(
     ctx: &Ctx,
     manifest: &GameInstanceManifest,
 ) -> Result<Option<agora_game_api::StoreId>, InstanceError> {
-    use agora_game_api::StoreId;
-    let recorded = recorded_store(manifest);
-    if recorded != Some(StoreId::direct()) {
-        return Ok(recorded);
+    if let Some(store) = journal_store(ctx, manifest)? {
+        return Ok(Some(store));
+    }
+    effective_instance_store(ctx, manifest)
+}
+
+fn journal_store(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+) -> Result<Option<StoreId>, InstanceError> {
+    if recorded_store(manifest) != Some(StoreId::direct()) {
+        return Ok(None);
     }
     let known = [StoreId::direct(), StoreId::steam()];
     let marker_stores = marker_stores(ctx, &manifest.game)
         .map(|entry| &entry.store)
         .filter(|store| !known.contains(store));
+    let mut recoverable = None;
     for store in known.iter().chain(marker_stores) {
-        if crate::game_user_files::status(ctx, &manifest.game, store)?
-            .is_some_and(|session| session.instance == manifest.instance_id)
+        if let Some(session) = crate::game_user_files::status(ctx, &manifest.game, store)?
+            .filter(|session| session.instance == manifest.instance_id)
         {
-            return Ok(Some(store.clone()));
+            if session.running {
+                return Ok(Some(store.clone()));
+            }
+            recoverable.get_or_insert_with(|| store.clone());
         }
     }
-    effective_instance_store(ctx, manifest)
+    Ok(recoverable)
 }
 
 /// The Proton prefix an instance's game runs in, when it is a Steam game on Linux whose prefix
@@ -1120,10 +1132,26 @@ pub fn proton_prefix(ctx: &Ctx, id: &str) -> Option<PathBuf> {
 }
 
 /// [`proton_prefix`], but a prefix that cannot be resolved is an error rather than "no prefix".
-/// The user-files swap uses this: falling back to the Linux home would put a Windows game's files
-/// in the wrong place.
 pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, InstanceError> {
-    if !cfg!(target_os = "linux") {
+    proton_prefix_with_store(ctx, id, None)
+}
+
+/// Use the store already selected for this swap or recorded by its journal, even if the source
+/// install's store evidence changed after the session started.
+pub(crate) fn proton_prefix_for_store_checked(
+    ctx: &Ctx,
+    id: &str,
+    store: &StoreId,
+) -> Result<Option<PathBuf>, InstanceError> {
+    proton_prefix_with_store(ctx, id, Some(store))
+}
+
+fn proton_prefix_with_store(
+    ctx: &Ctx,
+    id: &str,
+    session_store: Option<&StoreId>,
+) -> Result<Option<PathBuf>, InstanceError> {
+    if !cfg!(target_os = "linux") || session_store.is_some_and(|store| *store != StoreId::steam()) {
         return Ok(None);
     }
     let manifest = match get_manifest(ctx, id) {
@@ -1133,7 +1161,7 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
         Err(InstanceError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let (location, product) = match &manifest.base {
+    let (location, product, recorded) = match &manifest.base {
         BaseReference::Pinned { id: base_id, .. } => {
             let text = std::fs::read_to_string(ctx.paths.base_manifest_path(base_id)).map_err(|e| {
                 InstanceError::Other(format!(
@@ -1148,7 +1176,7 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
             let product = base
                 .source_product
                 .filter(|_| base.source_install.as_str().starts_with("steam:"));
-            (base.source_location, product)
+            (base.source_location, product, base.runtime.store)
         }
         BaseReference::Unpinned { install, .. } => {
             let (store, product) = install.as_str().split_once(':').ok_or_else(|| {
@@ -1164,9 +1192,30 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
             (
                 found.location,
                 (store == "steam").then(|| product.to_string()),
+                found.store,
             )
         }
     };
+    let store = match session_store {
+        Some(store) => store.clone(),
+        None => match journal_store(ctx, &manifest)? {
+            Some(store) => store,
+            None => effective_store(ctx, &manifest.game, &recorded, &location)
+                .map_err(|error| InstanceError::Other(error.to_string()))?,
+        },
+    };
+    resolve_proton_prefix(ctx, location, product, &store)
+}
+
+fn resolve_proton_prefix(
+    ctx: &Ctx,
+    location: PathBuf,
+    product: Option<String>,
+    store: &StoreId,
+) -> Result<Option<PathBuf>, InstanceError> {
+    if *store != StoreId::steam() {
+        return Ok(None);
+    }
     let (location, product) = match product {
         Some(product) => (location, product),
         None => {
@@ -3027,4 +3076,49 @@ pub fn list_all(ctx: &Ctx) -> (Vec<InstanceSummary>, Vec<String>) {
     });
 
     (summaries, warnings)
+}
+
+#[cfg(test)]
+mod proton_tests {
+    use super::*;
+
+    #[test]
+    fn proton_prefix_lookup_does_not_borrow_a_steam_apps_prefix_for_gog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        let root = tmp.path().join("Steam");
+        let steamapps = root.join("steamapps");
+        let install = steamapps.join("common/Game");
+        let prefix = steamapps.join("compatdata/4242/pfx");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            steamapps.join("libraryfolders.vdf"),
+            r#""libraryfolders" {}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            steamapps.join("appmanifest_4242.acf"),
+            r#""AppState" { "appid" "4242" "name" "Game" "StateFlags" "4" "installdir" "Game" }"#,
+        )
+        .unwrap();
+        crate::game_discovery::steam::roots::connect(&ctx.paths, &root).unwrap();
+        let game = GameId::new("test-game").unwrap();
+
+        let gog = effective_store(&ctx, &game, &StoreId::gog(), &install).unwrap();
+        assert_eq!(
+            resolve_proton_prefix(&ctx, install.clone(), None, &gog).unwrap(),
+            None
+        );
+        let steam = effective_store(&ctx, &game, &StoreId::direct(), &install).unwrap();
+        assert_eq!(steam, StoreId::steam());
+        let found = resolve_proton_prefix(&ctx, install, None, &steam)
+            .unwrap()
+            .unwrap();
+        assert!(crate::game_user_files::paths_eq_exact(
+            &found.canonicalize().unwrap(),
+            &prefix.canonicalize().unwrap()
+        ));
+    }
 }

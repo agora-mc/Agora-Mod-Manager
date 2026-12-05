@@ -49,9 +49,22 @@ pub fn proton_prefix_checked(
             .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
         {
             let compatdata = current.join("compatdata").join(app_id);
-            if !compatdata.exists() {
-                // A native Linux game, or Proton has not run this app yet. There is no prefix.
-                return Ok(None);
+            match std::fs::metadata(&compatdata) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "the Proton compatdata path '{}' is not a folder",
+                        compatdata.display()
+                    ))
+                }
+                // A native Linux game, or Proton has not run this app yet.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "the Proton compatdata path '{}' could not be read: {error}",
+                        compatdata.display()
+                    ))
+                }
             }
             let prefix = compatdata.join("pfx");
             return match std::fs::metadata(&prefix) {
@@ -234,6 +247,29 @@ fn app_launch_options(entries: &[(String, VdfValue)], app_id: &str) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proton_prefix_checked_preserves_compatdata_metadata_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steamapps = tmp.path().join("steamapps");
+        let install = steamapps.join("common/Game");
+        std::fs::create_dir_all(&install).unwrap();
+        assert_eq!(proton_prefix_checked(&install, "4242").unwrap(), None);
+        #[cfg(windows)]
+        let app_id = "bad<appid";
+        #[cfg(not(windows))]
+        let app_id = "4242";
+        #[cfg(windows)]
+        std::fs::create_dir(steamapps.join("compatdata")).unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(steamapps.join("compatdata"), b"not a directory").unwrap();
+
+        let compatdata = steamapps.join("compatdata").join(app_id);
+        let error = std::fs::metadata(&compatdata).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        let error = proton_prefix_checked(&install, app_id).unwrap_err();
+        assert!(error.contains(&*compatdata.to_string_lossy()), "{error}");
+    }
 
     fn steam_tree(root: &Path, app_id: &str, options: &str) {
         let config = root.join("userdata/123/config");
