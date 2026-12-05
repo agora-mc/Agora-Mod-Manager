@@ -1,0 +1,246 @@
+//! Automatically found Steam roots, and the extra ones the player connected, kept in
+//! `steam-roots.json` under the data root beside `game-folders.json`.
+
+use std::path::{Path, PathBuf};
+
+use agora_game_api::path::absolute_host_path;
+use serde::{Deserialize, Serialize};
+
+use crate::app_paths::AppPaths;
+use crate::error::{LauncherError, LauncherResult};
+use crate::error_code::ErrorCode;
+use crate::game_discovery::platform;
+use crate::game_user_files::paths_eq_exact;
+
+/// The file under the data root that lists the Steam roots the player connected.
+pub const ROOTS_FILE: &str = "steam-roots.json";
+const ROOTS_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct RootsFile {
+    version: u32,
+    roots: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RootSource {
+    Found,
+    Connected,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RootStatus {
+    pub path: PathBuf,
+    pub source: RootSource,
+    pub valid: bool,
+}
+
+/// A connected Steam client must have its config directory and a library list file.
+fn valid_root(root: &Path) -> bool {
+    root.join("config").is_dir() && root.join("steamapps/libraryfolders.vdf").is_file()
+}
+
+pub(crate) fn same_directory(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => paths_eq_exact(&a, &b),
+        _ => false,
+    }
+}
+
+fn same_root(a: &Path, b: &Path) -> bool {
+    paths_eq_exact(a, b) || same_directory(a, b)
+}
+
+pub(crate) fn unique_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    for root in roots {
+        if !unique
+            .iter()
+            .any(|previous: &PathBuf| same_root(previous, &root))
+        {
+            unique.push(root);
+        }
+    }
+    unique
+}
+
+fn roots_file(paths: &AppPaths) -> PathBuf {
+    paths.root().join(ROOTS_FILE)
+}
+
+/// The roots the player connected. No file means none; a file that cannot be read or is damaged is
+/// an error, never "none", so a Steam the player connected is not silently dropped.
+fn read_connected(paths: &AppPaths) -> LauncherResult<Vec<PathBuf>> {
+    let path = roots_file(paths);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(storage_error(format!("{}: {error}", path.display()))),
+    };
+    let file: RootsFile = serde_json::from_slice(&bytes).map_err(|error| {
+        storage_error(format!(
+            "{} is damaged ({error}). Fix or delete the file; Agora will not guess which Steam you connected",
+            path.display()
+        ))
+    })?;
+    if file.version != ROOTS_VERSION {
+        return Err(storage_error(format!(
+            "{} is version {}, which this Agora does not read",
+            path.display(),
+            file.version
+        )));
+    }
+    if file
+        .roots
+        .iter()
+        .any(|root| absolute_host_path(root).is_none())
+    {
+        return Err(storage_error(format!(
+            "{} lists a Steam root that is not an absolute path",
+            path.display()
+        )));
+    }
+    Ok(file.roots)
+}
+
+/// Write the list through a synced temp file and a rename, so a crash leaves the old list or the
+/// new one, never half of one.
+fn save_connected(paths: &AppPaths, roots: Vec<PathBuf>) -> LauncherResult<()> {
+    use std::io::Write;
+    let path = roots_file(paths);
+    let root = paths.root();
+    std::fs::create_dir_all(root).map_err(storage_error)?;
+    let bytes = serde_json::to_vec_pretty(&RootsFile {
+        version: ROOTS_VERSION,
+        roots,
+    })
+    .map_err(storage_error)?;
+    let tmp = root.join(format!(
+        "{ROOTS_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(storage_error(format!("{}: {error}", path.display())));
+    }
+    Ok(())
+}
+
+pub fn status(paths: &AppPaths) -> LauncherResult<Vec<RootStatus>> {
+    let connected = read_connected(paths)?;
+    let mut status: Vec<RootStatus> = platform::find_steam_roots()
+        .into_iter()
+        .map(|path| RootStatus {
+            valid: valid_root(&path),
+            path,
+            source: RootSource::Found,
+        })
+        .collect();
+    for path in connected {
+        let entry = RootStatus {
+            valid: valid_root(&path),
+            path,
+            source: RootSource::Connected,
+        };
+        if let Some(previous) = status
+            .iter_mut()
+            .find(|previous| same_root(&previous.path, &entry.path))
+        {
+            *previous = entry;
+        } else {
+            status.push(entry);
+        }
+    }
+    Ok(status)
+}
+
+pub(crate) fn active(paths: &AppPaths) -> LauncherResult<Vec<PathBuf>> {
+    with_connected(paths, platform::find_steam_roots())
+}
+
+pub(crate) fn with_connected(
+    paths: &AppPaths,
+    mut found: Vec<PathBuf>,
+) -> LauncherResult<Vec<PathBuf>> {
+    found.extend(
+        read_connected(paths)?
+            .into_iter()
+            .filter(|root| valid_root(root)),
+    );
+    Ok(unique_roots(found))
+}
+
+pub fn connect(paths: &AppPaths, folder: &Path) -> LauncherResult<()> {
+    let root = folder
+        .canonicalize()
+        .map_err(|error| invalid_root(folder, error))?;
+    if !valid_root(&root) {
+        return Err(invalid_root(
+            folder,
+            "expected a config directory and a steamapps/libraryfolders.vdf file",
+        ));
+    }
+    edit_roots(paths, |roots| {
+        if !roots.iter().any(|existing| same_root(existing, &root)) {
+            roots.push(root);
+        }
+        Ok(())
+    })
+}
+
+pub fn disconnect(paths: &AppPaths, folder: &Path) -> LauncherResult<()> {
+    edit_roots(paths, |roots| {
+        let Some(index) = roots.iter().position(|root| same_root(root, folder)) else {
+            return Err(refused(
+                ErrorCode::GameFolderNotListed,
+                format!("Steam is not connected at '{}'.", folder.display()),
+            ));
+        };
+        roots.remove(index);
+        Ok(())
+    })
+}
+
+fn edit_roots(
+    paths: &AppPaths,
+    edit: impl FnOnce(&mut Vec<PathBuf>) -> LauncherResult<()>,
+) -> LauncherResult<()> {
+    let mut roots = read_connected(paths)?;
+    edit(&mut roots)?;
+    save_connected(paths, roots)
+}
+
+fn invalid_root(folder: &Path, reason: impl std::fmt::Display) -> LauncherError {
+    refused(
+        ErrorCode::GameFolderInvalid,
+        format!(
+            "'{}' is not a usable Steam root: {reason}.",
+            folder.display()
+        ),
+    )
+}
+
+fn storage_error(error: impl std::fmt::Display) -> LauncherError {
+    refused(
+        ErrorCode::Db,
+        format!("Could not read or save the Steam roots you connected: {error}"),
+    )
+}
+
+fn refused(code: ErrorCode, message: String) -> LauncherError {
+    LauncherError::Generic {
+        code: code.as_str().to_owned(),
+        message,
+    }
+}

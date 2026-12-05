@@ -504,6 +504,15 @@
     "games_saves_set": {
       "cli": "games instance saves"
     },
+    "games_steam_connect": {
+      "cli": "games steam connect"
+    },
+    "games_steam_disconnect": {
+      "cli": "games steam disconnect"
+    },
+    "games_steam_status": {
+      "cli": "games steam status"
+    },
     "games_support_list": {
       "cli": "plugin official list"
     },

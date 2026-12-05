@@ -144,11 +144,7 @@ pub fn detected_game_version(ctx: &Ctx, instance_id: &str) -> Option<String> {
         agora_game_api::BaseReference::Unpinned { install, .. } => {
             let report = crate::game_discovery::discover_with_folders(&ctx.paths);
             report
-                .installs
-                .into_iter()
-                .find(|found| {
-                    crate::game_registry::make_install_id(&found.store, &found.product) == install
-                })
+                .install_for_id(&ctx.paths, &install)
                 .and_then(|found| found.store_version)
         }
     }

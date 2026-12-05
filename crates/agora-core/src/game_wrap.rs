@@ -354,33 +354,47 @@ fn install_executables(
 
 /// What Steam's launch options look like for one instance.
 pub fn launch_status(ctx: &Ctx, instance_id: &str) -> Result<steam::SteamLaunchStatus, WrapError> {
-    let roots = crate::game_discovery::platform::find_steam_roots();
+    let roots = steam::roots::active(&ctx.paths)?;
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
     Ok(steam_target(ctx, &manifest, &roots)?.status(&roots))
 }
 
-enum SteamTarget {
-    Store(String),
+enum SteamTarget<'a> {
+    Store {
+        app_id: String,
+        root: Option<&'a Path>,
+    },
     Shortcut(steam::shortcuts::Shortcut),
 }
 
-impl SteamTarget {
+impl SteamTarget<'_> {
     fn status(self, roots: &[PathBuf]) -> steam::SteamLaunchStatus {
         match self {
-            Self::Store(app) => steam::launch_status(roots, &app),
+            Self::Store { app_id, root } => match root {
+                Some(root) => steam::launch_status(&[root.to_path_buf()], &app_id),
+                None => steam::launch_status(roots, &app_id),
+            },
             Self::Shortcut(shortcut) => shortcut.status,
         }
     }
 }
 
-fn steam_target(
+fn steam_target<'a>(
     ctx: &Ctx,
     manifest: &game_instance::GameInstanceManifest,
-    roots: &[PathBuf],
-) -> Result<SteamTarget, WrapError> {
+    roots: &'a [PathBuf],
+) -> Result<SteamTarget<'a>, WrapError> {
     let (install, app_id) = instance_install(ctx, manifest)?;
+    if let Some(app) =
+        steam::adapter::app_at(roots, &install, app_id.as_deref()).map_err(WrapError::SteamStart)?
+    {
+        return Ok(SteamTarget::Store {
+            app_id: app.app_id,
+            root: Some(app.root),
+        });
+    }
     if let Some(app_id) = app_id {
-        return Ok(SteamTarget::Store(app_id));
+        return Ok(SteamTarget::Store { app_id, root: None });
     }
     let executables = install_executables(ctx, &manifest.game, &install)?;
     steam::shortcuts::find(roots, &install, &executables)
@@ -454,13 +468,13 @@ fn start_steam_launch(
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
-    let roots = launcher.map_or_else(
-        crate::game_discovery::platform::find_steam_roots,
-        SteamLauncher::steam_roots,
-    );
+    let roots = match launcher {
+        Some(launcher) => steam::roots::with_connected(&ctx.paths, launcher.steam_roots())?,
+        None => steam::roots::active(&ctx.paths)?,
+    };
     let target = steam_target(ctx, &manifest, &roots)?;
-    let (game_id, route, shortcut_root) = match &target {
-        SteamTarget::Store(app_id) => (app_id.clone(), PendingRoute::Steam, None),
+    let (game_id, route, matched_root) = match &target {
+        SteamTarget::Store { app_id, root } => (app_id.clone(), PendingRoute::Steam, *root),
         SteamTarget::Shortcut(shortcut) => (
             steam::shortcuts::game_id(shortcut.app_id).to_string(),
             PendingRoute::Shortcut {
@@ -474,7 +488,7 @@ fn start_steam_launch(
     let launcher = match launcher {
         Some(launcher) => launcher,
         None => {
-            native = native_steam_launcher(&roots, shortcut_root).ok_or(WrapError::SteamMissing)?;
+            native = native_steam_launcher(&roots, matched_root).ok_or(WrapError::SteamMissing)?;
             &native
         }
     };
@@ -590,21 +604,29 @@ fn dispatch_launch_using(
 
 fn native_steam_launcher(
     roots: &[PathBuf],
-    shortcut_root: Option<&Path>,
+    matched_root: Option<&Path>,
 ) -> Option<StoreSteamLauncher> {
     if let Some(program) = std::env::var_os(STEAM_COMMAND_ENV) {
         return Some(StoreSteamLauncher::Native(PathBuf::from(program)));
     }
     let path = std::env::var_os("PATH");
-    if let Some(root) = shortcut_root {
-        return if is_flatpak_root(root) {
-            find_executable(path.as_deref(), "flatpak").map(StoreSteamLauncher::Flatpak)
-        } else {
-            find_executable(path.as_deref(), "steam").map(StoreSteamLauncher::Native)
-        };
+    if let Some(root) = matched_root {
+        if is_flatpak_root(root) {
+            return find_executable(path.as_deref(), "flatpak").map(StoreSteamLauncher::Flatpak);
+        }
+        if is_snap_root(root) {
+            return find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap);
+        }
+        return find_executable(path.as_deref(), "steam").map(StoreSteamLauncher::Native);
     }
     let flatpak_root = roots.iter().any(|root| is_flatpak_root(root));
-    launcher_in(path.as_deref(), flatpak_root)
+    launcher_in(path.as_deref(), flatpak_root).or_else(|| {
+        roots
+            .iter()
+            .any(|root| is_snap_root(root))
+            .then(|| find_executable(path.as_deref(), "snap").map(StoreSteamLauncher::Snap))
+            .flatten()
+    })
 }
 
 /// How Steam can be asked to start a game on this machine.
@@ -614,6 +636,7 @@ enum StoreSteamLauncher {
     Native(PathBuf),
     /// A Flatpak install has no `steam` on `PATH`; its command names the sandbox.
     Flatpak(PathBuf),
+    Snap(PathBuf),
 }
 
 impl StoreSteamLauncher {
@@ -629,6 +652,11 @@ impl StoreSteamLauncher {
                 command.args(["run", "com.valvesoftware.Steam", url]);
                 command
             }
+            StoreSteamLauncher::Snap(program) => {
+                let mut command = Command::new(program);
+                command.args(["run", "steam", url]);
+                command
+            }
         }
     }
 
@@ -636,6 +664,7 @@ impl StoreSteamLauncher {
         match self {
             StoreSteamLauncher::Native(_) => "steam",
             StoreSteamLauncher::Flatpak(_) => "flatpak run com.valvesoftware.Steam",
+            StoreSteamLauncher::Snap(_) => "snap run steam",
         }
     }
 }
@@ -653,6 +682,17 @@ impl SteamLauncher for StoreSteamLauncher {
 fn is_flatpak_root(root: &Path) -> bool {
     root.components()
         .any(|part| part.as_os_str() == "com.valvesoftware.Steam")
+}
+
+fn is_snap_root(root: &Path) -> bool {
+    [
+        "snap/steam/common/.local/share/Steam",
+        "snap/steam/common/.steam/steam",
+        ".snap/data/steam/common/.local/share/Steam",
+        ".snap/data/steam/common/.steam/steam",
+    ]
+    .iter()
+    .any(|suffix| root.ends_with(suffix))
 }
 
 /// `steam` when it is on `PATH`; `flatpak` when only a Flatpak Steam root exists. A machine with
@@ -739,13 +779,11 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
 
     let manifest = game_instance::get_manifest(ctx, &instance_id)?;
     let (install, app_id) = instance_install(ctx, &manifest)?;
-    let store = game_instance::session_store(&record.base, &manifest).unwrap_or_else(|| {
-        if app_id.is_some() {
-            StoreId::steam()
-        } else {
-            StoreId::direct()
-        }
-    });
+    let store = if route == PendingRoute::Steam {
+        StoreId::steam()
+    } else {
+        game_instance::session_store(&record.base, &manifest).unwrap_or_else(StoreId::direct)
+    };
 
     if !cfg!(target_os = "linux") {
         return Ok(run_passthrough(
@@ -759,10 +797,22 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
     // A prefix that cannot be found is an error that stops the launch: "no prefix" would resolve
     // the Windows game's per-user files in the Linux home and bind the wrong files.
     let compatdata = std::env::var_os("STEAM_COMPAT_DATA_PATH").filter(|path| !path.is_empty());
+    let resolved = if route == PendingRoute::Steam && app_id.is_none() {
+        let roots = steam::roots::active(&ctx.paths)?;
+        steam::adapter::app_at(&roots, &install, None)
+            .map_err(WrapError::Prefix)?
+            .map(|app| (app.location, app.app_id))
+    } else {
+        None
+    };
+    let (prefix_install, prefix_app) = match &resolved {
+        Some((location, app)) => (location.as_path(), Some(app.as_str())),
+        None => (install.as_path(), app_id.as_deref()),
+    };
     let prefix = wrapper_prefix(
         &route,
-        &install,
-        app_id.as_deref(),
+        prefix_install,
+        prefix_app,
         compatdata.as_deref(),
         std::env::var_os("WINEPREFIX").as_deref(),
     )?;
@@ -1110,7 +1160,12 @@ fn choose_instance(
 
     if let Some(id) = identified.and_then(|game| default_instance(ctx, &game)) {
         let manifest = game_instance::get_manifest(ctx, &id)?;
-        if instance_install(ctx, &manifest)?.1.is_some() {
+        let (install, app_id) = instance_install(ctx, &manifest)?;
+        if app_id.is_some()
+            || steam::adapter::app_at(&steam::roots::active(&ctx.paths)?, &install, None)
+                .map_err(WrapError::Prefix)?
+                .is_some()
+        {
             return Ok(Some((id, false, PendingRoute::Steam)));
         }
     }
@@ -1243,14 +1298,9 @@ fn instance_install(
             let (store, product) = install.as_str().split_once(':').ok_or_else(not_found)?;
             let report = crate::game_discovery::discover_with_folders(&ctx.paths);
             let found = report
-                .installs
-                .iter()
-                .find(|discovered| {
-                    crate::game_registry::make_install_id(&discovered.store, &discovered.product)
-                        == *install
-                })
+                .install_for_id(&ctx.paths, install)
                 .ok_or_else(not_found)?;
-            Ok((found.location.clone(), steam_app(store, Some(product))?))
+            Ok((found.location, steam_app(store, Some(product))?))
         }
     }
 }

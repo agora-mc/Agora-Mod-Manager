@@ -1023,30 +1023,7 @@ pub(crate) fn session_store(
 /// exists. `None` on every other platform, for another store, or for a native Linux game: a
 /// caller must then use the normal user folders.
 pub fn proton_prefix(ctx: &Ctx, id: &str) -> Option<PathBuf> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let manifest = get_manifest(ctx, id).ok()?;
-    let (location, product) = match &manifest.base {
-        BaseReference::Pinned { id: base_id, .. } => {
-            let text = std::fs::read_to_string(ctx.paths.base_manifest_path(base_id)).ok()?;
-            let base: crate::game_base::BaseManifest = serde_json::from_str(&text).ok()?;
-            (base.source_location, base.source_product?)
-        }
-        BaseReference::Unpinned { install, .. } => {
-            let (store, product) = install.as_str().split_once(':')?;
-            if store != "steam" {
-                return None;
-            }
-            let report = crate::game_discovery::discover_with_folders(&ctx.paths);
-            let found = report.installs.iter().find(|discovered| {
-                crate::game_registry::make_install_id(&discovered.store, &discovered.product)
-                    == *install
-            })?;
-            (found.location.clone(), product.to_string())
-        }
-    };
-    crate::game_discovery::steam::proton_prefix(&location, &product)
+    proton_prefix_checked(ctx, id).ok().flatten()
 }
 
 /// [`proton_prefix`], but a prefix that cannot be resolved is an error rather than "no prefix".
@@ -1075,10 +1052,9 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
                     "the base record for '{base_id}' could not be read, so the Proton prefix could not be found: {e}"
                 ))
             })?;
-            // A base that is not from Steam has no Proton prefix; that is not an error.
-            let Some(product) = base.source_product else {
-                return Ok(None);
-            };
+            let product = base
+                .source_product
+                .filter(|_| base.source_install.as_str().starts_with("steam:"));
             (base.source_location, product)
         }
         BaseReference::Unpinned { install, .. } => {
@@ -1088,18 +1064,27 @@ pub fn proton_prefix_checked(ctx: &Ctx, id: &str) -> Result<Option<PathBuf>, Ins
                     install.as_str()
                 ))
             })?;
-            if store != "steam" {
-                return Ok(None);
-            }
             let report = crate::game_discovery::discover_with_folders(&ctx.paths);
-            let Some(found) = report.installs.iter().find(|discovered| {
-                crate::game_registry::make_install_id(&discovered.store, &discovered.product)
-                    == *install
-            }) else {
-                // The install is not on this machine; there is no prefix to name.
+            let Some(found) = report.install_for_id(&ctx.paths, install) else {
                 return Ok(None);
             };
-            (found.location.clone(), product.to_string())
+            (
+                found.location,
+                (store == "steam").then(|| product.to_string()),
+            )
+        }
+    };
+    let (location, product) = match product {
+        Some(product) => (location, product),
+        None => {
+            let roots = crate::game_discovery::steam::roots::active(&ctx.paths)
+                .map_err(|error| InstanceError::Other(error.to_string()))?;
+            let Some(app) = crate::game_discovery::steam::adapter::app_at(&roots, &location, None)
+                .map_err(InstanceError::Other)?
+            else {
+                return Ok(None);
+            };
+            (app.location, app.app_id)
         }
     };
     crate::game_discovery::steam::proton_prefix_checked(&location, &product)
@@ -2158,10 +2143,7 @@ pub fn prepare_launch_with(
                 );
             }
             let report = discover_fn();
-            let matching = report.installs.iter().find(|discovered| {
-                crate::game_registry::make_install_id(&discovered.store, &discovered.product)
-                    == install
-            });
+            let matching = report.install_for_id(&ctx.paths, &install);
             let Some(discovered) = matching else {
                 return Err(InstanceError::InstallNotFound(install.to_string()));
             };
@@ -2589,10 +2571,7 @@ pub fn launch_with(
         }
         BaseReference::Unpinned { install, .. } => {
             let report = discover_fn();
-            let matching = report.installs.iter().find(|discovered| {
-                crate::game_registry::make_install_id(&discovered.store, &discovered.product)
-                    == *install
-            });
+            let matching = report.install_for_id(&ctx.paths, install);
             let Some(discovered) = matching else {
                 return Err(InstanceError::InstallNotFound(install.to_string()));
             };

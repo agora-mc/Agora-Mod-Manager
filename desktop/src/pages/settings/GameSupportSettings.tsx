@@ -10,6 +10,7 @@ import { listOfficialPlugins } from '../../features/plugins/api';
 import { OfficialBadge, OfficialStatusNote } from '../../features/plugins/OfficialBadge';
 import type { OfficialPluginInfo } from '../../features/plugins/types';
 import { SettingsSection } from './SettingsSection';
+import { SteamSettings } from './SteamSettings';
 import { Switch } from '../../components/ui/switch';
 
 type Load =
@@ -120,6 +121,7 @@ export function GameSupportSettings() {
       title="Game support"
       description="Turn a game off to hide it from the game switcher. Its instances, bases and files stay where they are."
     >
+      <SteamSettings onChange={loadInstalls} />
       <MoreGamesCard surface="settings" />
 
       {notice && (
