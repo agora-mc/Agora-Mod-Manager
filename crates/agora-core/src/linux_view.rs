@@ -232,7 +232,7 @@ mod linux_impl {
                 DeployMode::Virtual,
                 true,
             )?;
-            crate::game_wrap::report_plugin_warnings(&outcome);
+            crate::game_wrap::report_plugin_warnings(&outcome, None);
             let lower = crate::game_deploy::deployment_dir(ctx, &request.instance_id)?
                 .ok_or_else(|| ViewError::NoDeployment(request.instance_id.clone()))?;
             let instance_dir = ctx
