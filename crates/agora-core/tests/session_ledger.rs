@@ -1060,8 +1060,11 @@ fn an_analysis_that_cannot_run_is_stored_as_could_not_analyze() {
 #[test]
 fn a_session_left_open_when_agora_closed_ends_unknown_at_the_next_launch() {
     let f = fixture(1);
-    let first = launch(&f, &exit_now());
+    let mut first = launch(&f, &exit_now());
     let first_id = first.session_id.clone().unwrap();
+    // The game itself has exited before the next launch: Agora rightly refuses to launch a game
+    // that is still running, and on a loaded machine `exit 0` can take a moment to leave.
+    let _ = first.launched.child.wait();
     // The Agora that owned it is gone: nothing will ever finish this row.
     ledger(&f)
         .execute(
