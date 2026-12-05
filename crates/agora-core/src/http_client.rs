@@ -1991,22 +1991,19 @@ pub fn blocking_checked_get_bytes_with_policy(
     }
 
     let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024);
+    let declared = response.content_length();
     let mut limited = response.take(max.saturating_add(1));
     let mut bytes = Vec::new();
     limited
         .read_to_end(&mut bytes)
         .map_err(|_| transport_failure())?;
     if bytes.len() as u64 > max {
-        return Err(LauncherError::Generic {
-            code: "ERR_RESPONSE_TOO_LARGE".into(),
-            message: format!(
-                "Response exceeds {} bytes (downloaded {})",
-                max,
-                bytes.len()
-            ),
-        });
+        // The reader stops one byte past the cap, so the bytes in hand are not the file's size;
+        // the declared length is, when the host gave one.
+        return Err(too_large(category, max, declared));
     }
-    Ok(bytes.to_vec())
+    // The body is already this `Vec`; a second copy would double a file's memory for nothing.
+    Ok(bytes)
 }
 
 /// Blocking JSON POST through the same policy path as [`blocking_checked_request`], returning the
@@ -2053,20 +2050,14 @@ pub fn blocking_checked_post_json(
     }
 
     let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024);
+    let declared = response.content_length();
     let mut limited = response.take(max.saturating_add(1));
     let mut bytes = Vec::new();
     limited
         .read_to_end(&mut bytes)
         .map_err(|_| transport_failure())?;
     if bytes.len() as u64 > max {
-        return Err(LauncherError::Generic {
-            code: "ERR_RESPONSE_TOO_LARGE".into(),
-            message: format!(
-                "Response exceeds {} bytes (downloaded {})",
-                max,
-                bytes.len()
-            ),
-        });
+        return Err(too_large(category, max, declared));
     }
     Ok(bytes)
 }
