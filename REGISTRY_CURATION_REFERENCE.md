@@ -792,7 +792,7 @@ array. Each element has these fields:
 | Field | Required | Rule |
 |---|---|---|
 | `stores` | Yes | Non-empty. Each store must be one the game declares (for `skyrim-se`: `steam` and `gog`). |
-| `game_versions` | Yes | Non-empty. Each entry is an exact version such as `1.6.1179.0`, or a `*` glob on whole dot-separated components such as `1.6.1170.*`. Versions are opaque, so there are no ranges. |
+| `game_versions` | Yes | Non-empty. Each entry is an exact version such as `1.6.1179.0`, or a `*` glob on whole dot-separated components such as `1.6.1170.*`. A `*` in the middle matches exactly one component; a `*` that ends the pattern covers the components after it, so `1.7.*` matches `1.7.104.0`. Versions are opaque, so there are no ranges. |
 | `requires` | No | Frameworks the game declares, each `{"framework": "<id>", "min_version": "<dotted numbers>"}`. `min_version` is optional, and every component must be a number. |
 | `asset` | For `github_release` and `manual_link` | For `github_release`, the release asset to pick, as a name pattern such as `CrashLogger-*.7z`. For `manual_link`, the file-name pattern that recognises the player's download, such as `*-32444-*.zip`. Required whenever the entry has either source, and forbidden on a `direct_hash`-only entry. |
 | `download_hint` | No | Only for `manual_link`: one short line shown to the player, such as `Main file: All in one (1.6.x)`. It must be a single line of at most 200 characters. |

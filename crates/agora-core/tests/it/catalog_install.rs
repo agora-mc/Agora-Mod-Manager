@@ -422,6 +422,29 @@ impl Fixture {
         .expect("create folder instance")
     }
 
+    /// Move the install folder into a Steam library as that app's install dir, and connect the
+    /// root, so the folder is one `games folder add` saw before Steam's own listing hid it.
+    fn move_into_steam_library(&mut self) {
+        let steam = self._tmp.path().join("Steam");
+        let steamapps = steam.join("steamapps");
+        let install = steamapps.join("common/Test Game");
+        std::fs::create_dir_all(install.parent().unwrap()).unwrap();
+        std::fs::rename(&self.install_dir, &install).unwrap();
+        self.install_dir = install;
+        std::fs::create_dir_all(steam.join("config")).unwrap();
+        std::fs::write(
+            steamapps.join("libraryfolders.vdf"),
+            r#""libraryfolders" {}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            steamapps.join("appmanifest_12345.acf"),
+            r#""AppState" { "appid" "12345" "name" "Test Game" "StateFlags" "4" "installdir" "Test Game" }"#,
+        )
+        .unwrap();
+        agora_core::game_discovery::steam::roots::connect(&self.ctx.paths, &steam).unwrap();
+    }
+
     fn content_items(&self) -> Vec<agora_core::content_store::ContentItem> {
         content_store::list_items(&self.ctx)
             .unwrap()
@@ -603,42 +626,60 @@ fn compatibility_archive() -> (GameCatalogItem, FakeTransport) {
 #[tokio::test]
 async fn a_folder_matching_a_steam_app_uses_steam_compatibility_only() {
     let mut f = fixture(None, false);
-    let steam = f._tmp.path().join("Steam");
-    let steamapps = steam.join("steamapps");
-    let install = steamapps.join("common/Test Game");
-    std::fs::create_dir_all(install.parent().unwrap()).unwrap();
-    std::fs::rename(&f.install_dir, &install).unwrap();
-    f.install_dir = install;
-    std::fs::create_dir_all(steam.join("config")).unwrap();
-    std::fs::write(
-        steamapps.join("libraryfolders.vdf"),
-        r#""libraryfolders" {}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        steamapps.join("appmanifest_12345.acf"),
-        r#""AppState" { "appid" "12345" "name" "Test Game" "StateFlags" "4" "installdir" "Test Game" }"#,
-    )
-    .unwrap();
-    agora_core::game_discovery::steam::roots::connect(&f.ctx.paths, &steam).unwrap();
+    f.move_into_steam_library();
 
     let instance = f.folder_instance();
-    let (mut item, transport) = compatibility_archive();
+    let (item, transport) = compatibility_archive();
     let report = run(&f, &transport, &item, &instance.instance_id, false, true)
         .await
         .unwrap();
     assert!(matches!(report.state, InstallState::DryRun));
     assert!(report.plan.warnings.is_empty());
+}
 
+/// The install is a Steam app, but the entry only names GOG: nothing was resolved by guessing,
+/// and the override is the only way past it.
+#[tokio::test]
+async fn a_gog_only_entry_refuses_a_folder_steam_lists_as_an_app() {
+    let mut f = fixture(None, false);
+    f.move_into_steam_library();
+
+    let instance = f.folder_instance();
+    let (mut item, transport) = compatibility_archive();
     item.game_compatibility[0].stores = vec!["gog".into()];
     let error = run(&f, &transport, &item, &instance.instance_id, false, true)
         .await
         .unwrap_err();
     assert_eq!(error.code(), "ERR_CATALOG_NO_COMPATIBLE_ENTRY");
-    assert!(error.to_string().contains("1.7.104.0 on steam"));
+    assert!(error.to_string().contains("1.7.104.0 on steam"), "{error}");
     assert_eq!(transport.fetch_count(), 0);
+
+    let mut announced = Vec::new();
+    let report = install(
+        &f.ctx,
+        &transport,
+        InstallRequest {
+            instance_id: &instance.instance_id,
+            item: &item,
+            install_anyway: false,
+            ignore_compatibility: true,
+            allow_missing_frameworks: false,
+            dry_run: false,
+            file: None,
+            confirm_no_checksum: false,
+        },
+        &mut |plan| announced.clone_from(&plan.warnings),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(report.state, InstallState::Placed { .. }));
+    assert!(announced.iter().any(|warning| {
+        warning.contains("gog") && warning.contains("on steam") && warning.contains("may not work")
+    }));
 }
 
+/// A folder outside every Steam library keeps the store it was added with, so a Steam-only entry
+/// is never guessed at: a GOG build and a Steam build of one game differ.
 #[tokio::test]
 async fn a_folder_outside_steam_requires_explicit_compatibility_override() {
     let f = fixture(None, false);
@@ -649,6 +690,7 @@ async fn a_folder_outside_steam_requires_explicit_compatibility_override() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "ERR_CATALOG_NO_COMPATIBLE_ENTRY");
+    assert!(error.to_string().contains("1.7.104.0 on direct"), "{error}");
     assert_eq!(transport.fetch_count(), 0);
 
     let mut announced = Vec::new();

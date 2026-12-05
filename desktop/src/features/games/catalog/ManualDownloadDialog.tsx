@@ -46,7 +46,7 @@ type Step =
   | { kind: 'checksum' | 'wrong-name'; filePath: string; fileName: string; options: FileInstallOptions }
   | { kind: 'compatibility'; filePath: string; message: string; options: FileInstallOptions }
   | { kind: 'installing'; filePath: string }
-  | { kind: 'done'; reply: CatalogInstallReply }
+  | { kind: 'done'; reply: CatalogInstallReply; warnings: string[] }
   | { kind: 'error'; message: string; filePath: string | null };
 
 interface ManualDownloadDialogProps {
@@ -103,7 +103,7 @@ export function ManualDownloadDialog({
       } else if (reply.state === 'wrong_file_name') {
         setStep({ kind: 'wrong-name', filePath, fileName: reply.fileName, options });
       } else {
-        setStep({ kind: 'done', reply });
+        setStep({ kind: 'done', reply, warnings: 'warnings' in reply ? reply.warnings : [] });
         onInstalled();
       }
     } catch (error) {
@@ -168,7 +168,7 @@ export function ManualDownloadDialog({
         )}
 
         {step.kind === 'compatibility' && (
-          <div role="alert" className="rounded-lg border border-amber-500/60 bg-amber-500/10 p-3 text-sm">
+          <div role="alert" className="rounded-lg border border-amber-500/60 bg-amber-500/10 p-3 text-sm" data-testid="manual-compatibility">
             <p>{step.message}</p>
             <p>{COMPATIBILITY_WARNING}</p>
           </div>
@@ -183,7 +183,7 @@ export function ManualDownloadDialog({
                   ? `${entry.name} is in your library. Its installer has questions to answer.`
                   : `Installed ${entry.name}.`}
             </p>
-            {step.reply.warnings.map((warning) => <p key={warning}>{warning}</p>)}
+            {step.warnings.map((warning) => <p key={warning}>{warning}</p>)}
           </div>
         )}
 
