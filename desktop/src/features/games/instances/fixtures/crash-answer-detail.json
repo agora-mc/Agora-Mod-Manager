@@ -1,0 +1,22 @@
+{
+  "sessionId": "session-1",
+  "instanceId": "inst",
+  "verdict": { "kind": "crashed", "how": "pid" },
+  "endedAt": "2026-11-12T21:14:00Z",
+  "createdAt": "2026-11-12T21:15:00Z",
+  "status": "analyzed",
+  "answer": {
+    "contract": 1,
+    "verdict": { "kind": "crashed", "how": "pid" },
+    "headline": { "en": "The game crashed, and Example Mod is likely the cause." },
+    "level": "likely",
+    "candidates": [],
+    "findings": [],
+    "could_not_check": [],
+    "trust_notes": [],
+    "next": { "kind": "nothing_needed" },
+    "repairs": [],
+    "artifacts": []
+  },
+  "changes": [{ "kind": "added", "key": "acme.example", "to_version": "2.1" }]
+}

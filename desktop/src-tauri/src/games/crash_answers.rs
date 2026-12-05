@@ -608,6 +608,68 @@ mod tests {
         assert!(summary.reason.as_deref().unwrap().contains("No crash log"));
     }
 
+    /// The earlier-crashes list is pinned by a fixture both sides read
+    /// (`desktop/src/features/games/instances/fixtures/crash-answer-list.json`): this test
+    /// serializes a real reply and compares it with the file, and the TypeScript test feeds the
+    /// same file to `listCrashAnswers`. The optionals are sent as `null` (no `skip_serializing_if`
+    /// on the summary), which the page's reply check has to accept; it once wanted them absent,
+    /// so every list with an answer that did not run failed to load.
+    #[test]
+    fn the_crash_answer_list_replies_in_the_shape_the_panel_parses() {
+        let mut unread = stored();
+        unread.session_id = "session-2".to_string();
+        unread.created_at = "2026-11-13T09:00:00Z".to_string();
+        unread.answer = StoredAnswer::NothingToRead {
+            why: "No crash log or other evidence for this session could be read.".to_string(),
+        };
+        let list = CrashAnswerList {
+            answers: vec![summary(stored(), Some(record())), summary(unread, None)],
+            latest_verdict: Some(SessionVerdict::Crashed {
+                how: MatchedBy::Pid,
+            }),
+            retained_crashes: 20,
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/games/instances/fixtures/crash-answer-list.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON");
+        assert_eq!(
+            serde_json::to_value(list).expect("the reply serializes"),
+            fixture
+        );
+    }
+
+    /// The detail the crash screen renders is pinned the same way
+    /// (`fixtures/crash-answer-detail.json`). The answer inside it is the one a session that
+    /// needed nothing further gets: `next` with no `keys`, which the core type omits when the
+    /// list is empty. The page's check once required the array, so every such answer was
+    /// reported as an unknown shape.
+    #[test]
+    fn the_crash_answer_detail_replies_in_the_shape_the_screen_parses() {
+        let mut answer = stored();
+        if let StoredAnswer::Analyzed { answer, .. } = &mut answer.answer {
+            answer.next = NextStep {
+                kind: NextStepKind::NothingNeeded,
+                keys: Vec::new(),
+            };
+        }
+        let detail = detail(answer, Some(record()));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/games/instances/fixtures/crash-answer-detail.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON");
+        assert_eq!(
+            serde_json::to_value(detail).expect("the reply serializes"),
+            fixture
+        );
+    }
+
     #[test]
     fn a_detail_keeps_the_change_summary() {
         let detail = detail(stored(), Some(record()));

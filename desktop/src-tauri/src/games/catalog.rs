@@ -739,4 +739,49 @@ mod tests {
             "no published hash; told and remembered"
         );
     }
+
+    /// The Browse page's listing is pinned by a fixture both sides read
+    /// (`desktop/src/features/games/catalog/fixtures/catalog-listing.json`): this test serializes a
+    /// real reply and compares it with the file, and the TypeScript test feeds the same file to
+    /// `listCatalogEntries`. Browse refuses anything else rather than showing an empty catalog.
+    #[test]
+    fn the_catalog_listing_replies_in_the_shape_browse_parses() {
+        let listing = CatalogListing {
+            entries: vec![CatalogEntryDto {
+                id: "skyui".to_string(),
+                name: "SkyUI".to_string(),
+                author: Some("SkyUI Team".to_string()),
+                description: Some("A better interface for Skyrim.".to_string()),
+                download_strategy: "manual_link".to_string(),
+                status: "published".to_string(),
+                page_url: Some("https://example.invalid/skyui".to_string()),
+                compatibility: vec![CompatibilityDto {
+                    stores: vec!["steam".to_string()],
+                    game_versions: vec!["1.6.1170".to_string()],
+                    requires: vec![RequirementDto {
+                        framework: "skse".to_string(),
+                        name: "SKSE".to_string(),
+                        min_version: Some("2.2.6".to_string()),
+                    }],
+                    asset: Some("SkyUI_5_2_SE".to_string()),
+                    download_hint: Some("Pick the file named SkyUI_5_2_SE.".to_string()),
+                }],
+            }],
+            instances: vec![InstanceChoiceDto {
+                instance_id: "sky-1".to_string(),
+                name: "Skyrim One".to_string(),
+            }],
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/games/catalog/fixtures/catalog-listing.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON");
+        assert_eq!(
+            serde_json::to_value(listing).expect("the reply serializes"),
+            fixture
+        );
+    }
 }

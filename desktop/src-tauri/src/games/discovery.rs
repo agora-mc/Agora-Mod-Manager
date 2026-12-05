@@ -306,4 +306,50 @@ mod tests {
         assert_eq!(json["folders"][0]["present"], false);
         assert!(json["warnings"].as_array().expect("a list").is_empty());
     }
+
+    /// The Settings page's Installs section (and the game switcher) reads the replies
+    /// `games_list` and `games_discover` send; the install listing is pinned by a fixture both
+    /// sides read (`desktop/src/features/games/discovery/fixtures/games-list.json`): this test
+    /// serializes a real reply and compares it with the file, and the TypeScript test feeds the
+    /// same file to `listInstalledGames`. The page treats a reply it cannot read as an error,
+    /// never as "no games".
+    #[test]
+    fn the_install_listing_replies_in_the_shape_the_screen_parses() {
+        let list = GamesList {
+            games: vec![GameListing {
+                game_id: "skyrim-se".to_string(),
+                name: "Skyrim Special Edition".to_string(),
+                installs: vec![InstallSummary {
+                    install_id: "steam-489830".to_string(),
+                    store: "steam".to_string(),
+                    name: "Skyrim Special Edition".to_string(),
+                    location: "D:/SteamLibrary/steamapps/common/Skyrim Special Edition".to_string(),
+                    store_version: Some("1.6.1170".to_string()),
+                    store_build: None,
+                    add_on_count: 3,
+                    runtime: agora_core::game_registry::RuntimeResolution::Identified {
+                        runtime: agora_game_api::RuntimeIdentity {
+                            game: agora_game_api::GameId::new("skyrim-se").expect("a game id"),
+                            store: agora_game_api::StoreId::new("steam").expect("a store id"),
+                            version: "1.6.1170".to_string(),
+                            build: None,
+                        },
+                        source: "steam appmanifest".to_string(),
+                    },
+                    install_bytes: Some(13_000_000_000),
+                }],
+            }],
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/games/discovery/fixtures/games-list.json");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON");
+        assert_eq!(
+            serde_json::to_value(list).expect("the reply serializes"),
+            fixture
+        );
+    }
 }

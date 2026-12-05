@@ -1,0 +1,30 @@
+{
+  "games": [
+    {
+      "gameId": "skyrim-se",
+      "name": "Skyrim Special Edition",
+      "installs": [
+        {
+          "installId": "steam-489830",
+          "store": "steam",
+          "name": "Skyrim Special Edition",
+          "location": "D:/SteamLibrary/steamapps/common/Skyrim Special Edition",
+          "storeVersion": "1.6.1170",
+          "storeBuild": null,
+          "addOnCount": 3,
+          "runtime": {
+            "status": "identified",
+            "runtime": {
+              "game": "skyrim-se",
+              "store": "steam",
+              "version": "1.6.1170",
+              "build": null
+            },
+            "source": "steam appmanifest"
+          },
+          "installBytes": 13000000000
+        }
+      ]
+    }
+  ]
+}
