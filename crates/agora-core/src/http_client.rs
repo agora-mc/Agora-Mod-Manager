@@ -394,6 +394,10 @@ impl ClientCategory {
                 | ClientCategory::Registry
                 | ClientCategory::JavaRuntime
                 | ClientCategory::Modpack
+                // Modrinth serves its API and its CDN files from one category too, and a CDN file
+                // is the same 200 MiB its cap allows; a 30-second whole-exchange deadline would
+                // cut a healthy mod download off by wall clock.
+                | ClientCategory::Modrinth
                 // GitHub serves release assets — the files a player installs — from the same
                 // category as its API. A whole-exchange deadline kills a healthy 99 MB download
                 // at 30 seconds, so the asset side needs stalls-bounded time like any download.
@@ -411,13 +415,14 @@ impl ClientCategory {
 
     /// The whole-exchange deadline a *document* request in this category gets on top of its client.
     ///
-    /// GitHub serves its API and its release assets from one category, so that category's client
-    /// carries the transfer budget the assets need. A JSON reply is not a transfer: it gets the
-    /// 30-second whole-exchange deadline every document category's client has, set on the request
-    /// itself. A category that only ever fetches files returns `None` and keeps the client's budget.
+    /// GitHub and Modrinth each serve an API and the files a player installs from one category, so
+    /// those categories' clients carry the transfer budget the files need. A JSON reply is not a
+    /// transfer: it gets the 30-second whole-exchange deadline every document category's client
+    /// has, set on the request itself. A category that only ever fetches files returns `None` and
+    /// keeps the client's budget.
     fn document_deadline(&self) -> Option<Duration> {
         match self {
-            ClientCategory::GitHub => Some(API_REPLY_TOTAL_TIMEOUT),
+            ClientCategory::GitHub | ClientCategory::Modrinth => Some(API_REPLY_TOTAL_TIMEOUT),
             _ => None,
         }
     }
@@ -2142,19 +2147,20 @@ mod tests {
         assert_eq!(seen.len(), ClientCategory::ALL.len());
     }
 
-    /// The three categories that used to borrow the Modrinth client must not
-    /// inherit its short deadline.
+    /// A download must not inherit a document's deadline. The three categories that used to
+    /// borrow the Modrinth client are the ones this went wrong for, and Modrinth itself now
+    /// carries a transfer budget for its CDN files, so the reference is a document's 30 seconds.
     #[test]
-    fn bulk_categories_do_not_inherit_the_modrinth_deadline() {
-        let modrinth = ClientCategory::Modrinth.timeout();
+    fn downloads_do_not_inherit_a_document_deadline() {
         for category in [
             ClientCategory::Modpack,
+            ClientCategory::Modrinth,
             ClientCategory::PinnedArtifact,
             ClientCategory::ConsentedContent,
         ] {
             assert!(
-                category.timeout() > modrinth,
-                "{category:?} still has a request-sized deadline ({:?})",
+                category.timeout() > API_REPLY_TOTAL_TIMEOUT,
+                "{category:?} still has a document-sized deadline ({:?})",
                 category.timeout()
             );
         }
@@ -3089,6 +3095,35 @@ mod size_cap_tests {
                 panic!("a GitHub asset download has a whole-exchange deadline of {total:?}")
             }
         }
+    }
+
+    /// Modrinth's CDN files get the same treatment as GitHub's: stalls bounded, and its API
+    /// replies keep the 30-second whole exchange.
+    #[test]
+    fn modrinth_files_and_modrinth_api_replies_are_bounded_differently() {
+        assert!(ClientCategory::Modrinth.is_bulk_transfer());
+        match ClientCategory::Modrinth.time_budget() {
+            TimeBudget::Transfer { idle, total, .. } => {
+                let cap = SizeCap::Category.max_bytes(ClientCategory::Modrinth);
+                let needed = Duration::from_secs(cap / TRANSFER_FLOOR_BYTES_PER_SEC);
+                assert!(
+                    total >= needed,
+                    "Modrinth cannot fetch its own {cap} byte cap: {total:?} < {needed:?}"
+                );
+                assert!(idle < total);
+            }
+            TimeBudget::Request { total } => {
+                panic!("a Modrinth CDN download has a whole-exchange deadline of {total:?}")
+            }
+        }
+        assert_eq!(
+            ClientCategory::Modrinth.reply_deadline(SizeCap::Category),
+            Some(API_REPLY_TOTAL_TIMEOUT)
+        );
+        assert_eq!(
+            ClientCategory::Modrinth.reply_deadline(SizeCap::ReleaseAsset),
+            None
+        );
     }
 
     /// The client carries the transfer budget so a 2 GiB asset can arrive; a document reply from
