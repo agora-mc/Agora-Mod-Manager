@@ -1602,7 +1602,7 @@ fn user_files_session_running(ctx: &Ctx, instance_id: &str) -> bool {
     let Ok(manifest) = crate::game_instance::get_manifest(ctx, instance_id) else {
         return false;
     };
-    let Some(store) = crate::game_instance::session_store(&record.base, &manifest) else {
+    let Ok(Some(store)) = crate::game_instance::session_store(ctx, &manifest) else {
         return false;
     };
     crate::game_user_files::status(ctx, &record.game, &store)

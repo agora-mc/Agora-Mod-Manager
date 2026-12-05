@@ -50,7 +50,7 @@ fn store_of(ctx: &Ctx, instance_id: &str) -> Result<StoreId, InstanceError> {
     game_instance::get(ctx, instance_id)?
         .ok_or_else(|| InstanceError::NotFound(instance_id.to_string()))?;
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
-    game_instance::session_store(ctx, &manifest)?.ok_or_else(|| {
+    game_instance::effective_instance_store(ctx, &manifest)?.ok_or_else(|| {
         InstanceError::Other(format!(
             "'{instance_id}' has never been launched through a store Agora can name."
         ))

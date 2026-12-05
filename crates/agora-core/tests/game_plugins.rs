@@ -1014,6 +1014,11 @@ fn a_store_the_mapping_does_not_cover_is_told_so_not_silently_skipped() {
     assert!(report.added.is_empty());
     assert_eq!(report.warnings.len(), 1);
     assert!(!h.copy_path(&inst).exists());
+    let prepared = h.prepare(&inst, false).unwrap();
+    assert!(prepared
+        .diagnostics
+        .iter()
+        .any(|finding| finding.message == report.warnings[0]));
 }
 
 fn set_test_store(h: &mut Harness, store: StoreId) {
@@ -1032,24 +1037,45 @@ fn direct_plugin_store_uses_the_steam_library_for_deploy_and_swap() {
     std::fs::create_dir_all(install.join("Data")).unwrap();
     std::fs::copy(h.install_dir.join("Game.exe"), install.join("Game.exe")).unwrap();
     std::fs::create_dir_all(root.join("config")).unwrap();
-    std::fs::write(root.join("steamapps/libraryfolders.vdf"), r#""libraryfolders" {}"#).unwrap();
+    std::fs::write(
+        root.join("steamapps/libraryfolders.vdf"),
+        r#""libraryfolders" {}"#,
+    )
+    .unwrap();
     std::fs::write(root.join("steamapps/appmanifest_12345.acf"), r#""AppState" { "appid" "12345" "name" "Test Game" "StateFlags" "4" "installdir" "Fixture" }"#).unwrap();
-    agora_core::game_discovery::steam::roots::connect(&h.ctx.paths, &root).unwrap();
     h.install = install_of(&install);
     set_test_store(&mut h, StoreId::direct());
     let inst = h.instance("direct-steam");
     let item = h.item("mod", &[("Data/A.esp", b"a")]);
     h.add(&inst, &item);
-    assert_eq!(h.deploy(&inst).plugins().unwrap().added, ["A.esp"]);
-    assert!(h.copy_text(&inst).contains("*A.esp"));
+    let original = h.deploy(&inst);
+    assert!(original.plugins().unwrap().added.is_empty());
+    let copy = h.copy_path(&inst);
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(copy, "# my list\n").unwrap();
 
-    let store = agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap().unwrap();
+    agora_core::game_discovery::steam::roots::connect(&h.ctx.paths, &root).unwrap();
+    let redeployed = h.deploy(&inst);
+    assert!(matches!(redeployed, DeployOutcome::UpToDate { .. }));
+    assert_eq!(redeployed.plugins().unwrap().added, ["A.esp"]);
+    let text = h.copy_text(&inst);
+    assert!(text.contains("# my list") && text.contains("*A.esp"));
+
+    let store = agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(store, StoreId::steam());
     let real = h.real_path();
     std::fs::create_dir_all(real.parent().unwrap()).unwrap();
     std::fs::write(&real, "# original\n").unwrap();
-    agora_core::game_user_files::swap_in(&h.ctx, &inst.instance_id, &h.def, &store, &install).unwrap();
+    agora_core::game_user_files::swap_in(&h.ctx, &inst.instance_id, &h.def, &store, &install)
+        .unwrap();
     assert!(std::fs::read_to_string(real).unwrap().contains("*A.esp"));
+    let manifest = agora_core::game_instance::get_manifest(&h.ctx, &inst.instance_id).unwrap();
+    assert_eq!(
+        agora_core::game_instance::session_store(&h.ctx, &manifest).unwrap(),
+        Some(StoreId::steam())
+    );
 }
 
 #[test]
@@ -1062,8 +1088,20 @@ fn direct_plugin_store_without_a_library_warns_at_launch_and_check() {
     let message = "Agora can't tell where this copy of Test Game keeps its plugin list, so your plugins won't be switched on.";
     let checks = agora_core::game_instance::launch_checks(&h.ctx, &inst, &h.def).unwrap();
     let launch = h.prepare(&inst, false).unwrap();
-    assert!(checks.diagnostics.iter().any(|finding| finding.message == message));
-    assert!(launch.diagnostics.iter().any(|finding| finding.message == message));
+    assert_eq!(
+        agora_core::game_wrap::launch_plugin_warning(&h.ctx, &inst.instance_id)
+            .unwrap()
+            .as_deref(),
+        Some(message)
+    );
+    assert!(checks
+        .diagnostics
+        .iter()
+        .any(|finding| finding.message == message));
+    assert!(launch
+        .diagnostics
+        .iter()
+        .any(|finding| finding.message == message));
 }
 
 #[test]

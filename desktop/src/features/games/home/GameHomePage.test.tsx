@@ -111,7 +111,7 @@ describe('GameHomePage', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Play Grounded' }));
     await waitFor(() =>
-      expect(invokeMock).toHaveBeenCalledWith('games_instance_launch', expect.objectContaining({ instanceId: 'new', launchAnyway: false })),
+      expect(invokeMock).toHaveBeenCalledWith('games_instance_launch', expect.objectContaining({ instanceId: 'new', options: expect.objectContaining({ launchAnyway: false }) })),
     );
   });
 

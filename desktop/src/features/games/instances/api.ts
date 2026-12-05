@@ -573,12 +573,7 @@ export async function launchGameInstance(
 ): Promise<LaunchReply> {
   const reply: unknown = await invoke<unknown>('games_instance_launch', {
     instanceId,
-    launchAnyway: options.launchAnyway,
-    deployment: options.deployment ?? null,
-    skipBeforeLaunch: options.skipBeforeLaunch ?? false,
-    beforeLaunch: options.beforeLaunch ?? null,
-    ...(options.viaLauncher ? { viaLauncher: true } : {}),
-    ...(options.withoutMods ? { withoutMods: true } : {}),
+    options,
   });
   if (!isLaunchReply(reply)) throw shapeError('games_instance_launch');
   return reply;

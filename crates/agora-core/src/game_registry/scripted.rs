@@ -369,9 +369,13 @@ impl GamePackage for ScriptedPackage {
             // Before the plugin service starts nothing is known about this
             // file. Reporting it as "not recognised" would be a wrong answer;
             // it is skipped and asked again on the next scan.
-            self.report(&plugin_id, &format!(
-                "`{export}` could not run: the plugin runtime is not available yet; recognition                  was skipped this time"
-            ));
+            self.report(
+                &plugin_id,
+                &format!(
+                "`{export}` could not run: the plugin runtime is not available yet; recognition \
+                 was skipped this time"
+            ),
+            );
             return None;
         };
         let args = serde_json::json!({ "fileName": file_name, "entries": entries });

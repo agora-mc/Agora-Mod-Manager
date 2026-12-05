@@ -581,6 +581,9 @@ fn start_steam_launch(
         }
     };
     let mut status = target.status(client.as_ref().map_err(String::as_str));
+    if !without_mods {
+        status.plugin_warning = plugin_warning(ctx, &manifest)?;
+    }
     let record = launch_record(ctx, instance_id)?;
     let lock = pending_lock(ctx)?;
     let mut pending = pending_launch(ctx, &record, plain, route);
@@ -646,6 +649,23 @@ pub const LAUNCHER_NEXT_STEP: &str =
 
 pub const LAUNCHER_UNTESTED: &str =
     "Launching through an external Wine or Proton launcher on Linux has not been tested on real hardware yet.";
+
+/// A warning the hand-off can show before the other process runs the plugin sync.
+pub fn launch_plugin_warning(ctx: &Ctx, instance_id: &str) -> Result<Option<String>, WrapError> {
+    plugin_warning(ctx, &game_instance::get_manifest(ctx, instance_id)?)
+}
+
+fn plugin_warning(
+    ctx: &Ctx,
+    manifest: &game_instance::GameInstanceManifest,
+) -> Result<Option<String>, WrapError> {
+    let Some(definition) = ctx.games.game(&manifest.game) else {
+        return Ok(None);
+    };
+    Ok(game_instance::plugin_mapping_warning(
+        ctx, manifest, definition,
+    )?)
+}
 
 fn pending_launch(
     ctx: &Ctx,
@@ -919,11 +939,8 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
 
     let manifest = game_instance::get_manifest(ctx, &instance_id)?;
     let (install, app_id) = instance_install(ctx, &manifest)?;
-    let store = if route == PendingRoute::Steam {
-        StoreId::steam()
-    } else {
-        game_instance::session_store(&record.base, &manifest).unwrap_or_else(StoreId::direct)
-    };
+    let recorded = game_instance::recorded_store(&manifest).unwrap_or_else(StoreId::direct);
+    let store = game_instance::effective_store(ctx, &recorded, &install)?;
 
     if !cfg!(target_os = "linux") {
         return Ok(run_passthrough(
@@ -1576,7 +1593,9 @@ fn run_step_down(
 
     // The wrapper opened its own session before deploying; `wrap` already refused while
     // another session was live, and the instance lock is still taken here.
-    crate::game_deploy::deploy_while_running(ctx, instance_id, definition, mode, true)?;
+    let outcome =
+        crate::game_deploy::deploy_while_running(ctx, instance_id, definition, mode, true)?;
+    report_plugin_warnings(&outcome);
     let farm = crate::game_deploy::deployment_dir(ctx, instance_id)?.ok_or_else(|| {
         crate::game_deploy::DeployError::Other(format!(
             "the deployment for '{instance_id}' was not built"
@@ -1883,6 +1902,14 @@ fn remap_arg(arg: &str, install: &Path, farm: &Path) -> String {
         remap(path, install, farm).to_string_lossy().to_string()
     } else {
         arg.to_string()
+    }
+}
+
+pub(crate) fn report_plugin_warnings(outcome: &crate::game_deploy::DeployOutcome) {
+    if let Some(sync) = outcome.plugins() {
+        for warning in &sync.warnings {
+            eprintln!("Warning: {warning}");
+        }
     }
 }
 

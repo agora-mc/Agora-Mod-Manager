@@ -248,25 +248,19 @@ describe('launchGameInstance', () => {
     invokeMock.mockReset();
   });
 
-  it('sends the launch-anyway flag and the one-off deployment, and null when there is none', async () => {
+  it('groups the launch-anyway flag and the one-off deployment under options', async () => {
     invokeMock.mockResolvedValueOnce({ status: 'launched', pid: 4242, deployment: 'links', notice: null, findings: [], reason: null, next: null });
     await launchGameInstance('grounded-1', { launchAnyway: false });
     expect(invokeMock).toHaveBeenLastCalledWith('games_instance_launch', {
       instanceId: 'grounded-1',
-      launchAnyway: false,
-      deployment: null,
-      skipBeforeLaunch: false,
-      beforeLaunch: null,
+      options: { launchAnyway: false },
     });
 
     invokeMock.mockResolvedValueOnce({ status: 'launched', pid: 4243, deployment: 'copies', notice: null, findings: [], reason: null, next: null });
     await launchGameInstance('grounded-1', { launchAnyway: true, deployment: 'copies' });
     expect(invokeMock).toHaveBeenLastCalledWith('games_instance_launch', {
       instanceId: 'grounded-1',
-      launchAnyway: true,
-      deployment: 'copies',
-      skipBeforeLaunch: false,
-      beforeLaunch: null,
+      options: { launchAnyway: true, deployment: 'copies' },
     });
   });
 
@@ -277,7 +271,7 @@ describe('launchGameInstance', () => {
       .resolves.toMatchObject({ status: 'launched', pid: null, notice });
     expect(invokeMock).toHaveBeenLastCalledWith('games_instance_launch', expect.objectContaining({
       instanceId: 'grounded-1',
-      viaLauncher: true,
+      options: { launchAnyway: false, viaLauncher: true },
     }));
   });
 

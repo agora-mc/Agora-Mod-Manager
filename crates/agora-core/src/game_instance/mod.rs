@@ -1779,6 +1779,7 @@ pub fn launch_checks(
         hook_context(ctx, record, definition)?,
         &orders,
     );
+    add_plugin_mapping_diagnostic(ctx, &get_manifest(ctx, id)?, definition, &mut diagnostics)?;
     // The game's own INI rules read the instance's copies, so they apply to a pinned or unpinned
     // instance alike. They are warnings, never a refusal: the player decides.
     diagnostics.extend(crate::game_ini::check_instance_ini(ctx, id, definition));
@@ -2130,12 +2131,13 @@ pub fn prepare_launch_with(
                     .map_err(InstanceError::Other)?;
                 }
                 // Layers removed since the last deploy take their plugin lines with them.
-                crate::game_plugins::sync_without_content(
+                let store = effective_store(
                     ctx,
-                    id,
-                    definition,
                     &base_manifest.runtime.store,
-                )?;
+                    &base_manifest.source_location,
+                )
+                .map_err(|error| InstanceError::Other(error.to_string()))?;
+                let sync = crate::game_plugins::sync_without_content(ctx, id, definition, &store)?;
                 let Some(recipe) = &definition.launch else {
                     return Err(LaunchError::NoRecipe.into());
                 };
@@ -2179,6 +2181,13 @@ pub fn prepare_launch_with(
                         }),
                     ),
                 );
+                if let Some(sync) = sync {
+                    prepared.diagnostics.extend(
+                        sync.warnings
+                            .into_iter()
+                            .map(crate::game_plugins::sync_diagnostic),
+                    );
+                }
                 write_launch_notes(ctx, id, &notes)?;
                 Ok(prepared)
             }
@@ -2277,6 +2286,7 @@ pub fn prepare_launch_with(
             ))
         }
     }?;
+    add_plugin_mapping_diagnostic(ctx, &manifest, definition, &mut prepared.diagnostics)?;
     // The game's own INI rules read the instance's copies, so they apply to a pinned or unpinned
     // instance alike. A launch already carries the game package's diagnostics over its load order;
     // the INI warnings join them from the same function the check runs.
@@ -2284,6 +2294,32 @@ pub fn prepare_launch_with(
         .diagnostics
         .extend(crate::game_ini::check_instance_ini(ctx, id, definition));
     Ok(prepared)
+}
+
+fn add_plugin_mapping_diagnostic(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+    definition: &GameDefinition,
+    diagnostics: &mut Vec<agora_game_api::Diagnostic>,
+) -> Result<(), InstanceError> {
+    if let Some(message) = plugin_mapping_warning(ctx, manifest, definition)? {
+        if !diagnostics.iter().any(|finding| finding.message == message) {
+            diagnostics.push(crate::game_plugins::sync_diagnostic(message));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn plugin_mapping_warning(
+    ctx: &Ctx,
+    manifest: &GameInstanceManifest,
+    definition: &GameDefinition,
+) -> Result<Option<String>, InstanceError> {
+    if definition.load_orders.is_empty() {
+        return Ok(None);
+    }
+    let store = effective_instance_store(ctx, manifest)?;
+    Ok(store.and_then(|store| crate::game_plugins::missing_plugin_mapping(definition, &store)))
 }
 
 /// Deploy a pinned instance on `rung` and resolve its launch from the deployed folder.
@@ -2359,12 +2395,20 @@ fn prepare_deployed(
     // The same warnings `games instance check` prints, from the same two sources: the game
     // package's diagnostics hook over this launch's order, and the mods' unmet requirements.
     let manifest_for_checks = get_manifest(ctx, id)?;
-    let diagnostics = diagnostics_for_orders(
+    let mut diagnostics = diagnostics_for_orders(
         ctx,
         definition,
         hook_context_from_manifest(id, &manifest_for_checks, definition),
         &orders,
     );
+    if let Some(sync) = outcome.plugins() {
+        diagnostics.extend(
+            sync.warnings
+                .iter()
+                .cloned()
+                .map(crate::game_plugins::sync_diagnostic),
+        );
+    }
     let requirements = crate::catalog_install::requirement_findings(ctx, id, definition);
 
     let game_dir = crate::game_deploy::deployment_dir(ctx, id)?
@@ -2611,7 +2655,12 @@ pub fn launch_with(
             }
             let text = std::fs::read_to_string(&manifest_path)?;
             let base_manifest: crate::game_base::BaseManifest = serde_json::from_str(&text)?;
-            let store = base_manifest.runtime.store.clone();
+            let store = effective_store(
+                ctx,
+                &base_manifest.runtime.store,
+                &base_manifest.source_location,
+            )
+            .map_err(|error| InstanceError::Other(error.to_string()))?;
             let running_from = if prepared.deploy_outcome.is_some() {
                 crate::game_deploy::deployment_dir(ctx, id)?
                     .unwrap_or_else(|| base_manifest.location.clone())
@@ -2626,7 +2675,9 @@ pub fn launch_with(
             let Some(discovered) = matching else {
                 return Err(InstanceError::InstallNotFound(install.to_string()));
             };
-            (discovered.store.clone(), discovered.location.clone())
+            let store = effective_store(ctx, &discovered.store, &discovered.location)
+                .map_err(|error| InstanceError::Other(error.to_string()))?;
+            (store, discovered.location.clone())
         }
     };
 

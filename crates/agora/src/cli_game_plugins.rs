@@ -1148,14 +1148,18 @@ fn print_overlap_report(
 
 /// Say what a deploy changed in the instance's plugin list.
 pub(crate) fn print_plugin_sync(report: &agora_core::game_plugins::PluginSyncReport) {
+    print_plugin_sync_changes(report);
+    for w in &report.warnings {
+        eprintln!("Warning: {w}");
+    }
+}
+
+pub(crate) fn print_plugin_sync_changes(report: &agora_core::game_plugins::PluginSyncReport) {
     if !report.added.is_empty() {
         println!("Plugin list: activated {}.", report.added.join(", "));
     }
     if !report.removed.is_empty() {
         println!("Plugin list: removed {}.", report.removed.join(", "));
-    }
-    for w in &report.warnings {
-        eprintln!("Warning: {w}");
     }
 }
 

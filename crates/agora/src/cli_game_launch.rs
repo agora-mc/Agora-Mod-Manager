@@ -5,7 +5,7 @@ use crate::cli_crash;
 use crate::cli_game_catalog::{print_base_problems, print_runtime_findings};
 use crate::cli_game_instances::{diagnostic_lines, parse_deployment_arg};
 use crate::cli_game_plugins::{
-    launch_refusal_hint, print_load_order_findings, print_plugin_sync, sort_hint,
+    launch_refusal_hint, print_load_order_findings, print_plugin_sync_changes, sort_hint,
 };
 use crate::cli_game_tools::ask_yes_no;
 use crate::cli_game_user_files::report_user_files_restore;
@@ -77,8 +77,15 @@ pub(crate) fn run_instance_launch_command(
     } = args;
     if via_launcher {
         use agora_core::game_wrap::{self, LaunchPlatform};
+        let warning = match game_wrap::launch_plugin_warning(ctx, &instance_id) {
+            Ok(warning) => warning,
+            Err(error) => std::process::exit(report_handoff_error(&error, json)?),
+        };
         match game_wrap::arm_launcher_launch(ctx, &instance_id, LaunchPlatform::Native, plain) {
             Ok(expires_unix_ms) => {
+                if let Some(warning) = &warning {
+                    eprintln!("Warning: {warning}");
+                }
                 if json {
                     println!(
                         "{}",
@@ -392,7 +399,7 @@ pub(crate) fn run_instance_launch_command(
                     }
                 }
                 if let Some(report) = deploy_outcome.plugins() {
-                    print_plugin_sync(report);
+                    print_plugin_sync_changes(report);
                 }
             }
         }
@@ -409,7 +416,11 @@ pub(crate) fn run_instance_launch_command(
                 let text = std::fs::read_to_string(&manifest_path)?;
                 let base_manifest: agora_core::game_base::BaseManifest =
                     serde_json::from_str(&text)?;
-                let store = base_manifest.runtime.store.clone();
+                let store = agora_core::game_instance::effective_store(
+                    ctx,
+                    &base_manifest.runtime.store,
+                    &base_manifest.source_location,
+                )?;
                 let running_from = if prepared.deploy_outcome.is_some() {
                     agora_core::game_deploy::deployment_dir(ctx, &instance_id)?
                         .unwrap_or_else(|| base_manifest.location.clone())
@@ -433,7 +444,12 @@ pub(crate) fn run_instance_launch_command(
                     }
                     std::process::exit(1);
                 };
-                (discovered.store.clone(), discovered.location.clone())
+                let store = agora_core::game_instance::effective_store(
+                    ctx,
+                    &discovered.store,
+                    &discovered.location,
+                )?;
+                (store, discovered.location.clone())
             }
         };
 
@@ -589,6 +605,12 @@ pub(crate) fn run_instance_launch_command(
             }
             for finding in &prepared.requirements {
                 eprintln!("  - {}", finding.summary());
+            }
+        } else {
+            for finding in &prepared.diagnostics {
+                if finding.code == agora_core::error_code::ErrorCode::GamePluginSync.as_str() {
+                    eprintln!("Warning: {}", finding.message);
+                }
             }
         }
 
@@ -1161,6 +1183,9 @@ fn cli_platform_launch(
     if let Some(warning) = status.handoff_warning() {
         eprintln!("{warning}");
     }
+    if let Some(warning) = &status.plugin_warning {
+        eprintln!("Warning: {warning}");
+    }
     if json {
         let mut out = serde_json::json!({
             "status": "launching",
@@ -1389,6 +1414,7 @@ mod tests {
             problems: Vec::new(),
             sandbox_warning: None,
             without_mods: false,
+            plugin_warning: None,
             launcher: "fake steam".into(),
         })));
         assert!(steam

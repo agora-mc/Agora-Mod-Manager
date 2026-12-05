@@ -477,6 +477,12 @@ Launching through Proton or an external Wine launcher has yet to be tested on re
 
 Every `games instance plugins` command takes `--list <id>` to name one of a game's load orders, when its plugin declares more than one. Without it, the game's first list is used.
 
+For an instance created by `games folder add`, Agora uses Steam's per-user file and plugin-list
+locations when Steam lists the exact source folder. Existing instances pick this up the next time
+they deploy or launch. A copy with no applicable plugin-list mapping is flagged by `games instance
+check` and `games instance launch`. Launch warnings go to stderr, including with `--json`. On
+Linux, the wrapper reports warnings it encounters while syncing the list.
+
 For games that keep a plugin list (Skyrim's `Plugins.txt`), deploying an instance adds the
 plugins its content layers provide to the instance's own copy of the list, active, and removes
 the lines of layers you take away. A plugin you deactivated stays deactivated, and lines you

@@ -423,7 +423,8 @@ pub fn report_undeclared_switch(key: &str) {
         .unwrap_or(false);
     if first {
         eprintln!(
-            "[settings] {key} is named as a network switch but is not a declared boolean;              treating it as off"
+            "[settings] {key} is named as a network switch but is not a declared boolean; \
+             treating it as off"
         );
     }
 }

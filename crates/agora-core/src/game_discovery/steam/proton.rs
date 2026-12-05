@@ -119,6 +119,8 @@ pub struct SteamLaunchStatus {
     /// The player chose a Steam launch that skips Agora's deployment and loader substitution.
     #[serde(default)]
     pub without_mods: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_warning: Option<String>,
 }
 
 impl SteamLaunchStatus {
@@ -139,6 +141,7 @@ impl SteamLaunchStatus {
             launcher: String::new(),
             sandbox_warning: None,
             without_mods: false,
+            plugin_warning: None,
         }
     }
 

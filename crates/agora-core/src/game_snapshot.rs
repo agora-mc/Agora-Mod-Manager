@@ -1340,7 +1340,8 @@ struct SnapshotFolder {
 fn delete_command(instance_id: &str, snapshot_id: &str, in_trash: bool) -> String {
     if in_trash {
         format!(
-            "restore the instance from Recently deleted, then run: agora snapshots delete              {instance_id} {snapshot_id}"
+            "restore the instance from Recently deleted, then run: agora snapshots delete \
+             {instance_id} {snapshot_id}"
         )
     } else {
         format!("agora snapshots delete {instance_id} {snapshot_id}")
