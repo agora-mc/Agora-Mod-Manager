@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -315,5 +317,20 @@ describe('the reply guards', () => {  it('accept the offers a run can carry, and
     expect(isUserToolsView({ instanceId: 'sk-1', tools: 'nemesis' })).toBe(false);
     expect(isUserToolsView({ instanceId: 'sk-1', tools: [userTool] })).toBe(true);
     expect(isUserToolsView({ instanceId: 'sk-1', tools: [{ ...userTool, missing: 'no' }] })).toBe(false);
+  });
+});
+
+describe('listGameTools', () => {
+  it('accepts the reply the desktop command really sends (fixtures/tools-view.json, pinned by a Rust test)', async () => {
+    const reply = JSON.parse(readFileSync(resolve(process.cwd(), 'src/features/games/tools/fixtures/tools-view.json'), 'utf8'));
+    invokeMock.mockResolvedValueOnce(reply);
+    await expect(listGameTools('sk-1')).resolves.toEqual(reply);
+  });
+
+  it('rejects a tool whose declared input is missing a field the form reads', async () => {
+    const reply = JSON.parse(readFileSync(resolve(process.cwd(), 'src/features/games/tools/fixtures/tools-view.json'), 'utf8'));
+    delete reply.tools[0].inputs[0].choices;
+    invokeMock.mockResolvedValueOnce(reply);
+    await expect(listGameTools('sk-1')).rejects.toThrow('games_tools_list did not return the reply the screen expects.');
   });
 });
