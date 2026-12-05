@@ -5893,6 +5893,260 @@ fn game_instance_runtime_version_can_be_stated_by_the_player() {
     assert_ne!(detected_base, stated_base);
 }
 
+/// A Skyrim SE folder install, added by hand, whose `SkyrimSE.exe` states `version`. Returns the
+/// data root and the folder.
+fn added_skyrim_folder(data: &Path, folder: &Path, version: [u16; 4]) {
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(
+        folder.join("SkyrimSE.exe"),
+        pe_version_fixture::synthetic_pe(0x20b, version),
+    )
+    .unwrap();
+    let add = run_agora(data, &["games", "folder", "add", folder.to_str().unwrap()]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+}
+/// `games instance create` takes install ids the player could only find in `games list`.
+/// `games discover` now names each one, in the text and in `--json`.
+#[test]
+fn games_discover_names_each_install_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("agora");
+    install_skyrim_development_plugin_in(&data);
+    let folder = temp.path().join("skyrim");
+    added_skyrim_folder(&data, &folder, [1, 6, 1170, 0]);
+
+    let list = run_agora_json(&data, &["games", "list"]);
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let install_id = list["inventory"]["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["game"] == "skyrim-se" && entry["discovered"]["store"] == "direct")
+        .expect("the folder install is identified as skyrim-se")["install_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let discover = run_agora(&data, &["games", "discover"]);
+    assert!(
+        discover.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discover.stderr)
+    );
+    let printed = String::from_utf8_lossy(&discover.stdout);
+    let line = printed
+        .lines()
+        .find(|line| line.contains(&format!("[{install_id}]")))
+        .unwrap_or_else(|| panic!("discover must name the install id: {printed}"));
+    assert!(
+        line.trim_start().starts_with("- skyrim [direct:"),
+        "the id sits beside its install's name: {line}"
+    );
+
+    let discover_json = run_agora_json(&data, &["games", "discover"]);
+    assert!(
+        discover_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discover_json.stderr)
+    );
+    let discover_json: serde_json::Value = serde_json::from_slice(&discover_json.stdout).unwrap();
+    let found = discover_json["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["install_id"] == install_id.as_str())
+        .unwrap_or_else(|| panic!("--json must carry the install id: {discover_json}"));
+    assert_eq!(found["store"], "direct");
+    assert_eq!(found["location"], folder.to_str().unwrap());
+}
+
+/// Two folders of the same game fit a game id equally well, so it is refused and each install is
+/// named. The other side, one install creating the instance, is a host without another install of
+/// the game; this machine has one, and a create must never build a base from a real game folder.
+#[test]
+fn games_instance_create_refuses_a_game_id_when_several_installs_fit() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("agora");
+    install_skyrim_development_plugin_in(&data);
+    let first = temp.path().join("skyrim-a");
+    let second = temp.path().join("skyrim-b");
+    added_skyrim_folder(&data, &first, [1, 6, 1170, 0]);
+    added_skyrim_folder(&data, &second, [1, 5, 97, 0]);
+
+    let list = run_agora_json(&data, &["games", "list"]);
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let mine: Vec<&serde_json::Value> = list["inventory"]["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["game"] == "skyrim-se")
+        .collect();
+    assert!(mine.len() >= 2, "both folders are identified: {list}");
+
+    let create = run_agora(
+        &data,
+        &[
+            "games",
+            "instance",
+            "create",
+            "skyrim-se",
+            "--id",
+            "guessed",
+            "--mode",
+            "copied",
+        ],
+    );
+    assert!(!create.status.success(), "a game id cannot pick one of two");
+    let said = String::from_utf8_lossy(&create.stderr);
+    assert!(said.contains("cannot pick one"), "{said}");
+    for install in &mine {
+        let id = install["install_id"].as_str().unwrap();
+        assert!(said.contains(id), "the refusal names {id}: {said}");
+    }
+    for (folder, version) in [(&first, "1.6.1170.0"), (&second, "1.5.97.0")] {
+        assert!(
+            said.contains(folder.to_str().unwrap()),
+            "the refusal names the folder {}: {said}",
+            folder.display()
+        );
+        assert!(
+            said.contains(version),
+            "the refusal names {version}: {said}"
+        );
+    }
+    assert!(!agora_core::app_paths::AppPaths::from_root(data.clone())
+        .instance_dir("guessed")
+        .unwrap()
+        .exists());
+}
+
+/// A game id creates the instance when it names exactly one identified install. Only run where
+/// that install is this test's own folder: another Skyrim SE install on the machine would be
+/// chosen instead, and a test never builds a base from a real game folder.
+#[test]
+fn games_instance_create_takes_the_game_id_it_prints() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("agora");
+    install_skyrim_development_plugin_in(&data);
+    let folder = temp.path().join("skyrim");
+    added_skyrim_folder(&data, &folder, [1, 6, 1170, 0]);
+
+    let list = run_agora_json(&data, &["games", "list"]);
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let identified: Vec<&serde_json::Value> = list["inventory"]["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["game"] == "skyrim-se" && entry["runtime"]["status"] == "identified")
+        .collect();
+    let only_mine = identified.len() == 1
+        && identified[0]["discovered"]["location"] == folder.to_str().unwrap();
+    if !only_mine {
+        eprintln!(
+            "skipped: this machine has another install of skyrim-se ({identified:?}), so a game \
+             id would pick it; the resolution rule is covered by the unit tests"
+        );
+        return;
+    }
+
+    let create = run_agora(
+        &data,
+        &[
+            "games",
+            "instance",
+            "create",
+            "skyrim-se",
+            "--id",
+            "by-game",
+            "--mode",
+            "copied",
+        ],
+    );
+    assert!(
+        create.status.success(),
+        "a game id with one install creates the instance: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+    let paths = agora_core::app_paths::AppPaths::from_root(data.clone());
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            paths
+                .instance_dir("by-game")
+                .unwrap()
+                .join("instance_manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["runtime_identity"]["version"], "1.6.1170.0");
+    assert_eq!(manifest["runtime_source"], "executable");
+}
+
+/// A game id cannot stand in for an install whose version Agora cannot read: the refusal asks for
+/// the install id and `--game-version`. Also skipped where another install of the game would be
+/// chosen, for the same reason as above.
+#[test]
+fn games_instance_create_refuses_a_game_id_when_the_only_install_is_unidentified() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("agora");
+    install_skyrim_development_plugin_in(&data);
+    let folder = temp.path().join("skyrim");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("SkyrimSE.exe"), b"no version resource").unwrap();
+    let add = run_agora(&data, &["games", "folder", "add", folder.to_str().unwrap()]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let list = run_agora_json(&data, &["games", "list"]);
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let skyrim = list["inventory"]["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["game"] == "skyrim-se")
+        .count();
+    if skyrim != 1 {
+        eprintln!(
+            "skipped: this machine identifies {skyrim} installs of skyrim-se, so the only one is \
+             not this test's; the resolution rule is covered by the unit tests"
+        );
+        return;
+    }
+
+    let create = run_agora(
+        &data,
+        &[
+            "games",
+            "instance",
+            "create",
+            "skyrim-se",
+            "--id",
+            "unidentified",
+            "--mode",
+            "copied",
+        ],
+    );
+    assert!(!create.status.success());
+    let said = String::from_utf8_lossy(&create.stderr);
+    assert!(said.contains("--game-version"), "{said}");
+    assert!(
+        said.contains("direct:"),
+        "the refusal names the install: {said}"
+    );
+}
+
 /// A Skyrim SE instance (no content) whose runtime is `version`. Each of `extra_files`, a path
 /// relative to the install folder, is written into the install before the instance is created.
 fn skyrim_fixture(version: &str, extra_files: &[&str]) -> VfsFixture {

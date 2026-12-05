@@ -26,16 +26,7 @@ pub(super) fn steam_status(
     instance_id: &str,
 ) -> Result<SteamLaunchInfo, GamesError> {
     if !cfg!(target_os = "linux") {
-        return Ok(SteamLaunchInfo {
-            supported: false,
-            app_id: None,
-            expected: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
-            configured: None,
-            wrapper_present: false,
-            files: Vec::new(),
-            problems: Vec::new(),
-            note: String::new(),
-        });
+        return Ok(no_steam_launch_options());
     }
     let ctx = crate::core_context(app)?;
     let status = match game_wrap::launch_status(&ctx, instance_id) {
@@ -54,20 +45,41 @@ pub(super) fn steam_status(
         }
         Err(error) => return Err(core_failed(error.to_string())),
     };
-    Ok(SteamLaunchInfo {
+    Ok(steam_launch_info(&status))
+}
+
+/// Nothing to read: Agora launches through Steam only on Linux, so the page shows no panel.
+pub(super) fn no_steam_launch_options() -> SteamLaunchInfo {
+    SteamLaunchInfo {
+        supported: false,
+        app_id: None,
+        expected: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
+        configured: None,
+        wrapper_present: false,
+        files: Vec::new(),
+        problems: Vec::new(),
+        note: String::new(),
+    }
+}
+
+/// What Steam's launch options say for an install or shortcut Steam knows, as the page reads it.
+pub(super) fn steam_launch_info(
+    status: &agora_core::game_discovery::steam::SteamLaunchStatus,
+) -> SteamLaunchInfo {
+    SteamLaunchInfo {
         supported: true,
-        app_id: Some(status.app_id),
-        expected: status.expected,
-        configured: status.configured,
+        app_id: Some(status.app_id.clone()),
+        expected: status.expected.clone(),
+        configured: status.configured.clone(),
         wrapper_present: status.wrapper_present,
         files: status
             .files
             .iter()
             .map(|file| file.display().to_string())
             .collect(),
-        problems: status.problems,
+        problems: status.problems.clone(),
         note: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
-    })
+    }
 }
 
 pub(super) fn handoff(

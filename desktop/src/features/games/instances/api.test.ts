@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -13,6 +15,7 @@ import {
   gamesErrorMessage,
   getGameInstance,
   getGameInstanceIcon,
+  getSteamLaunchInfo,
   launchGameInstance,
   listDeletedGameInstances,
   listGameInstances,
@@ -25,6 +28,16 @@ import {
   setGameInstanceIcon,
   stopGameInstance,
 } from './api';
+
+/**
+ * The replies Rust serializes, read from the files
+ * `desktop/src-tauri/src/games/instances.rs` writes its own tests against. The same bytes go
+ * into both parsers, so a field named differently on either side fails here.
+ */
+function replyFixture(name: string): Record<string, Record<string, unknown>> {
+  const path = resolve(process.cwd(), 'src/features/games/instances/fixtures', name);
+  return JSON.parse(readFileSync(path, 'utf8')) as Record<string, Record<string, unknown>>;
+}
 
 const capabilities = {
   launch: true,
@@ -175,6 +188,58 @@ describe('checkGameInstance', () => {
   it('rejects a check whose status is not one the page knows', async () => {
     invokeMock.mockResolvedValueOnce({ instanceId: 'grounded-1', checked: true, status: 'fine', findings: [], passed: [] });
     await expect(checkGameInstance('grounded-1')).rejects.toThrow('games_instance_check did not return');
+  });
+});
+
+describe('the replies the Rust side serializes', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  it.each(['steam-install.json', 'folder-install.json'])('reads the %s launch check', async (name) => {
+    const check = replyFixture(name).check;
+    invokeMock.mockResolvedValueOnce(check);
+    await expect(checkGameInstance('skyrim-se-1')).resolves.toEqual(check);
+  });
+
+  it.each(['steam-install.json', 'folder-install.json'])('reads the %s Steam launch options', async (name) => {
+    const status = replyFixture(name).steamStatus;
+    invokeMock.mockResolvedValueOnce(status);
+    await expect(getSteamLaunchInfo('skyrim-se-1')).resolves.toEqual(status);
+  });
+
+  it('names the field it rejected, so the next mismatch is diagnosable', async () => {
+    invokeMock.mockResolvedValueOnce({
+      instanceId: 'grounded-1',
+      checked: true,
+      status: 'ok',
+      findings: [{ ...framework, kind: 'mystery' }],
+      passed: [],
+    });
+    await expect(checkGameInstance('grounded-1')).rejects.toThrow(
+      'did not return what the Instances page expects: findings[0]: kind "mystery" is not one the page knows.',
+    );
+
+    invokeMock.mockResolvedValueOnce({
+      instanceId: 'grounded-1',
+      checked: true,
+      status: 'ok',
+      findings: framework,
+      passed: [],
+    });
+    await expect(checkGameInstance('grounded-1')).rejects.toThrow(': findings is missing or not a list.');
+  });
+
+  it('rejects the snake_case keys the command sent before the fix', async () => {
+    const status = replyFixture('steam-install.json').steamStatus;
+    invokeMock.mockResolvedValueOnce({
+      ...status,
+      app_id: status.appId,
+      wrapper_present: status.wrapperPresent,
+      appId: undefined,
+      wrapperPresent: undefined,
+    });
+    await expect(getSteamLaunchInfo('skyrim-se-1')).rejects.toThrow(': appId is missing, not text and not null.');
   });
 });
 

@@ -152,7 +152,10 @@ impl LibraryIcon {
 /// Every item in the store with its metadata and using instances. Read-only and network-free.
 pub fn list(ctx: &Ctx) -> Result<LibraryListing, ContentError> {
     let entries = content_store::list_items(ctx)?;
-    let locations = ctx.lock_manager.try_instance_locations("library-list")?;
+    // Read-only, so it waits out a passing collision (a page can list twice, and a trash move or
+    // another scan holds the lock for a moment) instead of failing the page: nothing here is
+    // destructive, so a short wait is always safe. Mutations keep the immediate refusal.
+    let locations = ctx.lock_manager.wait_instance_locations("library-list")?;
     let scan = scan_instances_locked(ctx);
     drop(locations);
     let own_games = own_games_by_item(&entries);
@@ -1081,9 +1084,10 @@ pub(crate) fn instances_using_locked(
 /// warnings say which instance could not be read (fail closed, like removal).
 pub fn list_unused(ctx: &Ctx) -> Result<UnusedListing, ContentError> {
     let entries = content_store::list_items(ctx)?;
+    // Read-only like `list`: wait out a passing collision rather than refusing to show the page.
     let locations = ctx
         .lock_manager
-        .try_instance_locations("library-list-unused")?;
+        .wait_instance_locations("library-list-unused")?;
     let scan = scan_instances_locked(ctx);
     drop(locations);
     let own_games = own_games_by_item(&entries);
