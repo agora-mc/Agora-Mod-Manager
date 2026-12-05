@@ -156,3 +156,47 @@ pub fn watch_downloads(app: tauri::AppHandle, ctx: Ctx, watcher: DownloadsWatche
         eprintln!("[downloads] watcher unavailable: {error}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two replies `downloads_add` can send are pinned by fixtures the page parses
+    /// (`desktop/src/features/downloads/fixtures/`): these tests serialize a real outcome and
+    /// compare it with the file, and the TypeScript test feeds the same file to `addDownload`.
+    /// The enum's payload fields are snake_case unless it says `rename_all_fields`, so the page
+    /// once read `itemId` from a reply that only ever carried `item_id` and every add failed.
+    fn fixture(name: &str) -> serde_json::Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/features/downloads/fixtures")
+            .join(name);
+        serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} could not be read: {error}", path.display())),
+        )
+        .expect("the fixture is JSON")
+    }
+
+    #[test]
+    fn an_added_download_replies_in_the_shape_the_section_parses() {
+        let outcome = AddDownloadOutcome::Added {
+            item_id: "5f2b1c9e8a7d4b3c2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(outcome).expect("the reply serializes"),
+            fixture("download-add.json")
+        );
+    }
+
+    #[test]
+    fn a_download_with_an_installer_replies_in_the_shape_the_section_parses() {
+        let outcome = AddDownloadOutcome::NeedsInstaller {
+            item_id: "5f2b1c9e8a7d4b3c2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a".into(),
+            title: "SkyUI".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(outcome).expect("the reply serializes"),
+            fixture("download-add-installer.json")
+        );
+    }
+}
