@@ -646,10 +646,15 @@ pub async fn install(
             announce(&plan);
             let bytes = fetch_bytes(transport, &plan.source).await?;
             let hash = check_bytes(ctx, &plan, &bytes, request.install_anyway)?;
+            let size = size_of(&bytes);
 
             let scratch = ScratchDir::new(ctx)?;
             let file_path = scratch.path.join(safe_file_name(plan.source.file_name()));
             std::fs::write(&file_path, &bytes).map_err(|e| generic("ERR_CATALOG_WRITE", e))?;
+            // The import reads the scratch file, not this buffer. Keeping the download alive
+            // through it would hold a second copy of a file the player may have waited minutes
+            // for (218 MB for a large Skyrim mod) while the archive is extracted.
+            drop(bytes);
 
             // The objects a verify found damaged are replaced by this import, not trusted.
             let _content_lock = ctx
@@ -676,7 +681,6 @@ pub async fn install(
                 },
             )
             .map_err(|e| generic("ERR_CATALOG_IMPORT", e))?;
-            let size = bytes.len() as u64;
             (outcome.item().clone(), size, hash)
         }
     };
