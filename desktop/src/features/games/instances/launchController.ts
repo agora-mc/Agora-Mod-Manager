@@ -42,6 +42,7 @@ export interface LaunchOptions {
   beforeLaunch?: Record<string, 'run' | 'launch_anyway'>;
   /** Launch without running any before-launch tool. */
   skipBeforeLaunch?: boolean;
+  viaLauncher?: boolean;
   /** The tool whose run the progress line names, when exactly one is running. */
   runningTool?: string;
   /** How many before-launch tools are running. */
@@ -111,6 +112,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
       deployment: options.deployment,
       beforeLaunch: options.beforeLaunch,
       skipBeforeLaunch: options.skipBeforeLaunch,
+      ...(options.viaLauncher ? { viaLauncher: true } : {}),
     });
     // Run-mode tools run by themselves, visibly. Ask-mode tools stay for the page's dialog.
     if (

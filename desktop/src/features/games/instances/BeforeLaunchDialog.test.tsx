@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { BeforeLaunchDialog } from './InstanceHero';
+import { BeforeLaunchDialog, LaunchResult } from './InstanceHero';
 import type { LaunchReply } from './api';
 
 function reply(overrides: Partial<LaunchReply>): LaunchReply {
@@ -17,6 +17,15 @@ function reply(overrides: Partial<LaunchReply>): LaunchReply {
     ...overrides,
   };
 }
+
+it('reports the Steam hand-off when the launch has no process ID', () => {
+  const notice = 'Steam was asked to start this game through the Agora wrapper (app 489830).';
+  render(<LaunchResult reply={reply({ status: 'launched', notice })} onChoose={vi.fn()} onDismiss={vi.fn()} />);
+  const status = screen.getByRole('status');
+  expect(status).toHaveTextContent(notice);
+  expect(status).not.toHaveTextContent('The game is starting');
+  expect(status).not.toHaveTextContent('Running from the base');
+});
 
 describe('the before-launch question', () => {
   it('shows no dialog for a run-mode tool', () => {

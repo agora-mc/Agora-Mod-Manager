@@ -55,6 +55,7 @@ pub(crate) struct InstanceLaunchArgs {
     pub(crate) plain: bool,
     pub(crate) fall_back: bool,
     pub(crate) skip_before_launch: bool,
+    pub(crate) via_launcher: bool,
 }
 
 pub(crate) fn run_instance_launch_command(
@@ -70,7 +71,33 @@ pub(crate) fn run_instance_launch_command(
         plain,
         fall_back,
         skip_before_launch,
+        via_launcher,
     } = args;
+    if via_launcher {
+        use agora_core::game_wrap::{self, LaunchPlatform};
+        match game_wrap::arm_launcher_launch(ctx, &instance_id, LaunchPlatform::Native, plain) {
+            Ok(expires_unix_ms) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "armed",
+                            "instance_id": instance_id,
+                            "expires_unix_ms": expires_unix_ms,
+                            "message": game_wrap::LAUNCHER_NEXT_STEP,
+                            "note": game_wrap::LAUNCHER_UNTESTED,
+                            "exitCode": 0,
+                        }))?
+                    );
+                } else {
+                    println!("{}", game_wrap::LAUNCHER_NEXT_STEP);
+                    println!("{}", game_wrap::LAUNCHER_UNTESTED);
+                }
+                return Ok(());
+            }
+            Err(error) => std::process::exit(report_handoff_error(&error, json)?),
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(code) = cli_linux_launch(ctx, &instance_id, json, plain)? {
         std::process::exit(code);
@@ -1091,11 +1118,24 @@ fn cli_dispatch_outcome(
     }
 }
 
-/// `games instance launch` on Linux: Steam starts the game, so Agora records what it asked for
-/// and hands the request to Steam. The `games wrap` it starts does the rest. A non-Steam instance
-/// returns `None` and the ordinary launch path runs it. A Steam instance that cannot be handed to
-/// Steam is an error, because the ordinary path cannot start it either. The decision is the same
-/// one the desktop uses (`game_wrap::dispatch_launch`).
+fn report_handoff_error(
+    error: &agora_core::game_wrap::WrapError,
+    json: bool,
+) -> anyhow::Result<i32> {
+    if json {
+        let out = serde_json::json!({
+            "status": "error",
+            "error": error.to_string(),
+            "exitCode": 1,
+        });
+        eprintln!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        eprintln!("Error: {error}");
+    }
+    Ok(1)
+}
+
+/// The default Linux route hands a Steam store game or shortcut to Steam.
 #[cfg(target_os = "linux")]
 fn cli_linux_launch(
     ctx: &agora_core::ctx::Ctx,
@@ -1112,19 +1152,7 @@ fn cli_linux_launch(
     )) {
         Ok(Some(status)) => status,
         Ok(None) => return Ok(None),
-        Err(error) => {
-            if json {
-                let out = serde_json::json!({
-                    "status": "error",
-                    "error": error.to_string(),
-                    "exitCode": 1,
-                });
-                eprintln!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                eprintln!("Error: {error}");
-            }
-            return Ok(Some(1));
-        }
+        Err(error) => return Ok(Some(report_handoff_error(&error, json)?)),
     };
 
     if json {

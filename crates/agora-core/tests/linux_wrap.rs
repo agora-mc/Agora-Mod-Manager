@@ -276,6 +276,7 @@ impl Fixture {
         game_wrap::write_pending(
             &self.ctx,
             &game_wrap::PendingLaunch {
+                route: game_wrap::PendingRoute::Steam,
                 instance_id: self.instance_id.clone(),
                 game: game_id().as_str().to_string(),
                 created_unix_ms: std::time::SystemTime::now()
@@ -375,6 +376,115 @@ fn the_shared_dispatch_fails_closed_when_steam_cannot_start() {
     )
     .expect_err("a failed Steam start is an error");
     assert!(matches!(error, WrapError::SteamStart(_)), "{error}");
+}
+
+#[test]
+fn external_wrapper_claims_a_pending_launch_and_uses_its_prefix() {
+    let _serial = serial();
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                if let Some(value) = value {
+                    std::env::set_var(key, value);
+                } else {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+    }
+    let _environment = RestoreEnv(
+        [
+            "SteamAppId",
+            "SteamGameId",
+            "STEAM_COMPAT_DATA_PATH",
+            "WINEPREFIX",
+        ]
+        .into_iter()
+        .map(|key| {
+            let value = std::env::var_os(key);
+            std::env::remove_var(key);
+            (key, value)
+        })
+        .collect(),
+    );
+    let fixture = Fixture::new();
+    let host = QuickJsHost::new();
+    let live = fixture.live(&[], &[], &host);
+    let command = [
+        "/bin/false".into(),
+        fixture.install.join("Game.bin").display().to_string(),
+    ];
+    let steam_root = fixture._tmp.path().join("Steam");
+    let shortcut = game_wrap::PendingRoute::Shortcut {
+        app_id: 0x89abcdef,
+        steam_root: steam_root.clone(),
+    };
+    let compatdata = fixture._tmp.path().join("custom-compatdata");
+    let default_prefix = steam_root.join("steamapps/compatdata/2309737967/pfx");
+    let wine = fixture._tmp.path().join("wine");
+
+    let check_prefix = |prefix: &Path| {
+        // A directory where the mapping expects a file lets the test observe the chosen prefix
+        // without a mount, Proton or Wine.
+        let source =
+            prefix.join("drive_c/users/steamuser/Documents/Saved Games/Wrap Test/config.txt");
+        std::fs::create_dir_all(&source).unwrap();
+        let err = game_wrap::wrap(&fixture.ctx, &live, &command).unwrap_err();
+        assert!(matches!(err, WrapError::PerUserFile { path, .. } if path == source));
+        assert!(!fixture.ctx.paths.pending_launch_path().exists());
+    };
+    let arm_shortcut = || {
+        game_wrap::write_pending(
+            &fixture.ctx,
+            &game_wrap::PendingLaunch {
+                instance_id: fixture.instance_id.clone(),
+                game: game_id().to_string(),
+                created_unix_ms: fixture
+                    .ctx
+                    .clock
+                    .now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+                plain: false,
+                route: shortcut.clone(),
+            },
+        )
+        .unwrap();
+    };
+    std::env::set_var("SteamGameId", "9920249030628081664");
+    std::env::set_var("STEAM_COMPAT_DATA_PATH", &compatdata);
+    arm_shortcut();
+    check_prefix(&compatdata.join("pfx"));
+    std::env::remove_var("STEAM_COMPAT_DATA_PATH");
+    arm_shortcut();
+    check_prefix(&default_prefix);
+
+    std::env::remove_var("SteamGameId");
+    let arm_launcher = || {
+        game_wrap::arm_launcher_launch(
+            &fixture.ctx,
+            &fixture.instance_id,
+            game_wrap::LaunchPlatform::Linux,
+            false,
+        )
+        .unwrap();
+    };
+    std::env::set_var("WINEPREFIX", &wine);
+    arm_launcher();
+    assert!(matches!(
+        game_wrap::wrap(&fixture.ctx, &live, &["/bin/false".into()]).unwrap(),
+        WrapOutcome::PassedThrough { .. }
+    ));
+    assert!(fixture.ctx.paths.pending_launch_path().exists());
+    check_prefix(&wine);
+
+    std::env::remove_var("WINEPREFIX");
+    arm_launcher();
+    let err = game_wrap::wrap(&fixture.ctx, &live, &command).unwrap_err();
+    assert!(matches!(err, WrapError::Prefix(reason)
+        if reason.contains("WINEPREFIX") && reason.contains("STEAM_COMPAT_DATA_PATH")));
 }
 
 struct CrashParser;

@@ -465,6 +465,8 @@ pub enum LockResource {
     /// Take it after Instance and ContentStore, in that order when both are needed, and acquire
     /// no other resource while holding it.
     InstanceLocations,
+    /// Serializes the pending Linux wrapper hand-off across the desktop, CLI and wrapper.
+    PendingGameLaunch,
     /// Exclusive access for per-user game files journaled swap.
     GameUserFiles(GameId, StoreId),
     /// Exclusive access while a plugin's files are swapped (install, update, rollback), so a
@@ -503,6 +505,7 @@ impl LockResource {
             }
             LockResource::ContentStore => Ok("content-store".into()),
             LockResource::InstanceLocations => Ok("instance-locations".into()),
+            LockResource::PendingGameLaunch => Ok("pending-game-launch".into()),
             LockResource::GameUserFiles(game, store) => {
                 app_paths::validate_path_component(game.as_str())?;
                 app_paths::validate_path_component(store.as_str())?;

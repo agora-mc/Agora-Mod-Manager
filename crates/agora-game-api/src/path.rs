@@ -501,6 +501,12 @@ fn collision_key(name: &str) -> String {
     fold_path_case(&full)
 }
 
+/// A path with a host root and, where required, a drive. Relative paths are tied to a process's
+/// working directory and cannot identify a launcher path across processes.
+pub fn absolute_host_path(path: &Path) -> Option<&Path> {
+    path.is_absolute().then_some(path)
+}
+
 /// Whether `path` is **inside** `folder` (strictly, not the same path), component by component
 /// with the platform's case rule.
 ///
