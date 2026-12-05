@@ -18,6 +18,7 @@ pub struct SteamLaunchInfo {
     pub wrapper_present: bool,
     pub files: Vec<String>,
     pub problems: Vec<String>,
+    pub sandbox_warning: Option<String>,
     pub note: String,
 }
 
@@ -40,6 +41,7 @@ pub(super) fn steam_status(
                 wrapper_present: false,
                 files: Vec::new(),
                 problems: vec![error.to_string()],
+                sandbox_warning: None,
                 note: game_wrap::PROTON_UNTESTED.to_string(),
             });
         }
@@ -58,6 +60,7 @@ pub(super) fn no_steam_launch_options() -> SteamLaunchInfo {
         wrapper_present: false,
         files: Vec::new(),
         problems: Vec::new(),
+        sandbox_warning: None,
         note: String::new(),
     }
 }
@@ -78,6 +81,7 @@ pub(super) fn steam_launch_info(
             .map(|file| file.display().to_string())
             .collect(),
         problems: status.problems.clone(),
+        sandbox_warning: status.sandbox_warning.clone(),
         note: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
     }
 }

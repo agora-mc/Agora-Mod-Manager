@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use agora_game_api::UserDataLocation;
 
+use super::roots::SandboxedSteam;
 use super::vdf_text::{get_object, get_str, parse_vdf_text, VdfValue};
 
 /// The exact launch options text Agora asks the player to paste into Steam.
@@ -112,6 +113,9 @@ pub struct SteamLaunchStatus {
     pub launcher: String,
     /// Unreadable or unparsable files, named with the reason. Empty means every file was read.
     pub problems: Vec<String>,
+    /// Why this Steam cannot run the wrapper, when it uses a packaged sandbox.
+    #[serde(default)]
+    pub sandbox_warning: Option<String>,
 }
 
 impl SteamLaunchStatus {
@@ -130,18 +134,27 @@ impl SteamLaunchStatus {
             files,
             problems,
             launcher: String::new(),
+            sandbox_warning: None,
         }
     }
 
     /// The text to paste into Steam's launch options, when it is not already there.
     pub fn paste_text(&self) -> Option<&'static str> {
-        (!self.wrapper_present).then_some(WRAPPER_TEXT)
+        (!self.wrapper_present && self.sandbox_warning.is_none()).then_some(WRAPPER_TEXT)
     }
 }
 
 /// Read the launch options for one app across every account under the roots. A file that cannot be
 /// read is reported in `problems`; it never hides another account's answer.
 pub fn launch_status(steam_roots: &[PathBuf], app_id: &str) -> SteamLaunchStatus {
+    launch_status_in_home(steam_roots, app_id, dirs::home_dir().as_deref())
+}
+
+fn launch_status_in_home(
+    steam_roots: &[PathBuf],
+    app_id: &str,
+    home: Option<&Path>,
+) -> SteamLaunchStatus {
     let mut files = Vec::new();
     let mut problems = Vec::new();
     let mut configured = None;
@@ -163,7 +176,18 @@ pub fn launch_status(steam_roots: &[PathBuf], app_id: &str) -> SteamLaunchStatus
             }
         }
     }
-    SteamLaunchStatus::new(app_id.to_string(), configured, files, problems)
+    let mut status = SteamLaunchStatus::new(app_id.to_string(), configured, files, problems);
+    if let Some((first, rest)) = steam_roots.split_first() {
+        if let Some(sandbox) = SandboxedSteam::at(first, home) {
+            if rest
+                .iter()
+                .all(|root| SandboxedSteam::at(root, home) == Some(sandbox))
+            {
+                status.sandbox_warning = Some(sandbox.warning());
+            }
+        }
+    }
+    status
 }
 
 /// Whether launch options contain the wrapper and pass Steam's command through it.
@@ -229,6 +253,33 @@ mod tests {
         steam_tree(&root, "4242", "-windowed");
         let status = launch_status(std::slice::from_ref(&root), "4242");
         assert!(!status.wrapper_present);
+        assert_eq!(status.paste_text(), Some(WRAPPER_TEXT));
+    }
+
+    #[test]
+    fn sandboxed_steam_status_names_both_packages_and_withholds_paste_text() {
+        let home = tempfile::tempdir().unwrap();
+        for (layout, package) in [
+            ("snap/steam/123/.local/share/Steam", "Snap"),
+            (
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+                "Flatpak",
+            ),
+        ] {
+            let root = home.path().join(layout);
+            steam_tree(&root, "4242", "-windowed");
+            let status = launch_status_in_home(&[root], "4242", Some(home.path()));
+            let warning = status.sandbox_warning.as_deref().unwrap();
+            assert!(warning.contains(&format!("This Steam is the {package} version")));
+            assert!(warning.contains("sudo apt install steam-installer"));
+            assert!(warning.contains("other-launcher route"));
+            assert_eq!(status.paste_text(), None);
+        }
+
+        let native = home.path().join("archive/snap/steam/common/Steam");
+        steam_tree(&native, "4242", "-windowed");
+        let status = launch_status_in_home(&[native], "4242", Some(home.path()));
+        assert_eq!(status.sandbox_warning, None);
         assert_eq!(status.paste_text(), Some(WRAPPER_TEXT));
     }
 

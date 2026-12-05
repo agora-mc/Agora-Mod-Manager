@@ -1375,6 +1375,7 @@ mod tests {
             wrapper_present: true,
             files: Vec::new(),
             problems: Vec::new(),
+            sandbox_warning: None,
             launcher: "fake steam".into(),
         })));
         assert!(steam

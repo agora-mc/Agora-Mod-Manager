@@ -177,6 +177,9 @@ pub struct CatalogInstallRequest {
     /// Accept a file that differs from a curator pin or an earlier install. Never accepts a
     /// published hash that differs, and never overrides a framework refusal.
     pub install_anyway: bool,
+    /// Install despite a store or game version mismatch, as the user chose.
+    #[serde(default)]
+    pub ignore_compatibility: bool,
     /// Install although a required framework is unmet, as the user chose.
     pub allow_missing_frameworks: bool,
     /// Plan only: nothing is downloaded or stored. An unmet framework is named, not refused.
@@ -377,6 +380,7 @@ pub async fn games_catalog_install(
             instance_id: &request.instance_id,
             item: &item,
             install_anyway: request.install_anyway,
+            ignore_compatibility: request.ignore_compatibility,
             allow_missing_frameworks: request.allow_missing_frameworks,
             dry_run: request.dry_run,
             file,
