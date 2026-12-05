@@ -44,6 +44,10 @@ pub use agora_game_api::stable_version_json;
 /// Uses the [`HttpClients`] category system: Modrinth URLs use the Modrinth
 /// category; all others (GitHub, objects.githubusercontent, etc.) use GitHub.
 ///
+/// A mod artifact is a release *file*, not an API reply, so it is read under
+/// [`http_client::checked_get_asset_bytes`]: GitHub's 10 MiB document cap would refuse most mods
+/// a maintainer publishes, while GitHub itself allows a 2 GiB asset.
+///
 /// Picking a category is not authorization. Whichever category is chosen, the
 /// host still has to survive that category's allowlist along with every other
 /// URL gate, so a lookalike host such as `modrinth.com.attacker.example` is
@@ -62,7 +66,7 @@ pub async fn download_mod_bytes(clients: &HttpClients, url: &str) -> LauncherRes
     } else {
         ClientCategory::GitHub
     };
-    http_client::checked_get_bytes(clients, category, url).await
+    http_client::checked_get_asset_bytes(clients, category, url).await
 }
 
 /// Download a registry-pinned artifact (SHA-256 pinned by the curator in the

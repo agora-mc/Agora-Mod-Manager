@@ -343,6 +343,11 @@
   - **Spec:** §18.1
   - **Acceptance:** `cargo test` and `pytest` pass; E2E test creates an instance and launches.
 
+- [ ] **Stream mod downloads to disk instead of into a `Vec<u8>`**
+  - **Short:** `http_client` reads a whole response body into memory, so a 218 MB mod holds 218 MB of RAM from its first byte until it has been written to the scratch file a catalog install imports from.
+  - **Detail:** `read_capped` (`crates/agora-core/src/http_client.rs`) bounds the body by a size cap but still returns `Vec<u8>`, and `catalog_install` then writes that buffer to a `ScratchDir` file. Hashing while the bytes stream to the destination file would make peak memory independent of the file's size. It has to keep the `ERR_RESPONSE_TOO_LARGE` refusal ahead of the body and the progress callback working, and it changes public signatures (`checked_get_bytes`, `HostDownload`), so it is its own item.
+  - **Acceptance:** Installing a 218 MB GitHub release asset peaks well under the file's size in RSS, an over-cap file is still refused before its body is read, and the installed file's SHA-256 verification is unchanged.
+
 ---
 
 ## Deferred 

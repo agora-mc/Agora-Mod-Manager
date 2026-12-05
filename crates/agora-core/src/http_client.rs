@@ -240,6 +240,65 @@ const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connection setup budget for a bulk transfer.
 const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The most Agora will read from one GitHub release asset.
+///
+/// GitHub's own limit for a single release asset, so nothing a maintainer can legitimately upload
+/// is left undownloadable. It is separate from the category's cap because one category carries two
+/// kinds of reply: API documents, which are small, and the files a player installs, which are not.
+const RELEASE_ASSET_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Which size cap a response is read under.
+///
+/// A category's cap is sized for what that category mostly carries, and it is a security bound on
+/// a category rather than on a call: a caller cannot widen it. The one place where one category
+/// legitimately carries both a small document and a large file is GitHub, whose API and release
+/// assets share it. So the kind of response is named at the call site, and only the asset kind gets
+/// the larger cap — GitHub API and auth replies keep the category's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeCap {
+    /// The category's cap: an API reply, metadata, a document.
+    Category,
+    /// A file the player asked to install. Only GitHub raises it; every other category a file
+    /// download reaches is already sized for files, and keeps its own cap.
+    ReleaseAsset,
+}
+
+impl SizeCap {
+    fn max_bytes(self, category: ClientCategory) -> u64 {
+        match self {
+            SizeCap::Category => category.max_response_bytes().unwrap_or(10 * 1024 * 1024),
+            SizeCap::ReleaseAsset => match category {
+                ClientCategory::GitHub => RELEASE_ASSET_MAX_BYTES,
+                other => other.max_response_bytes().unwrap_or(10 * 1024 * 1024),
+            },
+        }
+    }
+}
+
+/// The refusal a size cap produces, in the terms a player can act on: how big the file is and how
+/// big Agora's limit is, rather than a byte count they cannot weigh.
+fn too_large(category: ClientCategory, limit: u64, size: Option<u64>) -> LauncherError {
+    let from = match category {
+        ClientCategory::GitHub => " from GitHub",
+        ClientCategory::Modrinth => " from Modrinth",
+        _ => "",
+    };
+    let limit = crate::game_tool_swap::human_bytes(limit);
+    let message = match size {
+        Some(size) => format!(
+            "This file is {}; Agora downloads files up to {limit}{from}.",
+            crate::game_tool_swap::human_bytes(size)
+        ),
+        None => format!(
+            "Agora stopped this download once it passed the {limit} limit for a file{from}."
+        ),
+    };
+    LauncherError::Generic {
+        code: "ERR_RESPONSE_TOO_LARGE".into(),
+        message,
+    }
+}
+
 impl ClientCategory {
     /// Every category, exactly once.
     ///
@@ -299,15 +358,24 @@ impl ClientCategory {
                 | ClientCategory::Registry
                 | ClientCategory::JavaRuntime
                 | ClientCategory::Modpack
+                // GitHub serves release assets — the files a player installs — from the same
+                // category as its API. A whole-exchange deadline kills a healthy 99 MB download
+                // at 30 seconds, so the asset side needs stalls-bounded time like any download.
+                | ClientCategory::GitHub
                 | ClientCategory::PinnedArtifact
                 | ClientCategory::ConsentedContent
                 | ClientCategory::PluginPackage
         )
     }
 
+    /// The largest body this category can be asked to fetch, which its transfer ceiling must cover.
+    fn max_transfer_bytes(&self) -> u64 {
+        SizeCap::ReleaseAsset.max_bytes(*self)
+    }
+
     fn time_budget(&self) -> TimeBudget {
         if self.is_bulk_transfer() {
-            let cap = self.max_response_bytes().unwrap_or(0);
+            let cap = self.max_transfer_bytes();
             let derived = Duration::from_secs(cap / TRANSFER_FLOOR_BYTES_PER_SEC);
             return TimeBudget::Transfer {
                 connect: TRANSFER_CONNECT_TIMEOUT,
@@ -1500,6 +1568,29 @@ pub async fn checked_get_bytes(
         category,
         url,
         HostPolicy::Allowlist,
+        SizeCap::Category,
+        |_downloaded, _total| {},
+    )
+    .await
+}
+
+/// Download a file the player asked to install, under the release-asset size cap.
+///
+/// Everything else is [`checked_get_bytes`]: the same URL policy, the same gate, the same
+/// per-hop redirect re-validation, the same body bound. What differs is the cap, because one
+/// category carries both API documents and the files a player installs, and a document-sized cap
+/// applied to a file refuses downloads GitHub itself allows.
+pub async fn checked_get_asset_bytes(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+) -> LauncherResult<Vec<u8>> {
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        HostPolicy::Allowlist,
+        SizeCap::ReleaseAsset,
         |_downloaded, _total| {},
     )
     .await
@@ -1515,7 +1606,15 @@ pub async fn checked_get_bytes_with_policy(
     url: &str,
     policy: HostPolicy<'_>,
 ) -> LauncherResult<Vec<u8>> {
-    checked_get_bytes_inner(clients, category, url, policy, |_downloaded, _total| {}).await
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        policy,
+        SizeCap::Category,
+        |_downloaded, _total| {},
+    )
+    .await
 }
 
 /// Download bytes while reporting cumulative body progress after each chunk.
@@ -1531,7 +1630,15 @@ pub async fn checked_get_bytes_with_progress<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    checked_get_bytes_inner(clients, category, url, HostPolicy::Allowlist, on_progress).await
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        HostPolicy::Allowlist,
+        SizeCap::Category,
+        on_progress,
+    )
+    .await
 }
 
 async fn checked_get_bytes_inner<F>(
@@ -1539,6 +1646,7 @@ async fn checked_get_bytes_inner<F>(
     category: ClientCategory,
     url: &str,
     policy: HostPolicy<'_>,
+    kind: SizeCap,
     mut on_progress: F,
 ) -> LauncherResult<Vec<u8>>
 where
@@ -1558,35 +1666,46 @@ where
         });
     }
 
-    let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024) as usize;
+    read_capped(
+        &mut response,
+        category,
+        kind.max_bytes(category),
+        &mut on_progress,
+    )
+    .await
+}
 
-    // Pre-check content-length header if available (fast reject).
-    if let Some(cl) = response.content_length() {
-        if cl as usize > max {
-            return Err(LauncherError::Generic {
-                code: "ERR_RESPONSE_TOO_LARGE".into(),
-                message: format!("Content-Length {cl} exceeds maximum {max}"),
-            });
-        }
+/// Read a response body, refusing more than `limit` bytes.
+///
+/// The refusal happens before the body when the length is declared, and as soon as the bytes read
+/// pass the limit when it is not — so a host that lies about, or omits, its length is still bounded
+/// by what has actually arrived.
+async fn read_capped<F>(
+    response: &mut reqwest::Response,
+    category: ClientCategory,
+    limit: u64,
+    on_progress: &mut F,
+) -> LauncherResult<Vec<u8>>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let content_length = response.content_length();
+    if content_length.is_some_and(|declared| declared > limit) {
+        return Err(too_large(category, limit, content_length));
     }
 
-    let cap = response.content_length().unwrap_or(0).min(max as u64) as usize;
-    let mut data = Vec::with_capacity(cap);
-    let mut total = 0usize;
-    let content_length = response.content_length();
+    let mut data = Vec::with_capacity(content_length.unwrap_or(0).min(limit) as usize);
+    let mut total = 0u64;
     on_progress(0, content_length);
     loop {
         let chunk = response.chunk().await.map_err(transport_failure_from)?;
         let Some(chunk) = chunk else { break };
-        total = total.saturating_add(chunk.len());
-        if total > max {
-            return Err(LauncherError::Generic {
-                code: "ERR_RESPONSE_TOO_LARGE".into(),
-                message: format!("Response exceeds {max} bytes (read {total})"),
-            });
+        total = total.saturating_add(chunk.len() as u64);
+        if total > limit {
+            return Err(too_large(category, limit, None));
         }
         data.extend_from_slice(&chunk);
-        on_progress(total as u64, content_length);
+        on_progress(total, content_length);
     }
     Ok(data)
 }
@@ -1599,37 +1718,24 @@ pub async fn checked_response_bytes(
     checked_response_bytes_with_cap(response, category, None).await
 }
 
+/// Read an already-validated response, with a caller's cap on top of the category's.
+///
+/// The caller's cap can tighten the category's limit, never widen it: a plugin or an adapter that
+/// asks for more than the category allows is held to the category's own.
 pub(crate) async fn checked_response_bytes_with_cap(
     mut response: reqwest::Response,
     category: ClientCategory,
     cap: Option<u64>,
 ) -> LauncherResult<Vec<u8>> {
-    let category_max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024);
-    let max = cap.unwrap_or(category_max).min(category_max) as usize;
-    if response
-        .content_length()
-        .is_some_and(|length| length as usize > max)
-    {
-        return Err(LauncherError::Generic {
-            code: "ERR_RESPONSE_TOO_LARGE".into(),
-            message: format!("Content-Length exceeds maximum {max}"),
-        });
-    }
-    let mut data = Vec::new();
-    let mut total = 0usize;
-    loop {
-        let chunk = response.chunk().await.map_err(transport_failure_from)?;
-        let Some(chunk) = chunk else { break };
-        total = total.saturating_add(chunk.len());
-        if total > max {
-            return Err(LauncherError::Generic {
-                code: "ERR_RESPONSE_TOO_LARGE".into(),
-                message: format!("Response exceeds {max} bytes"),
-            });
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
+    let category_max = SizeCap::Category.max_bytes(category);
+    let limit = cap.map_or(category_max, |cap| cap.min(category_max));
+    read_capped(
+        &mut response,
+        category,
+        limit,
+        &mut |_downloaded, _total| {},
+    )
+    .await
 }
 
 /// Read a checked response as UTF-8 with the category size limit.
@@ -1968,7 +2074,7 @@ mod tests {
                     assert!(idle < total, "{category:?} idle budget exceeds its ceiling");
                     // The ceiling must allow the whole size cap to arrive at
                     // the documented floor throughput.
-                    let cap = category.max_response_bytes().unwrap_or(0);
+                    let cap = category.max_transfer_bytes();
                     let needed = Duration::from_secs(cap / TRANSFER_FLOOR_BYTES_PER_SEC);
                     assert!(
                         total >= needed,
@@ -2658,5 +2764,200 @@ mod transport_failure_tests {
         assert!(!described.contains("SECRET-TOKEN"), "{described}");
         assert!(!described.contains("127.0.0.1"), "{described}");
         assert!(described.starts_with("could not connect"), "{described}");
+    }
+}
+
+/// Size caps per kind of reply, read over a loopback fixture.
+///
+/// A category's cap is a bound on the category, so the interesting cases are the two GitHub
+/// answers that share it: an API document, which stays small, and a release asset, which is the
+/// file a player installs and which GitHub itself allows to be 2 GiB.
+#[cfg(test)]
+mod size_cap_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// A loopback server that answers the one request it receives with whatever `answer` writes,
+    /// then closes. The response is a real one on a real socket, so the reader under test is the
+    /// shipped one; nothing here reaches the network.
+    fn serve(answer: impl FnOnce(&mut TcpStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            read_request_head(&mut stream);
+            answer(&mut stream);
+        });
+        url
+    }
+
+    /// Consume the request head, so the client is never writing into a socket nobody reads.
+    fn read_request_head(stream: &mut TcpStream) {
+        let mut seen = Vec::new();
+        let mut byte = [0u8; 1];
+        while !seen.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => seen.push(byte[0]),
+                _ => return,
+            }
+        }
+    }
+
+    /// The response the fixture wrote, as the reader receives it.
+    ///
+    /// A plain client: the URL policy that guards a real request (scheme, port, host, DNS) has its
+    /// own tests, and letting an HTTPS-only category reach a loopback fixture would need TLS.
+    async fn fetch(url: &str) -> reqwest::Response {
+        reqwest::Client::new().get(url).send().await.unwrap()
+    }
+
+    /// Write a body of `len` bytes in pieces, so a slow reader is never overrun.
+    fn write_body(stream: &mut TcpStream, head: &str, len: u64) {
+        stream.write_all(head.as_bytes()).unwrap();
+        let block = vec![b'x'; 64 * 1024];
+        let mut written = 0;
+        while written < len {
+            let take = (len - written).min(block.len() as u64) as usize;
+            let _ = stream.write_all(&block[..take]);
+            written += take as u64;
+        }
+    }
+
+    fn length_headed(len: u64) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+    }
+
+    #[tokio::test]
+    async fn a_github_release_asset_of_12_mib_is_read() {
+        let url = serve(|stream| write_body(stream, &length_headed(12 * MIB), 12 * MIB));
+        let mut response = fetch(&url).await;
+        let limit = SizeCap::ReleaseAsset.max_bytes(ClientCategory::GitHub);
+        let bytes = read_capped(
+            &mut response,
+            ClientCategory::GitHub,
+            limit,
+            &mut |_downloaded, _total| {},
+        )
+        .await
+        .expect("GitHub allows a 12 MiB release asset, so Agora must download one");
+        assert_eq!(bytes.len() as u64, 12 * MIB);
+    }
+
+    #[tokio::test]
+    async fn a_github_api_reply_over_10_mib_is_still_refused() {
+        let url = serve(|stream| write_body(stream, &length_headed(12 * MIB), 12 * MIB));
+        let response = fetch(&url).await;
+        let error = checked_response_bytes(response, ClientCategory::GitHub)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_RESPONSE_TOO_LARGE", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "This file is 12 MB; Agora downloads files up to 10 MB from GitHub."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_asset_over_the_cap_is_refused_before_its_body() {
+        // Declares 3 GiB and sends nothing: a reader that tried the body would end in a transport
+        // failure (the connection closes short of the declared length), not in a size refusal.
+        let url = serve(|stream| {
+            stream
+                .write_all(length_headed(3 * 1024 * MIB).as_bytes())
+                .unwrap();
+        });
+        let mut response = fetch(&url).await;
+        let limit = SizeCap::ReleaseAsset.max_bytes(ClientCategory::GitHub);
+        let error = read_capped(
+            &mut response,
+            ClientCategory::GitHub,
+            limit,
+            &mut |_downloaded, _total| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "ERR_RESPONSE_TOO_LARGE", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "This file is 3.0 GB; Agora downloads files up to 2.0 GB from GitHub."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_streams_past_the_cap_without_a_length_is_refused() {
+        // 11 MiB, declared by the chunked framing only: a host that sends no Content-Length is
+        // still bounded by what has actually arrived, not by a number it did not give.
+        let url = serve(|stream| {
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let frame = vec![b'x'; MIB as usize];
+            for _ in 0..11 {
+                let _ = write!(stream, "{:x}\r\n", frame.len());
+                let _ = stream.write_all(&frame);
+                let _ = stream.write_all(b"\r\n");
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        let response = fetch(&url).await;
+        assert_eq!(
+            response.content_length(),
+            None,
+            "premise: no declared length"
+        );
+        let error = checked_response_bytes(response, ClientCategory::GitHub)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_RESPONSE_TOO_LARGE", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Agora stopped this download once it passed the 10 MB limit for a file from GitHub."
+        );
+    }
+
+    /// Only GitHub serves both kinds from one category, so only GitHub's asset cap differs.
+    #[test]
+    fn only_a_github_asset_gets_the_larger_cap() {
+        assert_eq!(
+            SizeCap::Category.max_bytes(ClientCategory::GitHub),
+            10 * MIB
+        );
+        assert_eq!(
+            SizeCap::ReleaseAsset.max_bytes(ClientCategory::GitHub),
+            RELEASE_ASSET_MAX_BYTES
+        );
+        for category in ClientCategory::ALL {
+            if category == ClientCategory::GitHub {
+                continue;
+            }
+            assert_eq!(
+                SizeCap::ReleaseAsset.max_bytes(category),
+                SizeCap::Category.max_bytes(category),
+                "{category:?}: naming a download an asset changes no other category's cap"
+            );
+        }
+    }
+
+    /// The cap is only half the bound: a 218 MB asset is 14 minutes at the transfer floor, which a
+    /// 30-second whole-exchange deadline would cut off whatever the cap says.
+    #[test]
+    fn github_assets_are_bounded_by_stalls_not_by_wall_clock() {
+        assert!(ClientCategory::GitHub.is_bulk_transfer());
+        match ClientCategory::GitHub.time_budget() {
+            TimeBudget::Transfer { idle, total, .. } => {
+                let needed =
+                    Duration::from_secs(RELEASE_ASSET_MAX_BYTES / TRANSFER_FLOOR_BYTES_PER_SEC);
+                assert!(total >= needed, "GitHub cannot fetch a {RELEASE_ASSET_MAX_BYTES} byte asset: {total:?} < {needed:?}");
+                assert!(idle < total, "a stalled GitHub asset is never cut off");
+            }
+            TimeBudget::Request { total } => {
+                panic!("a GitHub asset download has a whole-exchange deadline of {total:?}")
+            }
+        }
     }
 }
