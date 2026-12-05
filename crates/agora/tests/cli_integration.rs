@@ -5966,7 +5966,13 @@ fn games_discover_names_each_install_id() {
         .find(|entry| entry["install_id"] == install_id.as_str())
         .unwrap_or_else(|| panic!("--json must carry the install id: {discover_json}"));
     assert_eq!(found["store"], "direct");
-    assert_eq!(found["location"], folder.to_str().unwrap());
+    // The same folder, however it is spelled: Windows CI's temp folder has an 8.3 short name
+    // (RUNNER~1) that Agora prints in full, and macOS's /var is /private/var.
+    let location = std::path::PathBuf::from(found["location"].as_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(&location).unwrap(),
+        std::fs::canonicalize(&folder).unwrap()
+    );
 }
 
 /// Two folders of the same game fit a game id equally well, so it is refused and each install is
@@ -6013,8 +6019,12 @@ fn games_instance_create_refuses_a_game_id_when_several_installs_fit() {
         assert!(said.contains(id), "the refusal names {id}: {said}");
     }
     for (folder, version) in [(&first, "1.6.1170.0"), (&second, "1.5.97.0")] {
+        // The folder by its own name on the line that lists it (its parent's spelling differs on
+        // CI: an 8.3 short name on Windows, /private/var on macOS).
+        let name = folder.file_name().unwrap().to_str().unwrap();
         assert!(
-            said.contains(folder.to_str().unwrap()),
+            said.lines()
+                .any(|line| line.contains(&format!("{name} ({version})"))),
             "the refusal names the folder {}: {said}",
             folder.display()
         );
