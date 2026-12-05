@@ -90,6 +90,8 @@ export function BasesSection({ gameId, gameName, frame }: BasesSectionProps) {
       tone: 'danger',
     });
     if (!ok) return;
+    // A new answer replaces the last one: an offer for another base must not outlive it.
+    setOfflineOffer(null);
     try {
       const reply = await removeBase(baseId);
       setOfflineOffer(null);
