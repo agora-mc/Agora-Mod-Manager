@@ -408,9 +408,15 @@ mod tests {
         // One entry passes the limit on its own, so every entry after the first rotates.
         let log = log(tmp.path(), 50);
         let mut first = log.start("2026-12-03T19:10:11Z");
-        first.line("instance", "first, long enough to pass the limit on its own");
+        first.line(
+            "instance",
+            "first, long enough to pass the limit on its own",
+        );
         let mut second = log.start("2026-12-03T19:11:00Z");
-        second.line("instance", "second, long enough to pass the limit on its own");
+        second.line(
+            "instance",
+            "second, long enough to pass the limit on its own",
+        );
         let mut third = log.start("2026-12-03T19:12:00Z");
         third.line("instance", "third");
         let rotated = std::fs::read_to_string(log.path().with_extension("log.1")).unwrap();

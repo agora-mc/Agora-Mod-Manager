@@ -1,0 +1,30 @@
+# AppArmor profile for Agora's Linux game view.
+#
+# Ubuntu 24.04 and later ship `kernel.apparmor_restrict_unprivileged_userns=1`: a program without a
+# profile of its own gets no mount rights in a user namespace, so `agora games wrap` cannot mount
+# the instance's view over the game folder and the game runs without the instance's mods. This
+# profile grants only that namespace (`userns,`) and is otherwise unconfined, exactly like the
+# per-application profiles Ubuntu ships for `code` and `steam`.
+#
+# Install it, and read `docs/CLI.md` (Linux setup) for the same steps with the reasons:
+#
+#   sudo cp packaging/linux/apparmor/agora /etc/apparmor.d/agora
+#   sudo apparmor_parser -r /etc/apparmor.d/agora
+#
+# The path below must be the `agora` binary Steam runs. `/usr/bin/agora` is the path the Linux
+# packages install; a development or `cargo install` copy lives elsewhere (for example
+# `~/.cargo/bin/agora`), and this file's two paths must be changed to match it. Check with
+# `which agora`.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+@{exec_path}=/usr/bin/agora
+
+profile agora @{exec_path} flags=(unconfined) {
+  userns,
+  @{exec_path} mr,
+
+  # Site-specific additions and overrides.
+  include if exists <local/agora>
+}

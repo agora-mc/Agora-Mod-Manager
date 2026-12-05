@@ -251,7 +251,10 @@ fn a_run_no_instance_chose_is_recorded_on_the_games_only_instance() {
         Some(agora_core::game_wrap::NO_PENDING_SINGLE_INSTANCE)
     );
     assert!(record.entry.contains("instance: none,"), "{}", record.entry);
-    assert_eq!(record.at, wrap_log::entries(&h.ctx.paths.wrap_log_path(), 1)[0].at);
+    assert_eq!(
+        record.at,
+        wrap_log::entries(&h.ctx.paths.wrap_log_path(), 1)[0].at
+    );
 }
 
 #[test]
@@ -279,7 +282,10 @@ fn a_run_that_chose_an_instance_records_that_it_did_not_apply_the_mods() {
     let record = wrap_log::read_last_launch(&h.ctx, "skyrim-one")
         .expect("the run is recorded on the instance it was for");
     assert!(!record.mods_applied);
-    assert_eq!(record.note.as_deref(), Some("the player chose --without-mods"));
+    assert_eq!(
+        record.note.as_deref(),
+        Some("the player chose --without-mods")
+    );
     assert!(
         record
             .entry
@@ -336,7 +342,10 @@ fn the_record_is_read_back_unchanged() {
         entry: "2026-12-03T19:10:11Z agora games wrap\n  instance: 'skyrim-one'\n".into(),
     };
     wrap_log::write_last_launch(&h.ctx, "skyrim-one", &record);
-    assert_eq!(wrap_log::read_last_launch(&h.ctx, "skyrim-one"), Some(record));
+    assert_eq!(
+        wrap_log::read_last_launch(&h.ctx, "skyrim-one"),
+        Some(record)
+    );
     // Beside the instance, in its own logs folder, and nowhere else.
     assert_eq!(
         wrap_log::last_launch_path(&h.ctx, "skyrim-one").unwrap(),

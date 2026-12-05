@@ -303,6 +303,7 @@ classified as a base game, add-on or tool (MASTER_SPEC §26.3), and manages pinn
 | `agora games instance check <id>` | Check the framework files of an instance against its game's version, without deploying or launching anything. It also names any framework a catalog mod in the instance needs and does not have, as a warning that does not change the exit code (`requirement_findings` in `--json`). It prints each finding (what the game has, what it needs, the repair) and exits 1 when a framework was built for another version. A rule that cannot be checked (a bad game definition) is listed as a warning and does not fail the check, and a launch never refuses for it. It makes the same check a launch makes; `--json` prints `status` (`ok`, `warnings` or `findings`) and the `findings`. For a pinned instance of a game with a plugin list it also checks the plugin load order, lists its findings (`--json`: `load_order_findings`), and exits 1 for the ones a launch refuses. It also lists the tool output that is `stale` or `unknown` (`--json`: `generated_findings`) as warnings, which never change the exit code, and the game's declared INI-setting warnings (for Skyrim, `uGridsToLoad` and `uExterior Cell Buffer`), which are also only warnings. Warnings from the game's own plugin are listed last (`--json`: `diagnostics`): for example an SKSE plugin built for another game version, or a plugin whose header needs game 1.6.1130 or later. They are warnings, so they never change the exit code |
 | `agora games wrap <command...>` | The Linux wrapper for Steam launch options and external launcher command prefixes. It takes a matching pending launch from the last two minutes, then falls back to the default instance for Steam store games. With no chosen instance it runs the command untouched and says why on standard error. When the instance's deployed view has a launch alternative whose condition holds (SKSE's `skse64_loader.exe`), it replaces the game executable in Steam's command with that loader from the same folder and prints one line saying so; the Proton wrapper, its arguments and everything else Steam passed are left alone. A `--plain` launch is recorded in the pending launch, so no loader is substituted; if no argument names the game's executable (declared by the game definition, case-insensitively, with launcher variants such as `SkyrimSELauncher.exe` handled), the command runs untouched with the reason on standard error. It opens the session in the ledger, mounts the instance's view over the game's install folder, bind-mounts the instance's per-user files inside the detected Wine or Proton prefix, waits, closes the session and diagnoses it like `games instance launch --wait`. A view that cannot mount falls back to links or copies when it can do so safely. It exits with the game's exit code (MASTER_SPEC §26.5) |
 | `agora games instance default <id>` | Make an instance its Steam store game's default, so `agora games wrap` picks it when Steam starts the game without a pending launch. The choice is per game |
+| `agora games wrap-log [--lines N]` | Print the last `N` wrapper runs (default 3) and the log's path. Steam throws a game's standard error away, so this is where `agora games wrap` explains itself: the command it was given, which instance it chose and how, the route, whether the view mounted, the loader it substituted, the exit code, and any error. With `--json` it prints the path and the entries as JSON. A data folder with no wrapper run yet prints `Agora has not wrapped a game yet.` and exits 0 |
 | `agora games instance set-deployment <id> virtual\|links\|copies\|auto` | Choose how an instance is deployed and run: under the virtual file system, from hardlinks, or from copies. On Windows the virtual rung is Agora's injected copy-on-write VFS; on Linux it is an overlayfs view (see **Deployment on Linux** below). `auto` clears the choice. A launch always asks before stepping down from the virtual file system, whatever is chosen (see `launch`) |
 | `agora games instance delete <id> [--force]` | Delete a game instance and its folder. It refuses while a session for the instance is starting or running. `--force` deletes even when the instance's base record cannot be read: the instance folder goes, while a deployed game folder Agora cannot prove is the instance's is left in place and named |
 | `agora games instance rename <id> <name>` | Give an instance a new name. Its ID and folder stay the same |
@@ -394,6 +395,55 @@ chain as Windows. Per-user files are bind-mounted from the instance's copies ins
 so the real files are never swapped or changed in the namespace. A shortcut or external-launcher
 run with per-user mappings requires the namespace to mount. The wrapper refuses to run if the
 mount fails in that case because the swap journal can only recover store-derived paths.
+
+**Ubuntu 24.04 and later: the AppArmor profile.** Ubuntu sets
+`kernel.apparmor_restrict_unprivileged_userns=1`, which means a program without an AppArmor profile
+of its own gets no mount rights in a user namespace. Without the profile below, the namespace fails
+with a permission error and Agora runs the game from linked files instead of the view — which still
+works, but the wrapper cannot bind the instance's per-user files inside the namespace, so it
+refuses a shortcut or external-launcher run that needs them. Agora names this cause in the wrap log,
+in the step-down message and on the instance's last-launch line. Install the profile once:
+
+```bash
+sudo cp packaging/linux/apparmor/agora /etc/apparmor.d/agora
+sudo apparmor_parser -r /etc/apparmor.d/agora
+```
+
+The profile is unconfined except for `userns,`, the same shape as Ubuntu's own per-application
+profiles for `code` and `steam`, and it is at
+[`packaging/linux/apparmor/agora`](../packaging/linux/apparmor/agora). It names the `agora` binary
+at `/usr/bin/agora`, which is where the Linux packages install it: if your copy lives elsewhere
+(a development build, or `cargo install`, which puts it in `~/.cargo/bin`), change the two paths in
+`/etc/apparmor.d/agora` to match `which agora` before loading it. Check that the kernel really did
+restrict it with `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` (`1` means it does),
+and that the profile loaded with `sudo apparmor_parser -r -W /etc/apparmor.d/agora` (a syntax error
+is reported there and nothing changes).
+
+**What the wrapper did: the wrap log.** Every `agora games wrap` run appends one entry to
+`logs/wrap.log` in Agora's data folder (`agora paths` prints it), whether it mounted the view, ran
+the game from linked files, or ran it untouched. An entry starts with an RFC 3339 timestamp and then
+one line per fact: the command Steam passed (program name and argument count, then the arguments),
+which instance was chosen and how (a pending launch and its age, the game's default instance, or
+none and why), the route (Steam store app, Steam shortcut, another launcher), the result (the view
+mounted, the step down and its reason, or the game run untouched and its reason), the loader that
+replaced the game's executable or why none did, the game's exit code, and any error with its
+message. Everything the wrapper prints on standard error is in the entry too, so a launch Steam
+started leaves the same account in both places. The file is rotated once past 1 MiB: the old one
+becomes `wrap.log.1` (replacing an older `wrap.log.1`) and a new file is started. A log that cannot
+be written never stops a game; the wrapper says so once on standard error.
+
+```bash
+agora games wrap-log            # the last three runs, and the log's path
+agora games wrap-log --lines 10 # the last ten
+agora games wrap-log --json     # the path and the entries as JSON
+```
+
+The instance page in the desktop app shows the same outcome for the last launch through the
+wrapper, as one line: `Last launch: with your mods (Linux view).`, `Last launch: with your mods, from
+linked files: <why>.` after a step down, or `Last launch: without your mods: <why>.` Its
+**Show details** opens that run's whole log entry. It is shown on Linux only, and only after a
+launch through the wrapper. The same outcome is recorded beside the instance, in
+`instances/<id>/logs/last-wrap.json`, with whether the mods were applied and the reason.
 
 **Steam on Linux.** Set the game's Steam Properties → Launch Options to
 `agora games wrap %command%`. Run `agora games instance launch <id>` in Agora. It records the

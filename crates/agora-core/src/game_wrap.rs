@@ -2082,7 +2082,11 @@ impl WrapReport {
             Some((program, args)) => {
                 entry.line(
                     "command",
-                    format!("{}, {} argument(s)", command_program_name(program), args.len()),
+                    format!(
+                        "{}, {} argument(s)",
+                        command_program_name(program),
+                        args.len()
+                    ),
                 );
                 entry.line("arguments", quoted_arguments(args));
             }
@@ -2139,7 +2143,9 @@ impl WrapReport {
                 ..
             }) => {
                 match stepped_down {
-                    Some(reason) => self.line("result", format!("stepped down to {mechanism}: {reason}")),
+                    Some(reason) => {
+                        self.line("result", format!("stepped down to {mechanism}: {reason}"))
+                    }
                     None => self.line("result", format!("view mounted ({mechanism})")),
                 }
                 if let Some(error) = restore_error {
@@ -2232,7 +2238,8 @@ fn exit_text(exit_code: Option<i32>) -> String {
 struct WrapSession<'a> {
     id: Option<&'a str>,
     prefix: Option<&'a Path>,
-}#[allow(clippy::too_many_arguments)]
+}
+#[allow(clippy::too_many_arguments)]
 fn finish_session(
     ctx: &Ctx,
     live: &LivePacks<'_>,
