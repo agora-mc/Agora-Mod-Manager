@@ -1,0 +1,23 @@
+{
+  "entries": [
+    {
+      "id": "skyui",
+      "name": "SkyUI",
+      "author": "SkyUI Team",
+      "description": "A better interface for Skyrim.",
+      "downloadStrategy": "manual_link",
+      "status": "published",
+      "pageUrl": "https://example.invalid/skyui",
+      "compatibility": [
+        {
+          "stores": ["steam"],
+          "gameVersions": ["1.6.1170"],
+          "requires": [{ "framework": "skse", "name": "SKSE", "minVersion": "2.2.6" }],
+          "asset": "SkyUI_5_2_SE",
+          "downloadHint": "Pick the file named SkyUI_5_2_SE."
+        }
+      ]
+    }
+  ],
+  "instances": [{ "instanceId": "sky-1", "name": "Skyrim One" }]
+}

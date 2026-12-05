@@ -491,3 +491,19 @@ describe('instance images', () => {
     expect(invokeMock).toHaveBeenCalledWith('games_instance_set_icon', { instanceId: 'grounded-1', sourcePath: 'D:/a.gif' });
   });
 });
+
+describe('the pages parse what the desktop commands really send', () => {
+  it('lists the instances of a game from fixtures/instance-list.json (pinned by a Rust test)', async () => {
+    const reply = JSON.parse(readFileSync(resolve(process.cwd(), 'src/features/games/instances/fixtures/instance-list.json'), 'utf8'));
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValueOnce(reply);
+    await expect(listGameInstances('skyrim-se')).resolves.toEqual(reply);
+  });
+
+  it('opens an instance page from fixtures/instance-detail.json (pinned by a Rust test)', async () => {
+    const reply = JSON.parse(readFileSync(resolve(process.cwd(), 'src/features/games/instances/fixtures/instance-detail.json'), 'utf8'));
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValueOnce(reply);
+    await expect(getGameInstance('sky-1')).resolves.toEqual(reply);
+  });
+});

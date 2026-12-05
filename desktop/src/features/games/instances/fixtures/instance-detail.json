@@ -1,0 +1,29 @@
+{
+  "instanceId": "sky-1",
+  "gameId": "skyrim-se",
+  "gameName": "Skyrim Special Edition",
+  "name": "Skyrim One",
+  "pinned": true,
+  "store": "steam",
+  "version": "1.6.1170",
+  "build": null,
+  "baseId": "base-sky-1",
+  "installId": null,
+  "unpinnedReason": null,
+  "deployment": "virtual",
+  "saves": "shared",
+  "createdAt": "2026-11-01 09:00:00",
+  "lastLaunchedAt": "2026-11-30T18:00:00Z",
+  "lastPlayedAt": null,
+  "playTimeMs": 7200000,
+  "running": false,
+  "capabilities": {
+    "launch": true,
+    "stop": false,
+    "rename": true,
+    "clone": true,
+    "trash": true,
+    "openFolder": true,
+    "playTime": true
+  }
+}
