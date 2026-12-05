@@ -142,7 +142,7 @@ async fn resolve_file(
             loader: manifest.loader.clone(),
         })
         .await?;
-    let authorization = authorize_plan(ctx, &plan, &descriptor.download_hosts, allow_unverified)?;
+    let authorization = authorize_plan(ctx, &plan, &descriptor, allow_unverified)?;
     let InstallPlan::File(file) = plan else {
         return Err(LauncherError::Generic {
             code: "ERR_USE_PACK_INSTALL".into(),
@@ -424,7 +424,7 @@ pub(crate) fn authorize_pack_import(
     allow_unverified: bool,
 ) -> LauncherResult<crate::import::ProviderPackImport> {
     let descriptor = registry.usable(provider_id)?.descriptor();
-    let authorization = authorize_plan(ctx, &plan, &descriptor.download_hosts, allow_unverified)?;
+    let authorization = authorize_plan(ctx, &plan, &descriptor, allow_unverified)?;
     let plan = match plan {
         InstallPlan::Pack(pack) => crate::import::ProviderPackPlan::Pack(pack),
         InstallPlan::PackArchive(archive) => crate::import::ProviderPackPlan::Archive(archive),

@@ -230,7 +230,7 @@ pub fn get_volume_mount_root(path: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         let (probe, _) = unix_volume_probe(path)?;
-        let resolved = unix_resolved(probe)?;
+        let resolved = resolved(probe)?;
         unix_mount_root(&resolved, unix_device_id(&resolved)?, unix_device_id)
             .map(Path::to_path_buf)
     }
@@ -242,7 +242,11 @@ pub fn get_volume_mount_root(path: &Path) -> Option<PathBuf> {
 }
 
 /// `path` with its symlinks resolved, so device ids and mount roots are read from the real folder.
-#[cfg(unix)]
-pub(crate) fn unix_resolved(path: &Path) -> Option<PathBuf> {
-    path.canonicalize().ok()
+/// `None` when it cannot be resolved; callers treat that as "cannot tell which drive", never as a
+/// match.
+pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
+    let Ok(resolved) = path.canonicalize() else {
+        return None;
+    };
+    Some(resolved)
 }

@@ -13,6 +13,7 @@ use agora_plugin_api::provider::{
     SearchRequest, VersionsRequest, VersionsResponse,
 };
 use async_trait::async_trait;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct FakeFetcher(BTreeMap<String, Vec<u8>>);
@@ -256,7 +257,7 @@ fn fresh_archive_import_keeps_community_provider_identity() {
         "community/forest",
         "forest",
         plan,
-        false,
+        true,
     )
     .unwrap();
     let fetcher = FakeFetcher(BTreeMap::from([(url.into(), bytes)]));
@@ -285,6 +286,115 @@ fn fresh_archive_import_keeps_community_provider_identity() {
         .warnings
         .iter()
         .any(|warning| warning.contains("only an MD5 or SHA-1 digest")));
+}
+
+#[tokio::test]
+async fn out_of_scope_provider_archive_requires_explicit_acceptance_before_fetch() {
+    struct CountingFetcher {
+        requests: AtomicUsize,
+        archive: Vec<u8>,
+    }
+
+    impl PackFileFetcher for CountingFetcher {
+        fn fetch(&self, _: &str) -> Result<Vec<u8>, String> {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            Ok(self.archive.clone())
+        }
+    }
+
+    let (_root, ctx, _) = fixture();
+    let url = "https://files.example.org/pack.mrpack";
+    let archive = mrpack_bytes(
+        "Community Pack",
+        vec![],
+        vec![("overrides/config/pack.toml", b"pack = 1")],
+    );
+    let provider = Arc::new(FakeArchiveProvider {
+        id: "community/forest",
+        title: "Community Packs",
+        hosts: vec!["cdn.example.org".into()],
+        plan: Mutex::new(archive_plan("v1", "1.0.0", url, &archive)),
+    });
+    let registry = registry_with(provider);
+    let fetcher = Arc::new(CountingFetcher {
+        requests: AtomicUsize::new(0),
+        archive,
+    });
+    let service = PackService::new(ctx).with_file_fetcher(fetcher.clone());
+    let mut release = ProviderRelease {
+        provider: "community/forest".into(),
+        project: "forest".into(),
+        version: None,
+        allow_unverified: false,
+    };
+    let refused = service
+        .plan_provider_add("inst", &registry, release.clone())
+        .await;
+    assert_eq!(fetcher.requests.load(Ordering::Relaxed), 0);
+    let error = refused.err().expect("archive fetch must be refused");
+    assert_eq!(error.code(), "ERR_PROVIDER_ARCHIVE_HOST_UNDECLARED");
+    let message = error.to_string();
+    assert!(message.contains("files.example.org"));
+    assert!(message.contains("Community Packs"));
+
+    release.allow_unverified = true;
+    let review = service
+        .plan_provider_add("inst", &registry, release)
+        .await
+        .expect("explicit acceptance allows the archive fetch");
+    assert_eq!(fetcher.requests.load(Ordering::Relaxed), 1);
+    assert!(review
+        .warnings()
+        .iter()
+        .any(|w| w.contains("files.example.org")));
+}
+
+#[tokio::test]
+async fn same_version_provider_archive_changed_hash_warns_in_review() {
+    let (_root, ctx, _) = fixture();
+    let old_url = "https://cdn.modrinth.com/old.mrpack";
+    let new_url = "https://cdn.modrinth.com/new.mrpack";
+    let old = mrpack_bytes(
+        "Pack",
+        vec![],
+        vec![("overrides/config/pack.toml", b"v = 1")],
+    );
+    let new = mrpack_bytes(
+        "Pack",
+        vec![],
+        vec![("overrides/config/pack.toml", b"v = 2")],
+    );
+    let provider = FakeArchiveProvider::modrinth(archive_plan("v1", "1.0.0", old_url, &old));
+    let changed = archive_plan("v1", "1.0.0", new_url, &new);
+    let registry = registry_with(provider.clone());
+    let service = PackService::new(ctx).with_file_fetcher(Arc::new(FakeFetcher(BTreeMap::from([
+        (old_url.into(), old),
+        (new_url.into(), new),
+    ]))));
+    let added = service
+        .plan_provider_add(
+            "inst",
+            &registry,
+            ProviderRelease {
+                provider: "modrinth".into(),
+                project: "pack".into(),
+                version: None,
+                allow_unverified: false,
+            },
+        )
+        .await
+        .unwrap();
+    service.apply(&added).unwrap();
+    provider.set_plan(changed);
+    let updated = service
+        .plan_source_update("inst", &registry, &[], false, None)
+        .await
+        .unwrap();
+    assert!(!updated.preview().already_installed);
+    assert!(updated
+        .warnings()
+        .iter()
+        .any(|w| w.contains("changed this release without a new version")));
 }
 
 #[tokio::test]

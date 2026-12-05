@@ -678,6 +678,7 @@ error_codes! {
     ProviderNotactivated = "ERR_PROVIDER_NOTACTIVATED", Plugins, 1;
     ProviderNoDetail = "ERR_PROVIDER_NO_DETAIL", Plugins, 1;
     ProviderOperationfailed = "ERR_PROVIDER_OPERATIONFAILED", Plugins, 1;
+    ProviderArchiveHostUndeclared = "ERR_PROVIDER_ARCHIVE_HOST_UNDECLARED", Plugins, 1;
     ProviderPackChanged = "ERR_PROVIDER_PACK_CHANGED", Plugins, 1;
     ProviderPackIdentifier = "ERR_PROVIDER_PACK_IDENTIFIER", Plugins, 1;
     ProviderPackPath = "ERR_PROVIDER_PACK_PATH", Plugins, 1;

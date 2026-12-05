@@ -33,6 +33,7 @@ pub const INVALID_INPUT: &str = "invalid_input";
 pub const BASE_NOT_FOUND: &str = "base_not_found";
 /// Instances still use the base, so it is kept.
 pub const BASE_IN_USE: &str = "base_in_use";
+pub const BASE_OFFLINE: &str = "base_offline";
 /// The install is not in the current discovery, so there is nothing to build from.
 pub const INSTALL_NOT_FOUND: &str = "install_not_found";
 /// Agora cannot tell which exact version the install is.
@@ -82,8 +83,10 @@ pub struct BaseSummary {
     /// `linked` or `copied`.
     pub mode: String,
     pub location: String,
-    /// False when the base folder is gone. Instances on it cannot launch until it is rebuilt.
+    /// Whether the base folder is available now.
     pub present: bool,
+    pub state: BaseState,
+    pub offline_root: Option<game_base::OfflineBaseRoot>,
     pub file_count: usize,
     /// Files that are hardlinks into the store install. They take no extra disk space.
     pub linked_file_count: usize,
@@ -95,6 +98,14 @@ pub struct BaseSummary {
     pub created_unix_ms: i64,
     /// The instances pinned to this base. Removing the base is refused while this is not empty.
     pub used_by: Vec<BaseUser>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseState {
+    Present,
+    Missing,
+    Offline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -118,24 +129,24 @@ pub async fn games_base_list(
         let mut bases = Vec::new();
         let mut damaged = Vec::new();
         for entry in game_base::list_bases(&ctx.paths).map_err(base_error)? {
-            match entry {
-                BaseEntry::Readable(listing) => {
-                    if listing.manifest.runtime.game.as_str() != game_id {
-                        continue;
-                    }
-                    let pinning =
-                        game_base::instances_pinning_base(&ctx.paths, &listing.manifest.base_id)
-                            .map_err(base_error)?;
-                    let used_by = named_users(&pinning, &names);
-                    bases.push(summarize(&listing.manifest, listing.present, used_by));
-                }
+            let (manifest, present, offline_root) = match entry {
+                BaseEntry::Readable(listing) => (listing.manifest, listing.present, None),
+                BaseEntry::Offline(base) => (base.manifest, false, Some(base.root)),
                 BaseEntry::Damaged(record) => {
                     let pinning = game_base::instances_pinning_base(&ctx.paths, &record.base_id)
                         .map_err(base_error)?;
                     let used_by = named_users(&pinning, &names);
                     damaged.push(summarize_damaged(&record, used_by));
+                    continue;
                 }
+            };
+            if manifest.runtime.game.as_str() != game_id {
+                continue;
             }
+            let pinning = game_base::instances_pinning_base(&ctx.paths, &manifest.base_id)
+                .map_err(base_error)?;
+            let used_by = named_users(&pinning, &names);
+            bases.push(summarize(&manifest, present, offline_root, used_by));
         }
         Ok(BasesList { bases, damaged })
     })
@@ -178,7 +189,12 @@ fn named_users(instance_ids: &[String], names: &HashMap<String, String>) -> Vec<
         .collect()
 }
 
-fn summarize(manifest: &BaseManifest, present: bool, used_by: Vec<BaseUser>) -> BaseSummary {
+fn summarize(
+    manifest: &BaseManifest,
+    present: bool,
+    offline_root: Option<game_base::OfflineBaseRoot>,
+    used_by: Vec<BaseUser>,
+) -> BaseSummary {
     let (linked, copied): (Vec<_>, Vec<_>) = manifest.files.iter().partition(|file| file.linked);
     BaseSummary {
         base_id: manifest.base_id.clone(),
@@ -189,6 +205,14 @@ fn summarize(manifest: &BaseManifest, present: bool, used_by: Vec<BaseUser>) -> 
         mode: manifest.mode.to_string(),
         location: manifest.location.to_string_lossy().into_owned(),
         present,
+        state: if offline_root.is_some() {
+            BaseState::Offline
+        } else if present {
+            BaseState::Present
+        } else {
+            BaseState::Missing
+        },
+        offline_root,
         file_count: manifest.files.len(),
         linked_file_count: linked.len(),
         linked_bytes: linked.iter().map(|file| file.size).sum(),
@@ -495,10 +519,16 @@ pub struct RemoveReply {
 pub async fn games_base_remove(
     app: tauri::AppHandle,
     base_id: String,
+    forget_offline: Option<bool>,
 ) -> Result<RemoveReply, GamesError> {
     tokio::task::spawn_blocking(move || -> Result<RemoveReply, GamesError> {
         let ctx = crate::core_context(&app)?;
-        let removal = game_base::remove_base(&ctx.paths, &base_id).map_err(base_error)?;
+        let removal = game_base::remove_base_with_options(
+            &ctx.paths,
+            &base_id,
+            forget_offline.unwrap_or(false),
+        )
+        .map_err(base_error)?;
         Ok(RemoveReply {
             base_id,
             status: "removed".to_string(),
@@ -615,12 +645,14 @@ fn read_manifest(ctx: &Ctx, base_id: &str) -> Result<BaseManifest, GamesError> {
             )
         }
     })?;
-    serde_json::from_str(&text).map_err(|error| {
+    let manifest = serde_json::from_str(&text).map_err(|error| {
         GamesError::new(
             BASE_FAILED,
             format!("The record of base {base_id} is damaged and cannot be read: {error}"),
         )
-    })
+    })?;
+    game_base::require_online_base(&ctx.paths, &manifest).map_err(base_error)?;
+    Ok(manifest)
 }
 
 /// Core's base errors, in words a modder can act on.
@@ -636,6 +668,7 @@ pub fn base_error(error: BaseError) -> GamesError {
         BaseError::NotFound(id) => {
             GamesError::new(BASE_NOT_FOUND, format!("Base {id} was not found. Refresh the list."))
         }
+        error @ BaseError::Offline(_) => GamesError::new(BASE_OFFLINE, error.to_string()),
         BaseError::FrameworkNotInstalled(name) => GamesError::new(
             BASE_FAILED,
             format!("{name} is not installed in this base, so there is nothing to repair."),
@@ -724,7 +757,7 @@ mod tests {
             file("Data/Skyrim.esm", 200, false),
             file("SkyrimSE.exe", 50, false),
         ]));
-        let summary = summarize(&manifest, true, Vec::new());
+        let summary = summarize(&manifest, true, None, Vec::new());
         assert_eq!(summary.file_count, 3);
         assert_eq!(summary.linked_file_count, 1);
         assert_eq!(summary.linked_bytes, 1_000);
@@ -737,7 +770,12 @@ mod tests {
 
     #[test]
     fn summary_of_a_base_with_no_files_is_zero_and_missing_is_reported() {
-        let summary = summarize(&manifest_json(serde_json::json!([])), false, Vec::new());
+        let summary = summarize(
+            &manifest_json(serde_json::json!([])),
+            false,
+            None,
+            Vec::new(),
+        );
         assert_eq!(summary.file_count, 0);
         assert_eq!(summary.copied_bytes, 0);
         assert!(!summary.present);
@@ -1019,6 +1057,10 @@ mod tests {
         for entry in entries {
             let listing = match entry {
                 BaseEntry::Readable(listing) => listing,
+                BaseEntry::Offline(base) => {
+                    eprintln!("{}: skipped, {}", base.manifest.base_id, base.root);
+                    continue;
+                }
                 BaseEntry::Damaged(record) => {
                     panic!("a bench base record is damaged: {}", record.error)
                 }

@@ -78,8 +78,8 @@ pub struct AddArgs {
     /// Version ID on that provider (with --provider; omit to let the provider choose).
     #[arg(long, requires = "provider")]
     pub version: Option<String>,
-    /// Merge provider files that publish no integrity information, for this command only
-    /// (with --provider, or --catalog for a catalog pack from a content source).
+    /// For this command, accept missing provider digests or pack archives outside the
+    /// provider's declared download hosts.
     #[arg(long)]
     pub allow_unverified: bool,
     /// Merge a catalog pack from a content source even though the source now serves something
@@ -121,7 +121,8 @@ pub struct UpdateArgs {
     /// Choose a locked release for one catalog member, including a recipe member.
     #[arg(long)]
     pub release: Option<String>,
-    /// Re-read files from a provider that publish no integrity information, for this command only.
+    /// For this command, accept missing provider digests or pack archives outside the
+    /// provider's declared download hosts.
     #[arg(long)]
     pub allow_unverified: bool,
     #[command(flatten)]

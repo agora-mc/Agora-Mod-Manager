@@ -524,7 +524,7 @@ pub fn arm_launcher_launch(
 }
 
 pub const LAUNCHER_NEXT_STEP: &str =
-    "Start the game from your launcher now. This instance is armed for two minutes. The launcher's command prefix must be 'agora games wrap'.";
+    "Start the game from your launcher now. This instance is armed for two minutes and will use the launcher's Wine or Proton prefix. The launcher's command prefix must be 'agora games wrap'.";
 
 pub const LAUNCHER_UNTESTED: &str =
     "Launching through an external Wine or Proton launcher on Linux has not been tested on real hardware yet.";
@@ -783,7 +783,7 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
         };
     }
     // Supply the compatdata we found to Proton too, since it uses the variable to open the prefix.
-    let environment = if matches!(route, PendingRoute::Shortcut { .. }) && compatdata.is_none() {
+    let environment = if matches!(route, PendingRoute::Shortcut { .. }) {
         prefix.as_deref().and_then(Path::parent).map(|compatdata| {
             let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
                 .filter(|(key, _)| key != "STEAM_COMPAT_DATA_PATH")
@@ -1135,28 +1135,34 @@ fn wrapper_prefix(
         }
     }
 
-    let compat = compatdata
-        .filter(|path| !path.is_empty())
-        .map(|path| checked(Path::new(path).join("pfx")));
     let result = match route {
         PendingRoute::Steam => {
             let app =
                 steam_app.ok_or_else(|| WrapError::Prefix("missing Steam store app id".into()))?;
             return steam::proton_prefix_checked(install, app).map_err(WrapError::Prefix);
         }
-        PendingRoute::Shortcut { app_id, steam_root } => match compat {
-            Some(result) => result.map_err(|reason| format!("STEAM_COMPAT_DATA_PATH: {reason}")),
-            None => checked(
-                steam_root
-                    .join("steamapps/compatdata")
-                    .join(app_id.to_string())
-                    .join("pfx"),
-            )
-            .map_err(|reason| format!("STEAM_COMPAT_DATA_PATH is unset and {reason}")),
-        },
-        PendingRoute::Launcher => match compat {
-            Some(Ok(prefix)) => Ok(prefix),
-            compat => {
+        PendingRoute::Shortcut { app_id, steam_root } => {
+            let expected = steam_root
+                .join("steamapps/compatdata")
+                .join(app_id.to_string());
+            let selected = compatdata
+                .map(Path::new)
+                .and_then(absolute_host_path)
+                .filter(|path| {
+                    agora_game_api::compare_folder(path, &expected)
+                        == agora_game_api::PathRelation::Same
+                })
+                .unwrap_or(&expected);
+            checked(selected.join("pfx"))
+                .map_err(|reason| format!("Steam shortcut {app_id}: {reason}"))
+        }
+        PendingRoute::Launcher => {
+            let compat = compatdata
+                .filter(|path| !path.is_empty())
+                .map(|path| checked(Path::new(path).join("pfx")));
+            if let Some(Ok(prefix)) = compat {
+                Ok(prefix)
+            } else {
                 let wine = wine
                     .filter(|path| !path.is_empty())
                     .ok_or_else(|| "unset or empty".to_string())
@@ -1170,7 +1176,7 @@ fn wrapper_prefix(
                     )
                 })
             }
-        },
+        }
     };
     result.map(Some).map_err(WrapError::Prefix)
 }
@@ -1490,12 +1496,21 @@ fn external_wrapper_prefix_uses_the_pending_route() {
             None
         )
         .unwrap(),
-        Some(compatdata.join("pfx"))
+        Some(fallback.clone())
     );
     assert_eq!(
         wrapper_prefix(&shortcut, &install, None, None, None).unwrap(),
-        Some(fallback)
+        Some(fallback.clone())
     );
+    std::fs::remove_dir(&fallback).unwrap();
+    assert!(wrapper_prefix(
+        &shortcut,
+        &install,
+        None,
+        Some(compatdata.as_os_str()),
+        None
+    )
+    .is_err());
     assert_eq!(
         wrapper_prefix(
             &PendingRoute::Launcher,

@@ -143,12 +143,12 @@ pub struct BaseListing {
     pub present: bool,
 }
 
-/// A base the listing found, either readable or damaged. A damaged record is listed rather than
-/// dropped: the user can see it, read why it cannot be used, and remove it.
+/// A readable, offline, or damaged base record. Each remains visible until the user removes it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum BaseEntry {
     Readable(Box<BaseListing>),
+    Offline(Box<OfflineBase>),
     Damaged(DamagedBase),
 }
 
@@ -157,7 +157,38 @@ impl BaseEntry {
     pub fn base_id(&self) -> &str {
         match self {
             BaseEntry::Readable(listing) => &listing.manifest.base_id,
+            BaseEntry::Offline(base) => &base.manifest.base_id,
             BaseEntry::Damaged(damaged) => &damaged.base_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfflineBase {
+    pub manifest: BaseManifest,
+    pub root: OfflineBaseRoot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineBaseRoot {
+    pub path: PathBuf,
+    pub unverified: bool,
+}
+
+impl std::fmt::Display for OfflineBaseRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.unverified {
+            write!(
+                f,
+                "on an unverified drive at {} (the registration has no complete device identity)",
+                self.path.display()
+            )
+        } else {
+            write!(
+                f,
+                "on a drive that is not connected at {}",
+                self.path.display()
+            )
         }
     }
 }
@@ -184,6 +215,10 @@ pub enum BaseError {
     FrameworkNotInstalled(String),
     #[error("base is in use by instance(s): {}", instances.join(", "))]
     InUse { instances: Vec<String> },
+    #[error(
+        "the base is {0}. To forget only its record, run games base remove with --forget-offline"
+    )]
+    Offline(OfflineBaseRoot),
     #[error("declared write matches linked file: {path}")]
     DeclaredWriteLinked { path: String },
     #[error("I/O error: {0}")]
@@ -379,7 +414,7 @@ pub fn bases_root_for(
         }
     }
     #[cfg(unix)]
-    if let Some(install) = crate::game_discovery::volume::unix_resolved(install_location) {
+    if let Some(install) = crate::game_discovery::volume::resolved(install_location) {
         return unix_bases_root(
             data_root,
             &install,
@@ -657,7 +692,11 @@ enum BaseRecord {
     Healthy(Box<BaseManifest>),
 }
 
-fn read_base_record(base_id: &str, manifest_path: &Path) -> Result<BaseRecord, BaseError> {
+fn read_base_record(
+    paths: &AppPaths,
+    base_id: &str,
+    manifest_path: &Path,
+) -> Result<BaseRecord, BaseError> {
     let text = match std::fs::read_to_string(manifest_path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -671,7 +710,10 @@ fn read_base_record(base_id: &str, manifest_path: &Path) -> Result<BaseRecord, B
         }
     };
     match serde_json::from_str::<BaseManifest>(&text) {
-        Ok(manifest) => Ok(BaseRecord::Healthy(Box::new(manifest))),
+        Ok(manifest) => {
+            require_online_base(paths, &manifest)?;
+            Ok(BaseRecord::Healthy(Box::new(manifest)))
+        }
         Err(_) => Ok(BaseRecord::Damaged),
     }
 }
@@ -730,7 +772,7 @@ pub(crate) enum PinnableBase {
 /// disk refused to answer.
 pub(crate) fn pinnable_base(paths: &AppPaths, base_id: &str) -> Result<PinnableBase, BaseError> {
     let manifest_path = paths.base_manifest_path(base_id);
-    match read_base_record(base_id, &manifest_path)? {
+    match read_base_record(paths, base_id, &manifest_path)? {
         BaseRecord::Missing => Ok(PinnableBase::Absent),
         BaseRecord::Damaged => Ok(PinnableBase::Unusable),
         BaseRecord::Healthy(manifest) => {
@@ -827,7 +869,7 @@ pub fn build_base_with_frameworks(
     // base. Whether the record is damaged is judged again under the base lock below; the state
     // here only decides whether hashing is worth it. Nothing here asks `exists()`, which on Linux
     // says "there" for a file nobody may read: only a `NotFound` on the real read is absence.
-    match read_base_record(&base_id, &manifest_path)? {
+    match read_base_record(paths, &base_id, &manifest_path)? {
         BaseRecord::Healthy(manifest) if base_folder_is_intact(&manifest) => {
             return Ok(BuildOutcome::Existing(*manifest));
         }
@@ -980,7 +1022,6 @@ pub fn build_base_with_frameworks(
         }
     }
 
-    std::fs::create_dir_all(&base_root)?;
     register_base_root(paths, &base_root)?;
 
     // 4. Staging folder <root>/<base_id>.partial-<unique>
@@ -1082,7 +1123,7 @@ pub fn build_base_with_frameworks(
     // the record as it is right now.
     let mut damaged_record = false;
     let mut record_missing = false;
-    match read_base_record(&base_id, &manifest_path)? {
+    match read_base_record(paths, &base_id, &manifest_path)? {
         BaseRecord::Healthy(manifest) if base_folder_is_intact(&manifest) => {
             // The staging folder goes with the guards when this returns.
             return Ok(BuildOutcome::Existing(*manifest));
@@ -1204,7 +1245,7 @@ pub fn build_base_with_frameworks(
         // A record that cannot be read, or reads damaged, is not adopted — that is not
         // proof the winner finished, and losing the race must not rebuild over anything.
         let adoption = if base_folder_present(&final_base_dir) {
-            read_base_record(&base_id, &manifest_path)
+            read_base_record(paths, &base_id, &manifest_path)
                 .ok()
                 .and_then(|record| match record {
                     BaseRecord::Healthy(manifest) => Some(*manifest),
@@ -1566,12 +1607,20 @@ pub fn verify_base(
 /// yet has no bases. Any other failure to read the folder is an error: a list that skipped
 /// records silently would hide bases the user needs to repair or remove.
 pub fn list_bases(paths: &AppPaths) -> Result<Vec<BaseEntry>, BaseError> {
+    list_bases_with_device(paths, &base_root_device)
+}
+
+fn list_bases_with_device(
+    paths: &AppPaths,
+    device_id: &dyn Fn(&Path) -> Option<String>,
+) -> Result<Vec<BaseEntry>, BaseError> {
     let manifests_dir = paths.base_manifests_dir();
     let entries = match std::fs::read_dir(&manifests_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(BaseError::Io(error)),
     };
+    let roots = read_base_roots(paths)?;
     let mut found = Vec::new();
     for entry in entries {
         let path = entry?.path();
@@ -1584,11 +1633,14 @@ pub fn list_bases(paths: &AppPaths) -> Result<Vec<BaseEntry>, BaseError> {
             .unwrap_or_default();
         match read_manifest_file(&path) {
             Ok(manifest) => {
-                let present = manifest.location.exists() && manifest.location.is_dir();
-                found.push(BaseEntry::Readable(Box::new(BaseListing {
-                    manifest,
-                    present,
-                })));
+                found.push(
+                    if let Some(root) = offline_base_root(&roots, &manifest.location, device_id) {
+                        BaseEntry::Offline(Box::new(OfflineBase { manifest, root }))
+                    } else {
+                        let present = manifest.location.is_dir();
+                        BaseEntry::Readable(Box::new(BaseListing { manifest, present }))
+                    },
+                );
             }
             Err(error) => found.push(BaseEntry::Damaged(DamagedBase {
                 base_id,
@@ -1634,21 +1686,148 @@ pub fn is_plain_base_id(base_id: &str) -> bool {
         && !agora_game_api::is_windows_device_name(stem)
 }
 
-/// The bases roots outside the data folder that builds here created, from `bases/roots.json`. No
-/// file means none. A file that cannot be read is an error: removal must not treat it as "no
-/// roots", and must not guess one.
-/// The folders Agora has put bases in: the data folder's own, plus every root a build registered.
-/// An unreadable list of roots is an error: a caller that cannot see every root must not decide
-/// that a folder elsewhere does not exist.
+/// The data folder's bases root and registered roots on their original devices.
 pub fn known_base_roots(paths: &AppPaths) -> Result<Vec<PathBuf>, BaseError> {
     let mut roots = vec![paths.bases_dir()];
-    roots.extend(read_base_roots(paths)?);
+    roots.extend(
+        read_base_roots(paths)?
+            .into_iter()
+            .filter(|root| root.offline(&base_root_device).is_none())
+            .map(|root| root.path),
+    );
     roots.sort();
     roots.dedup();
     Ok(roots)
 }
 
-fn read_base_roots(paths: &AppPaths) -> Result<Vec<PathBuf>, BaseError> {
+#[derive(Deserialize, Serialize)]
+struct RegisteredBaseRoot {
+    path: PathBuf,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    marker: Option<uuid::Uuid>,
+}
+
+impl RegisteredBaseRoot {
+    fn offline(&self, device_id: &dyn Fn(&Path) -> Option<String>) -> Option<OfflineBaseRoot> {
+        let unverified = self.device_id.is_none() || self.marker.is_none();
+        (unverified
+            || device_id(&self.path) != self.device_id
+            || read_base_root_marker(&self.path.join(BASE_ROOT_MARKER)) != self.marker)
+            .then(|| OfflineBaseRoot {
+                path: self.path.clone(),
+                unverified,
+            })
+    }
+}
+
+// Device numbers can be reused after a drive is unplugged. Require the marker
+// written on the original root as well as the OS's identity for its device.
+const BASE_ROOT_MARKER: &str = ".agora-root-id";
+
+/// The marker on a bases root, or `None` when it cannot be confirmed: missing, unreadable, not a
+/// plain file, or not a marker. A caller reads `None` as "this root is not the one registered"
+/// (offline), never as "nothing is there", so nothing under it is removed.
+fn read_base_root_marker(path: &Path) -> Option<uuid::Uuid> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return None,
+    };
+    if !metadata.is_file() || metadata.len() != 36 || is_reparse_point_or_symlink(path) {
+        return None;
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return None,
+    };
+    let Ok(marker) = uuid::Uuid::parse_str(&text) else {
+        return None;
+    };
+    Some(marker)
+}
+
+fn create_base_root_marker(root: &Path) -> Result<uuid::Uuid, BaseError> {
+    use std::io::{ErrorKind, Write};
+
+    let path = root.join(BASE_ROOT_MARKER);
+    match std::fs::File::create_new(&path) {
+        Ok(mut file) => {
+            let marker = uuid::Uuid::new_v4();
+            if let Err(error) = file.write_all(marker.to_string().as_bytes()) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(error.into());
+            }
+            Ok(marker)
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => read_base_root_marker(&path)
+            .ok_or_else(|| {
+                BaseError::Other(format!(
+                    "could not read the bases root marker {}",
+                    path.display()
+                ))
+            }),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn base_root_device(path: &Path) -> Option<String> {
+    if !path.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        crate::game_discovery::volume::unix_device_id(path).map(|id| format!("{id:x}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let resolved = crate::game_discovery::volume::resolved(path)?;
+        VolumeDetector::new()
+            .get_volume_info(&resolved)
+            .map(|volume| volume.id)
+    }
+}
+
+fn registered_base_root<'a>(
+    roots: &'a [RegisteredBaseRoot],
+    path: &Path,
+) -> Option<&'a RegisteredBaseRoot> {
+    roots.iter().find(|root| root.path == path).or_else(|| {
+        roots
+            .iter()
+            .find(|root| proven_one_folder(&root.path, path))
+    })
+}
+
+fn offline_base_root(
+    roots: &[RegisteredBaseRoot],
+    location: &Path,
+    device_id: &dyn Fn(&Path) -> Option<String>,
+) -> Option<OfflineBaseRoot> {
+    registered_base_root(roots, location.parent()?)?.offline(device_id)
+}
+
+/// Check recorded external roots before reading or modifying a base's files.
+pub fn require_online_base(paths: &AppPaths, manifest: &BaseManifest) -> Result<(), BaseError> {
+    if let Some(root) = offline_base_root(
+        &read_base_roots(paths)?,
+        &manifest.location,
+        &base_root_device,
+    ) {
+        return Err(BaseError::Offline(root));
+    }
+    Ok(())
+}
+
+fn read_base_roots(paths: &AppPaths) -> Result<Vec<RegisteredBaseRoot>, BaseError> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RootRecord {
+        Legacy(PathBuf),
+        Registered(RegisteredBaseRoot),
+    }
+
     let file = paths.base_roots_file();
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
@@ -1660,12 +1839,23 @@ fn read_base_roots(paths: &AppPaths) -> Result<Vec<PathBuf>, BaseError> {
             )))
         }
     };
-    serde_json::from_str::<Vec<PathBuf>>(&text).map_err(|error| {
+    let roots: Vec<RootRecord> = serde_json::from_str(&text).map_err(|error| {
         BaseError::Other(format!(
             "{} is not a list of folders, so Agora cannot tell which folders its bases live in: {error}",
             file.display()
         ))
-    })
+    })?;
+    Ok(roots
+        .into_iter()
+        .map(|record| match record {
+            RootRecord::Legacy(path) => RegisteredBaseRoot {
+                path,
+                device_id: None,
+                marker: None,
+            },
+            RootRecord::Registered(root) => root,
+        })
+        .collect())
 }
 
 /// Serialises the read-modify-write of `roots.json` between builds in this process.
@@ -1675,16 +1865,32 @@ static BASE_ROOTS_LOCK: Mutex<()> = Mutex::new(());
 /// from one a hand-edited record names. The data folder's own `bases` folder needs no entry.
 fn register_base_root(paths: &AppPaths, root: &Path) -> Result<(), BaseError> {
     if proven_one_folder(root, &paths.bases_dir()) {
+        std::fs::create_dir_all(root)?;
         return Ok(());
     }
     let _guard = BASE_ROOTS_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut roots = read_base_roots(paths)?;
-    if roots.iter().any(|known| proven_one_folder(known, root)) {
+    if let Some(known) = registered_base_root(&roots, root) {
+        if let Some(offline) = known.offline(&base_root_device) {
+            return Err(BaseError::Offline(offline));
+        }
         return Ok(());
     }
-    roots.push(root.to_path_buf());
+    std::fs::create_dir_all(root)?;
+    let device_id = base_root_device(root).ok_or_else(|| {
+        BaseError::Other(format!(
+            "could not identify the device for bases root {}",
+            root.display()
+        ))
+    })?;
+    let marker = create_base_root_marker(root)?;
+    roots.push(RegisteredBaseRoot {
+        path: root.to_path_buf(),
+        device_id: Some(device_id),
+        marker: Some(marker),
+    });
     let file = paths.base_roots_file();
     std::fs::create_dir_all(paths.bases_dir())?;
     let tmp = file.with_extension("json.tmp");
@@ -1698,12 +1904,34 @@ fn register_base_root(paths: &AppPaths, root: &Path) -> Result<(), BaseError> {
 /// a live operation must never lose its staging. Called at startup.
 pub fn sweep_stale_staging(paths: &AppPaths) -> Result<usize, BaseError> {
     let live = live_process_ids();
+    sweep_stale_staging_with_device(paths, &base_root_device, &live)
+}
+
+fn sweep_stale_staging_with_device(
+    paths: &AppPaths,
+    device_id: &dyn Fn(&Path) -> Option<String>,
+    live: &HashSet<u32>,
+) -> Result<usize, BaseError> {
+    let local = paths.bases_dir();
+    let registered = read_base_roots(paths)?;
     let mut removed = 0usize;
-    for root in known_base_roots(paths)? {
-        removed += sweep_staging_in(&root, ".partial-", false, &live)?;
+    let roots = std::iter::once((local.as_path(), None)).chain(
+        registered
+            .iter()
+            .map(|root| (root.path.as_path(), Some(root))),
+    );
+    for (root, registered) in roots {
+        let online = || registered.is_none_or(|root| root.offline(device_id).is_none());
+        if !online() {
+            continue;
+        }
+        removed += sweep_staging_in(root, ".partial-", false, live, &online)?;
         // A `.stale-` folder is one a build moved aside. It is removed only when its own marker
         // says Agora built it: an unmarked one was kept on purpose, for the person to inspect.
-        removed += sweep_staging_in(&root, ".stale-", true, &live)?;
+        removed += sweep_staging_in(root, ".stale-", true, live, &online)?;
+        if !online() {
+            continue;
+        }
         let deployments = root.join("deployments");
         let read = match std::fs::read_dir(&deployments) {
             Ok(read) => read,
@@ -1720,7 +1948,7 @@ pub fn sweep_stale_staging(paths: &AppPaths) -> Result<usize, BaseError> {
             if !instance_dir.is_dir() {
                 continue;
             }
-            removed += sweep_staging_in(&instance_dir, "game.partial-", false, &live)?;
+            removed += sweep_staging_in(&instance_dir, "game.partial-", false, live, &online)?;
         }
     }
     Ok(removed)
@@ -1731,7 +1959,11 @@ fn sweep_staging_in(
     marker: &str,
     require_base_marker: bool,
     live: &std::collections::HashSet<u32>,
+    online: &impl Fn() -> bool,
 ) -> Result<usize, BaseError> {
+    if !online() {
+        return Ok(0);
+    }
     let read = match std::fs::read_dir(folder) {
         Ok(read) => read,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -1771,6 +2003,9 @@ fn sweep_staging_in(
         };
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             continue;
+        }
+        if !online() {
+            break;
         }
         std::fs::remove_dir_all(&path)?;
         removed += 1;
@@ -1817,6 +2052,15 @@ pub(crate) fn trusted_base_folder(
     manifest: &BaseManifest,
     base_id: &str,
 ) -> Result<(PathBuf, PathBuf), BaseError> {
+    require_online_base(paths, manifest)?;
+    trusted_base_folder_in(known_base_roots(paths)?, manifest, base_id)
+}
+
+fn trusted_base_folder_in(
+    roots: Vec<PathBuf>,
+    manifest: &BaseManifest,
+    base_id: &str,
+) -> Result<(PathBuf, PathBuf), BaseError> {
     let refuse = |why: &str| {
         BaseError::Other(format!(
             "refusing to remove {}: the record for base {base_id} {why}",
@@ -1826,8 +2070,6 @@ pub(crate) fn trusted_base_folder(
     if manifest.base_id != base_id {
         return Err(refuse("names a different base id"));
     }
-    let mut roots = vec![paths.bases_dir()];
-    roots.extend(read_base_roots(paths)?);
     let folder = roots
         .iter()
         .map(|root| root.join(base_id))
@@ -2183,9 +2425,19 @@ pub struct BaseRemoval {
 }
 
 pub fn remove_base(paths: &AppPaths, base_id: &str) -> Result<BaseRemoval, BaseError> {
-    remove_base_with(
+    remove_base_with_options(paths, base_id, false)
+}
+
+pub fn remove_base_with_options(
+    paths: &AppPaths,
+    base_id: &str,
+    forget_offline: bool,
+) -> Result<BaseRemoval, BaseError> {
+    remove_base_using(
         paths,
         base_id,
+        forget_offline,
+        &base_root_device,
         || {},
         |path| std::fs::metadata(path),
         |path| std::fs::remove_file(path),
@@ -2223,6 +2475,31 @@ pub fn remove_base_with(
     metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
     remove_record: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<BaseRemoval, BaseError> {
+    remove_base_using(
+        paths,
+        base_id,
+        false,
+        &base_root_device,
+        between_reads,
+        metadata,
+        remove_record,
+    )
+}
+
+fn remove_base_using(
+    paths: &AppPaths,
+    base_id: &str,
+    forget_offline: bool,
+    device_id: &dyn Fn(&Path) -> Option<String>,
+    between_reads: impl Fn(),
+    metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+    remove_record: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<BaseRemoval, BaseError> {
+    let forget_only_offline = || {
+        BaseError::Other(format!(
+            "base {base_id} has no identifiable offline drive. --forget-offline only forgets records on offline drives."
+        ))
+    };
     let locks = crate::lock_manager::LockManager::new(paths.locks_root());
     // A plain id can also be named by a build or a framework repair, so take its lock first. A
     // damaged record is listed under a file name that need not be a valid lock component; it only
@@ -2247,6 +2524,9 @@ pub fn remove_base_with(
         ))
     })?;
     if !plain_id {
+        if forget_offline {
+            return Err(forget_only_offline());
+        }
         // Not a name that can reach a folder or a manifest path, but the list can still show a
         // damaged record under it. That record file (and nothing else) is removed.
         let Some(record) = damaged_record_listed_as(paths, base_id)? else {
@@ -2282,12 +2562,42 @@ pub fn remove_base_with(
     // A record that cannot be read at all is an error, not a damaged record: a failed read of a
     // healthy record must never be taken as permission to delete a folder elsewhere.
     let text = std::fs::read_to_string(&manifest_path)?;
+    let roots = read_base_roots(paths)?;
     match serde_json::from_str::<BaseManifest>(&text) {
         Ok(manifest) => {
+            if manifest.base_id == base_id {
+                if let Some(root) = offline_base_root(&roots, &manifest.location, device_id) {
+                    if !forget_offline {
+                        return Err(BaseError::Offline(root));
+                    }
+                    remove_record(&manifest_path)?;
+                    return Ok(BaseRemoval {
+                        warnings: vec![format!(
+                            "Only the record was forgotten. The base is {root}."
+                        )],
+                    });
+                }
+            }
+            if forget_offline {
+                return Err(forget_only_offline());
+            }
             // Delete the value that was checked: the folder resolved once, not the spelling the
             // record happened to use.
-            let (_folder, resolved) = trusted_base_folder(paths, &manifest, base_id)?;
+            let online_roots = std::iter::once(paths.bases_dir())
+                .chain(
+                    roots
+                        .iter()
+                        .filter(|root| root.offline(device_id).is_none())
+                        .map(|root| root.path.clone()),
+                )
+                .collect();
+            let (folder, resolved) = trusted_base_folder_in(online_roots, &manifest, base_id)?;
+            let check_drive = || match offline_base_root(&roots, &folder, device_id) {
+                Some(root) => Err(BaseError::Offline(root)),
+                None => Ok(()),
+            };
             if path_present_with(&metadata, &resolved)? {
+                check_drive()?;
                 std::fs::remove_dir_all(&resolved)?;
                 // A folder that outlived its own removal is still there. Deleting the record now
                 // would leave it unbilled and unremovable, so the record stays and the removal
@@ -2301,6 +2611,7 @@ pub fn remove_base_with(
                     )));
                 }
             }
+            check_drive()?;
             // The folder is gone; a record that stays behind is the base still listed, so the
             // removal did not finish and must not say it did.
             if let Err(error) = remove_record(&manifest_path) {
@@ -2317,7 +2628,19 @@ pub fn remove_base_with(
         // The record reads but is not a base record, so there is no recorded location to check.
         // Only the folder the id names in the data folder's bases folder is removed, and only if
         // it is a plain folder.
-        Err(_) => remove_damaged_base(paths, base_id, &manifest_path, &metadata),
+        Err(_) if forget_offline => {
+            let Some(root) = roots.iter().find_map(|root| root.offline(device_id)) else {
+                return Err(forget_only_offline());
+            };
+            remove_record(&manifest_path)?;
+            Ok(BaseRemoval {
+                warnings: vec![format!(
+                    "Only the damaged record was forgotten. Agora could not check the drive at {}.",
+                    root.path.display()
+                )],
+            })
+        }
+        Err(_) => remove_damaged_base(paths, base_id, &manifest_path, &metadata, &roots, device_id),
     }
 }
 
@@ -2364,9 +2687,9 @@ pub fn repair_framework(
         return Err(BaseError::NotFound(base_id.to_string()));
     }
     let read_manifest = || -> Result<BaseManifest, BaseError> {
-        Ok(serde_json::from_str::<BaseManifest>(
-            &std::fs::read_to_string(&manifest_path)?,
-        )?)
+        let manifest = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)?;
+        require_online_base(paths, &manifest)?;
+        Ok(manifest)
     };
     let mut manifest = read_manifest()?;
     let Some(detection) = &framework.detection else {
@@ -2546,14 +2869,18 @@ fn remove_damaged_base(
     base_id: &str,
     manifest_path: &Path,
     stat: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+    roots: &[RegisteredBaseRoot],
+    device_id: &dyn Fn(&Path) -> Option<String>,
 ) -> Result<BaseRemoval, BaseError> {
-    let roots = known_base_roots(paths)?;
     let mut elsewhere = Vec::new();
-    for root in roots
-        .iter()
-        .filter(|root| !proven_one_folder(root, &paths.bases_dir()))
-    {
-        let candidate = root.join(base_id);
+    for root in roots {
+        let candidate = root.path.join(base_id);
+        if let Some(offline) = root.offline(device_id) {
+            return Err(BaseError::Other(format!(
+                "the damaged record was kept because Agora cannot check a base {}. Its potential folder is {}. Use --forget-offline to forget only the record.",
+                offline, candidate.display()
+            )));
+        }
         if path_present_with(stat, &candidate)? {
             elsewhere.push(candidate);
         }
@@ -2606,11 +2933,133 @@ fn remove_damaged_base(
             "base {base_id}'s record was damaged and has been removed, but no folder for it was \
              found in {}. A base on another drive keeps its folder under that drive's own bases \
              folder; check there before the space counts as freed.",
-            roots
-                .iter()
+            std::iter::once(paths.bases_dir())
+                .chain(roots.iter().map(|root| root.path.clone()))
                 .map(|root| root.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         )],
     })
+}
+
+#[cfg(test)]
+mod external_root_tests {
+    use super::*;
+
+    #[test]
+    fn offline_external_root_uses_the_registered_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let root = tmp.path().join("external");
+        let base_id = "skyrim-se_steam_1.0.0_nobuild";
+        std::fs::create_dir_all(paths.base_manifests_dir()).unwrap();
+        register_base_root(&paths, &root).unwrap();
+        let registered = read_base_roots(&paths).unwrap();
+        let original_device = registered[0].device_id.clone().unwrap();
+        let base = root.join(base_id);
+        std::fs::create_dir(&base).unwrap();
+        let manifest = paths.base_manifest_path(base_id);
+        std::fs::write(
+            &manifest,
+            serde_json::json!({
+                "manifest_version": 1,
+                "base_id": base_id,
+                "runtime": { "game": "skyrim-se", "store": "steam", "version": "1.0.0", "build": null },
+                "mode": "copied",
+                "source_install": "steam:489830",
+                "source_location": tmp.path().join("game"),
+                "location": base,
+                "created_unix_ms": 0,
+                "files": [],
+                "skipped": [],
+            }).to_string(),
+        ).unwrap();
+        let staging = root.join(format!("{base_id}.partial-1234-dead"));
+        std::fs::create_dir(&staging).unwrap();
+        let live = HashSet::new();
+        let original = |_: &Path| Some(original_device.clone());
+        let replacement = |_: &Path| Some(format!("{original_device}-replacement"));
+        let remove = |forget_offline, device_id: &dyn Fn(&Path) -> Option<String>| {
+            remove_base_using(
+                &paths,
+                base_id,
+                forget_offline,
+                device_id,
+                || {},
+                |path| std::fs::metadata(path),
+                |path| std::fs::remove_file(path),
+            )
+        };
+
+        assert!(matches!(
+            &list_bases_with_device(&paths, &original).unwrap()[..],
+            [BaseEntry::Readable(listing)] if listing.present
+        ));
+        assert!(remove(true, &original).is_err());
+        assert_eq!(
+            sweep_stale_staging_with_device(&paths, &original, &live).unwrap(),
+            1
+        );
+        std::fs::create_dir(&staging).unwrap();
+
+        let marker = root.join(BASE_ROOT_MARKER);
+        let saved_marker = tmp.path().join(BASE_ROOT_MARKER);
+        std::fs::rename(&marker, &saved_marker).unwrap();
+        assert!(matches!(
+            &list_bases_with_device(&paths, &original).unwrap()[..],
+            [BaseEntry::Offline(base)] if !base.root.unverified
+        ));
+        assert!(matches!(
+            remove(false, &original),
+            Err(BaseError::Offline(_))
+        ));
+        assert_eq!(
+            sweep_stale_staging_with_device(&paths, &original, &live).unwrap(),
+            0
+        );
+        assert!(staging.is_dir());
+        std::fs::rename(&saved_marker, &marker).unwrap();
+
+        for (device_id, unverified) in [
+            (&replacement as &dyn Fn(&Path) -> Option<String>, false),
+            (&original, true),
+        ] {
+            if unverified {
+                std::fs::write(
+                    paths.base_roots_file(),
+                    serde_json::to_vec(&[&root]).unwrap(),
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                &list_bases_with_device(&paths, device_id).unwrap()[..],
+                [BaseEntry::Offline(base)] if base.root.path == root && base.root.unverified == unverified
+            ));
+            assert!(matches!(
+                remove(false, device_id),
+                Err(BaseError::Offline(_))
+            ));
+            assert!(manifest.is_file());
+            assert_eq!(
+                sweep_stale_staging_with_device(&paths, device_id, &live).unwrap(),
+                0
+            );
+            assert!(staging.is_dir());
+        }
+
+        // Restore the original registration before forgetting the mismatched volume.
+        std::fs::write(
+            paths.base_roots_file(),
+            serde_json::to_vec(&registered).unwrap(),
+        )
+        .unwrap();
+        remove(true, &replacement).unwrap();
+        assert!(!manifest.exists());
+        assert!(base.is_dir());
+        assert!(staging.is_dir());
+        assert_eq!(
+            read_base_roots(&paths).unwrap()[0].device_id,
+            Some(original_device)
+        );
+    }
 }

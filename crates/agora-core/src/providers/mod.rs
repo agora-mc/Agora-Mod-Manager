@@ -409,20 +409,32 @@ pub fn url_in_scope(url: &str, hosts: &[String]) -> bool {
 /// integrity information unless the user confirmed this install
 /// (`allow_unverified`, from the per-install prompt or the CLI's
 /// `--allow-unverified`) or turned on low security downloads, which answers
-/// that prompt for every install. Everything else is permitted, with any
-/// warnings returned for the review screen: reduced assurance is the user's
-/// call, not Agora's.
+/// that prompt for every install. Archive plans need per-command acceptance
+/// before fetching from outside the provider's HTTPS scope, because the
+/// archive must be read to build the review. Other scope warnings are returned
+/// for the review screen.
 pub fn authorize_plan(
     ctx: &Ctx,
     plan: &InstallPlan,
-    declared_hosts: &[String],
+    provider: &ProviderDescriptor,
     allow_unverified: bool,
 ) -> LauncherResult<PlanAuthorization> {
     plan.validate().map_err(|e| LauncherError::Generic {
         code: "ERR_PROVIDER_PLAN_INVALID".into(),
         message: e.message,
     })?;
-    let authorization = judge_plan(plan, declared_hosts);
+    if let InstallPlan::PackArchive(pack) = plan {
+        if !allow_unverified && !url_in_scope(&pack.archive.url, &provider.download_hosts) {
+            return Err(LauncherError::Generic {
+                code: "ERR_PROVIDER_ARCHIVE_HOST_UNDECLARED".into(),
+                message: format!(
+                    "The archive from {} ({}) is on {}, outside the provider's declared HTTPS download hosts. Accept this download explicitly to continue (--allow-unverified in the CLI).",
+                    provider.title, provider.id, download_host(&pack.archive.url)
+                ),
+            });
+        }
+    }
+    let authorization = judge_plan(plan, &provider.download_hosts);
     if authorization.is_low_security() && !allow_unverified && !low_security_allowed(ctx) {
         return Err(LauncherError::Generic {
             code: LOW_SECURITY_CONFIRMATION_CODE.into(),
@@ -443,15 +455,19 @@ pub fn authorize_plan(
     Ok(authorization)
 }
 
+fn download_host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
 /// The pure half of [`authorize_plan`].
 pub fn judge_plan(plan: &InstallPlan, declared_hosts: &[String]) -> PlanAuthorization {
     use agora_plugin_api::provider::{InstallPlan as P, PlannedDownload};
     let mut verdict = PlanAuthorization::default();
     let mut judge = |download: &PlannedDownload| {
-        let host = reqwest::Url::parse(&download.url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_default();
+        let host = download_host(&download.url);
         let note = |reason: &str| SecurityNote {
             url_host: host.clone(),
             reason: reason.into(),

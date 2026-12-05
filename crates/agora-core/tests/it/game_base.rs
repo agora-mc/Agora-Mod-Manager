@@ -1009,11 +1009,12 @@ fn an_interrupted_build_does_not_brick_its_base_id() {
             .is_empty()
     );
     assert_eq!(snapshot_tree(&install_dir), before);
-    let leftovers: Vec<_> = std::fs::read_dir(&root)
+    let mut leftovers: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
-    assert_eq!(leftovers, [base_id]);
+    leftovers.sort();
+    assert_eq!(leftovers, [".agora-root-id".to_string(), base_id]);
 }
 
 #[cfg(debug_assertions)]
@@ -2319,7 +2320,7 @@ fn every_damaged_record_the_list_shows_can_be_removed_by_the_id_it_is_listed_und
         .into_iter()
         .filter_map(|entry| match entry {
             BaseEntry::Damaged(d) => Some(d.base_id),
-            BaseEntry::Readable(_) => None,
+            BaseEntry::Readable(_) | BaseEntry::Offline(_) => None,
         })
         .collect();
     assert_eq!(
@@ -2534,13 +2535,37 @@ fn a_source_install_that_is_a_link_to_the_base_is_refused() {
 }
 
 #[test]
+fn offline_external_root_keeps_its_record() {
+    let tmp = TempDir::new().unwrap();
+    let (paths, root, base_id) = build_in_other_root(&tmp, "11");
+    let unplugged = tmp.path().join("unplugged");
+    let staging_name = format!("{base_id}.partial-0-dead");
+    std::fs::create_dir(root.join(&staging_name)).unwrap();
+    std::fs::rename(&root, &unplugged).unwrap();
+
+    let entries = serde_json::to_value(list_bases(&paths).unwrap()).unwrap();
+    assert_eq!(entries[0]["state"], "offline");
+    let error = remove_base(&paths, &base_id).unwrap_err().to_string();
+    assert!(error.contains(&root.display().to_string()), "{error}");
+    assert!(paths.base_manifest_path(&base_id).is_file());
+    assert_eq!(sweep_stale_staging(&paths).unwrap(), 0);
+    assert!(unplugged.join(&staging_name).is_dir());
+    agora_core::game_base::remove_base_with_options(&paths, &base_id, true).unwrap();
+    assert!(!paths.base_manifest_path(&base_id).exists());
+    assert!(paths.base_roots_file().is_file());
+    assert!(unplugged.join(&base_id).is_dir());
+}
+
+#[test]
 fn a_base_in_another_root_is_removable_only_while_its_root_is_remembered() {
     // The roots a build used are kept in the data folder; removal trusts exactly those.
     let tmp = TempDir::new().unwrap();
     let (paths, root, base_id) = build_in_other_root(&tmp, "11");
-    let roots: Vec<std::path::PathBuf> =
+    let roots: Vec<serde_json::Value> =
         serde_json::from_str(&std::fs::read_to_string(paths.base_roots_file()).unwrap()).unwrap();
-    assert_eq!(roots, vec![root.clone()]);
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["path"], serde_json::json!(root));
+    assert!(roots[0]["device_id"].is_string());
 
     // Forgetting the root (a restored data folder, a hand edit) leaves the folder alone.
     std::fs::remove_file(paths.base_roots_file()).unwrap();
@@ -2579,9 +2604,11 @@ fn a_root_is_registered_once_however_often_it_is_built_into() {
         )
         .unwrap();
     }
-    let roots: Vec<std::path::PathBuf> =
+    let roots: Vec<serde_json::Value> =
         serde_json::from_str(&std::fs::read_to_string(paths.base_roots_file()).unwrap()).unwrap();
-    assert_eq!(roots, vec![root]);
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["path"], serde_json::json!(root));
+    assert!(roots[0]["device_id"].is_string());
 }
 
 fn framework_with_required(marker: &str, required: &[&str]) -> FrameworkDefinition {

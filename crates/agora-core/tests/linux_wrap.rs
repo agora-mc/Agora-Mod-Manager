@@ -455,8 +455,10 @@ fn external_wrapper_claims_a_pending_launch_and_uses_its_prefix() {
     };
     std::env::set_var("SteamGameId", "9920249030628081664");
     std::env::set_var("STEAM_COMPAT_DATA_PATH", &compatdata);
+    std::fs::create_dir_all(compatdata.join("pfx")).unwrap();
+    std::fs::create_dir_all(&default_prefix).unwrap();
     arm_shortcut();
-    check_prefix(&compatdata.join("pfx"));
+    check_prefix(&default_prefix);
     std::env::remove_var("STEAM_COMPAT_DATA_PATH");
     arm_shortcut();
     check_prefix(&default_prefix);
