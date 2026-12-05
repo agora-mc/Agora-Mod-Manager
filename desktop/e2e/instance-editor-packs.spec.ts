@@ -138,7 +138,7 @@ interface MockOptions {
   /** Every instance, as the Instances page lists them. */
   instances?: unknown[];
   /** Refuse every plan that has not been given this override, as the core does. */
-  refuse?: 'unverified' | 'running' | 'changed';
+  refuse?: 'unverified' | 'running' | 'changed' | 'hostUndeclared';
   /** A catalog pack's locked releases, newest first. */
   versions?: unknown[];
 }
@@ -213,6 +213,12 @@ async function installPacksMock(page: Page, options: MockOptions = {}) {
               return Promise.reject({
                 code: 'ERR_PROVIDER_PACK_CHANGED',
                 message: 'The source now serves something different for version v1 than the curators reviewed.',
+              });
+            }
+            if (params.refuse === 'hostUndeclared' && !request.operation.allowUnverified) {
+              return Promise.reject({
+                code: 'ERR_PROVIDER_ARCHIVE_HOST_UNDECLARED',
+                message: 'The archive from Better Combat Kit (kit-1) is on files.example, outside the provider\'s declared HTTPS download hosts.',
               });
             }
             if (params.refuse === 'unverified' && !request.operation.allowUnverified) {
@@ -534,6 +540,30 @@ test.describe('more ways to update', () => {
     });
     // The override sticks for this dialog: reviewing again does not ask a second time.
     await expect(dialog.getByRole('button', { name: 'Use them without a check' })).toHaveCount(0);
+  });
+
+  test('a pack archive from a host its source did not declare is refused until the player takes it anyway', async ({ page }) => {
+    await installPacksMock(page, { refuse: 'hostUndeclared' });
+    await openPacks(page);
+    await page.getByTestId('pack-member-kit-1').getByRole('button', { name: 'Update', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    // The backend's message names the host; the page adds what it means.
+    await expect(dialog).toContainText('outside the provider');
+    await expect(dialog).toContainText(
+      "This pack's download comes from a site its source didn't list. Continue only if you trust it.",
+    );
+    await expect(dialog.getByTestId('pack-review-apply')).toBeDisabled();
+    // No hash is missing here: that refusal keeps its own words.
+    await expect(dialog.getByRole('button', { name: 'Use them without a check' })).toHaveCount(0);
+
+    await dialog.getByRole('button', { name: 'Use it anyway' }).click();
+    await expect(dialog.getByTestId('pack-review-summary')).toHaveText('Updates 1 · 1 other file · 1 question');
+    const plans = await callsOf(page, 'pack_plan');
+    expect(plans[plans.length - 1]).toEqual({
+      instanceId: 'test-instance',
+      request: { operation: { kind: 'updateMembers', members: ['kit-1'], allowUnverified: true } },
+    });
+    await expect(dialog.getByRole('button', { name: 'Use it anyway' })).toHaveCount(0);
   });
 
   test('a running game is refused until the player chooses to change it anyway', async ({ page }) => {
