@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getSetting, setSetting } from '@/lib/tauri';
-import { listInstalledGames } from '../discovery/api';
+import { GAMES_CHANGED_EVENT, listInstalledGames } from '../discovery/api';
 import { GAME_SUPPORT_CHANGED_EVENT, listGameSupport, type GameSupportRow } from '../support/api';
 import { MINECRAFT_GAME_ID, type GameListing } from './types';
 
@@ -61,6 +61,7 @@ export function useGameShell(): GameShell {
   const [support, setSupport] = useState<GameSupportRow[] | null | undefined>(undefined);
   // Only the newest reply counts, so a slow earlier read cannot overwrite a later toggle.
   const supportRequest = useRef(0);
+  const discoveryRequest = useRef(0);
 
   const refreshSupport = useCallback(() => {
     const request = ++supportRequest.current;
@@ -74,12 +75,33 @@ export function useGameShell(): GameShell {
       });
   }, []);
 
+  const refreshDiscovery = useCallback(() => {
+    const request = ++discoveryRequest.current;
+    listInstalledGames()
+      .then((list) => {
+        if (request !== discoveryRequest.current) return;
+        const games = list.games.filter((game) => game.gameId !== MINECRAFT_GAME_ID && game.installs.length > 0);
+        setDiscovery({ status: 'loaded', games });
+      })
+      .catch(() => {
+        // Not a list (or no discovery at all): nothing is found, so nothing is offered.
+        if (request === discoveryRequest.current) setDiscovery({ status: 'failed' });
+      });
+  }, []);
+
   useEffect(() => {
     refreshSupport();
+    refreshDiscovery();
     // The Settings page announces a toggle, so the switcher follows it without a restart.
     window.addEventListener(GAME_SUPPORT_CHANGED_EVENT, refreshSupport);
-    return () => window.removeEventListener(GAME_SUPPORT_CHANGED_EVENT, refreshSupport);
-  }, [refreshSupport]);
+    // A game folder added or removed changes which games are found, and the switcher follows the
+    // same way: `games_list` is read again rather than waiting for the next launch.
+    window.addEventListener(GAMES_CHANGED_EVENT, refreshDiscovery);
+    return () => {
+      window.removeEventListener(GAME_SUPPORT_CHANGED_EVENT, refreshSupport);
+      window.removeEventListener(GAMES_CHANGED_EVENT, refreshDiscovery);
+    };
+  }, [refreshSupport, refreshDiscovery]);
 
   useEffect(() => {
     let cancelled = false;
@@ -90,17 +112,6 @@ export function useGameShell(): GameShell {
       .catch(() => {
         // An unreadable choice means Minecraft, the same as a fresh install.
         if (!cancelled) setStored(MINECRAFT_GAME_ID);
-      });
-    listInstalledGames()
-      .then((list) => {
-        if (!cancelled) {
-          const games = list.games.filter((game) => game.gameId !== MINECRAFT_GAME_ID && game.installs.length > 0);
-          setDiscovery({ status: 'loaded', games });
-        }
-      })
-      .catch(() => {
-        // Not a list (or no discovery at all): nothing is found, so nothing is offered.
-        if (!cancelled) setDiscovery({ status: 'failed' });
       });
     return () => {
       cancelled = true;

@@ -75,12 +75,21 @@ export async function listInstalledGames(): Promise<GamesList> {
   return reply as unknown as GamesList;
 }
 
+/**
+ * Fired on the window after anything that can change which games are found — a folder added, a
+ * folder no longer searched, or a scan finishing — so the game switcher offers the games on this
+ * machine without an app restart. `games_list` reads the installs fresh on every call; what was
+ * missing was the reread after the games on disk changed.
+ */
+export const GAMES_CHANGED_EVENT = 'agora-games-changed';
+
 /** Scan again: the game folders and the warnings. Rejects if the reply is not a scan. */
 export async function discoverGames(): Promise<GameFolderScan> {
   const reply: unknown = await invoke<unknown>('games_discover');
   if (!isScan(reply)) {
     throw new Error('games_discover did not return the folders and warnings.');
   }
+  window.dispatchEvent(new Event(GAMES_CHANGED_EVENT));
   return reply;
 }
 
@@ -90,6 +99,7 @@ export async function addGameFolder(path: string): Promise<AddedGameFolder> {
   if (!isAddedFolder(reply)) {
     throw new Error('games_add_folder did not confirm the folder was added.');
   }
+  window.dispatchEvent(new Event(GAMES_CHANGED_EVENT));
   return reply;
 }
 
@@ -99,5 +109,6 @@ export async function removeGameFolder(path: string): Promise<string> {
   if (typeof reply !== 'string') {
     throw new Error('games_remove_folder did not confirm the folder was removed.');
   }
+  window.dispatchEvent(new Event(GAMES_CHANGED_EVENT));
   return reply;
 }
