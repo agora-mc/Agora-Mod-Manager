@@ -205,6 +205,17 @@ describe('launchGameInstance', () => {
     });
   });
 
+  it('passes the explicit launcher choice and returns the notice without a process', async () => {
+    const notice = 'Start the game from your launcher now.';
+    invokeMock.mockResolvedValueOnce({ status: 'launched', pid: null, deployment: null, notice, findings: [], reason: null, next: null });
+    await expect(launchGameInstance('grounded-1', { launchAnyway: false, viaLauncher: true }))
+      .resolves.toMatchObject({ status: 'launched', pid: null, notice });
+    expect(invokeMock).toHaveBeenLastCalledWith('games_instance_launch', expect.objectContaining({
+      instanceId: 'grounded-1',
+      viaLauncher: true,
+    }));
+  });
+
   it('returns a refused launch with its findings, and a fallback question with its next rung', async () => {
     invokeMock.mockResolvedValueOnce({ status: 'refused', pid: null, deployment: null, notice: null, findings: [framework], reason: null, next: null });
     await expect(launchGameInstance('grounded-1', { launchAnyway: false })).resolves.toMatchObject({ status: 'refused' });

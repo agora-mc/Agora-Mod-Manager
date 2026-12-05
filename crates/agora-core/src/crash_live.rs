@@ -814,6 +814,17 @@ pub fn collect_instance_evidence(
     session: &CrashSession,
     explicit_files: &[PathBuf],
 ) -> Result<InstanceEvidence, String> {
+    collect_instance_evidence_in(ctx, instance_id, live, session, explicit_files, None)
+}
+
+fn collect_instance_evidence_in(
+    ctx: &Ctx,
+    instance_id: &str,
+    live: &LivePacks<'_>,
+    session: &CrashSession,
+    explicit_files: &[PathBuf],
+    prefix: Option<&Path>,
+) -> Result<InstanceEvidence, String> {
     let resolved = crate::crash_engine::instance_view::resolve_crash_instance(
         ctx,
         instance_id,
@@ -833,7 +844,9 @@ pub fn collect_instance_evidence(
     let roots = InstanceRoots {
         instance_dir,
         runtime_dir: crash_runtime_root(ctx, instance_id),
-        proton_prefix: crate::game_instance::proton_prefix(ctx, instance_id),
+        proton_prefix: prefix
+            .map(Path::to_path_buf)
+            .or_else(|| crate::game_instance::proton_prefix(ctx, instance_id)),
     };
     let specs: Vec<SourceSpec<'_>> = packs
         .iter()
@@ -1030,7 +1043,17 @@ pub fn load_installed_packs(
 /// This is best effort, like the ledger itself: every error is stored as
 /// [`StoredAnswer::CouldNotAnalyze`], and a panic is caught. It never fails the caller.
 pub fn diagnose_session(ctx: &Ctx, session_id: &str, live: LivePacks<'_>) -> Option<SessionAnswer> {
-    diagnose_session_with(ctx, session_id, &live, false)
+    diagnose_session_in_prefix(ctx, session_id, live, None)
+}
+
+/// A launcher wrapper knows the prefix it ran the game in, including paths outside Steam.
+pub(crate) fn diagnose_session_in_prefix(
+    ctx: &Ctx,
+    session_id: &str,
+    live: LivePacks<'_>,
+    prefix: Option<&Path>,
+) -> Option<SessionAnswer> {
+    diagnose_session_with(ctx, session_id, &live, false, prefix)
 }
 
 /// Close the sessions of this instance that nobody watched to the end, then diagnose the evidence
@@ -1081,7 +1104,7 @@ pub fn catch_up(ctx: &Ctx, instance_id: &str, live: LivePacks<'_>) -> CatchUpRep
             let mut provisional = record.clone();
             provisional.ended_at = Some(now.clone());
             let stored = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                diagnose_record(ctx, &conn, &provisional, &live)
+                diagnose_record(ctx, &conn, &provisional, &live, None)
             }))
             .unwrap_or_else(|_| Err("the crash analysis panicked".to_string()));
             match stored {
@@ -1139,7 +1162,7 @@ pub fn catch_up(ctx: &Ctx, instance_id: &str, live: LivePacks<'_>) -> CatchUpRep
         } else if normal_stop {
             None
         } else {
-            diagnose_session_with(ctx, &closed.session_id, &live, true)
+            diagnose_session_with(ctx, &closed.session_id, &live, true, None)
         };
         caught.push(CaughtUp {
             session_id: closed.session_id,
@@ -1182,7 +1205,7 @@ pub fn catch_up(ctx: &Ctx, instance_id: &str, live: LivePacks<'_>) -> CatchUpRep
         if !bounded && !provably_gone {
             continue;
         }
-        let Some(answer) = diagnose_session_with(ctx, &record.session_id, &live, true) else {
+        let Some(answer) = diagnose_session_with(ctx, &record.session_id, &live, true, None) else {
             continue;
         };
         caught.push(CaughtUp {
@@ -1219,6 +1242,7 @@ fn diagnose_session_with(
     session_id: &str,
     live: &LivePacks<'_>,
     allow_unknown: bool,
+    prefix: Option<&Path>,
 ) -> Option<SessionAnswer> {
     let conn = ctx.db().ok()?;
     let record = session_ledger::get(&conn, session_id).ok().flatten()?;
@@ -1230,7 +1254,7 @@ fn diagnose_session_with(
     // evidence says the game refused a plugin at startup, which the player may have exited on or
     // played past. The cheap parser-only look runs before any evidence is copied or stored.
     let clean = matches!(record.verdict, Some(SessionVerdict::Normal));
-    let startup_refusal = clean && has_refused_load(ctx, &record, live);
+    let startup_refusal = clean && has_refused_load(ctx, &record, live, prefix);
     let diagnosable = diagnoses(record.verdict)
         || nonzero
         || startup_refusal
@@ -1239,7 +1263,7 @@ fn diagnose_session_with(
         return None;
     }
     let stored = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        diagnose_record(ctx, &conn, &record, live)
+        diagnose_record(ctx, &conn, &record, live, prefix)
     }))
     .unwrap_or_else(|_| Err("the crash analysis panicked".to_string()));
     let (answer, crash_artifact, found_refusal) = match stored {
@@ -1345,7 +1369,12 @@ fn is_refused_load(fact: &Fact) -> bool {
 /// Whether a clean session's evidence names a refused load. This is a parser-only look: the full
 /// diagnosis, with its evidence copy and history, runs only when it finds one, so an ordinary
 /// clean session stores and copies nothing.
-fn has_refused_load(ctx: &Ctx, record: &SessionRecord, live: &LivePacks<'_>) -> bool {
+fn has_refused_load(
+    ctx: &Ctx,
+    record: &SessionRecord,
+    live: &LivePacks<'_>,
+    prefix: Option<&Path>,
+) -> bool {
     let Ok(window) = record_window(record) else {
         return false;
     };
@@ -1359,7 +1388,8 @@ fn has_refused_load(ctx: &Ctx, record: &SessionRecord, live: &LivePacks<'_>) -> 
         working_dir: None,
         window,
     };
-    let Ok(evidence) = collect_instance_evidence(ctx, &record.instance_id, live, &session, &[])
+    let Ok(evidence) =
+        collect_instance_evidence_in(ctx, &record.instance_id, live, &session, &[], prefix)
     else {
         return false;
     };
@@ -1636,6 +1666,7 @@ fn diagnose_record(
     conn: &Connection,
     record: &SessionRecord,
     live: &LivePacks<'_>,
+    prefix: Option<&Path>,
 ) -> Result<Diagnosed, String> {
     let window = evidence_window(conn, record, ctx.clock.now())?;
     let pid = match &record.exit {
@@ -1653,7 +1684,7 @@ fn diagnose_record(
         packs,
         mut collection,
         ..
-    } = collect_instance_evidence(ctx, &record.instance_id, live, &session, &[])?;
+    } = collect_instance_evidence_in(ctx, &record.instance_id, live, &session, &[], prefix)?;
     exclude_answered_evidence(conn, record, &mut collection)?;
     let game_id = resolved.game_id.clone();
     let runtime_version = resolved.runtime_version.clone();

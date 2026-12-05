@@ -1,5 +1,5 @@
-//! `agora games wrap`: Steam's launch options, Proton, and the Linux game view (MASTER_SPEC
-//! §26.5).
+//! `agora games wrap`: Steam and external launchers run instances in the Linux view
+//! (MASTER_SPEC §26.5).
 //!
 //! Steam starts a game through the command the player puts in its launch options. When that is
 //! `agora games wrap %command%`, this module picks the instance to play, opens the session in the
@@ -7,20 +7,20 @@
 //! copies, announced), waits, closes the session and diagnoses it with the same crash pipeline
 //! `games instance launch --wait` uses on Windows.
 //!
-//! `games instance launch` on Linux writes a [`PendingLaunch`] record and asks Steam to start the
-//! game; the wrapper finds that record first. With no record it uses the game's default instance,
-//! chosen with `games instance default`. With neither it runs Steam's command untouched and says
-//! why: a game with no Agora instance must still start.
+//! `games instance launch` writes a [`PendingLaunch`] and hands the game to Steam, or asks the
+//! player to start the game in an external launcher. The wrapper claims the record when the
+//! requested game arrives. With no record it can use a Steam store game's default instance.
+//! With neither it runs the launcher's command untouched and says why.
 //!
-//! Nothing here names a game. The Steam app id, the install and the Proton prefix come from the
-//! install record; the per-user files come from the game definition.
+//! The install record and launcher supply the prefix. The game definition supplies per-user paths.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, UNIX_EPOCH};
 
+use agora_game_api::path::absolute_host_path;
 use agora_game_api::{
     BaseReference, ConditionFacts, GameDefinition, GameId, GamePath, StoreId, UserFileStrategy,
     VersionSource,
@@ -34,6 +34,7 @@ use crate::game_discovery::steam;
 use crate::game_instance;
 use crate::game_launch::{AppliedAlternative, LaunchRoots, ResolvedLaunch};
 use crate::linux_view::{self, CommandSpec, PerUserMount, ViewOutcome, ViewRequest};
+use crate::lock_manager::LockResource;
 
 /// How long a `games instance launch` record is trusted. Steam starts the wrapper within seconds;
 /// two minutes leaves room for the store's own start-up without letting yesterday's launch claim
@@ -48,7 +49,7 @@ pub const PROTON_UNTESTED: &str =
 /// Points Steam launches at an invented command. Test hook; nothing in the product sets it.
 pub const STEAM_COMMAND_ENV: &str = "AGORA_STEAM_COMMAND";
 
-/// One `games instance launch` waiting for Steam to start the wrapper.
+/// One `games instance launch` waiting for the launcher to start the wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingLaunch {
     pub instance_id: String,
@@ -57,11 +58,25 @@ pub struct PendingLaunch {
     /// The launch asked to skip framework loaders, so the wrapper must not substitute one either.
     #[serde(default)]
     pub plain: bool,
+    #[serde(default)]
+    pub route: PendingRoute,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingRoute {
+    #[default]
+    Steam,
+    Shortcut {
+        app_id: u32,
+        steam_root: PathBuf,
+    },
+    Launcher,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum WrapError {
-    #[error("no command was given; Steam supplies one as %command%")]
+    #[error("no command was given; configure the launcher to pass its game command after 'agora games wrap'")]
     NoCommand,
     #[error("{0}")]
     Instance(#[from] game_instance::InstanceError),
@@ -71,10 +86,18 @@ pub enum WrapError {
     Deploy(#[from] crate::game_deploy::DeployError),
     #[error("the game's definition could not be read: {0}")]
     Definition(String),
-    #[error("the instance '{0}' is not a Steam install, so Steam cannot launch it")]
+    #[error(
+        "Instance '{0}' has no Steam store install or matching Steam shortcut. Add its game executable to Steam, or configure another launcher with 'agora games wrap' and select the launcher route."
+    )]
     NotSteam(String),
-    #[error("the Steam install for '{0}' could not be found")]
+    #[error("the source install for '{0}' could not be found")]
     InstallNotFound(String),
+    #[error("Steam shortcuts could not be resolved: {0}")]
+    Shortcut(String),
+    #[error("launching through an external Wine or Proton launcher is available on Linux")]
+    LauncherPlatform,
+    #[error("the command could not be matched to the declared game executable for '{0}'")]
+    Executable(String),
     #[error("Steam is not installed, or its 'steam' command is not on PATH")]
     SteamMissing,
     #[error("Steam could not be asked to start the game: {0}")]
@@ -83,7 +106,7 @@ pub enum WrapError {
     View(#[from] crate::linux_view::ViewError),
     #[error("the per-user file '{}' cannot be used: {reason}", path.display())]
     PerUserFile { path: PathBuf, reason: String },
-    #[error("the Proton prefix could not be found: {0}")]
+    #[error("the Wine or Proton prefix could not be found: {0}")]
     Prefix(String),
     #[error("the command could not be started: {0}")]
     Command(String),
@@ -280,8 +303,8 @@ fn is_game_executable_arg(argument: &str, definition: &GameDefinition) -> bool {
 
 /// The game executable names the definition declares: its launch recipe's executable and any
 /// executable version sources.
-fn declared_executable_names(definition: &GameDefinition) -> Vec<String> {
-    let mut names = Vec::new();
+fn declared_executable_paths(definition: &GameDefinition) -> Vec<&str> {
+    let mut paths = Vec::new();
     if let Some(recipe) = &definition.launch {
         let path = match &recipe.executable {
             GamePath::Runtime { path }
@@ -293,29 +316,77 @@ fn declared_executable_names(definition: &GameDefinition) -> Vec<String> {
             | GamePath::UserData { path, .. } => Some(path.as_str()),
             GamePath::Artifact { .. } => None,
         };
-        if let Some(name) = path.and_then(|path| path.rsplit('/').next()) {
-            if !name.is_empty() {
-                names.push(name.to_string());
-            }
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            paths.push(path);
         }
     }
     for source in &definition.version_sources {
         if let VersionSource::Executable { path } = source {
-            if let Some(name) = path.as_str().rsplit('/').next() {
-                if !name.is_empty() {
-                    names.push(name.to_string());
-                }
+            if !path.as_str().is_empty() {
+                paths.push(path.as_str());
             }
         }
     }
-    names
+    paths
+}
+
+fn declared_executable_names(definition: &GameDefinition) -> Vec<&str> {
+    declared_executable_paths(definition)
+        .into_iter()
+        .filter_map(|path| path.rsplit('/').next())
+        .collect()
+}
+
+fn install_executables(
+    ctx: &Ctx,
+    game: &GameId,
+    install: &Path,
+) -> Result<Vec<PathBuf>, WrapError> {
+    let definition = ctx
+        .games
+        .game(game)
+        .ok_or_else(|| WrapError::Definition(game.to_string()))?;
+    Ok(declared_executable_paths(definition)
+        .into_iter()
+        .map(|path| install.join(path))
+        .collect())
 }
 
 /// What Steam's launch options look like for one instance.
 pub fn launch_status(ctx: &Ctx, instance_id: &str) -> Result<steam::SteamLaunchStatus, WrapError> {
-    let (_, app_id) = instance_install(ctx, instance_id)?;
     let roots = crate::game_discovery::platform::find_steam_roots();
-    Ok(steam::launch_status(&roots, &app_id))
+    let manifest = game_instance::get_manifest(ctx, instance_id)?;
+    Ok(steam_target(ctx, &manifest, &roots)?.status(&roots))
+}
+
+enum SteamTarget {
+    Store(String),
+    Shortcut(steam::shortcuts::Shortcut),
+}
+
+impl SteamTarget {
+    fn status(self, roots: &[PathBuf]) -> steam::SteamLaunchStatus {
+        match self {
+            Self::Store(app) => steam::launch_status(roots, &app),
+            Self::Shortcut(shortcut) => shortcut.status,
+        }
+    }
+}
+
+fn steam_target(
+    ctx: &Ctx,
+    manifest: &game_instance::GameInstanceManifest,
+    roots: &[PathBuf],
+) -> Result<SteamTarget, WrapError> {
+    let (install, app_id) = instance_install(ctx, manifest)?;
+    if let Some(app_id) = app_id {
+        return Ok(SteamTarget::Store(app_id));
+    }
+    let executables = install_executables(ctx, &manifest.game, &install)?;
+    steam::shortcuts::find(roots, &install, &executables)
+        .map_err(WrapError::Shortcut)?
+        .map(SteamTarget::Shortcut)
+        .ok_or_else(|| WrapError::NotSteam(manifest.instance_id.clone()))
 }
 
 /// Which platform route an instance launch takes. `Native` follows the build target; tests pass
@@ -324,6 +395,12 @@ pub fn launch_status(ctx: &Ctx, instance_id: &str) -> Result<steam::SteamLaunchS
 pub enum LaunchPlatform {
     Linux,
     Native,
+}
+
+impl LaunchPlatform {
+    fn is_linux(self) -> bool {
+        self == Self::Linux || cfg!(target_os = "linux")
+    }
 }
 
 /// The one decision a launch has to make before it starts anything.
@@ -342,6 +419,10 @@ pub trait SteamLauncher: Send + Sync {
     fn start(&self, url: &str) -> std::io::Result<()>;
     /// The command used, shown in the launch status.
     fn describe(&self) -> String;
+    /// The Steam trees this launcher can see. Fixtures supply their own tree.
+    fn steam_roots(&self) -> Vec<PathBuf> {
+        crate::game_discovery::platform::find_steam_roots()
+    }
 }
 
 /// Ask Steam to start an instance: record the pending launch, then open `steam://rungameid/<app>`.
@@ -351,8 +432,7 @@ pub fn start_via_steam(
     instance_id: &str,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    let launcher = native_steam_launcher().ok_or(WrapError::SteamMissing)?;
-    start_via_steam_with(ctx, instance_id, &launcher, plain)
+    start_steam_launch(ctx, instance_id, None, plain)
 }
 
 /// [`start_via_steam`] with an injected launcher, so a launch hand-off can be tested without a
@@ -364,31 +444,112 @@ pub fn start_via_steam_with(
     launcher: &dyn SteamLauncher,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    let (_, app_id) = instance_install(ctx, instance_id)?;
-    let record = game_instance::get(ctx, instance_id)?
-        .ok_or_else(|| game_instance::InstanceError::NotFound(instance_id.to_string()))?;
-    write_pending(
-        ctx,
-        &PendingLaunch {
-            instance_id: instance_id.to_string(),
-            game: record.game.as_str().to_string(),
-            created_unix_ms: now_ms(ctx),
-            plain,
-        },
-    )?;
-    let started = launcher.start(&format!("steam://rungameid/{app_id}"));
+    start_steam_launch(ctx, instance_id, Some(launcher), plain)
+}
+
+fn start_steam_launch(
+    ctx: &Ctx,
+    instance_id: &str,
+    launcher: Option<&dyn SteamLauncher>,
+    plain: bool,
+) -> Result<steam::SteamLaunchStatus, WrapError> {
+    let manifest = game_instance::get_manifest(ctx, instance_id)?;
+    let roots = launcher.map_or_else(
+        crate::game_discovery::platform::find_steam_roots,
+        SteamLauncher::steam_roots,
+    );
+    let target = steam_target(ctx, &manifest, &roots)?;
+    let (game_id, route, shortcut_root) = match &target {
+        SteamTarget::Store(app_id) => (app_id.clone(), PendingRoute::Steam, None),
+        SteamTarget::Shortcut(shortcut) => (
+            steam::shortcuts::game_id(shortcut.app_id).to_string(),
+            PendingRoute::Shortcut {
+                app_id: shortcut.app_id,
+                steam_root: shortcut.steam_root.clone(),
+            },
+            Some(shortcut.steam_root.as_path()),
+        ),
+    };
+    let native;
+    let launcher = match launcher {
+        Some(launcher) => launcher,
+        None => {
+            native = native_steam_launcher(&roots, shortcut_root).ok_or(WrapError::SteamMissing)?;
+            &native
+        }
+    };
+    let record = launch_record(ctx, instance_id)?;
+    let lock = pending_lock(ctx)?;
+    write_pending_locked(ctx, &pending_launch(ctx, &record, plain, route))?;
+    let started = launcher.start(&format!("steam://rungameid/{game_id}"));
     if let Err(error) = started {
         // Nothing will pick the record up, so it must not claim a later launch.
-        clear_pending(ctx);
+        remove_pending(ctx)?;
         if error.kind() == std::io::ErrorKind::NotFound {
             return Err(WrapError::SteamMissing);
         }
         return Err(WrapError::SteamStart(error.to_string()));
     }
-    let roots = crate::game_discovery::platform::find_steam_roots();
-    let mut status = steam::launch_status(&roots, &app_id);
+    drop(lock);
+    let mut status = target.status(&roots);
     status.launcher = launcher.describe();
     Ok(status)
+}
+
+/// Arm one launch for a player who will start their own Wine or Proton launcher.
+pub fn arm_launcher_launch(
+    ctx: &Ctx,
+    instance_id: &str,
+    platform: LaunchPlatform,
+    plain: bool,
+) -> Result<i64, WrapError> {
+    if !platform.is_linux() {
+        return Err(WrapError::LauncherPlatform);
+    }
+    let manifest = game_instance::get_manifest(ctx, instance_id)?;
+    let (install, _) = instance_install(ctx, &manifest)?;
+    if !install_executables(ctx, &manifest.game, &install)?
+        .iter()
+        .any(|path| path.is_file())
+    {
+        return Err(WrapError::Executable(instance_id.to_string()));
+    }
+    let record = launch_record(ctx, instance_id)?;
+    let _lock = pending_lock(ctx)?;
+    let pending = pending_launch(ctx, &record, plain, PendingRoute::Launcher);
+    write_pending_locked(ctx, &pending)?;
+    Ok(pending
+        .created_unix_ms
+        .saturating_add(PENDING_WINDOW.as_millis() as i64))
+}
+
+pub const LAUNCHER_NEXT_STEP: &str =
+    "Start the game from your launcher now. This instance is armed for two minutes. The launcher's command prefix must be 'agora games wrap'.";
+
+pub const LAUNCHER_UNTESTED: &str =
+    "Launching through an external Wine or Proton launcher on Linux has not been tested on real hardware yet.";
+
+fn pending_launch(
+    ctx: &Ctx,
+    record: &game_instance::GameInstanceRecord,
+    plain: bool,
+    route: PendingRoute,
+) -> PendingLaunch {
+    PendingLaunch {
+        instance_id: record.instance_id.clone(),
+        game: record.game.to_string(),
+        created_unix_ms: now_ms(ctx),
+        plain,
+        route,
+    }
+}
+
+fn launch_record(
+    ctx: &Ctx,
+    instance_id: &str,
+) -> Result<game_instance::GameInstanceRecord, WrapError> {
+    game_instance::get(ctx, instance_id)?
+        .ok_or_else(|| game_instance::InstanceError::NotFound(instance_id.to_string()).into())
 }
 
 /// The shared platform dispatch: the CLI and the desktop both call it so a Linux Steam install
@@ -399,15 +560,11 @@ pub fn dispatch_launch(
     platform: LaunchPlatform,
     plain: bool,
 ) -> Result<PlatformLaunch, WrapError> {
-    if platform == LaunchPlatform::Native && !cfg!(target_os = "linux") {
-        return Ok(PlatformLaunch::Ordinary);
-    }
-    let launcher = native_steam_launcher().ok_or(WrapError::SteamMissing)?;
-    dispatch_launch_with(ctx, instance_id, platform, &launcher, plain)
+    dispatch_launch_using(ctx, instance_id, platform, None, plain)
 }
 
 /// [`dispatch_launch`] with an injected Steam launcher, for testing the hand-off both surfaces
-/// use. A non-Steam instance still takes the ordinary route, as the CLI has always done.
+/// use.
 pub fn dispatch_launch_with(
     ctx: &Ctx,
     instance_id: &str,
@@ -415,27 +572,39 @@ pub fn dispatch_launch_with(
     launcher: &dyn SteamLauncher,
     plain: bool,
 ) -> Result<PlatformLaunch, WrapError> {
-    let linux = match platform {
-        LaunchPlatform::Linux => true,
-        LaunchPlatform::Native => cfg!(target_os = "linux"),
-    };
-    if !linux {
-        return Ok(PlatformLaunch::Ordinary);
-    }
-    match start_via_steam_with(ctx, instance_id, launcher, plain) {
-        Ok(status) => Ok(PlatformLaunch::Steam(status)),
-        Err(WrapError::NotSteam(_)) => Ok(PlatformLaunch::Ordinary),
-        Err(error) => Err(error),
-    }
+    dispatch_launch_using(ctx, instance_id, platform, Some(launcher), plain)
 }
 
-fn native_steam_launcher() -> Option<StoreSteamLauncher> {
+fn dispatch_launch_using(
+    ctx: &Ctx,
+    instance_id: &str,
+    platform: LaunchPlatform,
+    launcher: Option<&dyn SteamLauncher>,
+    plain: bool,
+) -> Result<PlatformLaunch, WrapError> {
+    if !platform.is_linux() {
+        return Ok(PlatformLaunch::Ordinary);
+    }
+    start_steam_launch(ctx, instance_id, launcher, plain).map(PlatformLaunch::Steam)
+}
+
+fn native_steam_launcher(
+    roots: &[PathBuf],
+    shortcut_root: Option<&Path>,
+) -> Option<StoreSteamLauncher> {
     if let Some(program) = std::env::var_os(STEAM_COMMAND_ENV) {
         return Some(StoreSteamLauncher::Native(PathBuf::from(program)));
     }
-    let roots = crate::game_discovery::platform::find_steam_roots();
+    let path = std::env::var_os("PATH");
+    if let Some(root) = shortcut_root {
+        return if is_flatpak_root(root) {
+            find_executable(path.as_deref(), "flatpak").map(StoreSteamLauncher::Flatpak)
+        } else {
+            find_executable(path.as_deref(), "steam").map(StoreSteamLauncher::Native)
+        };
+    }
     let flatpak_root = roots.iter().any(|root| is_flatpak_root(root));
-    launcher_in(std::env::var_os("PATH").as_deref(), flatpak_root)
+    launcher_in(path.as_deref(), flatpak_root)
 }
 
 /// How Steam can be asked to start a game on this machine.
@@ -535,15 +704,17 @@ fn is_executable(path: &Path) -> bool {
 
 /// Run Steam's command through the chosen instance, or untouched when there is none.
 pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapOutcome, WrapError> {
-    let Some(program) = command.first().map(PathBuf::from) else {
+    let Some(mut program) = command.first().map(PathBuf::from) else {
         return Err(WrapError::NoCommand);
     };
     let args: Vec<String> = command.iter().skip(1).cloned().collect();
 
-    let Some((instance_id, plain)) = choose_instance(ctx, &program)? else {
+    let cwd = std::env::current_dir()?;
+    let Some((instance_id, plain, route)) = choose_instance(ctx, command, &cwd)? else {
         return Ok(run_passthrough(
             &program,
             &args,
+            None,
             "no pending launch and no default instance for this game",
         ));
     };
@@ -566,25 +737,66 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
     )
     .map_err(|reason| WrapError::Instance(game_instance::InstanceError::Other(reason)))?;
 
-    let (install, app_id) = instance_install(ctx, &instance_id)?;
-    let store = game_instance::session_store(
-        &record.base,
-        &game_instance::get_manifest(ctx, &instance_id)?,
-    )
-    .unwrap_or_else(StoreId::steam);
+    let manifest = game_instance::get_manifest(ctx, &instance_id)?;
+    let (install, app_id) = instance_install(ctx, &manifest)?;
+    let store = game_instance::session_store(&record.base, &manifest).unwrap_or_else(|| {
+        if app_id.is_some() {
+            StoreId::steam()
+        } else {
+            StoreId::direct()
+        }
+    });
 
     if !cfg!(target_os = "linux") {
         return Ok(run_passthrough(
             &program,
             &args,
+            None,
             "the Linux game view is only available on Linux",
         ));
     }
 
     // A prefix that cannot be found is an error that stops the launch: "no prefix" would resolve
     // the Windows game's per-user files in the Linux home and bind the wrong files.
-    let prefix = steam::proton_prefix_checked(&install, &app_id).map_err(WrapError::Prefix)?;
-    let mounts = per_user_mounts(ctx, &instance_id, &definition, &prefix)?;
+    let compatdata = std::env::var_os("STEAM_COMPAT_DATA_PATH").filter(|path| !path.is_empty());
+    let prefix = wrapper_prefix(
+        &route,
+        &install,
+        app_id.as_deref(),
+        compatdata.as_deref(),
+        std::env::var_os("WINEPREFIX").as_deref(),
+    )?;
+    let mounts = per_user_mounts(ctx, &instance_id, &definition, &store, prefix.as_deref())?;
+    if route != PendingRoute::Steam && program.is_relative() {
+        let local = cwd.join(&program);
+        program = if program
+            .parent()
+            .is_some_and(|parent| parent.as_os_str().is_empty())
+        {
+            find_executable(std::env::var_os("PATH").as_deref(), &command[0])
+                .map(|path| cwd.join(path))
+                .ok_or_else(|| {
+                    WrapError::Command(format!("'{}' was not found on PATH", program.display()))
+                })?
+        } else {
+            local
+        };
+    }
+    // Supply the compatdata we found to Proton too, since it uses the variable to open the prefix.
+    let environment = if matches!(route, PendingRoute::Shortcut { .. }) && compatdata.is_none() {
+        prefix.as_deref().and_then(Path::parent).map(|compatdata| {
+            let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+                .filter(|(key, _)| key != "STEAM_COMPAT_DATA_PATH")
+                .collect();
+            vars.push((
+                "STEAM_COMPAT_DATA_PATH".into(),
+                compatdata.as_os_str().to_owned(),
+            ));
+            vars
+        })
+    } else {
+        None
+    };
 
     // Steam's command names the game's own executable, so SKSE would never load under Proton.
     // Decide on the loader with the same rule the Windows launch uses, against the instance's
@@ -610,23 +822,33 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
     }
     let command_args = substitution.args;
 
+    // Re-enter the launcher's working directory after mounting the view.
+    let working_directory = if route == PendingRoute::Steam {
+        install.clone()
+    } else {
+        cwd
+    };
     let request = ViewRequest {
         instance_id: instance_id.clone(),
         target: install.clone(),
         command: CommandSpec {
             program: program.clone(),
             args: command_args.clone(),
-            environment: None,
+            environment,
             // Steam starts the command with the game folder as its working directory. Re-enter
             // that path inside the namespace after the overlay is mounted, so a relative read or
             // write goes through the view instead of the folder underneath it.
-            working_directory: Some(install.clone()),
+            working_directory: Some(working_directory),
         },
         per_user_files: mounts,
     };
 
     let session_id =
         crate::session_ledger::record_launch(ctx, &instance_id, &definition, &store, None);
+    let session = WrapSession {
+        id: session_id.as_deref(),
+        prefix: prefix.as_deref(),
+    };
     let started = std::time::Instant::now();
     let outcome = linux_view::native().view_and_run(ctx, &definition, &request);
 
@@ -636,7 +858,7 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
                 ctx,
                 live,
                 &definition,
-                session_id.as_deref(),
+                session,
                 &program,
                 run.pid,
                 Some(&run.status),
@@ -651,6 +873,29 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
             })
         }
         Ok(ViewOutcome::SteppedDown(step)) => {
+            // The existing swap journal independently derives the Steam store prefix at
+            // restore time. Only use it when it can recover this launch's destinations.
+            if route != PendingRoute::Steam
+                && definition.user_files.iter().any(|mapping| {
+                    mapping.strategy == UserFileStrategy::JournaledSwap
+                        && mapping.applies_to_store(&store)
+                })
+            {
+                finish_session(
+                    ctx,
+                    live,
+                    &definition,
+                    session,
+                    &program,
+                    0,
+                    None,
+                    started.elapsed(),
+                );
+                return Err(WrapError::View(crate::linux_view::ViewError::Setup(format!(
+                    "{}. This launch needs the Linux view to isolate per-user files in its Wine or Proton prefix",
+                    step.reason
+                ))));
+            }
             eprintln!(
                 "The Linux game view could not mount over the game folder ({}). Running from {} instead; writes go into that deployment.",
                 step.reason,
@@ -662,49 +907,44 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
                 &instance_id,
                 &definition,
                 &store,
-                &install,
-                &program,
-                &command_args,
+                &request,
                 step.next,
                 &step.reason,
-                session_id.as_deref(),
+                session,
                 started,
             )
         }
         Err(crate::linux_view::ViewError::Deploy(
             crate::game_deploy::DeployError::UnpinnedInstance(_),
         )) => {
-            if let Some(session) = session_id.as_deref() {
-                finish_session(
-                    ctx,
-                    live,
-                    &definition,
-                    Some(session),
-                    &program,
-                    0,
-                    None,
-                    started.elapsed(),
-                );
-            }
+            finish_session(
+                ctx,
+                live,
+                &definition,
+                session,
+                &program,
+                0,
+                None,
+                started.elapsed(),
+            );
             Ok(run_passthrough(
                 &program,
                 &args,
+                request.command.environment.as_deref(),
                 "the instance is not pinned to a base, so its content cannot be shown",
             ))
         }
         Err(error) => {
-            if let Some(session) = session_id.as_deref() {
-                finish_session(
-                    ctx,
-                    live,
-                    &definition,
-                    Some(session),
-                    &program,
-                    0,
-                    None,
-                    started.elapsed(),
-                );
-            }
+            finish_session(
+                ctx,
+                live,
+                &definition,
+                session,
+                &program,
+                0,
+                None,
+                started.elapsed(),
+            );
             Err(WrapError::View(error))
         }
     }
@@ -742,16 +982,40 @@ fn default_key(game: &GameId) -> String {
 
 /// The fresh pending launch, removed as it is read. Expired records are dropped too.
 pub fn take_pending(ctx: &Ctx) -> Option<PendingLaunch> {
-    let path = ctx.paths.pending_launch_path();
-    let text = std::fs::read_to_string(&path).ok()?;
-    let _ = std::fs::remove_file(&path);
-    let pending: PendingLaunch = serde_json::from_str(&text).ok()?;
+    let _lock = pending_lock(ctx).ok()?;
+    let pending = read_pending(ctx).ok().flatten()?;
+    remove_pending(ctx).ok()?;
+    Some(pending)
+}
+
+fn pending_lock(ctx: &Ctx) -> Result<crate::lock_manager::LockGuard, WrapError> {
+    Ok(ctx
+        .lock_manager
+        .acquire(LockResource::PendingGameLaunch, "Linux launch hand-off")?)
+}
+
+fn read_pending(ctx: &Ctx) -> Result<Option<PendingLaunch>, WrapError> {
+    let text = match std::fs::read_to_string(ctx.paths.pending_launch_path()) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let pending: PendingLaunch = serde_json::from_str(&text)?;
     let age = now_ms(ctx).saturating_sub(pending.created_unix_ms);
-    (age >= 0 && age <= PENDING_WINDOW.as_millis() as i64).then_some(pending)
+    if age < 0 || age > PENDING_WINDOW.as_millis() as i64 {
+        remove_pending(ctx)?;
+        return Ok(None);
+    }
+    Ok(Some(pending))
 }
 
 /// Write a pending launch, replacing any older one.
 pub fn write_pending(ctx: &Ctx, pending: &PendingLaunch) -> Result<(), WrapError> {
+    let _lock = pending_lock(ctx)?;
+    write_pending_locked(ctx, pending)
+}
+
+fn write_pending_locked(ctx: &Ctx, pending: &PendingLaunch) -> Result<(), WrapError> {
     let path = ctx.paths.pending_launch_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| WrapError::Settings(error.to_string()))?;
@@ -764,9 +1028,12 @@ pub fn write_pending(ctx: &Ctx, pending: &PendingLaunch) -> Result<(), WrapError
     Ok(())
 }
 
-/// Remove the pending launch without reading it.
-pub fn clear_pending(ctx: &Ctx) {
-    let _ = std::fs::remove_file(ctx.paths.pending_launch_path());
+fn remove_pending(ctx: &Ctx) -> Result<(), WrapError> {
+    match std::fs::remove_file(ctx.paths.pending_launch_path()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn now_ms(ctx: &Ctx) -> i64 {
@@ -779,30 +1046,133 @@ fn now_ms(ctx: &Ctx) -> i64 {
 
 /// The instance to play and whether its launch asked for a plain start: the pending launch, else
 /// the default for the game the command belongs to.
-fn choose_instance(ctx: &Ctx, program: &Path) -> Result<Option<(String, bool)>, WrapError> {
+fn choose_instance(
+    ctx: &Ctx,
+    command: &[String],
+    cwd: &Path,
+) -> Result<Option<(String, bool, PendingRoute)>, WrapError> {
     let app_id = std::env::var("SteamAppId").ok();
-    let identified = identify_game(ctx, program, app_id.as_deref());
-
-    if let Some(pending) = take_pending(ctx) {
-        if let Some(game) = identified.as_ref() {
-            if pending.game != game.as_str() {
-                eprintln!(
-                    "The pending launch names '{}', but Steam is starting '{}'; using the default instance instead.",
-                    pending.game,
-                    game.as_str()
-                );
-            } else {
-                return Ok(Some((pending.instance_id, pending.plain)));
-            }
-        } else {
-            return Ok(Some((pending.instance_id, pending.plain)));
+    let lock = pending_lock(ctx)?;
+    let pending = read_pending(ctx)?;
+    if let Some(pending) = pending
+        .as_ref()
+        .filter(|pending| pending.route != PendingRoute::Steam)
+    {
+        let manifest = game_instance::get_manifest(ctx, &pending.instance_id)?;
+        let (install, _) = instance_install(ctx, &manifest)?;
+        let executables = install_executables(ctx, &manifest.game, &install)?;
+        // A Wine/Proton command can name the game in an argument, with spaces in the path.
+        // Require an exact declared executable before claiming the hand-off. A wrapper for
+        // another game must leave it armed for the one the player selected.
+        let shortcut_matches = match &pending.route {
+            PendingRoute::Shortcut { app_id, .. } => std::env::var("SteamGameId")
+                .ok()
+                .filter(|id| !id.is_empty() && id != "0")
+                .is_none_or(|id| id.parse::<u64>() == Ok(steam::shortcuts::game_id(*app_id))),
+            _ => true,
+        };
+        let matches = shortcut_matches
+            && manifest.game.as_str() == pending.game
+            && command.iter().any(|word| {
+                let candidate = cwd.join(steam::shortcuts::unquoted_path(word));
+                executables
+                    .iter()
+                    .any(|exe| steam::shortcuts::same_executable(&candidate, exe))
+            });
+        if matches {
+            remove_pending(ctx)?;
+            return Ok(Some((
+                pending.instance_id.clone(),
+                pending.plain,
+                pending.route.clone(),
+            )));
         }
     }
 
-    let Some(game) = identified else {
-        return Ok(None);
+    let program = Path::new(&command[0]);
+    let identified = identify_game(ctx, program, app_id.as_deref());
+    if let Some(pending) = pending.filter(|pending| pending.route == PendingRoute::Steam) {
+        remove_pending(ctx)?;
+        if let Some(game) = identified
+            .as_ref()
+            .filter(|game| game.as_str() != pending.game)
+        {
+            eprintln!(
+                "The pending launch names '{}', but Steam is starting '{}'; using the default instance instead.",
+                pending.game,
+                game.as_str()
+            );
+        } else {
+            return Ok(Some((pending.instance_id, pending.plain, pending.route)));
+        }
+    }
+    drop(lock);
+
+    if let Some(id) = identified.and_then(|game| default_instance(ctx, &game)) {
+        let manifest = game_instance::get_manifest(ctx, &id)?;
+        if instance_install(ctx, &manifest)?.1.is_some() {
+            return Ok(Some((id, false, PendingRoute::Steam)));
+        }
+    }
+    Ok(None)
+}
+
+fn wrapper_prefix(
+    route: &PendingRoute,
+    install: &Path,
+    steam_app: Option<&str>,
+    compatdata: Option<&OsStr>,
+    wine: Option<&OsStr>,
+) -> Result<Option<PathBuf>, WrapError> {
+    fn checked(path: PathBuf) -> Result<PathBuf, String> {
+        if absolute_host_path(&path).is_some() && path.is_dir() {
+            Ok(path)
+        } else {
+            Err(format!(
+                "'{}' is not an existing absolute Wine prefix folder",
+                path.display()
+            ))
+        }
+    }
+
+    let compat = compatdata
+        .filter(|path| !path.is_empty())
+        .map(|path| checked(Path::new(path).join("pfx")));
+    let result = match route {
+        PendingRoute::Steam => {
+            let app =
+                steam_app.ok_or_else(|| WrapError::Prefix("missing Steam store app id".into()))?;
+            return steam::proton_prefix_checked(install, app).map_err(WrapError::Prefix);
+        }
+        PendingRoute::Shortcut { app_id, steam_root } => match compat {
+            Some(result) => result.map_err(|reason| format!("STEAM_COMPAT_DATA_PATH: {reason}")),
+            None => checked(
+                steam_root
+                    .join("steamapps/compatdata")
+                    .join(app_id.to_string())
+                    .join("pfx"),
+            )
+            .map_err(|reason| format!("STEAM_COMPAT_DATA_PATH is unset and {reason}")),
+        },
+        PendingRoute::Launcher => match compat {
+            Some(Ok(prefix)) => Ok(prefix),
+            compat => {
+                let wine = wine
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| "unset or empty".to_string())
+                    .and_then(|path| checked(PathBuf::from(path)));
+                wine.map_err(|reason| {
+                    format!(
+                        "WINEPREFIX: {reason}; STEAM_COMPAT_DATA_PATH: {}",
+                        compat
+                            .and_then(Result::err)
+                            .unwrap_or_else(|| "unset or empty".to_string())
+                    )
+                })
+            }
+        },
     };
-    Ok(default_instance(ctx, &game).map(|id| (id, false)))
+    result.map(Some).map_err(WrapError::Prefix)
 }
 
 /// Which game a Steam command belongs to: its app id names one in the registry, else the install
@@ -833,27 +1203,38 @@ fn identify_game(ctx: &Ctx, program: &Path, app_id: Option<&str>) -> Option<Game
     ctx.games.game_for_folder(folder)
 }
 
-/// The install folder and Steam app id an instance runs from.
-fn instance_install(ctx: &Ctx, instance_id: &str) -> Result<(PathBuf, String), WrapError> {
-    let manifest = game_instance::get_manifest(ctx, instance_id)?;
+/// The stock install folder and its store app id, when it is a Steam store install.
+fn instance_install(
+    ctx: &Ctx,
+    manifest: &game_instance::GameInstanceManifest,
+) -> Result<(PathBuf, Option<String>), WrapError> {
+    let not_found = || WrapError::InstallNotFound(manifest.instance_id.clone());
+    let steam_app = |store: &str, product: Option<&str>| {
+        if store != "steam" {
+            return Ok(None);
+        }
+        product
+            .filter(|id| {
+                id.bytes().all(|byte| byte.is_ascii_digit())
+                    && id.parse::<u32>().is_ok_and(|id| id != 0)
+            })
+            .map(|id| Some(id.to_owned()))
+            .ok_or_else(not_found)
+    };
     match &manifest.base {
         BaseReference::Pinned { id, .. } => {
             let text = std::fs::read_to_string(ctx.paths.base_manifest_path(id))?;
             let base: crate::game_base::BaseManifest = serde_json::from_str(&text)?;
-            let app_id = base
-                .source_product
-                .clone()
-                .ok_or_else(|| WrapError::NotSteam(instance_id.to_string()))?;
+            let (store, _) = base
+                .source_install
+                .as_str()
+                .split_once(':')
+                .ok_or_else(not_found)?;
+            let app_id = steam_app(store, base.source_product.as_deref())?;
             Ok((base.source_location, app_id))
         }
         BaseReference::Unpinned { install, .. } => {
-            let (store, product) = install
-                .as_str()
-                .split_once(':')
-                .ok_or_else(|| WrapError::InstallNotFound(instance_id.to_string()))?;
-            if store != "steam" {
-                return Err(WrapError::NotSteam(instance_id.to_string()));
-            }
+            let (store, product) = install.as_str().split_once(':').ok_or_else(not_found)?;
             let report = crate::game_discovery::discover_with_folders(&ctx.paths);
             let found = report
                 .installs
@@ -862,8 +1243,8 @@ fn instance_install(ctx: &Ctx, instance_id: &str) -> Result<(PathBuf, String), W
                     crate::game_registry::make_install_id(&discovered.store, &discovered.product)
                         == *install
                 })
-                .ok_or_else(|| WrapError::InstallNotFound(instance_id.to_string()))?;
-            Ok((found.location.clone(), product.to_string()))
+                .ok_or_else(not_found)?;
+            Ok((found.location.clone(), steam_app(store, Some(product))?))
         }
     }
 }
@@ -872,20 +1253,16 @@ fn per_user_mounts(
     ctx: &Ctx,
     instance_id: &str,
     definition: &GameDefinition,
-    prefix: &Option<PathBuf>,
+    store: &StoreId,
+    prefix: Option<&Path>,
 ) -> Result<Vec<PerUserMount>, WrapError> {
     let instance_dir = ctx.paths.instance_dir(instance_id)?;
     let mut mounts = Vec::new();
-    let store = StoreId::steam();
     for mapping in &definition.user_files {
-        if mapping.strategy != UserFileStrategy::JournaledSwap || !mapping.applies_to_store(&store)
-        {
+        if mapping.strategy != UserFileStrategy::JournaledSwap || !mapping.applies_to_store(store) {
             continue;
         }
-        let real = crate::game_user_files::resolve_user_file_source_in(
-            prefix.as_deref(),
-            &mapping.source,
-        )?;
+        let real = crate::game_user_files::resolve_user_file_source_in(prefix, &mapping.source)?;
         let instance_copy = instance_dir.join(mapping.instance_path.as_str());
         // A bind mount needs a file at both ends, but the real prefix is the player's and is
         // never written by the wrapper: no empty placeholder, no first-run blanking. A file the
@@ -968,14 +1345,14 @@ fn run_step_down(
     instance_id: &str,
     definition: &GameDefinition,
     store: &StoreId,
-    install: &Path,
-    program: &Path,
-    args: &[String],
+    request: &ViewRequest,
     mode: DeployMode,
     reason: &str,
-    session_id: Option<&str>,
+    session: WrapSession<'_>,
     started: std::time::Instant,
 ) -> Result<WrapOutcome, WrapError> {
+    let install = &request.target;
+    let program = &request.command.program;
     // Steam's Stop sends SIGTERM. Install the handler before the swap, so a stop at any point
     // after the player's files change still puts them back before this process exits.
     let _stop = install_step_down_stop();
@@ -993,18 +1370,16 @@ fn run_step_down(
         Ok(swapped) => swapped.launch_id,
         Err(error) => {
             // Nothing ran, so the session that was opened must not stay open as if it had.
-            if let Some(session) = session_id {
-                finish_session(
-                    ctx,
-                    live,
-                    definition,
-                    Some(session),
-                    program,
-                    0,
-                    None,
-                    started.elapsed(),
-                );
-            }
+            finish_session(
+                ctx,
+                live,
+                definition,
+                session,
+                program,
+                0,
+                None,
+                started.elapsed(),
+            );
             return Err(WrapError::UserFiles(error));
         }
     };
@@ -1012,7 +1387,7 @@ fn run_step_down(
     // A stop that arrived during the deploy or the swap must still put the player's files back.
     if step_down_stop_requested() {
         let restore_error = end_step_down(
-            ctx, live, definition, store, session_id, program, &launch_id, None, started,
+            ctx, live, definition, store, session, program, &launch_id, None, started,
         );
         return Ok(WrapOutcome::Ran {
             instance_id: instance_id.to_string(),
@@ -1024,19 +1399,29 @@ fn run_step_down(
     }
 
     let mode_program = remap(program, install, &farm);
-    let mode_args: Vec<String> = args
+    let mode_args: Vec<String> = request
+        .command
+        .args
         .iter()
         .map(|arg| remap_arg(arg, install, &farm))
         .collect();
-    let mut child = match Command::new(&mode_program)
-        .args(&mode_args)
-        .current_dir(&farm)
-        .spawn()
-    {
+    let working_directory = request
+        .command
+        .working_directory
+        .as_deref()
+        .map_or_else(|| farm.clone(), |cwd| remap(cwd, install, &farm));
+    let mut command = Command::new(&mode_program);
+    command.args(&mode_args).current_dir(working_directory);
+    if let Some(environment) = &request.command.environment {
+        command
+            .env_clear()
+            .envs(environment.iter().map(|(key, value)| (key, value)));
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             end_step_down(
-                ctx, live, definition, store, session_id, program, &launch_id, None, started,
+                ctx, live, definition, store, session, program, &launch_id, None, started,
             );
             return Err(WrapError::Command(error.to_string()));
         }
@@ -1048,7 +1433,7 @@ fn run_step_down(
         Ok(status) => status,
         Err(error) => {
             end_step_down(
-                ctx, live, definition, store, session_id, program, &launch_id, None, started,
+                ctx, live, definition, store, session, program, &launch_id, None, started,
             );
             return Err(WrapError::Command(error.to_string()));
         }
@@ -1062,7 +1447,7 @@ fn run_step_down(
         live,
         definition,
         store,
-        session_id,
+        session,
         program,
         &launch_id,
         Some(&status),
@@ -1080,6 +1465,65 @@ fn run_step_down(
 /// The exit code a wrapper yields when Steam's Stop asked it to end: 128 + SIGTERM.
 const STOP_EXIT_CODE: i32 = 143;
 
+#[cfg(test)]
+#[test]
+fn external_wrapper_prefix_uses_the_pending_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let steam_root = tmp.path().join("Steam");
+    let fallback = steam_root.join("steamapps/compatdata/2309737967/pfx");
+    let compatdata = tmp.path().join("custom-compatdata");
+    let wine = tmp.path().join("wine");
+    for prefix in [&fallback, &compatdata.join("pfx"), &wine] {
+        std::fs::create_dir_all(prefix).unwrap();
+    }
+    let shortcut = PendingRoute::Shortcut {
+        app_id: 2309737967,
+        steam_root,
+    };
+    let install = tmp.path().join("game");
+    assert_eq!(
+        wrapper_prefix(
+            &shortcut,
+            &install,
+            None,
+            Some(compatdata.as_os_str()),
+            None
+        )
+        .unwrap(),
+        Some(compatdata.join("pfx"))
+    );
+    assert_eq!(
+        wrapper_prefix(&shortcut, &install, None, None, None).unwrap(),
+        Some(fallback)
+    );
+    assert_eq!(
+        wrapper_prefix(
+            &PendingRoute::Launcher,
+            &install,
+            None,
+            None,
+            Some(wine.as_os_str())
+        )
+        .unwrap(),
+        Some(wine)
+    );
+    assert_eq!(
+        wrapper_prefix(
+            &PendingRoute::Launcher,
+            &install,
+            None,
+            Some(compatdata.as_os_str()),
+            None
+        )
+        .unwrap(),
+        Some(compatdata.join("pfx"))
+    );
+    let missing = wrapper_prefix(&PendingRoute::Launcher, &install, None, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("WINEPREFIX") && missing.contains("STEAM_COMPAT_DATA_PATH"));
+}
+
 /// Put the player's per-user files back after a step-down, report a failure instead of
 /// discarding it, and record the session's end. Returns the failure, if any.
 #[allow(clippy::too_many_arguments)]
@@ -1088,7 +1532,7 @@ fn end_step_down(
     live: &LivePacks<'_>,
     definition: &GameDefinition,
     store: &StoreId,
-    session_id: Option<&str>,
+    session: WrapSession<'_>,
     program: &Path,
     launch_id: &str,
     status: Option<&ExitStatus>,
@@ -1116,7 +1560,7 @@ fn end_step_down(
         ctx,
         live,
         definition,
-        session_id,
+        session,
         program,
         0,
         status,
@@ -1209,18 +1653,30 @@ fn remap(path: &Path, install: &Path, farm: &Path) -> PathBuf {
 
 fn remap_arg(arg: &str, install: &Path, farm: &Path) -> String {
     let path = Path::new(arg);
-    if path.is_absolute() && path.starts_with(install) {
+    if absolute_host_path(path).is_some() && path.starts_with(install) {
         remap(path, install, farm).to_string_lossy().to_string()
     } else {
         arg.to_string()
     }
 }
 
-fn run_passthrough(program: &Path, args: &[String], reason: &str) -> WrapOutcome {
+fn run_passthrough(
+    program: &Path,
+    args: &[String],
+    environment: Option<&[(OsString, OsString)]>,
+    reason: &str,
+) -> WrapOutcome {
     eprintln!(
         "agora games wrap: {reason}. Starting the game untouched, without this instance's mods."
     );
-    let status = Command::new(program).args(args).status();
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some(environment) = environment {
+        command
+            .env_clear()
+            .envs(environment.iter().map(|(key, value)| (key, value)));
+    }
+    let status = command.status();
     match status {
         Ok(status) => WrapOutcome::PassedThrough {
             reason: reason.to_string(),
@@ -1239,17 +1695,26 @@ fn run_passthrough(program: &Path, args: &[String], reason: &str) -> WrapOutcome
     }
 }
 
+#[derive(Clone, Copy)]
+struct WrapSession<'a> {
+    id: Option<&'a str>,
+    prefix: Option<&'a Path>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_session(
     ctx: &Ctx,
     live: &LivePacks<'_>,
     definition: &GameDefinition,
-    session_id: Option<&str>,
+    session: WrapSession<'_>,
     program: &Path,
     pid: u32,
     status: Option<&ExitStatus>,
     elapsed: Duration,
 ) {
+    let Some(session_id) = session.id else {
+        return;
+    };
     let image = program
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -1271,9 +1736,6 @@ fn finish_session(
         exit,
         game_runtime_ms: Some(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX) as u64),
     };
-    let Some(session_id) = session_id else {
-        return;
-    };
     crate::session_ledger::record_end(
         ctx,
         session_id,
@@ -1281,7 +1743,7 @@ fn finish_session(
         &report,
         i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
     );
-    let _ = crate::crash_live::diagnose_session(
+    let _ = crate::crash_live::diagnose_session_in_prefix(
         ctx,
         session_id,
         LivePacks {
@@ -1290,6 +1752,7 @@ fn finish_session(
             host: live.host,
             instances: None,
         },
+        session.prefix,
     );
 }
 
@@ -1523,6 +1986,7 @@ mod tests {
                 game: "a-game".into(),
                 created_unix_ms: 0,
                 plain: false,
+                route: PendingRoute::Steam,
             },
         )
         .unwrap();
@@ -1544,6 +2008,7 @@ mod tests {
                 game: "a-game".into(),
                 created_unix_ms: now_ms(&ctx),
                 plain: false,
+                route: PendingRoute::Steam,
             },
         )
         .unwrap();

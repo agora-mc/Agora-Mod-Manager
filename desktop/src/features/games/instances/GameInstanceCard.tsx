@@ -168,7 +168,7 @@ export function GameInstanceCard({
       {reply?.status === 'launched' && (
         <InstanceCardBanner
           tone="info"
-          title="The game is starting"
+          title={reply.pid === null && reply.notice ? 'Launch hand-off' : 'The game is starting'}
           body={reply.notice ?? `Launched past ${reply.findings.length === 1 ? 'one check' : `${reply.findings.length} checks`}.`}
           onDismiss={() => dismissGameLaunch(card.instanceId)}
         />

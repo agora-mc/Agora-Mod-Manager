@@ -538,9 +538,9 @@ fn merged_view_and_write_isolation() {
     };
     request.command.environment = Some(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("TARGET".into(), target.display().to_string()),
-        ("OUT".into(), out.display().to_string()),
-        ("REAL".into(), real_user.display().to_string()),
+        ("TARGET".into(), target.as_os_str().to_owned()),
+        ("OUT".into(), out.as_os_str().to_owned()),
+        ("REAL".into(), real_user.as_os_str().to_owned()),
     ]);
 
     let run = ran(run_view(&fixture, &request)).expect("the fixture host must run the view");
@@ -629,7 +629,7 @@ fn a_delete_inside_the_view_stays_deleted_in_a_links_deploy() {
     };
     request.command.environment = Some(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("TARGET".into(), target.display().to_string()),
+        ("TARGET".into(), target.as_os_str().to_owned()),
     ]);
     let run = ran(run_view(&fixture, &request)).expect("the fixture host must run the view");
     assert!(run.status.success(), "the command failed: {:?}", run.status);
@@ -716,10 +716,10 @@ fn fuse_overlay_runs_when_the_kernel_refuses() {
     request.command.environment = Some(vec![
         (
             "PATH".into(),
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
         ),
-        ("TARGET".into(), target.display().to_string()),
-        ("OUT".into(), out.display().to_string()),
+        ("TARGET".into(), target.as_os_str().to_owned()),
+        ("OUT".into(), out.as_os_str().to_owned()),
     ]);
 
     let run = ran(run_view(&fixture, &request)).expect("the fixture host must run the view");
@@ -979,10 +979,10 @@ fn fuse_finds_its_mount_when_the_game_folder_has_a_space() {
     request.command.environment = Some(vec![
         (
             "PATH".into(),
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
         ),
-        ("TARGET".into(), target.display().to_string()),
-        ("OUT".into(), out.display().to_string()),
+        ("TARGET".into(), target.as_os_str().to_owned()),
+        ("OUT".into(), out.as_os_str().to_owned()),
     ]);
 
     let run = ran(run_view(&fixture, &request)).expect("the fixture host must run the view");
@@ -1014,8 +1014,8 @@ fn target_is_unchanged_outside_the_namespace() {
     let mut request = request;
     request.command.environment = Some(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("TARGET".into(), target.display().to_string()),
-        ("OUT".into(), out.display().to_string()),
+        ("TARGET".into(), target.as_os_str().to_owned()),
+        ("OUT".into(), out.as_os_str().to_owned()),
     ]);
 
     let ctx = fixture.ctx.clone();
@@ -1080,8 +1080,8 @@ fn the_view_maps_its_root_to_the_player_so_read_only_content_stays_writable() {
     };
     request.command.environment = Some(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("OUT".into(), out.display().to_string()),
-        ("TARGET".into(), target_display),
+        ("OUT".into(), out.as_os_str().to_owned()),
+        ("TARGET".into(), target_display.clone().into()),
     ]);
 
     let run = ran(run_view(&fixture, &request)).expect("the fixture host must run the view");
@@ -1126,8 +1126,8 @@ fn per_user_file_is_the_instance_copy_and_the_real_file_stays() {
     };
     request.command.environment = Some(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("OUT".into(), out.display().to_string()),
-        ("REAL".into(), real_user.display().to_string()),
+        ("OUT".into(), out.as_os_str().to_owned()),
+        ("REAL".into(), real_user.as_os_str().to_owned()),
     ]);
 
     let run = ran(run_view(&fixture, &request)).expect("the fixture host must run the view");
@@ -1162,7 +1162,7 @@ fn a_refused_overlay_reports_the_step_down_and_runs_nothing() {
     };
     request.command.environment = Some(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("OUT".into(), out.display().to_string()),
+        ("OUT".into(), out.as_os_str().to_owned()),
     ]);
 
     let outcome = run_view(&fixture, &request);

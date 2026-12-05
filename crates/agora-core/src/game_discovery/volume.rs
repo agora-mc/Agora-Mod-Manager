@@ -103,21 +103,99 @@ impl VolumeDetector {
     #[cfg(unix)]
     fn get_unix_volume_info(&self, path: &Path) -> Option<VolumeInfo> {
         use std::os::unix::fs::MetadataExt;
-        // A folder Agora has yet to create (the bases root before the first build) lives on the
-        // volume of its nearest existing ancestor, as GetVolumePathNameW answers on Windows.
-        let metadata = path.ancestors().find_map(|p| std::fs::metadata(p).ok())?;
-        let dev = metadata.dev();
+        let (probe, metadata) = unix_volume_probe(path)?;
+        let filesystem = unix_filesystem(probe)?;
 
         Some(VolumeInfo {
-            id: format!("{:x}", dev),
-            filesystem: "unknown".to_string(),
-            supports_hardlinks: true,
+            id: format!("{:x}", metadata.dev()),
+            filesystem: filesystem.to_string(),
+            // Some drivers expose only a generic filesystem type (such as FUSE).
+            // In that case the actual link operation has the final say.
+            supports_hardlinks: !matches!(filesystem, "FAT" | "exFAT"),
             supports_file_clones: false,
         })
     }
 }
 
-/// Query the volume mount root for a path (e.g. `C:\` or `D:\` on Windows via GetVolumePathNameW).
+/// An uncreated folder lives on the volume of its closest existing ancestor. Stop if
+/// the path cannot be resolved, including when an ancestor is a dangling symlink.
+#[cfg(unix)]
+fn unix_volume_probe(path: &Path) -> Option<(&Path, std::fs::Metadata)> {
+    use std::io::ErrorKind::NotFound;
+
+    for ancestor in path.ancestors() {
+        let probe = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match std::fs::symlink_metadata(probe) {
+            Ok(meta) if meta.is_symlink() => return Some((probe, std::fs::metadata(probe).ok()?)),
+            Ok(meta) => return Some((probe, meta)),
+            Err(error) if error.kind() == NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_device_id(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    unix_volume_probe(path).map(|(_, metadata)| metadata.dev())
+}
+
+#[cfg(target_os = "linux")]
+fn unix_filesystem(path: &Path) -> Option<&'static str> {
+    use nix::sys::statfs::{statfs, FsType, MSDOS_SUPER_MAGIC};
+
+    // EXFAT_SUPER_MAGIC from Linux's UAPI header linux/magic.h.
+    const EXFAT_SUPER_MAGIC: FsType = FsType(0x2011_bab0);
+    Some(match statfs(path).ok()?.filesystem_type() {
+        MSDOS_SUPER_MAGIC => "FAT",
+        EXFAT_SUPER_MAGIC => "exFAT",
+        _ => "unknown",
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn unix_filesystem(path: &Path) -> Option<&'static str> {
+    use nix::sys::statfs::statfs;
+
+    Some(match statfs(path).ok()?.filesystem_type_name() {
+        "msdos" => "FAT",
+        "exfat" => "exFAT",
+        _ => "unknown",
+    })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn unix_filesystem(_path: &Path) -> Option<&'static str> {
+    Some("unknown")
+}
+
+/// Walk a resolved Unix path to its filesystem boundary without relying on a mount table.
+#[cfg(any(unix, test))]
+pub(crate) fn unix_mount_root(
+    path: &Path,
+    device: u64,
+    device_id: impl Fn(&Path) -> Option<u64>,
+) -> Option<&Path> {
+    let mut root = path;
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if device_id(parent)? != device {
+            break;
+        }
+        root = parent;
+    }
+    Some(root)
+}
+
+/// Query the volume mount root for a path.
 pub fn get_volume_mount_root(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -149,9 +227,22 @@ pub fn get_volume_mount_root(path: &Path) -> Option<PathBuf> {
             &volume_path_buf[..volume_path_len],
         )))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let (probe, _) = unix_volume_probe(path)?;
+        let resolved = unix_resolved(probe)?;
+        unix_mount_root(&resolved, unix_device_id(&resolved)?, unix_device_id)
+            .map(Path::to_path_buf)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
         None
     }
+}
+
+/// `path` with its symlinks resolved, so device ids and mount roots are read from the real folder.
+#[cfg(unix)]
+pub(crate) fn unix_resolved(path: &Path) -> Option<PathBuf> {
+    path.canonicalize().ok()
 }

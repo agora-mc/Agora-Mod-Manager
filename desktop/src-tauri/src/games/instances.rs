@@ -21,7 +21,6 @@ use agora_core::game_instance::{
 };
 use agora_core::game_launch::{LaunchError, LaunchedGame};
 use agora_core::game_user_files::{self, SessionStatus};
-use agora_core::game_wrap::{self, LaunchPlatform, PlatformLaunch};
 use agora_game_api::GameDefinition;
 use agora_game_api::{
     BaseMode, BaseReference, GameId, RuntimeFileFinding, RuntimeFileProblem, RuntimeIdentity,
@@ -31,6 +30,9 @@ use serde::Serialize;
 use tauri::Emitter;
 
 use super::error::{GamesError, CORE_FAILED, TASK_FAILED};
+
+use super::linux_launch;
+pub use super::linux_launch::SteamLaunchInfo;
 
 /// No instance has this id.
 pub const INSTANCE_NOT_FOUND: &str = "instance_not_found";
@@ -460,58 +462,12 @@ pub async fn games_instance_set_deployment(
         .await
 }
 
-/// The Steam launch-options status the Linux instance page shows: whether the Agora wrapper is
-/// in the game's launch options, and the exact text to paste when it is not. On other platforms
-/// `supported` is false and the page shows nothing.
-#[derive(Debug, Clone, Serialize)]
-pub struct SteamLaunchInfo {
-    pub supported: bool,
-    pub app_id: Option<String>,
-    pub expected: String,
-    pub configured: Option<String>,
-    pub wrapper_present: bool,
-    pub files: Vec<String>,
-    pub problems: Vec<String>,
-    pub note: String,
-}
-
 #[tauri::command]
 pub async fn games_instance_steam_status(
     app: tauri::AppHandle,
     instance_id: String,
 ) -> Result<SteamLaunchInfo, GamesError> {
-    blocking(move || {
-        if !cfg!(target_os = "linux") {
-            return Ok(SteamLaunchInfo {
-                supported: false,
-                app_id: None,
-                expected: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
-                configured: None,
-                wrapper_present: false,
-                files: Vec::new(),
-                problems: Vec::new(),
-                note: String::new(),
-            });
-        }
-        let ctx = crate::core_context(&app)?;
-        let status = agora_core::game_wrap::launch_status(&ctx, &instance_id)
-            .map_err(|error| GamesError::new(CORE_FAILED, error.to_string()))?;
-        Ok(SteamLaunchInfo {
-            supported: true,
-            app_id: Some(status.app_id),
-            expected: status.expected,
-            configured: status.configured,
-            wrapper_present: status.wrapper_present,
-            files: status
-                .files
-                .iter()
-                .map(|file| file.display().to_string())
-                .collect(),
-            problems: status.problems,
-            note: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
-        })
-    })
-    .await
+    blocking(move || linux_launch::steam_status(&app, &instance_id)).await
 }
 
 /// Launch an instance. `deployment` runs this launch only (`None` uses the instance's choice);
@@ -524,6 +480,7 @@ pub async fn games_instance_launch(
     deployment: Option<String>,
     skip_before_launch: Option<bool>,
     before_launch: Option<std::collections::BTreeMap<String, String>>,
+    via_launcher: Option<bool>,
 ) -> Result<LaunchReply, GamesError> {
     let chosen = match deployment {
         Some(word) => parse_deployment(&word)?,
@@ -555,7 +512,17 @@ pub async fn games_instance_launch(
         // The page asks before a protected launch: nothing runs unasked.
         game_instance::BeforeLaunchChoice::Ask
     };
-    blocking(move || launch_instance(&app, &instance_id, launch_anyway, chosen, before)).await
+    blocking(move || {
+        launch_instance(
+            &app,
+            &instance_id,
+            launch_anyway,
+            chosen,
+            before,
+            via_launcher.unwrap_or(false),
+        )
+    })
+    .await
 }
 
 async fn blocking<T, F>(work: F) -> Result<T, GamesError>
@@ -965,43 +932,13 @@ fn set_deployment(
     })
 }
 
-/// A Steam hand-off is reported as a launch with a notice. The wrapper opened the session and
-/// will diagnose it and put the player's files back when the game closes, so this side starts no
-/// process and spawns no exit watch.
-fn steam_launch_reply(
-    status: &agora_core::game_discovery::steam::SteamLaunchStatus,
-) -> LaunchReply {
-    let mut notice = format!(
-        "Steam was asked to start this game through the Agora wrapper (app {}).",
-        status.app_id
-    );
-    if !status.wrapper_present {
-        notice.push_str(&format!(
-            " Set Steam's launch options to '{}' before the game starts.",
-            status.expected
-        ));
-    }
-    notice.push(' ');
-    notice.push_str(agora_core::game_wrap::PROTON_UNTESTED);
-    LaunchReply {
-        status: "launched",
-        pid: None,
-        deployment: None,
-        notice: Some(notice),
-        findings: Vec::new(),
-        reason: None,
-        next: None,
-        before_launch: Vec::new(),
-        before_launch_failure: None,
-    }
-}
-
 fn launch_instance(
     app: &tauri::AppHandle,
     instance_id: &str,
     launch_anyway: bool,
     deployment: Option<DeployMode>,
     before_launch: game_instance::BeforeLaunchChoice,
+    via_launcher: bool,
 ) -> Result<LaunchReply, GamesError> {
     let ctx = crate::core_context(app)?;
     let record = load_record(&ctx, instance_id)?;
@@ -1009,18 +946,13 @@ fn launch_instance(
     if is_running(&ctx, &record, &manifest)? {
         return Err(running_error(instance_id));
     }
+    if let Some(reply) = linux_launch::handoff(&ctx, instance_id, via_launcher)? {
+        return Ok(reply);
+    }
     let definition = ctx
         .games
         .game(&record.game)
         .ok_or_else(|| game_missing(record.game.as_str()))?;
-
-    // The CLI asks the same core function. On Linux a Steam install is handed to Steam so the
-    // wrapper can mount the view; only the direct route starts a process here and needs a watcher.
-    match game_wrap::dispatch_launch(&ctx, instance_id, LaunchPlatform::Native, false) {
-        Ok(PlatformLaunch::Steam(status)) => return Ok(steam_launch_reply(&status)),
-        Ok(PlatformLaunch::Ordinary) => {}
-        Err(error) => return Err(core_failed(error.to_string())),
-    }
 
     let options = LaunchOptions {
         launch_anyway,
@@ -1721,7 +1653,7 @@ pub fn map_error(error: InstanceError) -> GamesError {
     }
 }
 
-fn core_failed(error: impl std::fmt::Display) -> GamesError {
+pub(super) fn core_failed(error: impl std::fmt::Display) -> GamesError {
     GamesError::new(CORE_FAILED, error.to_string())
 }
 
@@ -1762,7 +1694,7 @@ mod tests {
             problems: Vec::new(),
             launcher: "fake steam".into(),
         };
-        let reply = steam_launch_reply(&status);
+        let reply = linux_launch::steam_launch_reply(&status);
         assert_eq!(reply.status, "launched");
         assert_eq!(reply.pid, None);
         assert!(reply.findings.is_empty());

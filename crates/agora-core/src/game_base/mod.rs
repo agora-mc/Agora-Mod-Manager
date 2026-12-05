@@ -176,7 +176,7 @@ pub struct DamagedBase {
 pub enum BaseError {
     #[error("install runtime is unknown or unidentified")]
     RuntimeUnknown,
-    #[error("hardlinks unavailable: {reason} (copied base requires {copied_bytes} bytes)")]
+    #[error("hardlinks unavailable: {reason}. Use copied mode to build a full copy ({copied_bytes} bytes)")]
     LinkUnavailable { reason: String, copied_bytes: u64 },
     #[error("base not found: {0}")]
     NotFound(String),
@@ -337,16 +337,16 @@ pub fn evaluate_link_support(
     let (Some(bv), Some(iv)) = (base_volume, install_volume) else {
         return Err("volume information unavailable".to_string());
     };
+    if let Some(volume) = [iv, bv].into_iter().find(|v| !v.supports_hardlinks) {
+        return Err(format!(
+            "volume filesystem '{}' does not support hard links",
+            volume.filesystem
+        ));
+    }
     if !bv.id.eq_ignore_ascii_case(&iv.id) {
         return Err(format!(
             "base location is on volume {}, but game install is on volume {}",
             bv.id, iv.id
-        ));
-    }
-    if !iv.supports_hardlinks || !bv.supports_hardlinks {
-        return Err(format!(
-            "volume filesystem '{}' does not support hard links",
-            iv.filesystem
         ));
     }
     Ok(())
@@ -357,17 +357,18 @@ pub fn bases_root_for(
     install_location: &Path,
     install_volume_id: Option<&str>,
 ) -> PathBuf {
+    let data_root = paths.bases_dir();
     #[cfg(windows)]
     {
         let detector = VolumeDetector::new();
-        let data_vol = detector.get_volume_info(&paths.bases_dir());
+        let data_vol = detector.get_volume_info(&data_root);
         let install_vol_id = install_volume_id
             .map(|s| s.to_string())
             .or_else(|| detector.get_volume_info(install_location).map(|v| v.id));
 
         if let (Some(d), Some(i)) = (data_vol.map(|v| v.id), install_vol_id) {
             if d.eq_ignore_ascii_case(&i) {
-                return paths.bases_dir();
+                return data_root;
             }
         }
 
@@ -377,9 +378,114 @@ pub fn bases_root_for(
             return mount_root.join("AgoraBases");
         }
     }
+    #[cfg(unix)]
+    if let Some(install) = crate::game_discovery::volume::unix_resolved(install_location) {
+        return unix_bases_root(
+            data_root,
+            &install,
+            crate::game_discovery::volume::unix_device_id,
+            writable_unix_bases_root,
+        );
+    }
     let _ = install_location;
     let _ = install_volume_id;
-    paths.bases_dir()
+    data_root
+}
+
+#[cfg(any(unix, test))]
+fn unix_bases_root(
+    data_root: PathBuf,
+    install: &Path,
+    device_id: impl Fn(&Path) -> Option<u64>,
+    writable: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let (Some(data_device), Some(install_device)) = (device_id(&data_root), device_id(install))
+    else {
+        return data_root;
+    };
+    if data_device == install_device {
+        return data_root;
+    }
+    let Some(mount_root) =
+        crate::game_discovery::volume::unix_mount_root(install, install_device, &device_id)
+    else {
+        return data_root;
+    };
+    let external = mount_root.join("AgoraBases");
+    // A game installed at the mount root must never include its own base.
+    if external.starts_with(install)
+        || install.starts_with(&external)
+        || device_id(&external) != Some(install_device)
+        || !writable(&external)
+    {
+        return data_root;
+    }
+    external
+}
+
+#[cfg(unix)]
+fn writable_unix_bases_root(root: &Path) -> bool {
+    use nix::unistd::{access, AccessFlags};
+    use std::io::ErrorKind::NotFound;
+
+    let folder = match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => root,
+        Err(error) if error.kind() == NotFound => {
+            let Some(parent) = root.parent() else {
+                return false;
+            };
+            parent
+        }
+        _ => return false,
+    };
+    access(folder, AccessFlags::W_OK | AccessFlags::X_OK).is_ok()
+}
+
+#[cfg(test)]
+mod unix_base_root_tests {
+    use super::*;
+
+    #[test]
+    fn unix_base_root_uses_the_game_mount_only_when_needed_and_writable() {
+        let data_root = PathBuf::from("root/live/data/bases");
+        let mount = Path::new("root/run/media/portable drive");
+        let install = mount.join("ngvo/Stock Game");
+        let external = mount.join("AgoraBases");
+        let device_id = |path: &Path| Some(if path.starts_with(mount) { 2 } else { 1 });
+
+        assert_eq!(
+            unix_bases_root(data_root.clone(), &install, device_id, |path| path
+                == external),
+            external,
+        );
+        assert_eq!(
+            unix_bases_root(data_root.clone(), &install, device_id, |_| false),
+            data_root,
+        );
+        assert_eq!(
+            unix_bases_root(data_root.clone(), &install, |_| Some(1), |_| true),
+            data_root,
+        );
+        assert_eq!(
+            unix_bases_root(data_root.clone(), &install, |_| None, |_| true),
+            data_root,
+        );
+        assert_eq!(
+            unix_bases_root(data_root.clone(), mount, device_id, |_| true),
+            data_root,
+        );
+        let external_mount = |path: &Path| {
+            if path.starts_with(&external) {
+                Some(3)
+            } else {
+                device_id(path)
+            }
+        };
+        assert_eq!(
+            unix_bases_root(data_root.clone(), &install, external_mount, |_| true),
+            data_root,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -849,6 +955,11 @@ pub fn build_base_with_frameworks(
     if mode == BaseMode::Linked {
         let detector = VolumeDetector::new();
         let base_volume = detector.get_volume_info(&base_root);
+        #[cfg(unix)]
+        let current_install_volume = detector.get_volume_info(source_dir);
+        #[cfg(unix)]
+        let install_volume = current_install_volume.as_ref();
+        #[cfg(not(unix))]
         let install_volume = install.discovered.volume.as_ref();
         if let Err(reason) = evaluate_link_support(base_volume.as_ref(), install_volume) {
             return Err(BaseError::LinkUnavailable {
@@ -894,7 +1005,12 @@ pub fn build_base_with_frameworks(
 
         let link_it = mode == BaseMode::Linked && entry.is_archive;
         if link_it {
-            std::fs::hard_link(&entry.abs_src_path, &dest)?;
+            std::fs::hard_link(&entry.abs_src_path, &dest).map_err(|error| {
+                BaseError::LinkUnavailable {
+                    reason: format!("could not link {}: {error}", entry.abs_src_path.display()),
+                    copied_bytes: total_source_bytes,
+                }
+            })?;
             linked_bytes += entry.size;
         } else {
             std::fs::copy(&entry.abs_src_path, &dest)?;
