@@ -151,8 +151,9 @@ options, then `agora --json games instance launch <ID>` asks Steam to start it (
 there. If it is not, give the person the exact text to paste and where; Agora only
 reads Steam's files. `agora games instance default <ID>` chooses the instance a Steam launch uses.
 The game's Windows user files and crash logs live inside the Proton prefix under
-`steamapps/compatdata/<appid>/pfx`. Every Linux launch says that Proton has not been tested on real
-hardware yet, and a step-down to linked or copied files is announced with its reason.
+`steamapps/compatdata/<appid>/pfx`. A step-down to linked or copied files is announced with its
+reason. Launching through another Wine or Proton launcher (Lutris, Heroic, Bottles) has not been
+tested on real hardware yet, and that route says so.
 
 `games instance check` is the pre-launch answer. It names a framework built for another game
 version, a load order a launch would refuse, the game's declared INI warnings, and stale or

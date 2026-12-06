@@ -235,8 +235,6 @@ to the loader. If the game's executable is not in Steam's command, the wrapper s
 error and runs the command untouched. `agora games instance launch <ID> --plain` records a plain
 start, which the wrapper honours; use it to check the game without SKSE or another framework loader.
 
-Launching through Proton on Linux has not been tested on real hardware yet.
-
 A **step-down** means the overlay could not be mounted over the game folder (for example because
 user namespaces are unavailable). Agora says why and runs from linked files, or copies when links
 cannot work. Nothing is written to the game's install before the step-down is announced. The

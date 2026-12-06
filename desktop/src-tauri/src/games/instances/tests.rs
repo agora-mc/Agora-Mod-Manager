@@ -22,7 +22,10 @@ fn a_steam_hand_off_is_reported_as_a_launch_with_a_notice() {
     let notice = reply.notice.as_deref().expect("a notice for the hand-off");
     assert!(notice.contains("Steam was asked"));
     assert!(notice.contains("agora games wrap %command%"));
-    assert!(notice.contains(agora_core::game_wrap::PROTON_UNTESTED));
+    // The owner ran Skyrim with SKSE and plugin mods through Steam + Proton on Ubuntu
+    // (2026-12-05), so the Steam route no longer warns that Proton is untested. The
+    // other-launcher route still does; that one has not been run.
+    assert!(!notice.contains("has not been tested"));
 }
 
 #[test]

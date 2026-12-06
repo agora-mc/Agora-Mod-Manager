@@ -3952,9 +3952,12 @@ store app or matching non-Steam shortcut by its game ID. Several Steam accounts 
 shortcuts make the automatic hand-off ambiguous. `--via-launcher` explicitly arms the instance
 for two minutes and asks the player to start it from their own launcher. See the setup and prefix
 rules in [the CLI reference](docs/CLI.md#games).
-Launching through Wine or Proton is **not yet tested on real hardware**: the
-CLI and the desktop say so on every Linux launch until a real run on a Linux PC or Steam Deck
-removes the warning (owner decision, 2026-11-15). Deployment and the namespace are tested in WSL.
+Launching through Steam and Proton is **tested on real hardware**: the owner ran Skyrim SE with
+SKSE and plugin mods through Steam and Proton on Ubuntu (2026-12-05), which removed the "not tested
+on real hardware" line the CLI and the desktop printed on every Linux launch since 2026-11-15
+(owner decision that day). Launching through **another** Wine or Proton launcher (`--via-launcher`,
+Lutris, Heroic, Bottles) has not been run, so that route still says so. Deployment and the namespace
+are tested in WSL.
 
 ### 26.6 Content, Frameworks and Compatibility
 

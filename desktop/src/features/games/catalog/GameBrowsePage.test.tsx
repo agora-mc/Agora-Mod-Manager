@@ -436,6 +436,87 @@ describe('GameBrowsePage', () => {
     });
   });
 
+  describe('the hash check of a placed file', () => {
+    const SHA = 'ab'.repeat(32);
+    const BASIS = 'the SHA-256 GitHub published for this file';
+
+    /** Installs one entry with the hash the core reported, and returns its hash block. */
+    async function install(hash: Record<string, unknown>) {
+      invokeMock.mockImplementation(async (command: string) => {
+        if (command === 'games_catalog_list') return twoEntries;
+        if (command === 'games_catalog_install') {
+          return {
+            state: 'placed',
+            itemId: 'skse',
+            itemName: 'SKSE64',
+            instanceId: 'inst-1',
+            source: 'GitHub a/b release 1',
+            fileName: 'skse.7z',
+            release: '1',
+            size: 10,
+            frameworks: [],
+            unmetFrameworks: [],
+            warnings: [],
+            contentItemId: 'c-1',
+            mountPath: 'Data',
+            storedSize: 10,
+            hash,
+          };
+        }
+        return null;
+      });
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
+      const [card] = await screen.findAllByTestId('catalog-entry');
+      fireEvent.click(within(card).getByRole('button', { name: 'Install' }));
+      return within(card).findByTestId('catalog-hash');
+    }
+
+    const headline = (block: HTMLElement) => within(block).getByTestId('catalog-hash-headline');
+
+    it('a verified file is one green line with a check, and Details reveals the rest', async () => {
+      const block = await install({ sha256: SHA, verified: true, basis: BASIS, confirmedPast: null });
+
+      expect(headline(block)).toHaveTextContent(/^Verified$/);
+      expect(headline(block).querySelector('svg')).not.toBeNull();
+      expect(headline(block).className).toMatch(/text-emerald-700/);
+      // The basis and the hash are what "Verified" already told the player, so they start hidden.
+      expect(block).not.toHaveTextContent(BASIS);
+      expect(block).not.toHaveTextContent('sha-256');
+
+      const details = within(block).getByRole('button', { name: 'Details' });
+      expect(details).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(details);
+      expect(details).toHaveAttribute('aria-expanded', 'true');
+      expect(block).toHaveTextContent(BASIS);
+      expect(block).toHaveTextContent(`sha-256 ${'ab'.repeat(8)}…`);
+      fireEvent.click(details);
+      expect(block).not.toHaveTextContent(BASIS);
+    });
+
+    it('an unverified file stays a warning with everything on show', async () => {
+      const block = await install({ sha256: SHA, verified: false, basis: 'no published hash', confirmedPast: null });
+
+      expect(headline(block)).toHaveTextContent(/^Not verified: no published hash checked this file\.$/);
+      expect(headline(block).querySelector('svg')).toBeNull();
+      expect(block).toHaveTextContent('no published hash');
+      expect(block).toHaveTextContent(`sha-256 ${'ab'.repeat(8)}…`);
+      expect(within(block).queryByRole('button', { name: 'Details' })).toBeNull();
+    });
+
+    it('an expectation accepted on purpose stays on show, verified or not', async () => {
+      const verified = await install({ sha256: SHA, verified: true, basis: BASIS, confirmedPast: 'curator_pin' });
+      expect(verified).toHaveTextContent(
+        'Installed anyway: the file differed from the curator’s pinned hash for this file.',
+      );
+
+      invokeMock.mockReset();
+      const unverified = await install({ sha256: SHA, verified: false, basis: 'no published hash', confirmedPast: 'previous_install' });
+      expect(unverified).toHaveTextContent(
+        'Installed anyway: the file differed from the hash this file had when it was installed before.',
+      );
+    });
+  });
+
   it('says so when the catalog cannot be read, and tries again', async () => {
     invokeMock.mockRejectedValueOnce({ code: 'bad_game', message: 'Agora does not support that game.' });
     invokeMock.mockResolvedValue({ entries: [], instances: [] });

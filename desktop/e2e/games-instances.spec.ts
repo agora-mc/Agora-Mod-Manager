@@ -133,6 +133,17 @@ const BOOT_REPLIES = {
   list_plugin_contributions: [],
   get_connectivity_status: { state: 'unknown', last_outcome_at: null },
   list_recent_play: [],
+  // The wrapper's last run. The mock platform is Windows, where the wrapper does not run, so the
+  // instance page draws nothing for it.
+  games_instance_last_wrap: {
+    supported: false,
+    at: null,
+    startedOnly: false,
+    modsApplied: true,
+    mechanism: '',
+    note: null,
+    entry: null,
+  },
 };
 
 /** Starts the app on Skyrim (its Home), then opens its Instances tab, with the given command answers. */
@@ -548,7 +559,6 @@ test('the armed external-launcher launch shows the notice the backend sends, lau
       wrapperPresent: true,
       files: [],
       problems: [],
-      note: 'Launching through Proton on Linux has not been tested on real hardware yet.',
     },
     games_instance_is_default: true,
     games_instance_launch: {
@@ -564,6 +574,9 @@ test('the armed external-launcher launch shows the notice the backend sends, lau
 
   await cardFor(page, 'Grounded').getByRole('button', { name: 'Edit Grounded' }).click();
   const panel = page.getByTestId('steam-launch-panel');
+  // The other-launcher route is folded away: it is not what a Steam player needs first.
+  await expect(panel.getByRole('button', { name: 'Launch with another launcher' })).toBeHidden();
+  await panel.getByText('Using Lutris, Heroic or Bottles?').click();
   await panel.getByRole('button', { name: 'Launch with another launcher' }).click();
 
   const handOff = page.getByTestId('instance-hero').getByRole('status').filter({ hasText: 'armed for two minutes' });

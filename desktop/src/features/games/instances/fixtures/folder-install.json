@@ -2,13 +2,12 @@
   "steamStatus": {
     "supported": false,
     "appId": null,
-    "expected": "Launching through Proton on Linux has not been tested on real hardware yet.",
+    "expected": "agora games wrap %command%",
     "configured": null,
     "wrapperPresent": false,
     "files": [],
     "problems": [],
-    "sandboxWarning": null,
-    "note": ""
+    "sandboxWarning": null
   },
   "check": {
     "instanceId": "skyrim-se-2",

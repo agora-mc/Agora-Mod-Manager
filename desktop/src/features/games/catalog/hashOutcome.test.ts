@@ -12,7 +12,8 @@ describe('hashOutcome', () => {
   it('calls a file verified only when the core verified it', () => {
     const outcome = hashOutcome(hash({ verified: true }));
     expect(outcome.tone).toBe('verified');
-    expect(outcome.headline).toMatch(/^Verified/);
+    // One line and a check icon in the UI: the headline carries no sentence of its own.
+    expect(outcome.headline).toBe('Verified');
     expect(outcome.basis).toBe('the source published this hash');
   });
 
