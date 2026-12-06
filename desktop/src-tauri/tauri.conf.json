@@ -53,6 +53,24 @@
       "icons/icon.ico",
       "icons/icon.icns"
     ],
+    "linux": {
+      "deb": {
+        "files": {
+          "/etc/apparmor.d/agora": "../../packaging/linux/apparmor/agora"
+        },
+        "postInstallScript": "../../packaging/linux/apparmor/load-profile.sh",
+        "preRemoveScript": "../../packaging/linux/apparmor/unload-profile.sh",
+        "postRemoveScript": "../../packaging/linux/apparmor/unload-profile.sh"
+      },
+      "rpm": {
+        "files": {
+          "/etc/apparmor.d/agora": "../../packaging/linux/apparmor/agora"
+        },
+        "postInstallScript": "../../packaging/linux/apparmor/load-profile.sh",
+        "preRemoveScript": "../../packaging/linux/apparmor/unload-profile.sh",
+        "postRemoveScript": "../../packaging/linux/apparmor/unload-profile.sh"
+      }
+    },
     "windows": {
       "certificateThumbprint": null,
       "digestAlgorithm": "sha256",
