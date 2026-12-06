@@ -659,7 +659,7 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                     size="sm"
                     variant="ghost"
                     onClick={() => setSelectedIds(new Set())}
-                    disabled={chosen.length === 0 || busy !== null}
+                    disabled={selectedIds.size === 0 || busy !== null}
                   >
                     Clear
                   </Button>
