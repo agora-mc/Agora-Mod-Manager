@@ -413,7 +413,20 @@ See [Valve's Proton debugging examples](https://github.com/ValveSoftware/Proton/
 [Protontricks' runtime selection](https://github.com/Matoking/protontricks/blob/master/src/protontricks/util.py#L551-L599).
 The replay keeps the Steam app IDs, client, prefix and install paths, and the tool, library and
 mount lists used by the runtime. Each recorded path is checked before the tool runs.
-See the [Steam compatibility-tool interface](https://gitlab.steamos.cloud/steamrt/steam-runtime-tools/-/blob/main/docs/steam-compat-tool-interface.md).
+See the [Steam compatibility-tool interface](https://gitlab.steamos.cloud/steamrt/steam-runtime-tools/-/blob/HEAD/docs/steam-compat-tool-interface.md).
+Agora checks the resolved Proton script against Steam's library `steamapps/common` directories
+and the Steam client roots' `compatibilitytools.d` directories. The two native home aliases
+`~/.steam/root` and `~/.local/share/Steam` also supply custom tool directories. A recorded
+runtime must be inside a `SteamLinuxRuntime*` directory in a Steam library. Steam supports
+additional custom tool locations, but Agora's build runner uses this narrower set.
+See [Valve's local Proton install guide](https://github.com/ValveSoftware/Proton#install-proton-locally)
+and [compatibility-tool manifest](https://github.com/ValveSoftware/Proton/blob/proton_11.0/compatibilitytool.vdf.template),
+and [Steam Linux Runtime paths](https://github.com/ValveSoftware/steam-runtime/blob/master/doc/reporting-steamlinuxruntime-bugs.md).
+
+The tool inherits the desktop's display, session bus, audio, locale and home-directory settings
+through an allowlist. The runner starts with `/usr/bin:/bin` for system commands including
+[Proton's Python interpreter](https://github.com/ValveSoftware/Proton/blob/proton_11.0/proton#L1).
+See [pressure-vessel's desktop socket assumptions](https://gitlab.steamos.cloud/steamrt/steam-runtime-tools/-/blob/HEAD/docs/pressure-vessel.md).
 
 The tool sees the instance in a private overlay. Pandora writes to an Agora-owned output folder
 and still has its HKX output checked. PGPatcher reads an overlay copy of its settings with the

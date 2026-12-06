@@ -265,6 +265,8 @@ impl Fixture {
             if let RuntimeResolution::Identified { runtime, .. } = &mut install.runtime {
                 runtime.store = StoreId::direct();
             }
+        }
+        if direct || tools {
             let root = tmp.path().join("Steam");
             std::fs::write(root.join("steam.sh"), b"Steam bootstrap").unwrap();
             std::fs::create_dir(root.join("config")).unwrap();
@@ -740,6 +742,40 @@ fn linux_tool_requires_one_steam_wrap_before_deploying() {
         "{error}"
     );
     assert!(!fixture.install.join("spawned").try_exists().unwrap());
+}
+
+#[test]
+fn linux_tool_refuses_a_recorded_steam_proton_symlink_to_an_outside_file() {
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    let steam = fixture._tmp.path().join("Steam");
+    let proton = steam.join("steamapps/common/Fake Proton/proton");
+    let outside = fixture._tmp.path().join("outside");
+    std::fs::create_dir_all(proton.parent().unwrap()).unwrap();
+    std::fs::write(&outside, b"outside Steam").unwrap();
+    std::os::unix::fs::symlink(&outside, &proton).unwrap();
+    let path = agora_core::wrap_log::last_launch_path(&fixture.ctx, &fixture.instance_id)
+        .unwrap()
+        .with_file_name("tool-runner.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "command_prefix": [proton, "waitforexitandrun"],
+            "environment": {
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH": steam,
+                "STEAM_COMPAT_INSTALL_PATH": fixture.install,
+                "STEAM_COMPAT_DATA_PATH": fixture.prefix.parent().unwrap(),
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let error = build_tool(&fixture, "pandora").unwrap_err().to_string();
+    assert_eq!(error, format!(
+        "The recorded Proton command is not inside a Steam install ({}). Start Wrap Test Game from Steam once more with Agora's launch options.",
+        proton.display(),
+    ));
 }
 
 #[test]

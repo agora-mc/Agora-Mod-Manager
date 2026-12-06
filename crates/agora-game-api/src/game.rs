@@ -2738,7 +2738,7 @@ pub enum LinuxToolBuild {
     Argument { flag: String, mount: RelPath },
     /// Patch two JSON string fields in a copy of these executable-relative settings.
     Json {
-        path: RelPath,
+        path: String,
         game: Vec<String>,
         output: Vec<String>,
     },

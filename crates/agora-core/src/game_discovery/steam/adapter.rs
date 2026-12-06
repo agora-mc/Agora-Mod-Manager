@@ -228,10 +228,9 @@ pub(crate) fn app_at<'a>(
     Ok(matched)
 }
 
-fn read_installed_apps(root: &Path) -> (Vec<DiscoveryWarning>, Vec<RawSteamApp>) {
+pub(crate) fn read_library_folders(root: &Path) -> (Vec<DiscoveryWarning>, Vec<PathBuf>) {
     let mut warnings = Vec::new();
 
-    // 1. Resolve library folders
     let mut libraries = vec![root.to_path_buf()];
 
     for list in LIBRARY_LISTS {
@@ -273,10 +272,14 @@ fn read_installed_apps(root: &Path) -> (Vec<DiscoveryWarning>, Vec<RawSteamApp>)
         break;
     }
 
-    // 2. Discover apps from appmanifest_*.acf
+    (warnings, unique_roots(libraries))
+}
+
+fn read_installed_apps(root: &Path) -> (Vec<DiscoveryWarning>, Vec<RawSteamApp>) {
+    let (mut warnings, libraries) = read_library_folders(root);
     let mut discovered_apps = Vec::new();
 
-    for lib in unique_roots(libraries) {
+    for lib in libraries {
         let steamapps = lib.join("steamapps");
         let read_dir = match fs::read_dir(&steamapps) {
             Ok(rd) => rd,

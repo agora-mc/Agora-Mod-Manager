@@ -579,7 +579,7 @@ selected runtime; `user_data` means a known user folder, resolved by Agora.
 | `launch` | launch recipe | required | How the tool runs |
 | `output` | tool output | optional | What a successful run produces; default `generated_layer` |
 | `output_arg` | string | optional | An argument such as `-o:"{output}"` that names Agora's output folder |
-| `linux_build` | object | optional | A dedicated Proton output recipe. `argument` gives the existing `flag` followed by the output folder and the game-relative `mount` where the generated files belong. `json` gives the executable-relative settings `path` and the nested JSON key lists `game` and `output`. Agora updates a copy in the run's overlay |
+| `linux_build` | object | optional | Dedicated Proton output recipe. See [Linux tool builds](#linux-tool-builds) |
 | `relevant_settings` | list of strings | optional | `file:section:key` settings its output depends on |
 | `after_tools` | list of strings | optional | Tools whose output this one sits above |
 | `conflicts_with` | list of strings | optional | Tools whose output would contend with this one |
@@ -600,6 +600,20 @@ selected runtime; `user_data` means a known user folder, resolved by Agora.
 | `file` | path | required | The file a failure marker or required magic names |
 | `contains` | string | required for a failure marker | The text that means the run failed |
 | `magic` | string | required for required magic | The first bytes as hex pairs, with no separators |
+
+### Linux tool builds
+
+Agora supplies a dedicated output directory. For `json`, Agora updates an overlay copy of the
+settings with the game and output directories as Windows paths.
+
+| Kind | Field | Type | Meaning |
+|---|---|---|---|
+| `argument` or `json` | `kind` | string | How the tool receives its output directory |
+| `argument` | `flag` | string | Non-empty option already present in the launch recipe. Agora replaces the following argument with the output path |
+| `argument` | `mount` | relative path | Game-relative destination for the generated files. An empty path means the game root |
+| `json` | `path` | strict relative path | Settings file relative to the executable |
+| `json` | `game` | array of strings | Non-empty list of non-empty JSON keys leading to the game directory setting |
+| `json` | `output` | array of strings | Non-empty list of non-empty JSON keys leading to the output directory setting |
 
 ### Tool input and before-launch
 
