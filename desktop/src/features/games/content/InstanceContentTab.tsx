@@ -344,30 +344,36 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
     }
   };
 
+  const clearChoice = () => {
+    setSelectedIds(new Set());
+    setCursorId('');
+  };
+
   const addSelected = async () => {
-    const chosen = matching.filter((item) => !inInstance.has(item.itemId) && selectedIds.has(item.itemId));
-    if (chosen.length === 0) return;
+    const toAdd = matching.filter((item) => !inInstance.has(item.itemId) && selectedIds.has(item.itemId));
+    if (toAdd.length === 0) return;
     setNotice(null);
     setActionError(null);
     setBusy('add');
     try {
-      if (chosen.length === 1) {
-        // One item behaves exactly as it did before the picker could take several.
+      if (toAdd.length === 1) {
+        // One item behaves as it did before the picker could take several, down to keeping the
+        // row chosen when it could not be added, so the person can try again.
         try {
-          await addOneToInstance(chosen[0]);
+          await addOneToInstance(toAdd[0]);
+          clearChoice();
         } catch (error) {
           if (!(error instanceof PlacementUnknown)) {
-            setActionError(`Could not add ${chosen[0].name}: ${errorMessage(error)}`);
+            setActionError(`Could not add ${toAdd[0].name}: ${errorMessage(error)}`);
           }
         }
         return;
       }
-      const report = await runAddQueue(chosen, (item) => addOneToInstance(item), () => waitForAnswer());
+      const report = await runAddQueue(toAdd, (item) => addOneToInstance(item), () => waitForAnswer());
       setNotice(describeAddQueue(report));
+      clearChoice();
       await refreshLibrary();
     } finally {
-      setSelectedIds(new Set());
-      setCursorId('');
       setBusy(null);
     }
   };
