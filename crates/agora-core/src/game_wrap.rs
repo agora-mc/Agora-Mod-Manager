@@ -1185,7 +1185,7 @@ fn wrap_through(
                 &program,
                 &args,
                 request.command.environment.as_deref(),
-                "the instance is not pinned to a base, so its content cannot be shown",
+                UNPINNED_PASSTHROUGH,
                 report,
             ))
         }
@@ -2055,6 +2055,12 @@ fn run_passthrough(
     }
 }
 
+/// Why a run leaves the launcher's command alone when the instance is not pinned to a base: there is
+/// no deployment to show, so the game cannot get the instance's content. Recorded as the note the
+/// instance page shows, so the player reads the same reason in the log and on the page.
+pub const UNPINNED_PASSTHROUGH: &str =
+    "the instance is not pinned to a base, so its content cannot be shown";
+
 /// The note recorded for an instance Steam started with nothing pending, when the game has exactly
 /// one instance: it is the only instance the outcome can have come from.
 pub const NO_PENDING_SINGLE_INSTANCE: &str =
@@ -2656,5 +2662,48 @@ exit 0
             remap_arg(&elsewhere.display().to_string(), &install, &farm),
             elsewhere.display().to_string()
         );
+    }
+
+    /// An instance that is not pinned to a base has no deployment to show, so the wrapper runs the
+    /// launcher's command and the instance page must say the mods were not applied and why. The
+    /// report is where that record is made, whichever platform reached the branch.
+    #[test]
+    fn a_passthrough_for_an_unpinned_instance_is_recorded_on_the_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+        report.chosen_because(
+            "unpinned-one",
+            &PendingRoute::Steam,
+            "a pending launch from 1s ago",
+        );
+        report.finish(
+            &ctx,
+            &Ok(WrapOutcome::PassedThrough {
+                reason: UNPINNED_PASSTHROUGH.to_string(),
+                exit_code: Some(0),
+            }),
+        );
+
+        let record = crate::wrap_log::read_last_launch(&ctx, "unpinned-one")
+            .expect("the run is recorded on the instance it was for");
+        assert!(!record.mods_applied);
+        assert_eq!(record.note.as_deref(), Some(UNPINNED_PASSTHROUGH));
+        assert!(
+            record
+                .entry
+                .contains("  instance: 'unpinned-one', a pending launch from 1s ago"),
+            "{}",
+            record.entry
+        );
+        assert!(
+            record
+                .entry
+                .contains(&format!("  result: ran untouched: {UNPINNED_PASSTHROUGH}")),
+            "{}",
+            record.entry
+        );
+        assert!(record.entry.contains("  exit: 0"), "{}", record.entry);
     }
 }

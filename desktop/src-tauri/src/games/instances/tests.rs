@@ -865,8 +865,7 @@ fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
 
     // Off Linux there is nothing to show, and the page hides the line on this flag alone.
     assert_eq!(
-        serde_json::to_value(LastWrap::not_on_this_platform())
-            .expect("the reply serializes"),
+        serde_json::to_value(LastWrap::not_on_this_platform()).expect("the reply serializes"),
         serde_json::json!({
             "supported": false,
             "at": null,
