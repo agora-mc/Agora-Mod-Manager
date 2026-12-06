@@ -470,21 +470,6 @@ pub async fn games_instance_steam_status(
     blocking(move || linux_launch::steam_status(&app, &instance_id)).await
 }
 
-/// What the last launch through `agora games wrap` did for an instance, and that run's log entry.
-/// The wrapper's standard error is thrown away by Steam, so this is the only place the page can
-/// learn that a launch had no mods and why. Empty off Linux, where the wrapper does not run.
-#[tauri::command]
-pub async fn games_instance_last_wrap(
-    app: tauri::AppHandle,
-    instance_id: String,
-) -> Result<LastWrap, GamesError> {
-    blocking(move || {
-        let ctx = crate::core_context(&app)?;
-        Ok(linux_launch::last_wrap(&ctx, &instance_id))
-    })
-    .await
-}
-
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceLaunchRequest {
@@ -550,7 +535,7 @@ pub async fn games_instance_launch(
     .await
 }
 
-async fn blocking<T, F>(work: F) -> Result<T, GamesError>
+pub(super) async fn blocking<T, F>(work: F) -> Result<T, GamesError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, GamesError> + Send + 'static,

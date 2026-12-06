@@ -705,7 +705,7 @@ pub fn run() {
             games::instances::games_instance_set_deployment,
             games::instances::games_instance_launch,
             games::instances::games_instance_steam_status,
-            games::instances::games_instance_last_wrap,
+            games::linux_launch::games_instance_last_wrap,
             games::content::games_content_list,
             games::content::games_content_add,
             games::content::games_content_verify,

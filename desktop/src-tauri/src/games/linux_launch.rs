@@ -114,6 +114,18 @@ pub(super) fn last_wrap(ctx: &Ctx, instance_id: &str) -> LastWrap {
     }
 }
 
+/// What the last launch through `agora games wrap` did for an instance, and that run's log entry.
+/// Steam throws the game's standard error away, so this is the only place the page can learn that a
+/// launch had no mods and why. Empty off Linux, where the wrapper does not run.
+#[tauri::command]
+pub async fn games_instance_last_wrap(
+    app: tauri::AppHandle,
+    instance_id: String,
+) -> Result<LastWrap, GamesError> {
+    super::instances::blocking(move || Ok(last_wrap(&crate::core_context(&app)?, &instance_id)))
+        .await
+}
+
 /// Nothing to read: Agora launches through Steam only on Linux, so the page shows no panel.
 pub(super) fn no_steam_launch_options() -> SteamLaunchInfo {
     SteamLaunchInfo {
