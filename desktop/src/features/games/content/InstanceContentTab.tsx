@@ -11,7 +11,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Library } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
+import { badgeVariants } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Input } from '@/components/ui/input';
@@ -763,9 +763,10 @@ export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: Instan
                           <span className="flex flex-wrap items-center gap-2">
                             <span className="block" data-testid="library-choice-name">{item.name}</span>
                             {added && (
-                              <Badge variant="outline" className="font-normal text-muted-foreground">
+                              // A span with the badge's look: a div is not allowed inside the option's button.
+                              <span className={cn(badgeVariants({ variant: 'outline' }), 'font-normal text-muted-foreground')}>
                                 Already added
-                              </Badge>
+                              </span>
                             )}
                           </span>
                           {description !== null && (
