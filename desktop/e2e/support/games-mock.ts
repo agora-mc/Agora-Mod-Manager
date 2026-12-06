@@ -195,6 +195,17 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
           problems: [],
           note: '',
         },
+        // The last wrapper launch is Linux-only too: off Linux the reply says so and the page
+        // draws nothing.
+        games_instance_last_wrap: {
+          supported: false,
+          at: null,
+          startedOnly: false,
+          modsApplied: true,
+          mechanism: '',
+          note: null,
+          entry: null,
+        },
         // A game with no load order lists keeps the single-list wording, and a game page's
         // content tab asks for the tools that run on one item. Specs that need rows pass their own.
         games_plugins_lists: { lists: [] },

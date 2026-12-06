@@ -421,7 +421,9 @@ test('an ask-mode before-launch tool is offered first, and Run and launch answer
 
   await expect(page.getByRole('status').filter({ hasText: 'The game is starting (process 4242)' })).toBeVisible();
   const calls = await page.evaluate(() => (window as unknown as { __launchCalls: Record<string, unknown>[] }).__launchCalls);
-  expect(calls[calls.length - 1]?.beforeLaunch).toEqual({ deploy: 'run' });
+  // The launch options travel grouped under `options` (one Tauri argument).
+  const last = calls[calls.length - 1]?.options as Record<string, unknown> | undefined;
+  expect(last?.beforeLaunch).toEqual({ deploy: 'run' });
 });
 
 test('when the virtual file system will not start, the page asks before it runs from linked files', async ({ page }) => {
