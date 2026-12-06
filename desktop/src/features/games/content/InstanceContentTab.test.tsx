@@ -93,6 +93,63 @@ function addChoiceNames(): string[] {
   return screen.getAllByTestId('library-choice-name').map((node) => node.textContent ?? '');
 }
 
+/** `games_instance_content_add`'s reply for an item the game's rules could place. */
+function addedReply(itemId: unknown) {
+  return {
+    status: 'added',
+    itemId,
+    layerId: `content:${String(itemId)}`,
+    mountPath: 'Data',
+    sourcePath: '',
+    placementReason: null,
+    thunderstore: null,
+  };
+}
+
+/** The items added to the instance, in the order the add command was called for them. */
+function addedIds(): string[] {
+  return invokeMock.mock.calls
+    .filter(([command]) => command === 'games_instance_content_add')
+    .map(([, args]) => (args as { itemId: string }).itemId);
+}
+
+/** A refusal as the core sends one. */
+function gamesError(code: string, message: string, details?: Record<string, unknown>) {
+  return { code, message, details };
+}
+
+/** The last part of a picked path, as an import names the file it read. */
+function pathName(path: unknown): string {
+  return String(path).split('/').pop() ?? '';
+}
+
+/** `games_content_add`'s reply: a stored item, whether it was new or the library had it already. */
+function storedReply(itemId: string, name: string, status: 'added' | 'existing') {
+  return {
+    status,
+    item: {
+      itemId,
+      name,
+      fileCount: 2,
+      totalSize: 1024,
+      sourceKind: 'archive',
+      sourceLabel: `Archive: ${name}`,
+      addedAtUnixMs: 1,
+      gameIds: ['skyrim-se'],
+    },
+    objectsNew: status === 'added' ? 2 : 0,
+    objectsRestored: status === 'existing' ? 2 : 0,
+    skipped: [],
+  };
+}
+
+/** The import and add commands in the order they were called. */
+function importAndAddOrder(): string[] {
+  return invokeMock.mock.calls
+    .map(([command]) => command)
+    .filter((command) => command === 'games_content_add' || command === 'games_instance_content_add');
+}
+
 describe('the "Add from your library" list', () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -196,32 +253,30 @@ describe('the "Add from your library" list', () => {
     expect(screen.queryByRole('listbox', { name: PICKER })).toBeNull();
   });
 
-  it('moves through the rows with the arrow keys, selects with Enter, and adds the selected row', async () => {
+  it('moves the cursor with the arrow keys, toggles with Space, and adds with Enter', async () => {
     replies.games_library_list = () => libraryReply(
       libraryRow('s1', 'alternate Start', ['skyrim-se']),
       libraryRow('s2', 'Better UI', ['skyrim-se']),
     );
-    replies.games_instance_content_add = (args) => ({
-      status: 'added',
-      itemId: args.itemId,
-      layerId: `content:${String(args.itemId)}`,
-      mountPath: 'Data',
-      sourcePath: '',
-      placementReason: null,
-      thunderstore: null,
-    });
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
     mountTab();
     const search = await screen.findByLabelText('Search your library');
     expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
 
-    fireEvent.keyDown(search, { key: 'Enter' });
+    // Before the arrows are used, a space is a space: the search box is a text field.
+    fireEvent.keyDown(search, { key: ' ' });
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    expect(addChoices()[0]).toHaveAttribute('data-cursor', 'true');
+    fireEvent.keyDown(search, { key: ' ' });
     expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
     fireEvent.keyDown(search, { key: 'ArrowDown' });
-    expect(addChoices()[1]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[1]).toHaveAttribute('data-cursor', 'true');
     fireEvent.keyDown(search, { key: 'ArrowUp' });
-    expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[0]).toHaveAttribute('data-cursor', 'true');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add to instance' }));
+    fireEvent.keyDown(search, { key: 'Enter' });
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('games_instance_content_add', {
       instanceId: 'inst-1',
       itemId: 's1',
@@ -236,9 +291,9 @@ describe('the "Add from your library" list', () => {
     mountTab();
     const search = await screen.findByLabelText('Search your library');
     fireEvent.keyDown(search, { key: 'ArrowUp' });
-    expect(addChoices()[1]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[1]).toHaveAttribute('data-cursor', 'true');
     fireEvent.keyDown(search, { key: 'ArrowDown' });
-    expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[0]).toHaveAttribute('data-cursor', 'true');
   });
 
   it('forgets a selection the new search text hides, so Add cannot add an unseen item', async () => {
@@ -252,6 +307,149 @@ describe('the "Add from your library" list', () => {
     expect(screen.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
     fireEvent.change(search, { target: { value: 'camera' } });
     expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
+  });
+
+  it('adds every chosen row in the order shown, and says once what it did', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByLabelText('Search your library');
+
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('option', { name: /^Better UI/ }));
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['true', 'true']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2 to instance' }));
+
+    expect(await screen.findByText('Added 2.')).toBeInTheDocument();
+    expect(addedIds()).toEqual(['s1', 's2']);
+  });
+
+  it('keeps the single item’s own line when only one row is chosen', async () => {
+    replies.games_library_list = () => libraryReply(libraryRow('s1', 'alternate Start', ['skyrim-se']));
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to instance' }));
+    expect(await screen.findByText('Added alternate Start.')).toBeInTheDocument();
+  });
+
+  it('opens the installer in the middle of the queue and carries on once it is closed', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('f2', 'Enhanced Installer', ['skyrim-se']),
+      libraryRow('s3', 'SkyUI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => (args.itemId === 'f2'
+      ? { status: 'needs_installer', itemId: 'f2', reason: 'it has a fomod installer', topLevel: ['fomod'] }
+      : addedReply(args.itemId));
+    replies.games_fomod_show = () => ({
+      installer: {
+        itemId: 'f2',
+        title: 'Sky Installer',
+        author: null,
+        version: null,
+        description: null,
+        requires: null,
+        alwaysInstalledCount: 0,
+        conditionalInstallCount: 0,
+        steps: [],
+      },
+      suggestedChoices: [],
+    });
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    for (const name of [/^alternate Start/, /^Enhanced Installer/, /^SkyUI/]) {
+      fireEvent.click(screen.getByRole('option', { name }));
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add 3 to instance' }));
+
+    const wizard = await screen.findByTestId('fomod-wizard');
+    // The queue stopped at the installer's questions: the item after it has not been added yet.
+    expect(addedIds()).toEqual(['s1', 'f2']);
+
+    fireEvent.click(within(wizard).getByRole('button', { name: 'Close' }));
+
+    await waitFor(() => expect(addedIds()).toEqual(['s1', 'f2', 's3']));
+    expect(await screen.findByText('Added 2. 1 needs its installer answered.')).toBeInTheDocument();
+  });
+
+  it('selects all of the rows the search leaves, and Clear drops them', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se'], { sourceLabel: 'Archive: ui.7z' }),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { sourceLabel: 'Archive: camera.7z' }),
+      libraryRow('s3', 'Skyrim Sewers', ['skyrim-se'], { sourceLabel: 'Archive: sewers.7z' }),
+    );
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    fireEvent.change(search, { target: { value: 'sky' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select all shown' }));
+
+    expect(addChoiceNames()).toEqual(['Skyrim Sewers', 'SkyUI']);
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['true', 'true']);
+    expect(screen.getByRole('button', { name: 'Add 2 to instance' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
+  });
+
+  it('names the item that failed and adds the rest', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Broken Mod', ['skyrim-se']),
+      libraryRow('s3', 'SkyUI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => {
+      if (args.itemId === 's2') throw new Error('the archive could not be read');
+      return addedReply(args.itemId);
+    };
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    for (const name of [/^alternate Start/, /^Broken Mod/, /^SkyUI/]) {
+      fireEvent.click(screen.getByRole('option', { name }));
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Add 3 to instance' }));
+
+    expect(await screen.findByText('Added 2. 1 failed: Broken Mod: the archive could not be read.'))
+      .toBeInTheDocument();
+    expect(addedIds()).toEqual(['s1', 's2', 's3']);
+  });
+
+  it('shows the placement note for the item that needs it and then carries on', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('u1', 'Loose Files', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => {
+      if (args.itemId === 'u1') {
+        throw gamesError('placement_unknown', 'nothing says where Loose.esp goes', {
+          topLevel: ['Loose.esp'],
+          note: 'The archive has no Data folder and no plugin file.',
+        });
+      }
+      return addedReply(args.itemId);
+    };
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('option', { name: /^Loose Files/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2 to instance' }));
+
+    const dialog = await screen.findByTestId('placement-unknown');
+    expect(dialog).toHaveTextContent('The archive has no Data folder and no plugin file.');
+    // The note's own Close button, not the dialog's X: either one lets the queue carry on.
+    fireEvent.click(within(dialog).getAllByRole('button', { name: 'Close' })[0]);
+
+    expect(await screen.findByText(
+      'Added 1. 1 failed: Loose Files: The archive has no Data folder and no plugin file.',
+    )).toBeInTheDocument();
   });
 });
 
@@ -460,5 +658,218 @@ describe('InstanceContentTab', () => {
       instanceId: 'inst-1',
       itemId: 'cccc3333',
     });
+  });
+});
+
+describe('importing mods on the Content tab', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    replies = {
+      games_instance_content_list: () => ({ instanceId: 'inst-1', items: [] }),
+      games_library_list: () => libraryReply(),
+      games_tools_list: () => ({ instanceId: 'inst-1', tools: [], known: [] }),
+    };
+    route();
+  });
+
+  it('imports each picked archive and then adds them one at a time', async () => {
+    replies.pick_open_files = () => ['/mods/Odin.zip', '/mods/SkyUI.7z'];
+    replies.games_content_add = (args) => storedReply(pathName(args.sourcePath), pathName(args.sourcePath), 'added');
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    expect(await screen.findByText('Added 2.')).toBeInTheDocument();
+    expect(importAndAddOrder()).toEqual([
+      'games_content_add',
+      'games_content_add',
+      'games_instance_content_add',
+      'games_instance_content_add',
+    ]);
+    expect(addedIds()).toEqual(['Odin.zip', 'SkyUI.7z']);
+  });
+
+  it('adds the library’s own copy instead of importing a file it already has', async () => {
+    replies.pick_open_files = () => ['/mods/Odin.zip'];
+    replies.games_content_add = () => storedReply('odin1111', 'Odin Patch', 'existing');
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    expect(await screen.findByText('Added 1. Odin Patch was already in your library.')).toBeInTheDocument();
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'games_content_add')).toHaveLength(1);
+    expect(addedIds()).toEqual(['odin1111']);
+  });
+
+  it('does nothing when the picker is cancelled', async () => {
+    replies.pick_open_files = () => [];
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('pick_open_files', expect.anything()));
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'games_content_add')).toHaveLength(0);
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('imports a folder through the same path', async () => {
+    replies.pick_directory = () => '/mods/SkyUI';
+    replies.games_content_add = () => storedReply('skyui999', 'SkyUI', 'added');
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByText('Import adds the files to your library and to this instance.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import a folder…' }));
+
+    expect(await screen.findByText('Added 1.')).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith('games_content_add', {
+      sourcePath: '/mods/SkyUI',
+      name: null,
+      gameId: 'skyrim-se',
+      withoutUnwritableNames: false,
+    });
+    expect(addedIds()).toEqual(['skyui999']);
+  });
+
+  it('names a file the import could not read and imports the rest', async () => {
+    replies.pick_open_files = () => ['/mods/Odin.zip', '/mods/Broken.rar'];
+    replies.games_content_add = (args) => {
+      if (pathName(args.sourcePath) === 'Broken.rar') throw new Error('the archive could not be read');
+      return storedReply(pathName(args.sourcePath), pathName(args.sourcePath), 'added');
+    };
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    expect(await screen.findByText('Added 1. 1 failed: Broken.rar: the archive could not be read.'))
+      .toBeInTheDocument();
+    expect(addedIds()).toEqual(['Odin.zip']);
+  });
+});
+
+describe('importing a file whose names this disk cannot hold', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    replies = {
+      games_instance_content_list: () => ({ instanceId: 'inst-1', items: [] }),
+      games_library_list: () => libraryReply(),
+      games_tools_list: () => ({ instanceId: 'inst-1', tools: [], known: [] }),
+    };
+    route();
+  });
+
+  it('asks the Library page’s question, and imports the rest when the person says so', async () => {
+    replies.pick_open_files = () => ['/mods/odin.zip'];
+    let attempts = 0;
+    replies.games_content_add = (args) => {
+      attempts += 1;
+      if (!args.withoutUnwritableNames) {
+        throw gamesError(
+          'UNWRITABLE_NAMES',
+          "'odin.zip' has 1 entry a disk cannot hold, so nothing was imported:\n  'Data/con.txt'",
+          { entries: [{ name: 'Data/con.txt', reason: "component 'con.txt' uses Windows device name 'con'" }] },
+        );
+      }
+      return storedReply('odin1111', 'odin.zip', 'added');
+    };
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Add this archive without the files Windows cannot name?');
+    expect(dialog).toHaveTextContent('Data/con.txt');
+    expect(within(dialog).getByRole('button', { name: 'Add without them' })).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add without them' }));
+
+    expect(await screen.findByText('Added 1.')).toBeInTheDocument();
+    expect(attempts).toBe(2);
+    expect(invokeMock).toHaveBeenCalledWith('games_content_add', {
+      sourcePath: '/mods/odin.zip',
+      name: null,
+      gameId: 'skyrim-se',
+      withoutUnwritableNames: true,
+    });
+    expect(addedIds()).toEqual(['odin1111']);
+  });
+
+  it('names the file it left out when the person says no, and imports the others', async () => {
+    replies.pick_open_files = () => ['/mods/odin.zip', '/mods/SkyUI.7z'];
+    replies.games_content_add = (args) => {
+      if (pathName(args.sourcePath) === 'odin.zip' && !args.withoutUnwritableNames) {
+        throw gamesError('UNWRITABLE_NAMES', "'odin.zip' has 1 entry a disk cannot hold", {
+          entries: [{ name: 'Data/con.txt', reason: 'a Windows device name' }],
+        });
+      }
+      return storedReply(pathName(args.sourcePath), pathName(args.sourcePath), 'added');
+    };
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    expect(await screen.findByText(
+      'Added 1. 1 failed: odin.zip: \'odin.zip\' has 1 entry a disk cannot hold.',
+    )).toBeInTheDocument();
+    expect(addedIds()).toEqual(['SkyUI.7z']);
+  });
+});
+
+describe('an item this instance already has', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    replies = {
+      games_instance_content_list: () => ({ instanceId: 'inst-1', items: [] }),
+      games_library_list: () => libraryReply(),
+      games_tools_list: () => ({ instanceId: 'inst-1', tools: [], known: [] }),
+    };
+    route();
+  });
+
+  it('is named as already here instead of failing when an import brings it back', async () => {
+    replies.games_instance_content_list = () => ({ instanceId: 'inst-1', items: [rowA] });
+    replies.pick_open_files = () => ['/mods/Odin.zip'];
+    replies.games_content_add = () => storedReply('aaaa1111', 'Odin Patch', 'existing');
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    // Both halves are true and both are named: the library had the file, and the instance has it.
+    expect(await screen.findByText(
+      'Odin Patch was already in your library. Odin Patch is already in this instance.',
+    )).toBeInTheDocument();
+    expect(addedIds()).toEqual([]);
+  });
+
+  it('is named as already here when the add command says so, not as a failure', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => {
+      if (args.itemId === 's1') throw gamesError('content_already_present', "content item 's1' is already present in instance");
+      return addedReply(args.itemId);
+    };
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('option', { name: /^Better UI/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2 to instance' }));
+
+    expect(await screen.findByText('Added 1. alternate Start is already in this instance.'))
+      .toBeInTheDocument();
   });
 });

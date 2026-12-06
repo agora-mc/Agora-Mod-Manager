@@ -10,6 +10,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Check } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
@@ -27,6 +28,9 @@ import { InstalledContentPanel } from '@/components/installed-content/InstalledC
 import type { LoadOrderConfig } from '@/components/installed-content/types';
 import type { InstalledContentRow } from '@/lib/tauri';
 import { itemsForInstanceOf, listLibrary, type LibraryItem } from '@/features/library/api';
+import { describeAddQueue, runAddQueue, type AddStep } from '@/features/library/addQueue';
+import { plural } from '@/features/library/format';
+import { importIntoLibrary } from '@/features/library/importFile';
 import { openGameInstanceFolder } from '../instances/api';
 import { listGameTools, runGameTool, saveGameToolInputs, type ToolRow } from '../tools/api';
 import { ToolInputsForm } from '../tools/ToolInputsForm';
@@ -36,6 +40,8 @@ import {
   addInstanceContent,
   listInstanceContent,
   moveInstanceContent,
+  pickArchives,
+  pickFolder,
   removeInstanceContent,
   setInstanceContentEnabled,
   setInstanceContentOwnCopy,
@@ -63,6 +69,18 @@ function errorMessage(error: unknown): string {
   return 'Something went wrong. Try again.';
 }
 
+/**
+ * An add the game's rules could not place. The placement dialog says why, so this is not shown as
+ * an error line as well; a queue reports its note against the item's name.
+ */
+class PlacementUnknown extends Error {}
+
+/** The last part of a picked path, for naming a file the import could not read. */
+function fileName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
 function addedNotice(outcome: Extract<InstanceAddOutcome, { status: 'added' }>, name: string): string {
   if (outcome.thunderstore) {
     const pkg = outcome.thunderstore;
@@ -82,9 +100,16 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   const [contentError, setContentError] = useState<string | null>(null);
   const [store, setStore] = useState<LibraryItem[] | null>(null);
   const [storeError, setStoreError] = useState<string | null>(null);
-  const [pickedId, setPickedId] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [cursorId, setCursorId] = useState('');
   const [query, setQuery] = useState('');
   const listRef = useRef<HTMLDivElement | null>(null);
+  // One answer the add queue waits for: a wizard's questions, or a placement note being read.
+  const answerWaiter = useRef<(() => void) | null>(null);
+  // What this instance already has, kept as a ref because a queue adds several in a row: each one
+  // must see the list as it is once the one before it landed, not as it was when the button was
+  // pressed. Every read of the instance, and every landed add, writes it.
+  const instanceItems = useRef<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -99,7 +124,9 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   const refresh = useCallback(async () => {
     setContentError(null);
     try {
-      setContent(await listInstanceContent(instanceId));
+      const list = await listInstanceContent(instanceId);
+      instanceItems.current = new Set(list.items.map((row) => row.itemId));
+      setContent(list);
     } catch (error) {
       setContent(null);
       setContentError(errorMessage(error));
@@ -122,7 +149,8 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   useEffect(() => {
     setNotice(null);
     setActionError(null);
-    setPickedId('');
+    setSelectedIds(new Set());
+    setCursorId('');
     setQuery('');
     setItemToolsError(null);
     void refresh();
@@ -135,13 +163,13 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
       });
   }, [instanceId, refresh, refreshLibrary]);
 
-  // A row picked with the arrow keys may be out of view in a long list.
+  // A row the arrow keys moved to may be out of view in a long list.
   useEffect(() => {
-    const chosen = listRef.current?.querySelector('[aria-selected="true"]');
+    const chosen = listRef.current?.querySelector('[data-cursor="true"]');
     if (chosen instanceof HTMLElement && typeof chosen.scrollIntoView === 'function') {
       chosen.scrollIntoView({ block: 'nearest' });
     }
-  }, [pickedId]);
+  }, [cursorId]);
 
   const items = content?.items ?? [];
   const panelRows = useMemo(() => toPanelRows(items), [items]);
@@ -274,38 +302,168 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
     }
   };
 
-  const addSelected = async () => {
-    const item = store?.find((candidate) => candidate.itemId === pickedId);
-    if (!item) return;
-    setNotice(null);
-    setActionError(null);
-    setBusy('add');
+  // A placement note is not a failure in its own right: the dialog names the entries the game's
+  // rules cannot judge. The queue still reports it by name, so the summary is honest about it.
+  const answerGiven = () => {
+    const resolve = answerWaiter.current;
+    answerWaiter.current = null;
+    if (resolve) resolve();
+  };
+  const waitForAnswer = () => new Promise<void>((resolve) => { answerWaiter.current = resolve; });
+  // Closing the note any way — the close button, the backdrop, Escape — lets a queue carry on.
+  const closePlacementNote = () => {
+    setPlacementNote(null);
+    answerGiven();
+  };
+
+  /**
+   * Add one library item through the single-item path, whatever picked it: the item's FOMOD wizard
+   * opens when its installer has questions, and the placement note shows when the game's rules
+   * cannot place it. Throws with the reason when the item could not be added, so that a queue can
+   * name it; the single-item caller turns that into the error line it always showed.
+   */
+  const addOneToInstance = async (item: { itemId: string; name: string }): Promise<AddStep> => {
+    // Checked here as well as on the picker's rows: an import adds items the picker never listed,
+    // and an answer the person gives mid-queue must not be counted as a failure.
+    if (instanceItems.current.has(item.itemId)) return 'already_in_instance';
     try {
       const outcome = await addInstanceContent(instanceId, item.itemId);
       if (outcome.status === 'needs_installer') {
         setNotice(`${item.name} has an installer. Answer its questions to choose what gets added.`);
         setWizardFor(outcome.itemId);
-      } else {
-        setNotice(addedNotice(outcome, item.name));
-        await refresh();
+        return 'needs_installer';
       }
-      setPickedId('');
+      instanceItems.current.add(item.itemId);
+      setNotice(addedNotice(outcome, item.name));
+      await refresh();
+      return 'added';
     } catch (error) {
+      // The add command's own answer for an item the instance already has: it went in elsewhere
+      // (a second window, an earlier run), which is the outcome the person asked for.
+      if (isGamesError(error) && error.code === 'content_already_present') {
+        instanceItems.current.add(item.itemId);
+        return 'already_in_instance';
+      }
       if (isGamesError(error) && error.code === 'placement_unknown') {
         const details = error.details as { topLevel?: unknown; note?: unknown } | undefined;
         if (typeof details?.note === 'string' && details.note !== '') {
+          const note = details.note;
           setPlacementNote({
             topLevel: Array.isArray(details.topLevel) ? details.topLevel.filter((entry): entry is string => typeof entry === 'string') : [],
-            note: details.note,
+            note,
           });
-        } else {
-          setActionError(`Could not add ${item.name}: ${errorMessage(error)}`);
+          // The add queue goes on only once the person has read why.
+          await waitForAnswer();
+          throw new PlacementUnknown(note);
         }
-      } else {
-        setActionError(`Could not add ${item.name}: ${errorMessage(error)}`);
       }
+      throw new Error(errorMessage(error));
+    }
+  };
+
+  const clearChoice = () => {
+    setSelectedIds(new Set());
+    setCursorId('');
+  };
+
+  const addSelected = async () => {
+    const toAdd = matching.filter((item) => !inInstance.has(item.itemId) && selectedIds.has(item.itemId));
+    if (toAdd.length === 0) return;
+    setNotice(null);
+    setActionError(null);
+    setBusy('add');
+    try {
+      if (toAdd.length === 1) {
+        // One item behaves as it did before the picker could take several, down to keeping the
+        // row chosen when it could not be added, so the person can try again.
+        try {
+          await addOneToInstance(toAdd[0]);
+          clearChoice();
+        } catch (error) {
+          if (!(error instanceof PlacementUnknown)) {
+            setActionError(`Could not add ${toAdd[0].name}: ${errorMessage(error)}`);
+          }
+        }
+        return;
+      }
+      const report = await runAddQueue(toAdd, (item) => addOneToInstance(item), () => waitForAnswer());
+      setNotice(describeAddQueue(report));
+      clearChoice();
+      await refreshLibrary();
     } finally {
       setBusy(null);
+    }
+  };
+
+  /**
+   * Import archives, or one folder, into the library and then into this instance, one at a time.
+   * The import already recognises the archive, its installer and the game it belongs to, and it
+   * says when it stored nothing because the library had the item (the same bytes) already; such an
+   * item is added from the library rather than imported twice.
+   *
+   * An entry whose name a disk cannot hold refuses the whole file, and the same question the
+   * Library page asks is asked here (`importIntoLibrary`); the answer is awaited before the queue
+   * of adds starts, so nothing is added while the question is open. A file the person chose not to
+   * store is named in the summary rather than dropped quietly.
+   */
+  const importPaths = async (paths: string[], what: 'archive' | 'folder') => {
+    if (paths.length === 0) return;
+    setNotice(null);
+    setActionError(null);
+    setBusy('import');
+    // Read what the instance has now, so an item it already has is named rather than attempted.
+    await refresh();
+    const failures: { name: string; reason: string }[] = [];
+    const leftOut: string[] = [];
+    const entries: { name: string; itemId: string; alreadyInLibrary: boolean }[] = [];
+    for (const path of paths) {
+      try {
+        const attempt = await importIntoLibrary(path, gameId, what, confirm);
+        if (attempt.added === null) {
+          failures.push({ name: fileName(path), reason: attempt.declined ?? 'it was not imported' });
+          continue;
+        }
+        entries.push({
+          name: attempt.added.item.name,
+          itemId: attempt.added.item.itemId,
+          alreadyInLibrary: attempt.added.status === 'existing',
+        });
+        leftOut.push(...attempt.added.skipped.map((entry) => entry.name));
+      } catch (error) {
+        failures.push({ name: fileName(path), reason: errorMessage(error) });
+      }
+    }
+    try {
+      const report = await runAddQueue(entries, (entry) => addOneToInstance(entry), () => waitForAnswer());
+      const stored = describeAddQueue({ ...report, failures: [...failures, ...report.failures] });
+      const missing = leftOut.length > 0
+        ? `${plural(leftOut.length, 'file')} left out: ${leftOut.join(', ')}.`
+        : null;
+      setNotice([stored, missing].filter(Boolean).join(' ') || null);
+      await refresh();
+      await refreshLibrary();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const importMods = async () => {
+    setActionError(null);
+    try {
+      const paths = await pickArchives();
+      await importPaths(paths, 'archive');
+    } catch (error) {
+      setActionError(`Could not read what you picked. ${errorMessage(error)}`);
+    }
+  };
+
+  const importModFolder = async () => {
+    setActionError(null);
+    try {
+      const path = await pickFolder();
+      if (path !== null) await importPaths([path], 'folder');
+    } catch (error) {
+      setActionError(`Could not read what you picked. ${errorMessage(error)}`);
     }
   };
 
@@ -340,27 +498,62 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   // matches on what it shows — its name, version and source — and not on the descriptions and
   // plugin files the Library page's own search reads, which a finding-the-mod search here does not
   // need and which would make almost every row match a word like "sky".
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const matching = words.length === 0 ? forThisGame : forThisGame.filter((item) => {
-    const shown = `${item.name} ${item.version ?? ''} ${item.sourceLabel}`.toLowerCase();
-    return words.every((word) => shown.includes(word));
-  });
-  const picked = addable.find((item) => item.itemId === pickedId) ?? null;
+  const matchingFor = (text: string) => {
+    const words = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return forThisGame;
+    return forThisGame.filter((item) => {
+      const shown = `${item.name} ${item.version ?? ''} ${item.sourceLabel}`.toLowerCase();
+      return words.every((word) => shown.includes(word));
+    });
+  };
+  const matching = matchingFor(query);
+  // The rows the search leaves that can still be added; the ones this instance has stayed disabled.
+  const selectable = matching.filter((item) => !inInstance.has(item.itemId));
+  const chosen = selectable.filter((item) => selectedIds.has(item.itemId));
 
-  // Arrow keys walk the rows from the search box and wrap at either end; Enter picks the first row
-  // when nothing is picked yet. The rows are buttons, so Tab and Space work as well.
+  // The picker takes several rows: a click anywhere on a row toggles it, and the arrows move a
+  // cursor that Space toggles and Enter adds. Text the search changes can hide a chosen row, so a
+  // choice is dropped once its row is no longer shown; Add never sends what the person cannot see.
+  const toggleChoice = (itemId: string) => {
+    setSelectedIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  };
+
+  const changeSearch = (text: string) => {
+    setQuery(text);
+    setCursorId('');
+    const shown = new Set(matchingFor(text).map((item) => item.itemId));
+    setSelectedIds((previous) => new Set([...previous].filter((itemId) => shown.has(itemId))));
+  };
+
   const movePick = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Enter') return;
-    if (event.key === 'Enter' && pickedId !== '') return;
-    const selectable = matching.filter((item) => !inInstance.has(item.itemId));
-    if (selectable.length === 0) return;
-    event.preventDefault();
-    const current = selectable.findIndex((item) => item.itemId === pickedId);
-    const step = event.key === 'ArrowUp' ? -1 : 1;
-    const next = current === -1
-      ? (step > 0 ? 0 : selectable.length - 1)
-      : (current + step + selectable.length) % selectable.length;
-    setPickedId(selectable[next].itemId);
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (selectable.length === 0) return;
+      event.preventDefault();
+      const current = selectable.findIndex((item) => item.itemId === cursorId);
+      const step = event.key === 'ArrowUp' ? -1 : 1;
+      const next = current === -1
+        ? (step > 0 ? 0 : selectable.length - 1)
+        : (current + step + selectable.length) % selectable.length;
+      setCursorId(selectable[next].itemId);
+      return;
+    }
+    if (event.key === ' ' || event.key === 'Spacebar') {
+      // Space toggles the row the arrows are on; before the arrows are used it types a space.
+      if (cursorId === '') return;
+      event.preventDefault();
+      toggleChoice(cursorId);
+      return;
+    }
+    if (event.key === 'Enter') {
+      if (chosen.length === 0) return;
+      event.preventDefault();
+      void addSelected();
+    }
   };
 
   return (
@@ -446,8 +639,21 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
       )}
 
       <div className="space-y-2 rounded-xl border border-border p-4">
-        <h3 className="text-sm font-medium">Add from your library</h3>
-        <p className="text-xs text-muted-foreground">Items for this game, and items not tied to any game.</p>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-medium">Add from your library</h3>
+            <p className="text-xs text-muted-foreground">Items for this game, and items not tied to any game.</p>
+          </div>
+          <div className="flex items-center gap-1">
+            <Button size="sm" variant="outline" onClick={() => void importMods()} disabled={busy !== null}>
+              Import mods…
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => void importModFolder()} disabled={busy !== null}>
+              Import a folder…
+            </Button>
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">Import adds the files to your library and to this instance.</p>
         {storeError && (
           <p role="alert" className="text-sm">Your library could not be read, so nothing can be added: {storeError}</p>
         )}
@@ -465,11 +671,7 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
           <>
             <Input
               value={query}
-              onChange={(event) => {
-                // A pick the new text hides would let Add send an item the user cannot see.
-                setQuery(event.target.value);
-                setPickedId('');
-              }}
+              onChange={(event) => changeSearch(event.target.value)}
               onKeyDown={movePick}
               placeholder="Search your library…"
               aria-label="Search your library"
@@ -477,49 +679,87 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
             {matching.length === 0 ? (
               <p className="text-sm text-muted-foreground">Nothing in your library matches “{query}”.</p>
             ) : (
-              <div
-                ref={listRef}
-                role="listbox"
-                aria-label="Library items for this game"
-                className="max-h-64 space-y-0.5 overflow-y-auto overflow-x-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground"
-              >
-                {matching.map((item) => {
-                  const added = inInstance.has(item.itemId);
-                  const chosen = !added && item.itemId === pickedId;
-                  return (
-                    <button
-                      key={item.itemId}
-                      type="button"
-                      role="option"
-                      aria-selected={chosen}
-                      disabled={added}
-                      onClick={() => setPickedId(item.itemId)}
-                      className={cn(
-                        'block w-full rounded-md px-2 py-1.5 text-left text-sm wrap-anywhere transition-colors',
-                        added && 'text-muted-foreground',
-                        chosen && 'bg-accent text-accent-foreground',
-                        !added && !chosen && 'hover:bg-accent',
-                      )}
-                    >
-                      <span className="block" data-testid="library-choice-name">{item.name}</span>
-                      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                        {item.version && <span>{item.version}</span>}
-                        {item.sourceLabel !== '' && <span>{item.sourceLabel}</span>}
-                        {added && <span>Already added</span>}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+              <>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSelectedIds(new Set(selectable.map((item) => item.itemId)))}
+                    disabled={selectable.length === 0 || busy !== null}
+                  >
+                    Select all shown
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSelectedIds(new Set())}
+                    disabled={selectedIds.size === 0 || busy !== null}
+                  >
+                    Clear
+                  </Button>
+                </div>
+                <div
+                  ref={listRef}
+                  role="listbox"
+                  aria-label="Library items for this game"
+                  aria-multiselectable="true"
+                  className="max-h-64 space-y-0.5 overflow-y-auto overflow-x-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground"
+                >
+                  {matching.map((item) => {
+                    const added = inInstance.has(item.itemId);
+                    const picked = !added && selectedIds.has(item.itemId);
+                    const cursor = !added && item.itemId === cursorId;
+                    return (
+                      <button
+                        key={item.itemId}
+                        type="button"
+                        role="option"
+                        aria-selected={picked}
+                        data-cursor={cursor ? 'true' : undefined}
+                        disabled={added}
+                        onClick={() => {
+                          if (!added) toggleChoice(item.itemId);
+                        }}
+                        className={cn(
+                          'block w-full rounded-md px-2 py-1.5 text-left text-sm wrap-anywhere transition-colors',
+                          added && 'text-muted-foreground',
+                          picked && 'bg-accent text-accent-foreground',
+                          !added && !picked && (cursor ? 'bg-accent/60' : 'hover:bg-accent'),
+                        )}
+                      >
+                        <span className="flex items-start gap-2">
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border',
+                              picked ? 'border-primary bg-primary text-primary-foreground' : 'border-input',
+                            )}
+                          >
+                            {picked && <Check className="h-3 w-3" />}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block" data-testid="library-choice-name">{item.name}</span>
+                            <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                              {item.version && <span>{item.version}</span>}
+                              {item.sourceLabel !== '' && <span>{item.sourceLabel}</span>}
+                              {added && <span>Already added</span>}
+                            </span>
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
             )}
-            <Button onClick={() => void addSelected()} disabled={picked === null || busy !== null}>
-              Add to instance
+            <Button onClick={() => void addSelected()} disabled={chosen.length === 0 || busy !== null}>
+              {chosen.length > 1 ? `Add ${chosen.length} to instance` : 'Add to instance'}
             </Button>
           </>
         )}
       </div>
 
-      <Dialog open={placementNote !== null} onOpenChange={(open) => { if (!open) setPlacementNote(null); }}>
+      <Dialog open={placementNote !== null} onOpenChange={(open) => { if (!open) closePlacementNote(); }}>
         <DialogContent data-testid="placement-unknown">
           <DialogHeader>
             <DialogTitle>Agora cannot tell where these files go</DialogTitle>
@@ -533,7 +773,7 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
             <p className="text-sm text-muted-foreground">{placementNote.note}</p>
           )}
           <DialogFooter>
-            <Button type="button" onClick={() => setPlacementNote(null)}>Close</Button>
+            <Button type="button" onClick={closePlacementNote}>Close</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -576,6 +816,8 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
           instanceId={instanceId}
           onClose={() => {
             setWizardFor(null);
+            // The add queue waits for the wizard's answer, whether it installed or was cancelled.
+            answerGiven();
             void refresh();
             void refreshLibrary();
           }}

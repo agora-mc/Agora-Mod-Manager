@@ -563,3 +563,182 @@ describe('LibraryPage', () => {
     expect(screen.queryByTestId('library-empty')).not.toBeInTheDocument();
   });
 });
+
+describe('adding several Library items at once', () => {
+  const secondWorld = { instanceId: 'mc2', name: 'Second World', gameId: 'minecraft' };
+  const skyrimInstance = { instanceId: 'sky1', name: 'Skyrim', gameId: 'skyrim-se' };
+
+  /** The page with the instances it is given, and Minecraft items to pick from. */
+  function routeWith(instances: unknown[], items: unknown[] = [first, second]) {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'games_library_list':
+          return { items, damaged: [], warnings: [] };
+        case 'games_library_instances':
+          return { instances, warnings: [] };
+        case 'games_library_unused':
+          return { items: [], totalSize: 0, warnings: [] };
+        case 'games_library_icon':
+          return null;
+        case 'minecraft_add_stored_content':
+          return installedMod;
+        case 'games_instance_content_add':
+          return { status: 'added' };
+        default:
+          throw new Error(`unmocked command in a library test: ${command}`);
+      }
+    });
+  }
+
+  it('turns on checkboxes, and offers only the instances every chosen item can go to', async () => {
+    // The first item is tied to two games as well, so the chooser holds nothing but the instances
+    // both items can go to: the Skyrim one is offered for one of them, never for the pair.
+    const sharedTextures = { ...first, itemId: 'f'.repeat(64), name: 'Shared Textures', gameIds: ['minecraft', 'skyrim-se'] };
+    routeWith(
+      [{ instanceId: 'mc1', name: 'Minecraft One', gameId: 'minecraft' }, secondWorld, skyrimInstance],
+      [sharedTextures, first],
+    );
+    render(<ConfirmProvider><LibraryPage /></ConfirmProvider>);
+    await screen.findAllByText('A saved description.');
+    expect(screen.queryByRole('checkbox')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+    fireEvent.click(screen.getByLabelText('Select Shared Textures'));
+    fireEvent.click(screen.getByLabelText('Select First item'));
+
+    const bar = screen.getByTestId('library-selection-bar');
+    expect(bar).toHaveTextContent('2 selected');
+    fireEvent.click(within(bar).getByRole('button', { name: /Add to instance/ }));
+
+    const dialog = await screen.findByRole('dialog');
+    const options = within(dialog).getAllByRole('option').map((option) => option.textContent);
+    // Only the instances both items can go to: the Skyrim one is not offered.
+    expect(options).toEqual(['Choose an instance…', 'Minecraft One', 'Second World']);
+    fireEvent.change(within(dialog).getByLabelText('Target instance'), { target: { value: 'mc2' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add 2 items' }));
+
+    expect(await screen.findByText('Added 2.')).toBeInTheDocument();
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'minecraft_add_stored_content'))
+      .toEqual([
+        ['minecraft_add_stored_content', { instanceId: 'mc2', itemId: sharedTextures.itemId }],
+        ['minecraft_add_stored_content', { instanceId: 'mc2', itemId: first.itemId }],
+      ]);
+    // The bar goes away with the selection once the items are in.
+    expect(screen.queryByTestId('library-selection-bar')).toBeNull();
+  });
+
+  it('says so when no instance can take every chosen item', async () => {
+    routeWith([skyrimInstance]);
+    render(<ConfirmProvider><LibraryPage /></ConfirmProvider>);
+    await screen.findByText('A saved description.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+    fireEvent.click(screen.getByLabelText('Select First item'));
+    fireEvent.click(screen.getByLabelText('Select Second item'));
+    fireEvent.click(within(screen.getByTestId('library-selection-bar')).getByRole('button', { name: /Add to instance/ }));
+
+    expect(await screen.findByText('No matching instance yet. Create one first.')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Target instance')).toBeNull();
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'minecraft_add_stored_content'))
+      .toHaveLength(0);
+  });
+
+  it('names the items whose installer still has to be answered', async () => {
+    const installerItem = { ...skyrimItem, instances: [] as unknown[] };
+    routeWith(
+      [{ instanceId: 'sky1', name: 'Skyrim', gameId: 'skyrim-se' }],
+      [installerItem, { ...skyrimItem, itemId: 'e'.repeat(64), name: 'Lux Orbis' }],
+    );
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'games_library_list':
+          return {
+            items: [installerItem, { ...skyrimItem, itemId: 'e'.repeat(64), name: 'Lux Orbis' }],
+            damaged: [],
+            warnings: [],
+          };
+        case 'games_library_instances':
+          return { instances: [{ instanceId: 'sky1', name: 'Skyrim', gameId: 'skyrim-se' }], warnings: [] };
+        case 'games_library_unused':
+          return { items: [], totalSize: 0, warnings: [] };
+        case 'games_instance_content_add':
+          return { status: 'needs_installer', itemId: 'x', reason: 'a FOMOD installer', topLevel: ['fomod'] };
+        default:
+          return null;
+      }
+    });
+    render(<ConfirmProvider><LibraryPage gameId="skyrim-se" gameName="Skyrim SE" /></ConfirmProvider>);
+    await screen.findAllByText('A lighting overhaul.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+    fireEvent.click(screen.getByLabelText('Select Lux'));
+    fireEvent.click(screen.getByLabelText('Select Lux Orbis'));
+    fireEvent.click(within(screen.getByTestId('library-selection-bar')).getByRole('button', { name: /Add to instance/ }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Target instance'), { target: { value: 'sky1' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add 2 items' }));
+
+    expect(await screen.findByText(
+      /2 need their installer answered\. Open Skyrim.s content to answer their questions\./,
+    )).toBeInTheDocument();
+  });
+});
+
+describe('items that cannot go to one instance together', () => {
+  it('says the chosen items do not share a game, rather than offering one instance', async () => {
+    const sharedTextures = { ...first, itemId: 'f'.repeat(64), name: 'Shared Textures', gameIds: ['minecraft', 'skyrim-se'] };
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'games_library_list':
+          return { items: [sharedTextures, first], damaged: [], warnings: [] };
+        case 'games_library_instances':
+          // The only instance is a Skyrim one: no instance can take the Minecraft-only item.
+          return { instances: [{ instanceId: 'sky1', name: 'Skyrim', gameId: 'skyrim-se' }], warnings: [] };
+        case 'games_library_unused':
+          return { items: [], totalSize: 0, warnings: [] };
+        default:
+          throw new Error(`unmocked command in a library test: ${command}`);
+      }
+    });
+    render(<ConfirmProvider><LibraryPage /></ConfirmProvider>);
+    await screen.findAllByText('A saved description.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+    fireEvent.click(screen.getByLabelText('Select Shared Textures'));
+    fireEvent.click(screen.getByLabelText('Select First item'));
+    fireEvent.click(within(screen.getByTestId('library-selection-bar')).getByRole('button', { name: /Add to instance/ }));
+
+    expect(await screen.findByText('These items don’t share a game. Select items for one game.'))
+      .toBeInTheDocument();
+    expect(screen.queryByLabelText('Target instance')).toBeNull();
+  });
+});
+
+describe('an item the instance already has', () => {
+  it('is said to be there already, not that adding it failed', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'games_library_list':
+          return { items: [skyrimItem], damaged: [], warnings: [] };
+        case 'games_library_instances':
+          return { instances: [{ instanceId: 'sky1', name: 'Skyrim', gameId: 'skyrim-se' }], warnings: [] };
+        case 'games_library_unused':
+          return { items: [], totalSize: 0, warnings: [] };
+        case 'games_instance_content_add':
+          throw { code: 'content_already_present', message: "content item 'x' is already present in instance" };
+        default:
+          throw new Error(`unmocked command in a library test: ${command}`);
+      }
+    });
+    render(<ConfirmProvider><LibraryPage gameId="skyrim-se" gameName="Skyrim SE" /></ConfirmProvider>);
+    await screen.findByText('A lighting overhaul.');
+
+    fireEvent.click(screen.getByRole('button', { name: /Add to instance/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add to instance' }));
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Lux is already in Skyrim.');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
