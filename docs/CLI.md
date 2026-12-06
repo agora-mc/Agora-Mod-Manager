@@ -412,9 +412,9 @@ sudo apparmor_parser -r /etc/apparmor.d/agora
 The profile is unconfined except for `userns,`, the same shape as Ubuntu's own per-application
 profiles for `code` and `steam`, and it is at
 [`packaging/linux/apparmor/agora`](../packaging/linux/apparmor/agora). It names the `agora` binary
-at `/usr/bin/agora`, which is where the Linux packages install it: if your copy lives elsewhere
-(a development build, or `cargo install`, which puts it in `~/.cargo/bin`), change the two paths in
-`/etc/apparmor.d/agora` to match `which agora` before loading it. Check that the kernel really did
+at `/usr/bin/agora` (where the Linux packages install it) and `/usr/local/bin/agora`: if your copy
+lives elsewhere (a development build, or `cargo install`, which puts it in `~/.cargo/bin`), change the
+`@{exec_path}` line in `/etc/apparmor.d/agora` to match `which agora` before loading it. Check that the kernel really did
 restrict it with `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` (`1` means it does),
 and that the profile loaded with `sudo apparmor_parser -r -W /etc/apparmor.d/agora` (a syntax error
 is reported there and nothing changes).
