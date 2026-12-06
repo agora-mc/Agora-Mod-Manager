@@ -216,11 +216,14 @@ export async function installCatalogEntry(request: CatalogInstallRequest): Promi
 
 /**
  * The newest file of this entry that is in the player's Downloads folder, or `null` when there is
- * none yet. The desktop command reads names and sizes in that folder only: nothing is installed, and
- * no file is opened, moved or deleted. The dialog asks every couple of seconds while it is open.
+ * none yet. The file is the one the entry names for this instance's store and version — the same
+ * choice an install makes — so an entry with several assets offers only the player's build. The
+ * desktop command reads names and sizes in that folder only: nothing is installed, and no file is
+ * opened, moved or deleted. The dialog asks every couple of seconds while it is open.
  */
 export async function lookupManualDownload(request: {
   gameId: string;
+  instanceId: string;
   entryId: string;
 }): Promise<ManualDownloadFound | null> {
   const reply: unknown = await invoke<unknown>('games_catalog_manual_download_lookup', { request });

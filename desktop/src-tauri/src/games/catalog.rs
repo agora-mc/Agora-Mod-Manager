@@ -567,11 +567,13 @@ fn source_size(source: &PlannedSource) -> Option<u64> {
 // Looking for the file the player downloaded
 // ---------------------------------------------------------------------------
 
-/// Which entry's file to look for in the Downloads folder.
+/// Which entry's file to look for, and the instance whose store and version say which of the
+/// entry's assets is this player's.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualDownloadLookupRequest {
     pub game_id: String,
+    pub instance_id: String,
     pub entry_id: String,
 }
 
@@ -594,6 +596,9 @@ pub struct ManualDownloads(Arc<Mutex<Option<ManualLook>>>);
 
 struct ManualLook {
     entry_key: String,
+    /// The pattern this instance's file must match, chosen the way the install chooses it. `None`
+    /// when the entry matches the instance with no compatibility entry, so nothing is offered.
+    asset: Option<String>,
     /// `None` when the folder could not even be chosen; later polls try again.
     look: Option<ManualDownloadLook>,
     /// Set once, so a folder Agora cannot read is logged once rather than every two seconds.
@@ -603,7 +608,10 @@ struct ManualLook {
 impl ManualLook {
     /// One poll. A folder Agora cannot read says nothing was found; it is never "the file is not
     /// there", and it is logged once.
-    fn step(&mut self, ctx: &agora_core::ctx::Ctx, asset: &str) -> Option<ManualDownloadFoundDto> {
+    fn step(&mut self, ctx: &agora_core::ctx::Ctx) -> Option<ManualDownloadFoundDto> {
+        // The install would refuse this instance on compatibility grounds: offering some other
+        // build's file would be worse than saying nothing.
+        self.asset.as_ref()?;
         if self.look.is_none() {
             match ManualDownloadLook::start(ctx) {
                 Ok(started) => self.look = Some(started),
@@ -613,8 +621,9 @@ impl ManualLook {
                 }
             }
         }
+        let asset = self.asset.clone().expect("checked above");
         let look = self.look.as_mut().expect("started above");
-        match look.look(asset) {
+        match look.look(&asset) {
             Ok(found) => found.map(|found| ManualDownloadFoundDto {
                 file_name: found.file_name,
                 path: found.path,
@@ -640,7 +649,8 @@ impl ManualDownloads {
         &self,
         ctx: &agora_core::ctx::Ctx,
         entry_key: &str,
-        asset: &str,
+        item: &GameCatalogItem,
+        instance_id: &str,
     ) -> Result<Option<ManualDownloadFoundDto>, GamesError> {
         let mut guard = self.0.lock().map_err(|_| {
             GamesError::new(
@@ -652,21 +662,31 @@ impl ManualDownloads {
             .as_ref()
             .is_none_or(|running| running.entry_key != entry_key)
         {
+            // Resolved once per dialog: the entry and the instance cannot change while it is open,
+            // and the choice reads the instance's runtime, which is not free.
+            let asset = catalog_install::manual_asset_for_instance(ctx, item, instance_id)
+                .map_err(GamesError::from)?
+                .map(str::to_string);
             *guard = Some(ManualLook {
                 entry_key: entry_key.to_string(),
+                asset,
                 look: None,
                 logged: false,
             });
         }
         let running = guard.as_mut().expect("started above");
-        Ok(running.step(ctx, asset))
+        Ok(running.step(ctx))
     }
 }
 
 /// The newest file of a `manual_link` entry that is in the player's Downloads folder, for the
-/// dialog's offer while it is open. The folder is the "Notice mod downloads" folder when the player
-/// chose one, else their Downloads folder; that setting does not have to be on, because the player
-/// asked for this one file by pressing "Open page".
+/// dialog's offer while it is open. The file is the one the entry names for *this instance's* store
+/// and version, chosen by the same core rule an install uses, so an entry with three assets (Skyrim
+/// Together) offers only the player's build; an instance no asset matches is offered nothing.
+///
+/// The folder is the "Notice mod downloads" folder when the player chose one, else their Downloads
+/// folder; that setting does not have to be on, because the player asked for this one file by
+/// pressing "Open page".
 ///
 /// It reads names and sizes in that one folder, never its subfolders, and never opens, moves or
 /// deletes a file. A downloaded file is offered once two polls see the same size, so one still being
@@ -697,12 +717,10 @@ pub async fn games_catalog_manual_download_lookup(
             format!("'{}' is an entry for {}, not {game}.", item.id, item.game),
         ));
     }
-    let asset = catalog_install::manual_asset(&item)
-        .map_err(GamesError::from)?
-        .to_string();
-    let entry_key = format!("{game}\u{1}{}", item.id);
+    let entry_key = format!("{game}\u{1}{}\u{1}{}", item.id, request.instance_id);
+    let instance_id = request.instance_id;
     let looker = looker.inner().clone();
-    tokio::task::spawn_blocking(move || looker.poll(&ctx, &entry_key, &asset))
+    tokio::task::spawn_blocking(move || looker.poll(&ctx, &entry_key, &item, &instance_id))
         .await
         .map_err(|_| {
             GamesError::new(
@@ -945,14 +963,40 @@ mod tests {
         let not_a_folder = root.path().join("Downloads");
         std::fs::write(&not_a_folder, b"not a folder").unwrap();
         let mut look = ManualLook {
-            entry_key: "skyrim-se\u{1}skse".into(),
+            entry_key: "skyrim-se\u{1}skse\u{1}inst-1".into(),
+            asset: Some("*-30379-*".into()),
             look: Some(download_watch::ManualDownloadLook::in_folder(not_a_folder)),
             logged: false,
         };
 
-        assert_eq!(look.step(&ctx, "*-30379-*"), None);
+        assert_eq!(look.step(&ctx), None);
         assert!(look.logged, "the reason is logged");
-        assert_eq!(look.step(&ctx, "*-30379-*"), None, "and it stays quiet");
+        assert_eq!(look.step(&ctx), None, "and it stays quiet");
+    }
+
+    /// The instance matches no compatibility entry, so the install would refuse it on compatibility
+    /// grounds. The look offers nothing, even with a matching file in the folder: another build's
+    /// file would be worse than silence.
+    #[test]
+    fn a_look_with_no_matching_compatibility_entry_offers_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = agora_core::ctx::Ctx::for_testing(root.path().to_path_buf());
+        let downloads = root.path().join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        std::fs::write(
+            downloads.join("SkyrimTogether-1.6.1170-windows-x64.zip"),
+            b"a download",
+        )
+        .unwrap();
+        let mut look = ManualLook {
+            entry_key: "skyrim-se\u{1}skyrim-together\u{1}inst-1".into(),
+            asset: None,
+            look: Some(download_watch::ManualDownloadLook::in_folder(downloads)),
+            logged: false,
+        };
+
+        assert_eq!(look.step(&ctx), None);
+        assert_eq!(look.step(&ctx), None, "and it keeps saying nothing");
     }
 
     /// The Downloads offer is pinned the same way (`fixtures/manual-download-found.json`): a real

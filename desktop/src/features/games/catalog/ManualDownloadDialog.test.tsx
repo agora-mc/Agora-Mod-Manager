@@ -305,6 +305,7 @@ describe('ManualDownloadDialog', () => {
     expect(lookupManualDownload).toHaveBeenCalledTimes(1);
     expect(lookupManualDownload).toHaveBeenCalledWith({
       gameId: 'skyrim-se',
+      instanceId: 'inst-1',
       entryId: 'address-library',
     });
 

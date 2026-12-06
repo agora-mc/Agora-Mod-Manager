@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 
 use agora_core::artifact_hash::HashOrigin;
 use agora_core::catalog_install::{
-    install, is_framework_refusal, requirement_findings, CatalogEntryRef, CatalogPlan,
-    CatalogTransport, FrameworkProblem, InstallReport, InstallRequest, InstallState,
-    RequirementFinding,
+    install, is_framework_refusal, manual_asset_for_instance, requirement_findings,
+    CatalogEntryRef, CatalogPlan, CatalogTransport, FrameworkProblem, InstallReport,
+    InstallRequest, InstallState, RequirementFinding,
 };
 use agora_core::content_store::{self, ContentSource};
 use agora_core::ctx::Ctx;
 use agora_core::download::sha256_hex;
+use agora_core::download_watch::ManualDownloadLook;
 use agora_core::error::{LauncherError, LauncherResult};
 use agora_core::game_base::BaseMode;
 use agora_core::game_deploy::{self, PlacementDecision};
@@ -3302,6 +3303,108 @@ async fn a_manual_link_dry_run_names_the_page_without_touching_anything() {
     assert!(matches!(report.state, InstallState::DryRun));
     assert_eq!(report.plan.source.page_url(), Some(MANUAL_PAGE));
     assert!(f.content_items().is_empty());
+}
+
+/// One entry, several assets — one per store or version, as Skyrim Together lists three. The
+/// file-name pattern belongs to the compatibility entry the install chooses for this instance, not
+/// to whichever entry happens to be listed first.
+fn several_assets_entry(compats: Vec<GameCompatibility>) -> GameCatalogItem {
+    entry(
+        "several-assets",
+        "test-game",
+        vec![DownloadSource {
+            strategy: "manual_link".into(),
+            identifier: MANUAL_PAGE.into(),
+            pins: vec![],
+        }],
+        compats,
+    )
+}
+
+#[test]
+fn the_downloads_look_offers_only_the_file_for_this_instances_store_and_version() {
+    let f = fixture(None, false);
+    let instance = f.instance("look-several-assets");
+    let item = several_assets_entry(vec![
+        compat(&["gog"], &["1.0.*"], Some("TestTool-GOG-*.zip"), vec![]),
+        compat(
+            &["steam"],
+            &["1.7.*"],
+            Some("TestTool-Steam-1-7-*.zip"),
+            vec![],
+        ),
+        compat(
+            &["steam"],
+            &["1.0.*"],
+            Some("TestTool-Steam-1-0-*.zip"),
+            vec![],
+        ),
+    ]);
+
+    // The fixture's instance is the test game on steam 1.0.0.
+    let asset = manual_asset_for_instance(&f.ctx, &item, &instance.instance_id)
+        .unwrap()
+        .expect("the entry for this instance's store and version");
+    assert_eq!(asset, "TestTool-Steam-1-0-*.zip");
+
+    // All three builds are in Downloads; only this instance's is offered.
+    let downloads = TempDir::new().unwrap();
+    for name in [
+        "TestTool-Steam-1-0-1700000000.zip",
+        "TestTool-GOG-1.0-1700000000.zip",
+        "TestTool-Steam-1-7-1756313528.zip",
+    ] {
+        std::fs::write(downloads.path().join(name), b"a download").unwrap();
+    }
+    let mut look = ManualDownloadLook::in_folder(downloads.path().to_path_buf());
+    assert!(
+        look.look(asset).unwrap().is_none(),
+        "the first look only records sizes"
+    );
+    let found = look.look(asset).unwrap().expect("this instance's file");
+    assert_eq!(found.file_name, "TestTool-Steam-1-0-1700000000.zip");
+}
+
+/// The instance matches no compatibility entry, so the install refuses it with
+/// `ERR_CATALOG_NO_COMPATIBLE_ENTRY`; the look offers nothing rather than another build's file.
+#[test]
+fn the_downloads_look_offers_nothing_when_no_entry_matches_this_instance() {
+    let f = fixture(None, false);
+    let instance = f.instance("look-no-match");
+    let item = several_assets_entry(vec![
+        compat(&["gog"], &["1.0.*"], Some("TestTool-GOG-*.zip"), vec![]),
+        compat(
+            &["steam"],
+            &["9.9.*"],
+            Some("TestTool-Steam-9-9-*.zip"),
+            vec![],
+        ),
+    ]);
+
+    assert_eq!(
+        manual_asset_for_instance(&f.ctx, &item, &instance.instance_id).unwrap(),
+        None,
+        "nothing matches this instance, so nothing is offered"
+    );
+}
+
+/// An instance of another game is refused here exactly as the install refuses it: the look must
+/// never turn a wrong instance into another game's file.
+#[test]
+fn the_downloads_look_refuses_an_instance_of_another_game() {
+    let f = fixture(None, false);
+    let instance = f.instance("look-other-game");
+    let mut item = several_assets_entry(vec![compat(
+        &["steam"],
+        &["1.0.*"],
+        Some("TestTool-Steam-*.zip"),
+        vec![],
+    )]);
+    item.game = "another-game".into();
+
+    let error = manual_asset_for_instance(&f.ctx, &item, &instance.instance_id)
+        .expect_err("an instance of another game");
+    assert_eq!(error.code(), "ERR_CATALOG_WRONG_GAME");
 }
 
 #[tokio::test]
