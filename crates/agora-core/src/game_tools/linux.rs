@@ -186,6 +186,9 @@ pub(super) fn run(
     ))
 }
 
+/// The PATH a Linux tool build runs with: the standard system directories only.
+const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 fn tool_environment(
     session: impl IntoIterator<Item = (OsString, OsString)>,
     runner: &wrap_log::ToolRunnerTemplate,
@@ -218,8 +221,10 @@ fn tool_environment(
                 .is_some_and(|key| SESSION_VARIABLES.contains(&key) || key.starts_with("LC_"))
         })
         .collect();
-    // Proton uses /usr/bin/env python3. Let Steam Runtime set up its own libraries and helpers.
-    environment.insert("PATH".into(), "/usr/bin:/bin".into());
+    // Proton starts through `/usr/bin/env python3`, so PATH must reach the system's python3 wherever
+    // the distribution puts it. The standard system directories, never the user's own PATH entries;
+    // Steam Runtime sets up its own libraries and helpers inside its container.
+    environment.insert("PATH".into(), TOOL_PATH.into());
     environment.extend(
         runner
             .launch_environment()
@@ -423,7 +428,7 @@ mod tests {
                 "{key} leaked"
             );
         }
-        assert_eq!(environment[std::ffi::OsStr::new("PATH")], "/usr/bin:/bin");
+        assert_eq!(environment[std::ffi::OsStr::new("PATH")], TOOL_PATH);
         assert_eq!(environment[std::ffi::OsStr::new("DISPLAY")], ":0");
         assert_eq!(environment[std::ffi::OsStr::new("LC_ALL")], "C");
         assert_eq!(
