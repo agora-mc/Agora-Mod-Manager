@@ -2163,7 +2163,7 @@ impl WrapReport {
             Ok(WrapOutcome::PassedThrough { reason, exit_code }) => {
                 self.line("result", format!("ran untouched: {reason}"));
                 self.line("exit", exit_text(*exit_code));
-                (false, "untouched".to_string(), Some(reason.clone()))
+                (true, "untouched".to_string(), Some(reason.clone()))
             }
             Err(error) => {
                 self.line("error", error.to_string());
