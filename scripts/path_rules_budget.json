@@ -41,7 +41,7 @@
     "crates/agora-core/src/shared_folder.rs": 1,
     "crates/agora-core/src/snapshot.rs": 1,
     "crates/agora-core/src/staged_apply_new_instance.rs": 1,
-    "crates/agora-core/src/wrap_log.rs": 3,
+    "crates/agora-core/src/wrap_log.rs": 1,
     "crates/agora-game-api/src/crash/pack.rs": 1,
     "crates/agora-game-api/src/game.rs": 3,
     "crates/agora-game-api/src/scope.rs": 1,

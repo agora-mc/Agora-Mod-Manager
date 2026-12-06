@@ -323,6 +323,79 @@ fn registry_rejects_undefined_game_in_tool_leaving_registry_unchanged() {
 }
 
 #[test]
+fn linux_tool_hardening_rejects_malformed_linux_build_at_package_load() {
+    use serde_json::json;
+
+    let mut accepted = Vec::new();
+    for (field, recipe) in [
+        (
+            "flag",
+            json!({"kind": "argument", "flag": " ", "mount": "Data"}),
+        ),
+        (
+            "game",
+            json!({"kind": "json", "path": "settings.json", "game": [], "output": ["output"]}),
+        ),
+        (
+            "output",
+            json!({"kind": "json", "path": "settings.json", "game": ["game"], "output": []}),
+        ),
+        (
+            "output",
+            json!({"kind": "json", "path": "settings.json", "game": ["game"], "output": [""]}),
+        ),
+        (
+            "path",
+            json!({"kind": "json", "path": "cfg/settings.json.", "game": ["game"], "output": ["output"]}),
+        ),
+        (
+            "path",
+            json!({"kind": "json", "path": "", "game": ["game"], "output": ["output"]}),
+        ),
+        (
+            "path",
+            json!({"kind": "json", "path": "/etc/settings.json", "game": ["game"], "output": ["output"]}),
+        ),
+    ] {
+        let tool = serde_json::from_value(json!({
+            "id": "test-tool",
+            "game": "game1",
+            "name": "Test tool",
+            "launch": dummy_launch_recipe(),
+            "linux_build": recipe,
+        }))
+        .unwrap();
+        let package = make_package(
+            "pkg-bad-linux-tool",
+            vec![dummy_game("game1", vec![("steam", "101")])],
+            vec![],
+            vec![tool],
+        );
+        let mut builder = GameRegistry::builder();
+        match builder.add(
+            PackageSource::Compiled {
+                crate_name: "p".into(),
+            },
+            package,
+        ) {
+            Ok(()) => accepted.push(field),
+            Err(error) => {
+                let message = error.to_string();
+                assert!(
+                    message.contains("test-tool") && message.contains(field),
+                    "{message}"
+                );
+                assert_eq!(builder.build().games().count(), 0);
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted malformed fields: {accepted:?}"
+    );
+}
+
+#[test]
 fn install_id_sanitizing_and_uniqueness() {
     let store_ms = StoreId::new("microsoft-store").unwrap();
     let store_steam = StoreId::new("steam").unwrap();

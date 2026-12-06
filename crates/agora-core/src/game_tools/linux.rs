@@ -30,15 +30,15 @@ pub(super) fn run(
     // "run while playing" answer cannot override this check.
     crate::instance_runtime::ensure_game_not_running(ctx, instance_id, "building tool output")
         .map_err(ToolError::Invalid)?;
-    let runner = wrap_log::read_tool_runner(ctx, instance_id).map_err(ToolError::Invalid)?
+    let mut runner = wrap_log::read_tool_runner(ctx, instance_id).map_err(ToolError::Invalid)?
         .ok_or_else(|| ToolError::Invalid(format!(
             "Start {} once from Steam with Agora's launch options, so Agora can see which Proton it uses. Then build {} again.",
             definition.name, tool.name,
         )))?;
     let install = &base.source_location;
-    let prefix = runner.validate(install).map_err(|error| {
-        ToolError::Invalid(format!("{error}. Start {} from Steam with Agora's launch options to record its current Proton command.", definition.name))
-    })?;
+    let prefix = runner
+        .validate(ctx, install, &definition.name)
+        .map_err(ToolError::Invalid)?;
     let _prefix_lock = crate::game_wrap::lock_proton_prefix(ctx, &prefix)
         .map_err(|error| ToolError::Other(error.to_string()))?;
     let z_drive = prefix.join("dosdevices/z:");
@@ -103,10 +103,12 @@ pub(super) fn run(
                 .program
                 .strip_prefix(&farm)
                 .map_err(|error| ToolError::Invalid(error.to_string()))?;
+            let settings_path =
+                RelPath::strict(path).map_err(|error| ToolError::Invalid(error.to_string()))?;
             let relative = exe
                 .parent()
                 .expect("the tool executable has a parent")
-                .join(path.as_str());
+                .join(settings_path.as_str());
             let mut settings = read_settings(&writable, &farm, &relative)?;
             set_string(&mut settings, game, windows_path(install)?)?;
             set_string(&mut settings, output, windows_path(&staging)?)?;
@@ -132,40 +134,14 @@ pub(super) fn run(
         std::fs::copy(&mount.instance_copy, &copy)?;
         mount.instance_copy = copy;
     }
-    let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    environment.retain(|key, _| {
-        let key = key.to_string_lossy();
-        !key.starts_with("STEAM_COMPAT_")
-            && !key.starts_with("PRESSURE_VESSEL_")
-            && !matches!(
-                key.as_ref(),
-                "WINEPREFIX" | "LD_PRELOAD" | "STEAM_RUNTIME" | "SteamAppId" | "SteamGameId"
-            )
-    });
-    environment.extend(
-        launch
-            .env
-            .into_iter()
-            .map(|(key, value)| (key.into(), value)),
-    );
-    environment.extend(
-        runner
-            .launch_environment()
-            .map(|(key, value)| (key.into(), value.into())),
-    );
-    // Pressure-vessel needs to see the dedicated output even when Agora's data folder is outside
-    // the normal home-directory mounts.
-    environment.insert(
-        "PRESSURE_VESSEL_FILESYSTEMS_RW".into(),
-        staging.as_os_str().into(),
-    );
+    let environment = tool_environment(std::env::vars_os(), &runner, &staging);
     let request = ViewRequest {
         instance_id: instance_id.into(),
         target: install.clone(),
         command: CommandSpec {
             program: PathBuf::from(&runner.command_prefix[0]),
             args,
-            environment: Some(environment.into_iter().collect()),
+            environment: Some(environment),
             working_directory: Some(cwd),
         },
         per_user_files: mounts,
@@ -210,6 +186,54 @@ pub(super) fn run(
     ))
 }
 
+fn tool_environment(
+    session: impl IntoIterator<Item = (OsString, OsString)>,
+    runner: &wrap_log::ToolRunnerTemplate,
+    staging: &Path,
+) -> Vec<(OsString, OsString)> {
+    const SESSION_VARIABLES: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_HOME",
+        "XDG_DATA_DIRS",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "PULSE_SERVER",
+        "LANG",
+        "TZ",
+        "TERM",
+    ];
+    let mut environment: BTreeMap<OsString, OsString> = session
+        .into_iter()
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| SESSION_VARIABLES.contains(&key) || key.starts_with("LC_"))
+        })
+        .collect();
+    // Proton uses /usr/bin/env python3. Let Steam Runtime set up its own libraries and helpers.
+    environment.insert("PATH".into(), "/usr/bin:/bin".into());
+    environment.extend(
+        runner
+            .launch_environment()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
+    // Pressure-vessel needs to see the dedicated output even when Agora's data folder is outside
+    // the normal home-directory mounts.
+    environment.insert(
+        "PRESSURE_VESSEL_FILESYSTEMS_RW".into(),
+        staging.as_os_str().into(),
+    );
+    environment.into_iter().collect()
+}
+
 fn mounted_path(path: &Path, farm: &Path, install: &Path) -> Result<PathBuf, ToolError> {
     path.strip_prefix(farm)
         .map(|relative| install.join(relative))
@@ -232,13 +256,17 @@ fn path_text(path: &Path) -> Result<&str, ToolError> {
 
 fn windows_path(path: &Path) -> Result<String, ToolError> {
     let text = path_text(path)?;
-    if !path.is_absolute() || text.contains(['\\', ':']) {
+    if !path.is_absolute() || forbidden_windows_path_chars(text) {
         return Err(ToolError::Invalid(format!(
             "The tool cannot use '{}' as a Windows path.",
             path.display()
         )));
     }
     Ok(format!("Z:{}", text.replace('/', "\\")))
+}
+
+fn forbidden_windows_path_chars(text: &str) -> bool {
+    text.contains(['\\', ':', '<', '>', '"', '|', '?', '*']) || text.chars().any(char::is_control)
 }
 
 fn translated_args(
@@ -350,4 +378,75 @@ fn check_output_tree(path: &Path) -> Result<(), ToolError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_tool_hardening_uses_only_gui_session_and_recorded_steam_environment() {
+        let runner = wrap_log::ToolRunnerTemplate {
+            command_prefix: Vec::new(),
+            environment: BTreeMap::from([
+                ("SteamAppId".into(), "42".into()),
+                ("LD_AUDIT".into(), "recorded-audit".into()),
+            ]),
+        };
+        let environment: BTreeMap<_, _> = tool_environment(
+            [
+                ("DISPLAY", ":0"),
+                ("LC_ALL", "C"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+                ("PATH", "/tmp/evil:/usr/bin"),
+                ("LD_PRELOAD", "preload"),
+                ("LD_LIBRARY_PATH", "library"),
+                ("LD_AUDIT", "audit"),
+                ("SECRET_TOKEN", "secret"),
+                ("STEAM_COMPAT_DATA_PATH", "/tmp/unrecorded"),
+            ]
+            .map(|(key, value)| (key.into(), value.into())),
+            &runner,
+            Path::new("/output"),
+        )
+        .into_iter()
+        .collect();
+        for key in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "SECRET_TOKEN",
+            "STEAM_COMPAT_DATA_PATH",
+        ] {
+            assert!(
+                !environment.contains_key(std::ffi::OsStr::new(key)),
+                "{key} leaked"
+            );
+        }
+        assert_eq!(environment[std::ffi::OsStr::new("PATH")], "/usr/bin:/bin");
+        assert_eq!(environment[std::ffi::OsStr::new("DISPLAY")], ":0");
+        assert_eq!(environment[std::ffi::OsStr::new("LC_ALL")], "C");
+        assert_eq!(
+            environment[std::ffi::OsStr::new("XDG_RUNTIME_DIR")],
+            "/run/user/1000"
+        );
+        assert_eq!(environment[std::ffi::OsStr::new("SteamAppId")], "42");
+        assert_eq!(
+            environment[std::ffi::OsStr::new("PRESSURE_VESSEL_FILESYSTEMS_RW")],
+            "/output"
+        );
+    }
+
+    #[test]
+    fn linux_tool_hardening_rejects_windows_invalid_path_characters() {
+        for character in [
+            '<', '>', '"', '|', '?', '*', '\\', ':', '\n', '\0', '\u{7f}',
+        ] {
+            assert!(
+                forbidden_windows_path_chars(&format!("/tmp/a{character}b")),
+                "{character:?}"
+            );
+        }
+        assert!(!forbidden_windows_path_chars("/tmp/Skyrim Special Edition"));
+    }
 }

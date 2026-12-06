@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use agora_game_api::{
     fold_path_case, Condition, FrameworkId, GameDefinition, GameId, GameInstall, GamePackage,
-    GamePath, InstallId, InstallKind, LoadOrderFormat, RelPath, RuntimeIdentity, StoreId, ToolId,
-    UserFileStrategy, GAME_API_VERSION,
+    GamePath, InstallId, InstallKind, LinuxToolBuild, LoadOrderFormat, RelPath, RuntimeIdentity,
+    StoreId, ToolId, UserFileStrategy, GAME_API_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +89,8 @@ pub enum GameRegistryError {
     },
     #[error("tool {tool_id} names undefined game {game_id}")]
     UndefinedGameInTool { tool_id: ToolId, game_id: GameId },
+    #[error("tool {tool_id} has an invalid linux_build: {reason}")]
+    InvalidLinuxToolBuild { tool_id: ToolId, reason: String },
     #[error("game {game_id} plugin_list.user_file '{user_file}' names no user_files mapping")]
     PluginListUserFileNotFound { game_id: GameId, user_file: RelPath },
     #[error("game {game_id} save_location.ini '{user_file}' names no user_files mapping for one of its stores")]
@@ -120,6 +122,27 @@ fn condition_names_no_path(condition: &Condition) -> bool {
     match condition {
         Condition::Present(path) => path.as_str().is_empty(),
         _ => false,
+    }
+}
+
+fn validate_linux_build(build: &LinuxToolBuild) -> Result<(), String> {
+    match build {
+        LinuxToolBuild::Argument { flag, .. } if flag.trim().is_empty() => {
+            Err("flag must not be empty".into())
+        }
+        LinuxToolBuild::Argument { .. } => Ok(()),
+        LinuxToolBuild::Json { path, game, output } => {
+            RelPath::strict(path)
+                .map_err(|error| format!("path must be strictly relative: {error}"))?;
+            for (field, keys) in [("game", game), ("output", output)] {
+                if keys.is_empty() || keys.iter().any(String::is_empty) {
+                    return Err(format!(
+                        "{field} must be a non-empty list of non-empty JSON keys"
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -349,13 +372,21 @@ impl GameRegistryBuilder {
             }
         }
 
-        // 6. Tools name defined games
+        // 6. Tools name defined games and their Linux build recipes must be usable.
         for tool in &def.tools {
             if !new_game_ids.contains(&tool.game) {
                 return Err(GameRegistryError::UndefinedGameInTool {
                     tool_id: tool.id.clone(),
                     game_id: tool.game.clone(),
                 });
+            }
+            if let Some(build) = &tool.linux_build {
+                validate_linux_build(build).map_err(|reason| {
+                    GameRegistryError::InvalidLinuxToolBuild {
+                        tool_id: tool.id.clone(),
+                        reason,
+                    }
+                })?;
             }
         }
 

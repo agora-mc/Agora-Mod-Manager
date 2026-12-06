@@ -579,7 +579,10 @@ mod linux_impl {
                     .map(path_cstring)
                     .transpose()?,
                 per_user,
-                fuse_program: find_fuse_overlayfs(),
+                fuse_program: environment
+                    .iter()
+                    .find(|(key, _)| key == "PATH")
+                    .and_then(|(_, path)| find_fuse_overlayfs(path)),
                 fuse_foreground: CString::new("-f").expect("a fixed value"),
                 fuse_dash_o: CString::new("-o").expect("a fixed value"),
                 fuse_data: CString::new(fuse_data)
@@ -634,9 +637,8 @@ mod linux_impl {
         out
     }
 
-    fn find_fuse_overlayfs() -> Option<CString> {
-        let path = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path) {
+    fn find_fuse_overlayfs(path: &std::ffi::OsStr) -> Option<CString> {
+        for dir in std::env::split_paths(path) {
             let candidate = dir.join("fuse-overlayfs");
             if let Ok(meta) = std::fs::metadata(&candidate) {
                 use std::os::unix::fs::PermissionsExt;

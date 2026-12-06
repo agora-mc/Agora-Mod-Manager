@@ -15,6 +15,7 @@ use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use agora_game_api::path::{absolute_host_path, compare_folder, is_inside, PathRelation};
 use serde::{Deserialize, Serialize};
 
 use crate::app_paths::AppPaths;
@@ -337,50 +338,71 @@ impl ToolRunnerTemplate {
         })
     }
 
-    pub(crate) fn validate(&self, install: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn validate(
+        &mut self,
+        ctx: &Ctx,
+        install: &Path,
+        game: &str,
+    ) -> Result<PathBuf, String> {
         let argv = &self.command_prefix;
-        let (runtime, proton, verb) = match argv.as_slice() {
-            [proton, verb] => (None, proton, verb),
-            [runtime, _, _, proton, verb] if is_runtime(&argv[..3]) => {
-                (Some(runtime), proton, verb)
-            }
+        let proton_index = match argv.as_slice() {
+            [_, _] => 0,
+            [_, _, _, _, _] if is_runtime(&argv[..3]) => 3,
             _ => return Err("Steam's recorded Proton command has an unknown shape".into()),
         };
-        if !is_proton(proton) || !is_proton_verb(verb) {
+        let proton = &argv[proton_index];
+        if !is_proton(proton) || !is_proton_verb(&argv[proton_index + 1]) {
             return Err("Steam's recorded command does not name a Proton script and verb".into());
         }
-        check_runner_path(Path::new(proton), false)?;
-        if let Some(runtime) = runtime {
-            check_runner_path(Path::new(runtime), false)?;
+        let locations = SteamRunnerLocations::discover(ctx)?;
+        let canonical_proton = check_runner_path(Path::new(proton), false)?;
+        if !locations.is_proton_install(&canonical_proton) {
+            return Err(outside_steam(proton, game));
         }
+        if proton_index != 0 {
+            let runtime = &argv[0];
+            let canonical_runtime = check_runner_path(Path::new(runtime), false)?;
+            if !locations.is_runtime_install(&canonical_runtime) {
+                return Err(outside_steam(runtime, game));
+            }
+            self.command_prefix[0] = runner_path_text(&canonical_runtime)?.to_owned();
+        }
+        self.command_prefix[proton_index] = runner_path_text(&canonical_proton)?.to_owned();
+
         let install_recorded = self.directory("STEAM_COMPAT_INSTALL_PATH")?;
-        if std::fs::canonicalize(install).map_err(|error| error.to_string())?
-            != std::fs::canonicalize(install_recorded).map_err(|error| error.to_string())?
-        {
-            return Err("Steam's recorded Proton command is for a different game folder".into());
+        match compare_folder(install, &install_recorded) {
+            PathRelation::Same => {}
+            PathRelation::Different => {
+                return Err("Steam's recorded Proton command is for a different game folder".into())
+            }
+            PathRelation::CantTell(reason) => return Err(reason),
         }
         self.directory("STEAM_COMPAT_CLIENT_INSTALL_PATH")?;
         for key in STEAM_DIRECTORY_LISTS {
-            if let Some(paths) = self.environment.get(*key) {
-                for path in std::env::split_paths(paths).filter(|path| !path.as_os_str().is_empty())
-                {
-                    check_runner_path(&path, true)?;
-                }
+            if let Some(paths) = self.environment.get_mut(*key) {
+                let canonical = std::env::split_paths(paths.as_str())
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .map(|path| check_runner_path(&path, true))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let joined =
+                    std::env::join_paths(canonical).map_err(|error| format!("{key}: {error}"))?;
+                *paths = runner_path_text(Path::new(&joined))?.to_owned();
             }
         }
-        let prefix = self.directory("STEAM_COMPAT_DATA_PATH")?.join("pfx");
+        let prefix =
+            check_runner_path(&self.directory("STEAM_COMPAT_DATA_PATH")?.join("pfx"), true)?;
         check_runner_path(&prefix.join("drive_c"), true)?;
         Ok(prefix)
     }
 
-    fn directory(&self, key: &str) -> Result<&Path, String> {
+    fn directory(&mut self, key: &str) -> Result<PathBuf, String> {
         let path = self
             .environment
-            .get(key)
-            .map(Path::new)
+            .get_mut(key)
             .ok_or_else(|| format!("Steam's recorded Proton environment has no {key}"))?;
-        check_runner_path(path, true)?;
-        Ok(path)
+        let canonical = check_runner_path(Path::new(path.as_str()), true)?;
+        *path = runner_path_text(&canonical)?.to_owned();
+        Ok(canonical)
     }
 
     pub(crate) fn launch_environment(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -401,12 +423,89 @@ impl ToolRunnerTemplate {
     }
 }
 
+struct SteamRunnerLocations {
+    common: Vec<PathBuf>,
+    custom: Vec<PathBuf>,
+}
+
+impl SteamRunnerLocations {
+    fn discover(ctx: &Ctx) -> Result<Self, String> {
+        use crate::game_discovery::steam::{adapter, roots};
+        let clients = roots::active(&ctx.paths).map_err(|error| error.to_string())?;
+        let libraries = clients
+            .iter()
+            .flat_map(|client| adapter::read_library_folders(client).1);
+        let homes = dirs::home_dir()
+            .into_iter()
+            .flat_map(|home| [home.join(".steam/root"), home.join(".local/share/Steam")]);
+        Ok(Self {
+            common: steam_subdirectories(libraries, "steamapps/common")?,
+            custom: steam_subdirectories(
+                clients.iter().cloned().chain(homes),
+                "compatibilitytools.d",
+            )?,
+        })
+    }
+
+    fn is_proton_install(&self, path: &Path) -> bool {
+        self.common
+            .iter()
+            .chain(&self.custom)
+            .any(|root| is_inside(path, root))
+    }
+
+    fn is_runtime_install(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        self.common.iter().any(|root| {
+            is_inside(parent, root)
+                && path
+                    .iter()
+                    .nth(root.iter().count())
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("SteamLinuxRuntime"))
+        })
+    }
+}
+
+fn steam_subdirectories(
+    roots: impl IntoIterator<Item = PathBuf>,
+    directory: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut folders = Vec::new();
+    for root in roots {
+        match root.canonicalize() {
+            // Canonicalize the library or client root, keeping the trusted subdirectory
+            // boundary even if a link inside it points elsewhere.
+            Ok(root) => folders.push(root.join(directory)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Cannot resolve Steam directory '{}': {error}",
+                    root.display()
+                ))
+            }
+        }
+    }
+    Ok(folders)
+}
+
+fn outside_steam(path: &str, game: &str) -> String {
+    format!("The recorded Proton command is not inside a Steam install ({path}). Start {game} from Steam once more with Agora's launch options.")
+}
+
+fn runner_path_text(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("Steam's recorded path '{}' is not UTF-8", path.display()))
+}
+
 fn has_name(path: &str, name: &str) -> bool {
     Path::new(path).file_name().is_some_and(|part| part == name)
 }
 
 fn is_proton(path: &str) -> bool {
-    Path::new(path).is_absolute() && has_name(path, "proton")
+    absolute_host_path(Path::new(path)).is_some() && has_name(path, "proton")
 }
 
 fn is_proton_verb(verb: &str) -> bool {
@@ -414,27 +513,29 @@ fn is_proton_verb(verb: &str) -> bool {
 }
 
 fn is_runtime(args: &[String]) -> bool {
-    Path::new(&args[0]).is_absolute()
+    absolute_host_path(Path::new(&args[0])).is_some()
         && has_name(&args[0], "_v2-entry-point")
         && args[1] == "--verb=waitforexitandrun"
         && args[2] == "--"
 }
 
-fn check_runner_path(path: &Path, directory: bool) -> Result<(), String> {
-    if !path.is_absolute() {
+fn check_runner_path(path: &Path, directory: bool) -> Result<PathBuf, String> {
+    if absolute_host_path(path).is_none() {
         return Err(format!(
             "Steam recorded a path that is not absolute: '{}'",
             path.display()
         ));
     }
-    let meta = std::fs::metadata(path).map_err(|error| {
+    let invalid = |error| {
         format!(
             "Steam's recorded path '{}' cannot be used: {error}",
             path.display()
         )
-    })?;
+    };
+    let canonical = path.canonicalize().map_err(invalid)?;
+    let meta = std::fs::metadata(&canonical).map_err(invalid)?;
     if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
-        return Ok(());
+        return Ok(canonical);
     }
     let kind = if directory {
         "directory"
@@ -537,6 +638,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linux_tool_hardening_refuses_an_executable_outside_steam() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steam = tmp.path().join("Steam");
+        let game = steam.join("steamapps/common/Game");
+        let prefix = steam.join("steamapps/compatdata/42/pfx");
+        let proton = tmp.path().join("outside/proton");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(prefix.join("drive_c")).unwrap();
+        std::fs::create_dir_all(proton.parent().unwrap()).unwrap();
+        std::fs::write(&proton, b"outside Steam").unwrap();
+        let mut template = ToolRunnerTemplate::from_steam(
+            &[
+                proton.display().to_string(),
+                "waitforexitandrun".into(),
+                game.join("Game.exe").display().to_string(),
+            ],
+            &game.join("Game.exe"),
+            &prefix,
+            "42",
+            [(
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+                steam.display().to_string(),
+            )],
+        )
+        .unwrap();
+        let ctx = Ctx::for_testing(tmp.path().join("agora"));
+        let library = tmp.path().join("Other Library");
+        let runtime = library.join("steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point");
+        let custom = steam.join("compatibilitytools.d/Custom Proton/proton");
+        for path in [&runtime, &custom] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"inside Steam").unwrap();
+        }
+        std::fs::create_dir_all(steam.join("config")).unwrap();
+        std::fs::write(
+            steam.join("steamapps/libraryfolders.vdf"),
+            format!(
+                r#""libraryfolders" {{ "1" {{ "path" "{}" }} }}"#,
+                library.display().to_string().replace('\\', "/"),
+            ),
+        )
+        .unwrap();
+        crate::game_discovery::steam::roots::connect(&ctx.paths, &steam).unwrap();
+        let error = template.validate(&ctx, &game, "Test Game").unwrap_err();
+        assert_eq!(
+            error,
+            outside_steam(&proton.display().to_string(), "Test Game")
+        );
+
+        // The client and the runtime can be installed in different Steam libraries.
+        template.command_prefix = vec![
+            runtime.display().to_string(),
+            "--verb=waitforexitandrun".into(),
+            "--".into(),
+            custom.display().to_string(),
+            "waitforexitandrun".into(),
+        ];
+        assert_eq!(
+            template.validate(&ctx, &game, "Test Game").unwrap(),
+            prefix.canonicalize().unwrap()
+        );
+        assert_eq!(
+            Path::new(&template.command_prefix[0]),
+            runtime.canonicalize().unwrap()
+        );
+        assert_eq!(
+            Path::new(&template.command_prefix[3]),
+            custom.canonicalize().unwrap()
+        );
+        assert_eq!(
+            Path::new(&template.environment["STEAM_COMPAT_DATA_PATH"]),
+            prefix.parent().unwrap().canonicalize().unwrap(),
+        );
+
+        let wrong_runtime = library.join("steamapps/common/Unrelated/_v2-entry-point");
+        std::fs::create_dir_all(wrong_runtime.parent().unwrap()).unwrap();
+        std::fs::write(&wrong_runtime, b"not under a runtime directory").unwrap();
+        template.command_prefix[0] = wrong_runtime.display().to_string();
+        assert_eq!(
+            template.validate(&ctx, &game, "Test Game").unwrap_err(),
+            outside_steam(&wrong_runtime.display().to_string(), "Test Game"),
+        );
+    }
+
+    #[test]
     fn linux_steam_tool_runner_template_keeps_only_the_runtime_and_proton() {
         let root = std::env::temp_dir();
         let proton = root.join("Proton/proton");
@@ -557,7 +743,7 @@ mod tests {
             game.display().to_string(),
             "game-only-flag".into(),
         ];
-        let template = ToolRunnerTemplate::from_steam(
+        let mut template = ToolRunnerTemplate::from_steam(
             &command,
             &game,
             &root.join("compatdata/489830/pfx"),
@@ -575,7 +761,11 @@ mod tests {
         assert_eq!(template.environment["SteamAppId"], "489830");
         assert_eq!(template.environment["SteamGameId"], "489830");
         assert!(!template.environment.contains_key("SECRET_TOKEN"));
-        assert!(template.validate(game.parent().unwrap()).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::for_testing(tmp.path().join("agora"));
+        assert!(template
+            .validate(&ctx, game.parent().unwrap(), "Skyrim")
+            .is_err());
     }
 
     fn log(dir: &Path, rotate_at: u64) -> WrapLog {

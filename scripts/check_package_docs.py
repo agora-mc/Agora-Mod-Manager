@@ -100,6 +100,7 @@ CHECKED_TYPES = frozenset(
         "InstalledFramework",
         "RuntimeIdentity",
         "ToolDefinition",
+        "LinuxToolBuild",
         "ToolOutput",
         "ToolInput",
         "ToolInputKind",
