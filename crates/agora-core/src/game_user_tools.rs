@@ -796,6 +796,20 @@ fn known_tools(ctx: &Ctx, definition: &GameDefinition) -> Vec<KnownTool> {
         .collect()
 }
 
+/// Match an external executable for tool-specific instructions without treating it as installed.
+pub(crate) fn known_external_tool(
+    ctx: &Ctx,
+    definition: &GameDefinition,
+    exe: &str,
+) -> Option<String> {
+    let path = exe.replace('\\', "/");
+    let name = file_name(&path)?;
+    known_tools(ctx, definition)
+        .into_iter()
+        .find(|tool| tool.answers_to(name))
+        .map(|tool| tool.id)
+}
+
 /// The folded game-relative paths of the programs that launch the game.
 fn game_program_paths(definition: &GameDefinition) -> HashSet<String> {
     definition

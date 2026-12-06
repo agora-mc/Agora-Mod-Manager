@@ -598,6 +598,7 @@ fn tools_tab_timings() {
         },
         output: ToolOutput::GeneratedLayer,
         output_arg: None,
+        linux_build: None,
         relevant_settings: vec![],
         after_tools: vec![],
         conflicts_with: vec![],

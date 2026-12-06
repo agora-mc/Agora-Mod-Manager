@@ -548,6 +548,11 @@
       "id": "pandora",
       "game": "skyrim-se",
       "name": "Pandora Behaviour Engine",
+      "linux_build": {
+        "kind": "argument",
+        "flag": "--output",
+        "mount": "Data"
+      },
       "launch": {
         "executable": {
           "root": "runtime",
@@ -675,6 +680,12 @@
       "id": "pgpatcher",
       "game": "skyrim-se",
       "name": "PGPatcher",
+      "linux_build": {
+        "kind": "json",
+        "path": "cfg/settings.json",
+        "game": ["params", "game", "dir"],
+        "output": ["params", "output", "dir"]
+      },
       "launch": {
         "executable": {
           "root": "runtime",

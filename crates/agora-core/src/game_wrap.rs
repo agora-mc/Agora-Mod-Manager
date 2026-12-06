@@ -955,15 +955,8 @@ fn wrap_through(
         .ok_or_else(|| WrapError::Definition(record.game.as_str().to_string()))?
         .clone();
 
-    // One view or wrap of an instance at a time: a second one would delete the live view's work
-    // folder and rewrite the lower layer under its mount. The same check refuses while a saved
-    // restore, a loadout apply or a redeploy would be unsafe.
-    crate::instance_runtime::ensure_game_not_running(
-        ctx,
-        &instance_id,
-        "starting another view of it",
-    )
-    .map_err(|reason| WrapError::Instance(game_instance::InstanceError::Other(reason)))?;
+    // Share admission with tool runs and keep the lower layer stable through the whole session.
+    let guard = crate::instance_runtime::InstanceGuard::for_mutation(ctx, &instance_id, "wrap")?;
 
     let manifest = game_instance::get_manifest(ctx, &instance_id)?;
     let (install, app_id) = instance_install(ctx, &manifest)?;
@@ -1002,6 +995,39 @@ fn wrap_through(
         compatdata.as_deref(),
         std::env::var_os("WINEPREFIX").as_deref(),
     )?;
+    let _prefix_lock = prefix
+        .as_deref()
+        .map(|prefix| lock_proton_prefix(ctx, prefix))
+        .transpose()?;
+    let tool_runner = if route == PendingRoute::Steam {
+        let steam_prefix = match compatdata.as_deref().map(Path::new) {
+            Some(path) if path.is_absolute() => Some(path.join("pfx")),
+            Some(_) => None,
+            None => prefix.clone(),
+        };
+        steam_prefix
+            .as_deref()
+            .zip(prefix_app)
+            .and_then(|(prefix, app)| {
+                let game = command.iter().map(Path::new).find(|path| {
+                    path.parent() == Some(install.as_path())
+                        && path
+                            .to_str()
+                            .is_some_and(|arg| is_game_executable_arg(arg, &definition))
+                })?;
+                crate::wrap_log::ToolRunnerTemplate::from_steam(
+                    command,
+                    game,
+                    prefix,
+                    app,
+                    std::env::vars_os().filter_map(|(key, value)| {
+                        Some((key.to_str()?.to_owned(), value.to_str()?.to_owned()))
+                    }),
+                )
+            })
+    } else {
+        None
+    };
     let mounts = per_user_mounts(ctx, &instance_id, &definition, &store, prefix.as_deref())?;
     if route != PendingRoute::Steam && program.is_relative() {
         let local = cwd.join(&program);
@@ -1109,10 +1135,15 @@ fn wrap_through(
     // The view's own account of the deploy (its plugin warnings) goes through the run's log, so it
     // is where the player can read it rather than on a standard error Steam throws away.
     let outcome =
-        linux_view::native().view_and_run(ctx, &definition, &request, &mut |line| report.say(line));
+        linux_view::view_and_run_locked(ctx, &guard, &definition, &request, &mut |line| {
+            report.say(line)
+        });
 
     match outcome {
         Ok(ViewOutcome::Ran(run)) => {
+            if route == PendingRoute::Steam && run.status.success() {
+                save_tool_runner(ctx, &instance_id, tool_runner.as_ref(), report);
+            }
             finish_session(
                 ctx,
                 live,
@@ -1160,10 +1191,10 @@ fn wrap_through(
                 step.reason,
                 step.next.plain_name()
             ));
-            run_step_down(
+            let outcome = run_step_down(
                 ctx,
                 live,
-                &instance_id,
+                &guard,
                 &definition,
                 &store,
                 &request,
@@ -1172,7 +1203,11 @@ fn wrap_through(
                 session,
                 started,
                 report,
-            )
+            )?;
+            if route == PendingRoute::Steam && outcome.exit_code() == 0 {
+                save_tool_runner(ctx, &instance_id, tool_runner.as_ref(), report);
+            }
+            Ok(outcome)
         }
         Err(crate::linux_view::ViewError::Deploy(
             crate::game_deploy::DeployError::UnpinnedInstance(_),
@@ -1209,6 +1244,29 @@ fn wrap_through(
             Err(WrapError::View(error))
         }
     }
+}
+
+fn save_tool_runner(
+    ctx: &Ctx,
+    instance_id: &str,
+    runner: Option<&crate::wrap_log::ToolRunnerTemplate>,
+    report: &mut WrapReport,
+) {
+    if let Err(error) = crate::wrap_log::write_tool_runner(ctx, instance_id, runner) {
+        report.say(format!(
+            "Could not update this game's Proton command for tools: {error}"
+        ));
+    }
+}
+
+pub(crate) fn lock_proton_prefix(
+    ctx: &Ctx,
+    prefix: &Path,
+) -> Result<crate::lock_manager::LockGuard, WrapError> {
+    let canonical = std::fs::canonicalize(prefix)?;
+    Ok(ctx
+        .lock_manager
+        .acquire(LockResource::ProtonPrefix(canonical), "use Wine prefix")?)
 }
 
 /// Record which instance is an instance's game's default, so the wrapper can pick it when Steam
@@ -1588,7 +1646,7 @@ pub(crate) fn instance_install(
     }
 }
 
-fn per_user_mounts(
+pub(crate) fn per_user_mounts(
     ctx: &Ctx,
     instance_id: &str,
     definition: &GameDefinition,
@@ -1681,7 +1739,7 @@ fn seed_instance_copy(real: &Path, instance_copy: &Path) -> Result<(), WrapError
 fn run_step_down(
     ctx: &Ctx,
     live: &LivePacks<'_>,
-    instance_id: &str,
+    guard: &crate::instance_runtime::InstanceGuard,
     definition: &GameDefinition,
     store: &StoreId,
     request: &ViewRequest,
@@ -1691,6 +1749,7 @@ fn run_step_down(
     started: std::time::Instant,
     report: &mut WrapReport,
 ) -> Result<WrapOutcome, WrapError> {
+    let instance_id = guard.instance_id();
     let install = &request.target;
     let program = &request.command.program;
     // Steam's Stop sends SIGTERM. Install the handler before the swap, so a stop at any point
@@ -1699,8 +1758,7 @@ fn run_step_down(
 
     // The wrapper opened its own session before deploying; `wrap` already refused while
     // another session was live, and the instance lock is still taken here.
-    let outcome =
-        crate::game_deploy::deploy_while_running(ctx, instance_id, definition, mode, true)?;
+    let outcome = crate::game_deploy::deploy_locked(ctx, guard, definition, mode)?;
     report_plugin_warnings(&outcome, Some(report));
     let farm = crate::game_deploy::deployment_dir(ctx, instance_id)?.ok_or_else(|| {
         crate::game_deploy::DeployError::Other(format!(

@@ -143,6 +143,7 @@ const BOOT_REPLIES = {
 const NO_INTERRUPTED_SWAP = { interrupted: null };
 
 interface ToolsTable {
+  platform?: 'Win32' | 'Linux x86_64';
   list?: unknown;
   run?: unknown;
   swapCosts?: unknown;
@@ -181,7 +182,8 @@ async function boot(page: Page, tools: ToolsTable = {}) {
   });
   // Record each tools call, so a test can see what the page asked for and when. Installed after the
   // mock, which it wraps; a call it does not answer still reaches the mock and fails there.
-  await page.addInitScript(() => {
+  await page.addInitScript((platform) => {
+    Object.defineProperty(navigator, 'platform', { value: platform, configurable: true });
     const target = window as unknown as {
       __TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
       __toolCalls?: { command: string; args: Record<string, unknown> }[];
@@ -192,7 +194,7 @@ async function boot(page: Page, tools: ToolsTable = {}) {
       if (command.startsWith('games_tools_')) target.__toolCalls?.push({ command, args });
       return inner(command, args);
     };
-  });
+  }, tools.platform ?? 'Win32');
 }
 
 /** Open the instance's Tools page: write the history entry the app restores, then load it. */
@@ -284,6 +286,20 @@ test('a run that finishes says it is the next generation, and the page asks noth
   expect(calls.filter((call) => call.command === 'games_tools_run')).toEqual([
     { command: 'games_tools_run', args: { instanceId: INSTANCE_ID, toolId: 'nemesis', capture: 'auto', refusal: null, confirmSwap: false, itemId: null } },
   ]);
+});
+
+test('Linux offers automatic capture and displays the Linux view result', async ({ page }) => {
+  await boot(page, {
+    platform: 'Linux x86_64',
+    run: { status: 'finished', outcome: { ...outcome, toolId: 'pandora', name: 'Pandora', capture: 'linux_view' } },
+  });
+  await openToolsPage(page);
+
+  const pandora = card(page, 'Pandora');
+  await expect(pandora.getByRole('combobox').getByRole('option')).toHaveText(['Let Agora choose']);
+  await pandora.getByRole('button', { name: 'Rebuild Pandora' }).click();
+  await expect(page.getByTestId('tool-outcome')).toContainText('Captured by the Linux game view.');
+  expect((await toolCalls(page)).filter((call) => call.command === 'games_tools_run')[0]?.args.capture).toBe('auto');
 });
 
 test('a discarded run says why and where its files were kept, and changed nothing', async ({ page }) => {

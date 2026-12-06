@@ -40,6 +40,14 @@ export const CAPTURE_CHOICES: readonly { value: CaptureChoice; label: string; he
   },
 ];
 
+export function captureChoices(linux: boolean): typeof CAPTURE_CHOICES {
+  return linux ? [{
+    value: 'auto',
+    label: 'Let Agora choose',
+    help: 'Runs the supported tool with the Proton recorded when Steam last started this instance.',
+  }] : CAPTURE_CHOICES;
+}
+
 /** The words for an output status, as a badge. */
 export function statusLabel(status: OutputStatus | null): string {
   switch (status) {
@@ -121,6 +129,8 @@ export function captureName(capture: RunReport['capture']): string {
       return 'link capture';
     case 'swap':
       return 'the full-copy swap';
+    case 'linux_view':
+      return 'the Linux game view';
   }
 }
 

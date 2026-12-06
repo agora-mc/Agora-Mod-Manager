@@ -136,6 +136,7 @@ fn nemesis() -> ToolDefinition {
     ToolDefinition {
         output: ToolOutput::GeneratedLayer,
         output_arg: None,
+        linux_build: None,
         output_patterns: NEMESIS_PATTERNS.iter().map(|p| p.to_string()).collect(),
         id: ToolId::new("nemesis").unwrap(),
         game: GameId::new(GAME).unwrap(),

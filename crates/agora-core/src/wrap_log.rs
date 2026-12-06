@@ -10,6 +10,7 @@
 //! had decided. Failing to write the log never stops a launch: it says so once on standard error
 //! and carries on.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -270,6 +271,225 @@ pub struct LastLaunch {
 /// The file's name inside an instance's `logs/` folder.
 pub const LAST_LAUNCH_FILE: &str = "last-wrap.json";
 
+const TOOL_RUNNER_FILE: &str = "tool-runner.json";
+const STEAM_DIRECTORY_LISTS: &[&str] = &[
+    "STEAM_COMPAT_TOOL_PATHS",
+    "STEAM_COMPAT_LIBRARY_PATHS",
+    "STEAM_COMPAT_MOUNTS",
+];
+const STEAM_RUNNER_ENV: &[&str] = &[
+    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+    "STEAM_COMPAT_CONFIG",
+    "STEAM_COMPAT_FLAGS",
+];
+
+/// A Steam compatibility command without Steam's process trackers or the game's own arguments.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ToolRunnerTemplate {
+    pub(crate) command_prefix: Vec<String>,
+    pub(crate) environment: BTreeMap<String, String>,
+}
+
+impl ToolRunnerTemplate {
+    pub(crate) fn from_steam(
+        command: &[String],
+        game: &Path,
+        prefix: &Path,
+        app_id: &str,
+        environment: impl IntoIterator<Item = (String, String)>,
+    ) -> Option<Self> {
+        let end = command.windows(3).position(|part| {
+            is_proton(&part[0]) && is_proton_verb(&part[1]) && Path::new(&part[2]) == game
+        })? + 2;
+        let proton = end - 2;
+        let start = if proton >= 3 && is_runtime(&command[proton - 3..proton]) {
+            proton - 3
+        } else {
+            // A runtime elsewhere in argv means a shape we do not know how to replay.
+            if command[..proton]
+                .iter()
+                .any(|arg| has_name(arg, "_v2-entry-point"))
+            {
+                return None;
+            }
+            proton
+        };
+        let mut environment: BTreeMap<_, _> = environment
+            .into_iter()
+            .filter(|(key, _)| {
+                STEAM_RUNNER_ENV.contains(&key.as_str())
+                    || STEAM_DIRECTORY_LISTS.contains(&key.as_str())
+            })
+            .collect();
+        for (key, value) in [
+            ("STEAM_COMPAT_DATA_PATH", prefix.parent()?.to_str()?),
+            ("STEAM_COMPAT_INSTALL_PATH", game.parent()?.to_str()?),
+            ("STEAM_COMPAT_APP_ID", app_id),
+            ("SteamAppId", app_id),
+            ("SteamGameId", app_id),
+        ] {
+            environment.insert(key.into(), value.into());
+        }
+        Some(Self {
+            command_prefix: command[start..end].to_vec(),
+            environment,
+        })
+    }
+
+    pub(crate) fn validate(&self, install: &Path) -> Result<PathBuf, String> {
+        let argv = &self.command_prefix;
+        let (runtime, proton, verb) = match argv.as_slice() {
+            [proton, verb] => (None, proton, verb),
+            [runtime, _, _, proton, verb] if is_runtime(&argv[..3]) => {
+                (Some(runtime), proton, verb)
+            }
+            _ => return Err("Steam's recorded Proton command has an unknown shape".into()),
+        };
+        if !is_proton(proton) || !is_proton_verb(verb) {
+            return Err("Steam's recorded command does not name a Proton script and verb".into());
+        }
+        check_runner_path(Path::new(proton), false)?;
+        if let Some(runtime) = runtime {
+            check_runner_path(Path::new(runtime), false)?;
+        }
+        let install_recorded = self.directory("STEAM_COMPAT_INSTALL_PATH")?;
+        if std::fs::canonicalize(install).map_err(|error| error.to_string())?
+            != std::fs::canonicalize(install_recorded).map_err(|error| error.to_string())?
+        {
+            return Err("Steam's recorded Proton command is for a different game folder".into());
+        }
+        self.directory("STEAM_COMPAT_CLIENT_INSTALL_PATH")?;
+        for key in STEAM_DIRECTORY_LISTS {
+            if let Some(paths) = self.environment.get(*key) {
+                for path in std::env::split_paths(paths).filter(|path| !path.as_os_str().is_empty())
+                {
+                    check_runner_path(&path, true)?;
+                }
+            }
+        }
+        let prefix = self.directory("STEAM_COMPAT_DATA_PATH")?.join("pfx");
+        check_runner_path(&prefix.join("drive_c"), true)?;
+        Ok(prefix)
+    }
+
+    fn directory(&self, key: &str) -> Result<&Path, String> {
+        let path = self
+            .environment
+            .get(key)
+            .map(Path::new)
+            .ok_or_else(|| format!("Steam's recorded Proton environment has no {key}"))?;
+        check_runner_path(path, true)?;
+        Ok(path)
+    }
+
+    pub(crate) fn launch_environment(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.environment.iter().filter_map(|(key, value)| {
+            let key = key.as_str();
+            (STEAM_RUNNER_ENV.contains(&key)
+                || STEAM_DIRECTORY_LISTS.contains(&key)
+                || matches!(
+                    key,
+                    "STEAM_COMPAT_DATA_PATH"
+                        | "STEAM_COMPAT_INSTALL_PATH"
+                        | "STEAM_COMPAT_APP_ID"
+                        | "SteamAppId"
+                        | "SteamGameId"
+                ))
+            .then_some((key, value.as_str()))
+        })
+    }
+}
+
+fn has_name(path: &str, name: &str) -> bool {
+    Path::new(path).file_name().is_some_and(|part| part == name)
+}
+
+fn is_proton(path: &str) -> bool {
+    Path::new(path).is_absolute() && has_name(path, "proton")
+}
+
+fn is_proton_verb(verb: &str) -> bool {
+    matches!(verb, "waitforexitandrun" | "run")
+}
+
+fn is_runtime(args: &[String]) -> bool {
+    Path::new(&args[0]).is_absolute()
+        && has_name(&args[0], "_v2-entry-point")
+        && args[1] == "--verb=waitforexitandrun"
+        && args[2] == "--"
+}
+
+fn check_runner_path(path: &Path, directory: bool) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "Steam recorded a path that is not absolute: '{}'",
+            path.display()
+        ));
+    }
+    let meta = std::fs::metadata(path).map_err(|error| {
+        format!(
+            "Steam's recorded path '{}' cannot be used: {error}",
+            path.display()
+        )
+    })?;
+    if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
+        return Ok(());
+    }
+    let kind = if directory {
+        "directory"
+    } else {
+        "regular file"
+    };
+    Err(format!(
+        "Steam's recorded path '{}' is not a {kind}",
+        path.display()
+    ))
+}
+
+pub(crate) fn read_tool_runner(
+    ctx: &Ctx,
+    instance_id: &str,
+) -> Result<Option<ToolRunnerTemplate>, String> {
+    let path = last_launch_path(ctx, instance_id)
+        .map_err(|error| error.to_string())?
+        .with_file_name(TOOL_RUNNER_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("Cannot read '{}': {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Cannot read '{}': {error}", path.display())),
+    }
+}
+
+pub(crate) fn write_tool_runner(
+    ctx: &Ctx,
+    instance_id: &str,
+    record: Option<&ToolRunnerTemplate>,
+) -> Result<(), String> {
+    let path = last_launch_path(ctx, instance_id)
+        .map_err(|error| error.to_string())?
+        .with_file_name(TOOL_RUNNER_FILE);
+    let Some(record) = record else {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+    };
+    let parent = path
+        .parent()
+        .expect("the tool runner is in the instance logs directory");
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), record)
+        .map_err(|error| error.to_string())?;
+    temporary.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Where an instance's last wrapper run is recorded.
 pub fn last_launch_path(
     ctx: &Ctx,
@@ -315,6 +535,48 @@ pub fn write_last_launch(ctx: &Ctx, instance_id: &str, record: &LastLaunch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_steam_tool_runner_template_keeps_only_the_runtime_and_proton() {
+        let root = std::env::temp_dir();
+        let proton = root.join("Proton/proton");
+        let runtime = root.join("SLR/_v2-entry-point");
+        let game = root.join("Skyrim/SkyrimSE.exe");
+        let command = [
+            "steam-launch-wrapper".into(),
+            "--".into(),
+            "reaper".into(),
+            "SteamLaunch".into(),
+            "AppId=489830".into(),
+            "--".into(),
+            runtime.display().to_string(),
+            "--verb=waitforexitandrun".into(),
+            "--".into(),
+            proton.display().to_string(),
+            "waitforexitandrun".into(),
+            game.display().to_string(),
+            "game-only-flag".into(),
+        ];
+        let template = ToolRunnerTemplate::from_steam(
+            &command,
+            &game,
+            &root.join("compatdata/489830/pfx"),
+            "489830",
+            [
+                (
+                    "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+                    root.display().to_string(),
+                ),
+                ("SECRET_TOKEN".into(), "not recorded".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(template.command_prefix, command[6..11]);
+        assert_eq!(template.environment["SteamAppId"], "489830");
+        assert_eq!(template.environment["SteamGameId"], "489830");
+        assert!(!template.environment.contains_key("SECRET_TOKEN"));
+        assert!(template.validate(game.parent().unwrap()).is_err());
+    }
 
     fn log(dir: &Path, rotate_at: u64) -> WrapLog {
         WrapLog::with_rotate_at(dir.join("logs/wrap.log"), rotate_at)

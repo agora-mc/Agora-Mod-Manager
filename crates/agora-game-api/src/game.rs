@@ -2667,6 +2667,9 @@ pub struct ToolDefinition {
     /// outside Agora's control is touched. Absent for a tool that reads its output folder elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_arg: Option<String>,
+    /// How an installed tool receives a dedicated output folder under Proton.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_build: Option<LinuxToolBuild>,
     /// INI settings, as `file:section:key` (e.g. `user/Skyrim.ini:General:SLocalSavePath`), whose
     /// values the tool's output depends on. A change makes the output stale.
     #[serde(default)]
@@ -2725,6 +2728,20 @@ pub struct ToolDefinition {
     /// Whether the tool runs (or is offered) before a launch when it is new or stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_launch: Option<BeforeLaunch>,
+}
+
+/// How a tool receives paths to the mounted game and its run-owned output on Linux.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinuxToolBuild {
+    /// Replace the path following an existing option. Output is staged at this game-relative path.
+    Argument { flag: String, mount: RelPath },
+    /// Patch two JSON string fields in a copy of these executable-relative settings.
+    Json {
+        path: RelPath,
+        game: Vec<String>,
+        output: Vec<String>,
+    },
 }
 
 /// One value a tool asks the player for before it runs (MASTER_SPEC §30.12).

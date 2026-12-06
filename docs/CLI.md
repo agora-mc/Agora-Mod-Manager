@@ -396,6 +396,33 @@ so the real files are never swapped or changed in the namespace. A shortcut or e
 run with per-user mappings requires the namespace to mount. The wrapper refuses to run if the
 mount fails in that case because the swap journal can only recover store-derived paths.
 
+**Building tool output on Linux.** Native Steam Skyrim instances can build with Pandora Behaviour
+Engine+ and PGPatcher 2.4.1. Start the instance from Steam with `agora games wrap %command%`,
+then close the game. After a successful wrapped run, Agora saves the Proton command in the
+instance's `logs/tool-runner.json`, beside `last-wrap.json`. If Steam changes or removes Proton,
+run the instance from Steam again to refresh the record.
+
+Run `agora games instance tools run <instance> pandora` or substitute `pgpatcher`.
+Linux accepts `--capture auto` and the JSON report names this capture `linux_view`.
+The tool uses the recorded Steam Linux Runtime when present,
+followed by the recorded Proton script and verb, with the tool executable in place of Skyrim.
+The Steam client process trackers (`reaper SteamLaunch AppId=… --` and
+`steam-launch-wrapper --`) belong to Steam's launch and are omitted for a standalone build.
+See [Valve's Proton debugging examples](https://github.com/ValveSoftware/Proton/blob/proton_11.0/docs/DEBUGGING-LINUX.md#starting-a-different-binary),
+[an actual Steam command](https://github.com/ValveSoftware/steam-runtime/issues/826), and
+[Protontricks' runtime selection](https://github.com/Matoking/protontricks/blob/master/src/protontricks/util.py#L551-L599).
+The replay keeps the Steam app IDs, client, prefix and install paths, and the tool, library and
+mount lists used by the runtime. Each recorded path is checked before the tool runs.
+See the [Steam compatibility-tool interface](https://gitlab.steamos.cloud/steamrt/steam-runtime-tools/-/blob/main/docs/steam-compat-tool-interface.md).
+
+The tool sees the instance in a private overlay. Pandora writes to an Agora-owned output folder
+and still has its HKX output checked. PGPatcher reads an overlay copy of its settings with the
+game and output paths filled in. Both paths use the default
+[Proton Z: drive mapping](https://github.com/ValveSoftware/Proton/blob/proton_11.0/proton#L929-L933).
+A failed run leaves the previous output in effect. Changes in the overlay outside the output
+folder are discarded. If the namespace is refused, the build stops and the error describes the
+cause. The tool shares the game's Wine prefix and can still access paths outside the mounted view.
+
 **Ubuntu 24.04 and later: the AppArmor profile.** Ubuntu sets
 `kernel.apparmor_restrict_unprivileged_userns=1`, which means a program without an AppArmor profile
 of its own gets no mount rights in a user namespace. Without the profile below, the namespace fails
