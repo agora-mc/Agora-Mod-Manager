@@ -24,11 +24,9 @@ import { NewDownloadsSection } from '@/features/downloads/NewDownloadsSection';
 import { downloadsForGame } from '@/features/downloads/api';
 import { useNewDownloads } from '@/features/downloads/useNewDownloads';
 import {
-  addToStore,
   pickArchive,
   pickFolder,
   verifyStored,
-  type StoreAdded,
   type VerifyReport,
 } from '@/features/games/content/api';
 import { isGamesError, MINECRAFT_GAME_ID } from '@/features/games/shared/types';
@@ -54,6 +52,7 @@ import {
 import { formatSize, plural } from './format';
 import { LibraryItemCard } from './LibraryItemCard';
 import { describeAddQueue, runAddQueue, type AddStep } from './addQueue';
+import { importIntoLibrary } from './importFile';
 
 type LoadState =
   | { status: 'loading' }
@@ -235,8 +234,15 @@ export function LibraryPage({
 
   /** Add one library item to one instance, through the path a single add takes. */
   const addItemToInstance = async (item: LibraryItem, instance: LibraryInstance): Promise<AddStep> => {
-    const outcome = await addLibraryItem(item, instance);
-    return outcome.status === 'needs_installer' ? 'needs_installer' : 'added';
+    try {
+      const outcome = await addLibraryItem(item, instance);
+      return outcome.status === 'needs_installer' ? 'needs_installer' : 'added';
+    } catch (error) {
+      // The instance has this item already. That is the outcome the person asked for, so it is
+      // named as such rather than reported as a failure.
+      if (isGamesError(error) && error.code === 'content_already_present') return 'already_in_instance';
+      throw error;
+    }
   };
 
   const confirmAdd = async () => {
@@ -248,9 +254,11 @@ export function LibraryPage({
     try {
       if (addingTo.length === 1) {
         const item = addingTo[0];
-        const outcome = await addLibraryItem(item, instance);
-        if (outcome.status === 'needs_installer') {
+        const step = await addItemToInstance(item, instance);
+        if (step === 'needs_installer') {
           setNotice(`${item.name} has an installer. Open ${instance.name}'s content to answer its questions.`);
+        } else if (step === 'already_in_instance') {
+          setNotice(`${item.name} is already in ${instance.name}.`);
         } else {
           setNotice(`Added ${item.name} to ${instance.name}.`);
         }
@@ -273,30 +281,20 @@ export function LibraryPage({
     }
   };
 
-  const addFrom = async (pick: () => Promise<string | null>, what: string) => {
+  const addFrom = async (pick: () => Promise<string | null>, what: 'archive' | 'folder') => {
     clearMessages();
     setBusy('add-to-library');
     try {
       const path = await pick();
       if (path === null) return;
-      let added: StoreAdded;
-      try {
-        added = await addToStore(path, null, gameId);
-      } catch (error) {
-        // An entry whose name a disk cannot hold refuses the whole archive, and the core names
-        // every one. The person can import the rest instead; the files left out are listed after.
-        if (!(isGamesError(error) && error.code === 'UNWRITABLE_NAMES')) throw error;
-        const importAnyway = await confirm({
-          title: `Add this ${what} without the files Windows cannot name?`,
-          body: `${error.message}\n\nEverything else in it will be stored.`,
-          confirmLabel: 'Add without them',
-        });
-        if (!importAnyway) {
-          setActionError(`Nothing was added: ${error.message}`);
-          return;
-        }
-        added = await addToStore(path, null, gameId, true);
+      // An entry whose name a disk cannot hold refuses the whole archive, and the core names every
+      // one. The person can import the rest instead; the files left out are listed after.
+      const attempt = await importIntoLibrary(path, gameId, what, confirm);
+      if (attempt.added === null) {
+        setActionError(`Nothing was added: ${attempt.declined}`);
+        return;
       }
+      const added = attempt.added;
       const leftOut =
         added.skipped.length > 0
           ? ` ${plural(added.skipped.length, 'file')} left out: ${added.skipped

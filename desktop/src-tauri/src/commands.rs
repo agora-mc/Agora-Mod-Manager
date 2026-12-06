@@ -45,7 +45,10 @@ pub async fn pick_open_file(
 /// needs a command of its own rather than a flag that would change its return type under the
 /// callers it already has.
 #[tauri::command]
-pub async fn pick_open_files(title: String, extensions: Vec<String>) -> LauncherResult<Vec<String>> {
+pub async fn pick_open_files(
+    title: String,
+    extensions: Vec<String>,
+) -> LauncherResult<Vec<String>> {
     let mut dialog = rfd::AsyncFileDialog::new().set_title(&title);
     if !extensions.is_empty() {
         let exts: Vec<&str> = extensions.iter().map(|s| s.as_str()).collect();

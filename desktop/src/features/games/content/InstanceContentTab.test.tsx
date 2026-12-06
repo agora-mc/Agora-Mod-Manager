@@ -744,3 +744,123 @@ describe('importing mods on the Content tab', () => {
     expect(addedIds()).toEqual(['Odin.zip']);
   });
 });
+
+describe('importing a file whose names this disk cannot hold', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    replies = {
+      games_instance_content_list: () => ({ instanceId: 'inst-1', items: [] }),
+      games_library_list: () => libraryReply(),
+      games_tools_list: () => ({ instanceId: 'inst-1', tools: [], known: [] }),
+    };
+    route();
+  });
+
+  it('asks the Library page’s question, and imports the rest when the person says so', async () => {
+    replies.pick_open_files = () => ['/mods/odin.zip'];
+    let attempts = 0;
+    replies.games_content_add = (args) => {
+      attempts += 1;
+      if (!args.withoutUnwritableNames) {
+        throw gamesError(
+          'UNWRITABLE_NAMES',
+          "'odin.zip' has 1 entry a disk cannot hold, so nothing was imported:\n  'Data/con.txt'",
+          { entries: [{ name: 'Data/con.txt', reason: "component 'con.txt' uses Windows device name 'con'" }] },
+        );
+      }
+      return storedReply('odin1111', 'odin.zip', 'added');
+    };
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Add this archive without the files Windows cannot name?');
+    expect(dialog).toHaveTextContent('Data/con.txt');
+    expect(within(dialog).getByRole('button', { name: 'Add without them' })).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add without them' }));
+
+    expect(await screen.findByText('Added 1.')).toBeInTheDocument();
+    expect(attempts).toBe(2);
+    expect(invokeMock).toHaveBeenCalledWith('games_content_add', {
+      sourcePath: '/mods/odin.zip',
+      name: null,
+      gameId: 'skyrim-se',
+      withoutUnwritableNames: true,
+    });
+    expect(addedIds()).toEqual(['odin1111']);
+  });
+
+  it('names the file it left out when the person says no, and imports the others', async () => {
+    replies.pick_open_files = () => ['/mods/odin.zip', '/mods/SkyUI.7z'];
+    replies.games_content_add = (args) => {
+      if (pathName(args.sourcePath) === 'odin.zip' && !args.withoutUnwritableNames) {
+        throw gamesError('UNWRITABLE_NAMES', "'odin.zip' has 1 entry a disk cannot hold", {
+          entries: [{ name: 'Data/con.txt', reason: 'a Windows device name' }],
+        });
+      }
+      return storedReply(pathName(args.sourcePath), pathName(args.sourcePath), 'added');
+    };
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    expect(await screen.findByText(
+      'Added 1. 1 failed: odin.zip: \'odin.zip\' has 1 entry a disk cannot hold.',
+    )).toBeInTheDocument();
+    expect(addedIds()).toEqual(['SkyUI.7z']);
+  });
+});
+
+describe('an item this instance already has', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    replies = {
+      games_instance_content_list: () => ({ instanceId: 'inst-1', items: [] }),
+      games_library_list: () => libraryReply(),
+      games_tools_list: () => ({ instanceId: 'inst-1', tools: [], known: [] }),
+    };
+    route();
+  });
+
+  it('is named as already here instead of failing when an import brings it back', async () => {
+    replies.games_instance_content_list = () => ({ instanceId: 'inst-1', items: [rowA] });
+    replies.pick_open_files = () => ['/mods/Odin.zip'];
+    replies.games_content_add = () => storedReply('aaaa1111', 'Odin Patch', 'existing');
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    // Both halves are true and both are named: the library had the file, and the instance has it.
+    expect(await screen.findByText(
+      'Odin Patch was already in your library. Odin Patch is already in this instance.',
+    )).toBeInTheDocument();
+    expect(addedIds()).toEqual([]);
+  });
+
+  it('is named as already here when the add command says so, not as a failure', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => {
+      if (args.itemId === 's1') throw gamesError('content_already_present', "content item 's1' is already present in instance");
+      return addedReply(args.itemId);
+    };
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('option', { name: /^Better UI/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2 to instance' }));
+
+    expect(await screen.findByText('Added 1. alternate Start is already in this instance.'))
+      .toBeInTheDocument();
+  });
+});

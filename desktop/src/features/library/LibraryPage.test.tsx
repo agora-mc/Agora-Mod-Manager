@@ -714,3 +714,31 @@ describe('items that cannot go to one instance together', () => {
     expect(screen.queryByLabelText('Target instance')).toBeNull();
   });
 });
+
+describe('an item the instance already has', () => {
+  it('is said to be there already, not that adding it failed', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'games_library_list':
+          return { items: [skyrimItem], damaged: [], warnings: [] };
+        case 'games_library_instances':
+          return { instances: [{ instanceId: 'sky1', name: 'Skyrim', gameId: 'skyrim-se' }], warnings: [] };
+        case 'games_library_unused':
+          return { items: [], totalSize: 0, warnings: [] };
+        case 'games_instance_content_add':
+          throw { code: 'content_already_present', message: "content item 'x' is already present in instance" };
+        default:
+          throw new Error(`unmocked command in a library test: ${command}`);
+      }
+    });
+    render(<ConfirmProvider><LibraryPage gameId="skyrim-se" gameName="Skyrim SE" /></ConfirmProvider>);
+    await screen.findByText('A lighting overhaul.');
+
+    fireEvent.click(screen.getByRole('button', { name: /Add to instance/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add to instance' }));
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Lux is already in Skyrim.');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});

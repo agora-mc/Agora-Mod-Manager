@@ -29,6 +29,8 @@ import type { LoadOrderConfig } from '@/components/installed-content/types';
 import type { InstalledContentRow } from '@/lib/tauri';
 import { itemsForInstanceOf, listLibrary, type LibraryItem } from '@/features/library/api';
 import { describeAddQueue, runAddQueue, type AddStep } from '@/features/library/addQueue';
+import { plural } from '@/features/library/format';
+import { importIntoLibrary } from '@/features/library/importFile';
 import { openGameInstanceFolder } from '../instances/api';
 import { listGameTools, runGameTool, saveGameToolInputs, type ToolRow } from '../tools/api';
 import { ToolInputsForm } from '../tools/ToolInputsForm';
@@ -36,7 +38,6 @@ import { FomodWizard } from '../fomod';
 import { isGamesError } from '../shared/types';
 import {
   addInstanceContent,
-  addToStore,
   listInstanceContent,
   moveInstanceContent,
   pickArchives,
@@ -105,6 +106,10 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   const listRef = useRef<HTMLDivElement | null>(null);
   // One answer the add queue waits for: a wizard's questions, or a placement note being read.
   const answerWaiter = useRef<(() => void) | null>(null);
+  // What this instance already has, kept as a ref because a queue adds several in a row: each one
+  // must see the list as it is once the one before it landed, not as it was when the button was
+  // pressed. Every read of the instance, and every landed add, writes it.
+  const instanceItems = useRef<Set<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -119,7 +124,9 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   const refresh = useCallback(async () => {
     setContentError(null);
     try {
-      setContent(await listInstanceContent(instanceId));
+      const list = await listInstanceContent(instanceId);
+      instanceItems.current = new Set(list.items.map((row) => row.itemId));
+      setContent(list);
     } catch (error) {
       setContent(null);
       setContentError(errorMessage(error));
@@ -316,6 +323,9 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
    * name it; the single-item caller turns that into the error line it always showed.
    */
   const addOneToInstance = async (item: { itemId: string; name: string }): Promise<AddStep> => {
+    // Checked here as well as on the picker's rows: an import adds items the picker never listed,
+    // and an answer the person gives mid-queue must not be counted as a failure.
+    if (instanceItems.current.has(item.itemId)) return 'already_in_instance';
     try {
       const outcome = await addInstanceContent(instanceId, item.itemId);
       if (outcome.status === 'needs_installer') {
@@ -323,10 +333,17 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
         setWizardFor(outcome.itemId);
         return 'needs_installer';
       }
+      instanceItems.current.add(item.itemId);
       setNotice(addedNotice(outcome, item.name));
       await refresh();
       return 'added';
     } catch (error) {
+      // The add command's own answer for an item the instance already has: it went in elsewhere
+      // (a second window, an earlier run), which is the outcome the person asked for.
+      if (isGamesError(error) && error.code === 'content_already_present') {
+        instanceItems.current.add(item.itemId);
+        return 'already_in_instance';
+      }
       if (isGamesError(error) && error.code === 'placement_unknown') {
         const details = error.details as { topLevel?: unknown; note?: unknown } | undefined;
         if (typeof details?.note === 'string' && details.note !== '') {
@@ -383,29 +400,46 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
    * The import already recognises the archive, its installer and the game it belongs to, and it
    * says when it stored nothing because the library had the item (the same bytes) already; such an
    * item is added from the library rather than imported twice.
+   *
+   * An entry whose name a disk cannot hold refuses the whole file, and the same question the
+   * Library page asks is asked here (`importIntoLibrary`); the answer is awaited before the queue
+   * of adds starts, so nothing is added while the question is open. A file the person chose not to
+   * store is named in the summary rather than dropped quietly.
    */
-  const importPaths = async (paths: string[]) => {
+  const importPaths = async (paths: string[], what: 'archive' | 'folder') => {
     if (paths.length === 0) return;
     setNotice(null);
     setActionError(null);
     setBusy('import');
+    // Read what the instance has now, so an item it already has is named rather than attempted.
+    await refresh();
     const failures: { name: string; reason: string }[] = [];
+    const leftOut: string[] = [];
     const entries: { name: string; itemId: string; alreadyInLibrary: boolean }[] = [];
     for (const path of paths) {
       try {
-        const added = await addToStore(path, null, gameId);
+        const attempt = await importIntoLibrary(path, gameId, what, confirm);
+        if (attempt.added === null) {
+          failures.push({ name: fileName(path), reason: attempt.declined ?? 'it was not imported' });
+          continue;
+        }
         entries.push({
-          name: added.item.name,
-          itemId: added.item.itemId,
-          alreadyInLibrary: added.status === 'existing',
+          name: attempt.added.item.name,
+          itemId: attempt.added.item.itemId,
+          alreadyInLibrary: attempt.added.status === 'existing',
         });
+        leftOut.push(...attempt.added.skipped.map((entry) => entry.name));
       } catch (error) {
         failures.push({ name: fileName(path), reason: errorMessage(error) });
       }
     }
     try {
       const report = await runAddQueue(entries, (entry) => addOneToInstance(entry), () => waitForAnswer());
-      setNotice(describeAddQueue({ ...report, failures: [...failures, ...report.failures] }));
+      const stored = describeAddQueue({ ...report, failures: [...failures, ...report.failures] });
+      const missing = leftOut.length > 0
+        ? `${plural(leftOut.length, 'file')} left out: ${leftOut.join(', ')}.`
+        : null;
+      setNotice([stored, missing].filter(Boolean).join(' ') || null);
       await refresh();
       await refreshLibrary();
     } finally {
@@ -417,7 +451,7 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
     setActionError(null);
     try {
       const paths = await pickArchives();
-      await importPaths(paths);
+      await importPaths(paths, 'archive');
     } catch (error) {
       setActionError(`Could not read what you picked. ${errorMessage(error)}`);
     }
@@ -427,7 +461,7 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
     setActionError(null);
     try {
       const path = await pickFolder();
-      if (path !== null) await importPaths([path]);
+      if (path !== null) await importPaths([path], 'folder');
     } catch (error) {
       setActionError(`Could not read what you picked. ${errorMessage(error)}`);
     }

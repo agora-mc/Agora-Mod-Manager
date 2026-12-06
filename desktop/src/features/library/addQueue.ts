@@ -7,7 +7,7 @@
  */
 
 /** What one add did, as the queue needs to know it. */
-export type AddStep = 'added' | 'needs_installer';
+export type AddStep = 'added' | 'needs_installer' | 'already_in_instance';
 
 export interface AddQueueEntry {
   /** The name this entry is reported under. */
@@ -27,6 +27,8 @@ export interface AddQueueReport {
   needsInstaller: number;
   /** Names of items the library already stored; only an import fills these in. */
   alreadyInLibrary: string[];
+  /** Names of items this instance already had. Not a failure: the outcome the person wanted. */
+  alreadyInInstance: string[];
   failures: AddQueueFailure[];
 }
 
@@ -40,7 +42,13 @@ export async function runAddQueue<T extends AddQueueEntry>(
   addOne: (entry: T) => Promise<AddStep>,
   whenNeedsInstaller?: (entry: T) => void | Promise<void>,
 ): Promise<AddQueueReport> {
-  const report: AddQueueReport = { added: 0, needsInstaller: 0, alreadyInLibrary: [], failures: [] };
+  const report: AddQueueReport = {
+    added: 0,
+    needsInstaller: 0,
+    alreadyInLibrary: [],
+    alreadyInInstance: [],
+    failures: [],
+  };
   for (const entry of entries) {
     if (entry.alreadyInLibrary) report.alreadyInLibrary.push(entry.name);
     try {
@@ -48,6 +56,8 @@ export async function runAddQueue<T extends AddQueueEntry>(
       if (step === 'needs_installer') {
         report.needsInstaller += 1;
         if (whenNeedsInstaller) await whenNeedsInstaller(entry);
+      } else if (step === 'already_in_instance') {
+        report.alreadyInInstance.push(entry.name);
       } else {
         report.added += 1;
       }
@@ -61,9 +71,12 @@ export async function runAddQueue<T extends AddQueueEntry>(
   return report;
 }
 
-/** A reason as part of one sentence: no trailing stop, so the summary does not end in two. */
+/**
+ * A reason as part of one sentence: one line, and no trailing stop, so the summary stays one line
+ * and does not end in two.
+ */
 function inlineReason(reason: string): string {
-  return reason.trim().replace(/\.+$/, '') || 'Something went wrong';
+  return reason.replace(/\s+/g, ' ').trim().replace(/\.+$/, '') || 'Something went wrong';
 }
 
 /**
@@ -76,6 +89,7 @@ export function describeAddQueue(report: AddQueueReport): string | null {
   if (report.needsInstaller === 1) parts.push('1 needs its installer answered.');
   else if (report.needsInstaller > 1) parts.push(`${report.needsInstaller} need their installer answered.`);
   for (const name of report.alreadyInLibrary) parts.push(`${name} was already in your library.`);
+  for (const name of report.alreadyInInstance) parts.push(`${name} is already in this instance.`);
   if (report.failures.length > 0) {
     const listed = report.failures
       .map((failure) => `${failure.name}: ${inlineReason(failure.reason)}`)

@@ -25,6 +25,9 @@ pub const IN_USE: &str = "in_use";
 pub const INVALID_INPUT: &str = "invalid_input";
 /// The archive's files do not say where they go, and the game has no rule for them.
 pub const PLACEMENT_UNKNOWN: &str = "placement_unknown";
+/// The instance already has this item. Not a failure: the outcome the person wanted is the one it
+/// has, so the screen says so instead of reporting an error.
+pub const CONTENT_ALREADY_PRESENT: &str = "content_already_present";
 
 // ---------------------------------------------------------------------------
 // Replies
@@ -425,7 +428,15 @@ pub(super) fn content_error(error: ContentError) -> GamesError {
 }
 
 pub(super) fn deploy_error(error: DeployError) -> GamesError {
-    GamesError::new(CORE_FAILED, error.to_string())
+    match error {
+        // The one deploy refusal that is not a fault: the instance has the item already. Its own
+        // code lets the screen say "already in this instance" rather than naming a failure.
+        DeployError::ContentAlreadyPresent(item_id) => GamesError::new(
+            CONTENT_ALREADY_PRESENT,
+            format!("content item '{item_id}' is already present in instance"),
+        ),
+        other => GamesError::new(CORE_FAILED, other.to_string()),
+    }
 }
 
 pub(super) fn instance_error(error: InstanceError) -> GamesError {
@@ -840,6 +851,19 @@ mod tests {
         assert_eq!(stored.source_kind, "archive");
         assert_eq!(stored.source_label, "Archive: Mod-1.2.zip");
         assert_eq!(stored.file_count, 1);
+    }
+
+    #[test]
+    fn an_item_the_instance_already_has_is_a_named_outcome_not_a_failure() {
+        let present = deploy_error(DeployError::ContentAlreadyPresent("aaaa1111".into()));
+        assert_eq!(present.code, CONTENT_ALREADY_PRESENT);
+        assert_eq!(
+            present.message,
+            "content item 'aaaa1111' is already present in instance"
+        );
+        // Every other deploy refusal is still a failure.
+        let missing = deploy_error(DeployError::ContentNotFound("bbbb2222".into()));
+        assert_eq!(missing.code, CORE_FAILED);
     }
 
     #[test]
