@@ -471,7 +471,8 @@ profiles for `code` and `steam`. It names `/usr/bin/agora`, `/usr/bin/agora-desk
 else — an AppImage, which runs from a mount under `/tmp`, or `cargo install`, which puts the binary
 in `~/.cargo/bin` — needs the `@{exec_path}` line in `/etc/apparmor.d/agora` changed to its path
 before loading it: `which agora` prints the CLI's path, and Settings → Services → AI assistant prints
-the desktop app's. Check that the kernel really did restrict it with
+the desktop app's. Upgrading the package rewrites `/etc/apparmor.d/agora`, so make that change again
+after an upgrade. Check that the kernel really did restrict it with
 `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` (`1` means it does), and that the profile
 loaded with `sudo apparmor_parser -r -W /etc/apparmor.d/agora` (a syntax error is reported there and
 nothing changes). Where the profile is loaded and the view is still refused, `dmesg | grep -i
