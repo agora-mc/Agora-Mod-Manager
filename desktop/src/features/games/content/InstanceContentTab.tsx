@@ -502,9 +502,10 @@ export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: Instan
   const addable = forThisGame.filter((item) => !inInstance.has(item.itemId));
   // Every item for this game, narrowed by the search box. Items this instance already has stay
   // listed, muted, so that their absence from the choices is explained rather than silent. A row
-  // matches on what it shows — its name, version and source — and not on the descriptions and
-  // plugin files the Library page's own search reads, which a finding-the-mod search here does not
-  // need and which would make almost every row match a word like "sky".
+  // matches on its name, its version and its source — not on its description and not on its plugin
+  // files, which the Library page's own search reads: a finding-the-mod search here would otherwise
+  // match almost every row on a word like "sky", which is also why the description is shown but not
+  // searched.
   const matchingFor = (text: string) => {
     const words = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length === 0) return forThisGame;
