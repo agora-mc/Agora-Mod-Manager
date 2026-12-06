@@ -19,7 +19,6 @@ pub struct SteamLaunchInfo {
     pub files: Vec<String>,
     pub problems: Vec<String>,
     pub sandbox_warning: Option<String>,
-    pub note: String,
 }
 
 pub(super) fn steam_status(
@@ -42,7 +41,6 @@ pub(super) fn steam_status(
                 files: Vec::new(),
                 problems: vec![error.to_string()],
                 sandbox_warning: None,
-                note: game_wrap::PROTON_UNTESTED.to_string(),
             });
         }
         Err(error) => return Err(core_failed(error.to_string())),
@@ -136,13 +134,12 @@ pub(super) fn no_steam_launch_options() -> SteamLaunchInfo {
     SteamLaunchInfo {
         supported: false,
         app_id: None,
-        expected: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
+        expected: agora_core::game_discovery::steam::WRAPPER_TEXT.to_string(),
         configured: None,
         wrapper_present: false,
         files: Vec::new(),
         problems: Vec::new(),
         sandbox_warning: None,
-        note: String::new(),
     }
 }
 
@@ -163,7 +160,6 @@ pub(super) fn steam_launch_info(
             .collect(),
         problems: status.problems.clone(),
         sandbox_warning: status.sandbox_warning.clone(),
-        note: agora_core::game_wrap::PROTON_UNTESTED.to_string(),
     }
 }
 
@@ -224,8 +220,6 @@ pub(super) fn steam_launch_reply(
             status.expected
         ));
     }
-    notice.push(' ');
-    notice.push_str(agora_core::game_wrap::PROTON_UNTESTED);
     handoff_launch_reply(notice, status.plugin_warning.as_deref())
 }
 

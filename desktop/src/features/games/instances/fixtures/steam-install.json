@@ -9,8 +9,7 @@
       "/home/player/.steam/steam/userdata/12345678/config/localconfig.vdf"
     ],
     "problems": [],
-    "sandboxWarning": null,
-    "note": "Launching through Proton on Linux has not been tested on real hardware yet."
+    "sandboxWarning": null
   },
   "check": {
     "instanceId": "skyrim-se-1",

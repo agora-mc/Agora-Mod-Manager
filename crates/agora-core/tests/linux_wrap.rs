@@ -20,7 +20,7 @@ use agora_core::game_instance::create;
 use agora_core::game_registry::{
     GameRegistry, IdentifiedInstall, PackageSource, RuntimeResolution,
 };
-use agora_core::game_wrap::{self, WrapError, WrapOutcome, PROTON_UNTESTED};
+use agora_core::game_wrap::{self, WrapError, WrapOutcome, LAUNCHER_UNTESTED};
 use agora_core::linux_view::{KNOWN_RESTRICTED_ENV, REFUSE_OVERLAY_ENV};
 use agora_game_api::crash::{
     BuiltInPack, BuiltInParser, BuiltInParserError, Coverage, CoverageState, Fact, ParserOutput,
@@ -1215,9 +1215,12 @@ fn crash_investigate_search_finds_a_log_inside_the_proton_prefix() {
 }
 
 #[test]
-fn the_untested_proton_line_is_the_one_the_cli_prints() {
+fn the_untested_launcher_line_is_the_one_the_cli_prints() {
+    // The Steam + Proton route no longer warns: the owner ran Skyrim with SKSE and plugin mods
+    // through Steam + Proton on Ubuntu (2026-12-05). The other-launcher route has not been run,
+    // so its line stays and the CLI prints this exact text.
     assert_eq!(
-        PROTON_UNTESTED,
-        "Launching through Proton on Linux has not been tested on real hardware yet."
+        LAUNCHER_UNTESTED,
+        "Launching through an external Wine or Proton launcher on Linux has not been tested on real hardware yet."
     );
 }

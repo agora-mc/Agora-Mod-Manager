@@ -45,11 +45,6 @@ use crate::lock_manager::LockResource;
 /// today's.
 pub const PENDING_WINDOW: Duration = Duration::from_secs(120);
 
-/// The line every Linux launch prints until a real Proton run has been tested (owner decision,
-/// 2026-11-15).
-pub const PROTON_UNTESTED: &str =
-    "Launching through Proton on Linux has not been tested on real hardware yet.";
-
 /// Points Steam launches at an invented command. Test hook; nothing in the product sets it.
 pub const STEAM_COMMAND_ENV: &str = "AGORA_STEAM_COMMAND";
 

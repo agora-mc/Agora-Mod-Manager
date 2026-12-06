@@ -589,8 +589,6 @@ export interface SteamLaunchInfo {
   files: string[];
   problems: string[];
   sandboxWarning?: string | null;
-  /** The untested-Proton line the CLI prints on every Linux launch. */
-  note: string;
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -616,7 +614,6 @@ function steamLaunchInfoMismatch(reply: unknown): Mismatch {
   if (reply.sandboxWarning != null && typeof reply.sandboxWarning !== 'string') {
     return 'sandboxWarning is not text or null';
   }
-  if (typeof reply.note !== 'string') return 'note is missing or not text';
   return null;
 }
 

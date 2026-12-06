@@ -1235,7 +1235,6 @@ fn cli_platform_launch(
             "launch_options_files": status.files,
             "problems": status.problems,
             "launcher": status.launcher,
-            "note": agora_core::game_wrap::PROTON_UNTESTED,
             "exitCode": 0,
         });
         if status.without_mods {
@@ -1243,7 +1242,6 @@ fn cli_platform_launch(
         }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else if !status.without_mods {
-        println!("{}", agora_core::game_wrap::PROTON_UNTESTED);
         println!(
             "Asked Steam to start app {} through {}. Agora recorded instance '{}' for the next two minutes.",
             status.app_id,
