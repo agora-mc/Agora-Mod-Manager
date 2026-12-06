@@ -6,6 +6,7 @@ const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import { ConfirmProvider } from '@/components/ui/confirm';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { InstanceContentTab } from './InstanceContentTab';
 
 /** Replies by command name. A function is called with the command's arguments. */
@@ -73,10 +74,13 @@ function libraryReply(...items: unknown[]) {
   return { items, damaged: [], warnings: [] };
 }
 
-function mountTab() {
+/** The tab, with the tooltip host the app gives it (a row carries one on "View in library"). */
+function mountTab(props: { onOpenLibrary?: (itemId: string) => void } = {}) {
   return render(
     <ConfirmProvider>
-      <InstanceContentTab gameId="skyrim-se" instanceId="inst-1" />
+      <TooltipProvider delayDuration={0}>
+        <InstanceContentTab gameId="skyrim-se" instanceId="inst-1" {...props} />
+      </TooltipProvider>
     </ConfirmProvider>,
   );
 }
@@ -180,7 +184,9 @@ describe('the "Add from your library" list', () => {
     );
     render(
       <ConfirmProvider>
-        <InstanceContentTab gameId="minecraft" instanceId="inst-1" />
+        <TooltipProvider delayDuration={0}>
+          <InstanceContentTab gameId="minecraft" instanceId="inst-1" />
+        </TooltipProvider>
       </ConfirmProvider>,
     );
     await screen.findByLabelText('Search your library');
@@ -216,7 +222,7 @@ describe('the "Add from your library" list', () => {
     expect(addChoiceNames()).toEqual(['Skyrim Sewers', 'SkyUI']);
   });
 
-  it('matches the version and the source a row shows, as well as its name', async () => {
+  it('still matches the version and the source, which the row no longer shows', async () => {
     replies.games_library_list = () => libraryReply(
       libraryRow('s1', 'SkyUI', ['skyrim-se'], { version: '6.2.1', sourceLabel: 'Archive: ui.7z' }),
       libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: '1.4.2', sourceLabel: 'Archive: camera.7z' }),
@@ -229,21 +235,6 @@ describe('the "Add from your library" list', () => {
     expect(addChoiceNames()).toEqual(['Enhanced Camera']);
   });
 
-  it('shows each row’s version and kind, muted, when the row has them', async () => {
-    replies.games_library_list = () => libraryReply(
-      libraryRow('s1', 'SkyUI', ['skyrim-se'], { version: '6.2.1' }),
-      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: null }),
-    );
-    mountTab();
-    const withVersion = await screen.findByRole('option', { name: /^SkyUI/ });
-    const line = within(withVersion).getByText('6.2.1');
-    expect(line.parentElement).toHaveClass('text-muted-foreground');
-    expect(within(withVersion).getByText('Archive: sky.7z')).toBeInTheDocument();
-    const withoutVersion = screen.getByRole('option', { name: /^Enhanced Camera/ });
-    expect(within(withoutVersion).queryByText('null')).toBeNull();
-    expect(within(withoutVersion).getByText('Archive: sky.7z')).toBeInTheDocument();
-  });
-
   it('says nothing matches rather than showing an empty box', async () => {
     replies.games_library_list = () => libraryReply(libraryRow('s1', 'SkyUI', ['skyrim-se']));
     mountTab();
@@ -251,6 +242,101 @@ describe('the "Add from your library" list', () => {
     fireEvent.change(search, { target: { value: 'zzz' } });
     expect(screen.getByText('Nothing in your library matches “zzz”.')).toBeInTheDocument();
     expect(screen.queryByRole('listbox', { name: PICKER })).toBeNull();
+  });
+
+  it('shows an item’s saved description in place of the version, and no line when there is none', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se'], {
+        description: 'The modern Skyrim interface, rebuilt from the ground up.',
+        version: '6.2.1',
+        sourceLabel: 'Archive: ui.7z',
+      }),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: '1.4.2' }),
+    );
+    mountTab();
+
+    const withDescription = await screen.findByRole('option', { name: /^SkyUI/ });
+    const line = within(withDescription).getByText('The modern Skyrim interface, rebuilt from the ground up.');
+    // Muted, one line with an ellipsis, and the whole text on hover.
+    expect(line).toHaveClass('text-muted-foreground', 'truncate');
+    expect(line).toHaveAttribute('title', 'The modern Skyrim interface, rebuilt from the ground up.');
+    // The old second line repeated the name: it is gone, and so are the version and the source.
+    expect(within(withDescription).queryByText('6.2.1')).toBeNull();
+    expect(within(withDescription).queryByText('Archive: ui.7z')).toBeNull();
+
+    // No saved description means one line only: the name, and nothing pretending to be a second.
+    const withoutDescription = screen.getByRole('option', { name: /^Enhanced Camera/ });
+    expect(withoutDescription.childElementCount).toBe(1);
+    expect(withoutDescription).toHaveTextContent(/^Enhanced Camera$/);
+  });
+
+  it('keeps “Already added” on the row’s first line, beside the name', async () => {
+    replies.games_instance_content_list = () => ({ instanceId: 'inst-1', items: [rowA] });
+    replies.games_library_list = () => libraryReply(
+      libraryRow('aaaa1111', 'Odin Patch', ['skyrim-se'], { description: null }),
+      libraryRow('cccc3333', 'Sky Mod', ['skyrim-se'], { description: 'A bigger sky.' }),
+    );
+    mountTab();
+    await screen.findByLabelText('Search your library');
+
+    const added = await screen.findByRole('option', { name: /^Odin Patch/ });
+    const badge = within(added).getByText('Already added');
+    // The first line holds the name and the badge together; the row has no second line.
+    expect(badge.parentElement).toBe(within(added).getByTestId('library-choice-name').parentElement);
+    expect(added.childElementCount).toBe(1);
+
+    // A row that can still be added carries a description and no badge.
+    const offered = screen.getByRole('option', { name: /^Sky Mod/ });
+    expect(within(offered).queryByText('Already added')).toBeNull();
+    expect(within(offered).getByText('A bigger sky.')).toBeInTheDocument();
+  });
+
+  it('opens a row’s card in the Library without choosing the row', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    const onOpenLibrary = vi.fn();
+    mountTab({ onOpenLibrary });
+    await screen.findByLabelText('Search your library');
+
+    const [firstView] = screen.getAllByRole('button', { name: 'View in library' });
+    expect(screen.getAllByRole('button', { name: 'View in library' })).toHaveLength(2);
+    fireEvent.click(firstView);
+
+    // It asks the shell for this item's card, and only that: the row is still not chosen, so Add
+    // has nothing to add.
+    expect(onOpenLibrary).toHaveBeenCalledWith('s1');
+    expect(onOpenLibrary).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('checkbox', { name: 'Select alternate Start' })).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
+  });
+
+  it('shows a row’s checkbox checked while the row is chosen, and empty once it is not', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    mountTab();
+    await screen.findByLabelText('Search your library');
+
+    // A real checkbox, bound to the choice: the box a person clicks is the one that fills.
+    const box = screen.getByRole('checkbox', { name: 'Select alternate Start' });
+    expect(box).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).not.toBeChecked();
+
+    // Choosing the row fills its box, and only its box.
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    expect(box).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).not.toBeChecked();
+
+    // The box itself chooses and unchoses the row.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Better UI' }));
+    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add 2 to instance' })).toBeEnabled();
+    fireEvent.click(box);
+    expect(box).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
   });
 
   it('moves the cursor with the arrow keys, toggles with Space, and adds with Enter', async () => {

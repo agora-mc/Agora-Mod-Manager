@@ -7,7 +7,7 @@
  * Minecraft's is; Minecraft adds "Fill in missing details" from Modrinth.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileArchive, FolderPlus, Library as LibraryGlyph, RefreshCw, Search, Sparkles } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -31,6 +31,7 @@ import {
 } from '@/features/games/content/api';
 import { isGamesError, MINECRAFT_GAME_ID } from '@/features/games/shared/types';
 import { cn } from '@/lib/utils';
+import { peekLibraryItemRequest, takeLibraryItemRequest } from '@/lib/libraryItemRequest';
 import { deleteSnapshot, describeCollection, type CollectOutcome } from '@/lib/tauri';
 import {
   addLibraryItem,
@@ -53,6 +54,9 @@ import { formatSize, plural } from './format';
 import { LibraryItemCard } from './LibraryItemCard';
 import { describeAddQueue, runAddQueue, type AddStep } from './addQueue';
 import { importIntoLibrary } from './importFile';
+
+/** How long a card an instance picker asked for stays ringed. */
+const HIGHLIGHT_MS = 2000;
 
 type LoadState =
   | { status: 'loading' }
@@ -130,6 +134,10 @@ export function LibraryPage({
   const [unusedError, setUnusedError] = useState<string | null>(null);
   const [fillBusy, setFillBusy] = useState(false);
   const [fillWarnings, setFillWarnings] = useState<string[]>([]);
+  // An instance picker's "View in library" names an item: its card is scrolled to and ringed.
+  const [focusItemId, setFocusItemId] = useState<string | null>(() => peekLibraryItemRequest(gameId));
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
   const { rows: downloadRows } = useNewDownloads();
 
   const gameLabel = useCallback(
@@ -172,6 +180,46 @@ export function LibraryPage({
   const gameSize = gameItems.reduce((sum, item) => sum + item.totalSize, 0);
   const newDownloads = downloadsForGame(downloadRows, gameId).length;
   const viewName = view === 'untied' ? 'Not tied to a game' : gameName;
+
+  // A picker row's "View in library" named one item. Its card is brought into view and ringed for
+  // a moment, so a list of two hundred items does not leave a person hunting for the one they
+  // clicked. The request is taken once; an id this Library does not show does nothing at all.
+  useEffect(() => {
+    if (focusItemId === null || state.status !== 'loaded') return;
+    const shownIn = gameItems.some((item) => item.itemId === focusItemId)
+      ? 'game'
+      : untiedItems.some((item) => item.itemId === focusItemId)
+        ? 'untied'
+        : null;
+    if (shownIn === null) {
+      takeLibraryItemRequest(gameId);
+      setFocusItemId(null);
+      return;
+    }
+    // The card under the other filter is not drawn yet: switch first, and find it next render.
+    if (shownIn !== view) {
+      setView(shownIn);
+      return;
+    }
+    const card = Array.from(listRef.current?.querySelectorAll('[data-item-id]') ?? [])
+      .find((node) => node.getAttribute('data-item-id') === focusItemId);
+    if (card instanceof HTMLElement) {
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+      if (typeof card.scrollIntoView === 'function') {
+        card.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
+      }
+      setHighlightedId(focusItemId);
+    }
+    takeLibraryItemRequest(gameId);
+    setFocusItemId(null);
+  }, [focusItemId, state, gameItems, untiedItems, view, gameId]);
+
+  // The ring is a single answer to a click, not a lasting mark.
+  useEffect(() => {
+    if (highlightedId === null) return;
+    const timer = setTimeout(() => setHighlightedId(null), HIGHLIGHT_MS);
+    return () => clearTimeout(timer);
+  }, [highlightedId]);
 
   // An untied item may go to any instance of the game whose Library is open; a tied one to the
   // instances of the games it is tied to.
@@ -745,7 +793,7 @@ Those snapshots will no longer be able to restore this item.`,
               No items in {viewName} match this search.
             </div>
           ) : (
-            <ul className="space-y-3" data-testid="library-list" aria-label={`${viewName} items`}>
+            <ul ref={listRef} className="space-y-3" data-testid="library-list" aria-label={`${viewName} items`}>
               {visible.map((item) => {
                 const candidates = candidatesFor(item);
                 return (
@@ -761,6 +809,7 @@ Those snapshots will no longer be able to restore this item.`,
                     report={reports[item.itemId]}
                     selectMode={selectMode}
                     selected={selectedIds.has(item.itemId)}
+                    highlighted={highlightedId === item.itemId}
                     onToggleSelect={() => toggleSelected(item.itemId)}
                     onAdd={() => openAdd(item)}
                     onCheck={(full) => void check(item, full)}

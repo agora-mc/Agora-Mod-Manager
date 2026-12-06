@@ -481,6 +481,56 @@ test('an archive with an installer asks its questions, previews the files, then 
   await expect(wizard).toContainText('It has been added to this instance.');
 });
 
+test('a picker row fills its checkbox, shows the item’s description, and opens the card in the Library', async ({ page }) => {
+  const textures = libraryRow(
+    { ...sky, itemId: 'eeee5555aaaa6666', name: 'Sky Textures' },
+    { description: 'Repaints the shop signs and the market stalls, at twice the resolution.' },
+  );
+  await boot(page, {
+    ...library([libraryRow(odinHere), textures]),
+    games_instance_content_list: { instanceId: 'inst-1', items: [oneRow] },
+  });
+  await openInstanceContent(page);
+  await page.goto('/');
+
+  // A row is a checkbox that fills with the choice, not a square painted beside it.
+  const texturesBox = page.getByRole('checkbox', { name: 'Select Sky Textures' });
+  await expect(texturesBox).not.toBeChecked();
+  await page.getByRole('option', { name: /^Sky Textures/ }).click();
+  await expect(texturesBox).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
+  await texturesBox.click();
+  await expect(texturesBox).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
+
+  // The second line is the item's own description, one line with the whole text on hover.
+  const row = page.getByRole('option', { name: /^Sky Textures/ });
+  const description = row.getByText(/Repaints the shop signs/);
+  await expect(description).toHaveAttribute('title', 'Repaints the shop signs and the market stalls, at twice the resolution.');
+  await expect(description).toHaveClass(/truncate/);
+
+  // "Already added" sits on the first line, beside the name rather than under it.
+  const addedRow = page.getByRole('option', { name: /^Odin Patch/ });
+  const addedBadge = addedRow.getByText('Already added');
+  const badgeBox = await addedBadge.boundingBox();
+  const nameBox = await page.getByTestId('library-choice-name').first().boundingBox();
+  expect(badgeBox).not.toBeNull();
+  expect(nameBox).not.toBeNull();
+  expect(Math.abs((badgeBox?.y ?? 0) - (nameBox?.y ?? 0))).toBeLessThan(8);
+
+  // "View in library" says what it does on hover, and opens the item's card without choosing it.
+  const view = page.getByRole('button', { name: 'View in library' }).nth(1);
+  await view.hover();
+  await expect(page.getByRole('tooltip')).toContainText('View in library');
+  await view.click();
+
+  await expect(page.getByTestId('library-page')).toBeVisible();
+  const card = page.getByTestId('library-item').filter({ hasText: 'Sky Textures' });
+  await expect(card).toHaveAttribute('data-highlighted', 'true');
+  // The ring is an answer to the click, so it is gone a few seconds later.
+  await expect(card).not.toHaveAttribute('data-highlighted', { timeout: 6000 });
+});
+
 test('the Library shows only this game’s mods; the ones tied to no game have their own filter', async ({ page }) => {
   const forFallout = libraryRow({ ...sky, itemId: 'ffff0001', name: 'Fallout Texture Pack', gameIds: ['fallout-4'] });
   const forSkyrim = libraryRow({ ...sky, itemId: 'ffff0002', name: 'Skyrim Lighting', gameIds: ['skyrim-se'] }, {

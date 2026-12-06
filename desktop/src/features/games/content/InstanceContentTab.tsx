@@ -10,8 +10,10 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Check } from 'lucide-react';
+import { Library } from 'lucide-react';
+import { badgeVariants } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import {
@@ -61,6 +63,11 @@ export interface InstanceContentTabProps {
   /** The game the instance belongs to. The instance's own record says which game it is. */
   gameId: string;
   instanceId: string;
+  /**
+   * Show one item's card on this game's Library page. The Library page owns the scroll and the
+   * ring; getting there is the shell's job, so the tab only asks.
+   */
+  onOpenLibrary?: (itemId: string) => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -94,7 +101,7 @@ function addedNotice(outcome: Extract<InstanceAddOutcome, { status: 'added' }>, 
     : `Added ${name}.`;
 }
 
-export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabProps) {
+export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: InstanceContentTabProps) {
   const { confirm } = useConfirm();
   const [content, setContent] = useState<InstanceContentList | null>(null);
   const [contentError, setContentError] = useState<string | null>(null);
@@ -495,9 +502,10 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
   const addable = forThisGame.filter((item) => !inInstance.has(item.itemId));
   // Every item for this game, narrowed by the search box. Items this instance already has stay
   // listed, muted, so that their absence from the choices is explained rather than silent. A row
-  // matches on what it shows — its name, version and source — and not on the descriptions and
-  // plugin files the Library page's own search reads, which a finding-the-mod search here does not
-  // need and which would make almost every row match a word like "sky".
+  // matches on its name, its version and its source — not on its description and not on its plugin
+  // files, which the Library page's own search reads: a finding-the-mod search here would otherwise
+  // match almost every row on a word like "sky", which is also why the description is shown but not
+  // searched.
   const matchingFor = (text: string) => {
     const words = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length === 0) return forThisGame;
@@ -709,44 +717,86 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                     const added = inInstance.has(item.itemId);
                     const picked = !added && selectedIds.has(item.itemId);
                     const cursor = !added && item.itemId === cursorId;
+                    // The description the Library saved, if it saved one: no item invents text.
+                    const description = typeof item.description === 'string' && item.description.trim() !== ''
+                      ? item.description
+                      : null;
                     return (
-                      <button
+                      // The row is a container, not one clickable box: the checkbox and the
+                      // "View in library" button are controls of their own, so a click lands on
+                      // the one it was aimed at. `presentation` keeps the row's own div out of the
+                      // accessibility tree, leaving the option where the listbox expects it.
+                      <div
                         key={item.itemId}
-                        type="button"
-                        role="option"
-                        aria-selected={picked}
-                        data-cursor={cursor ? 'true' : undefined}
-                        disabled={added}
-                        onClick={() => {
-                          if (!added) toggleChoice(item.itemId);
-                        }}
+                        role="presentation"
                         className={cn(
-                          'block w-full rounded-md px-2 py-1.5 text-left text-sm wrap-anywhere transition-colors',
+                          'flex items-start gap-2 rounded-md px-2 py-1.5 transition-colors',
                           added && 'text-muted-foreground',
                           picked && 'bg-accent text-accent-foreground',
                           !added && !picked && (cursor ? 'bg-accent/60' : 'hover:bg-accent'),
                         )}
                       >
-                        <span className="flex items-start gap-2">
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border',
-                              picked ? 'border-primary bg-primary text-primary-foreground' : 'border-input',
-                            )}
-                          >
-                            {picked && <Check className="h-3 w-3" />}
-                          </span>
-                          <span className="min-w-0 flex-1">
+                        {/* The app's checkbox (`features/library/LibraryItemCard.tsx`): a native
+                            input, so it fills from `checked` and its tick follows the theme's
+                            accent in light and dark alike. The row's own button is the keyboard
+                            control (Space toggles it), so this repeats no stop in the tab order. */}
+                        <input
+                          type="checkbox"
+                          checked={picked}
+                          disabled={added}
+                          onChange={() => toggleChoice(item.itemId)}
+                          aria-label={`Select ${item.name}`}
+                          tabIndex={-1}
+                          className="mt-1 shrink-0"
+                        />
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={picked}
+                          data-cursor={cursor ? 'true' : undefined}
+                          disabled={added}
+                          onClick={() => {
+                            if (!added) toggleChoice(item.itemId);
+                          }}
+                          className="min-w-0 flex-1 text-left text-sm wrap-anywhere"
+                        >
+                          <span className="flex flex-wrap items-center gap-2">
                             <span className="block" data-testid="library-choice-name">{item.name}</span>
-                            <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                              {item.version && <span>{item.version}</span>}
-                              {item.sourceLabel !== '' && <span>{item.sourceLabel}</span>}
-                              {added && <span>Already added</span>}
-                            </span>
+                            {added && (
+                              // A span with the badge's look: a div is not allowed inside the option's button.
+                              <span className={cn(badgeVariants({ variant: 'outline' }), 'font-normal text-muted-foreground')}>
+                                Already added
+                              </span>
+                            )}
                           </span>
-                        </span>
-                      </button>
+                          {description !== null && (
+                            <span
+                              className="mt-0.5 block truncate text-xs text-muted-foreground"
+                              title={description}
+                            >
+                              {description}
+                            </span>
+                          )}
+                        </button>
+                        {/* Beside the option, never inside it: opening the card is not choosing
+                            the row, so a click here must not toggle the choice. Shown only when
+                            there is somewhere to open it: no dead button. */}
+                        {onOpenLibrary !== undefined && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label="View in library"
+                                onClick={() => onOpenLibrary(item.itemId)}
+                                className="shrink-0 rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+                              >
+                                <Library className="h-4 w-4" aria-hidden="true" />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent>View in library</TooltipContent>
+                          </Tooltip>
+                        )}
+                      </div>
                     );
                   })}
                 </div>

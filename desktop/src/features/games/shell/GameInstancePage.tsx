@@ -24,9 +24,11 @@ interface GameInstancePageProps {
   page: GameInstancePageId;
   onNavigatePage: (page: GameInstancePageId) => void;
   onBack: () => void;
+  /** Show one item's card on this game's Library page (the Content tab's rows ask for it). */
+  onOpenLibrary?: (itemId: string) => void;
 }
 
-export function GameInstancePage({ gameId, instanceId, page, onNavigatePage, onBack }: GameInstancePageProps) {
+export function GameInstancePage({ gameId, instanceId, page, onNavigatePage, onBack, onOpenLibrary }: GameInstancePageProps) {
   const loadOrderTab = useLoadOrderTab(instanceId);
   const tabs = GAME_INSTANCE_PAGE_TABS
     .filter((tab) => tab.id !== 'plugins' || loadOrderTab.show)
@@ -46,7 +48,9 @@ export function GameInstancePage({ gameId, instanceId, page, onNavigatePage, onB
             onNavigatePage={onNavigatePage}
           />
         )}
-        {page === 'content' && <InstanceContentTab gameId={gameId} instanceId={instanceId} />}
+        {page === 'content' && (
+          <InstanceContentTab gameId={gameId} instanceId={instanceId} onOpenLibrary={onOpenLibrary} />
+        )}
         {page === 'plugins' && <InstancePluginsTab gameId={gameId} instanceId={instanceId} />}
         {page === 'ini-saves' && <InstanceIniSavesTab gameId={gameId} instanceId={instanceId} />}
         {page === 'loadouts' && <LoadoutProfilesPanel instanceId={instanceId} kind="game" />}

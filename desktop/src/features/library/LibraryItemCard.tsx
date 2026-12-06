@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react';
 import { Boxes, FileCode2, MoreHorizontal, Wand2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -87,6 +88,11 @@ export interface LibraryItemCardProps {
   selectMode?: boolean;
   selected?: boolean;
   onToggleSelect?: () => void;
+  /**
+   * The page was asked to show this item (an instance picker's "View in library"): it is ringed
+   * for a moment so the eye finds it. The ring is drawn, not animated, when motion is unwanted.
+   */
+  highlighted?: boolean;
 }
 
 export function LibraryItemCard({
@@ -102,6 +108,7 @@ export function LibraryItemCard({
   selectMode = false,
   selected = false,
   onToggleSelect,
+  highlighted = false,
 }: LibraryItemCardProps) {
   const otherGames = item.gameIds.filter((id) => id !== gameId);
   const shownPlugins = item.pluginFiles.slice(0, PLUGINS_SHOWN);
@@ -110,8 +117,13 @@ export function LibraryItemCard({
 
   return (
     <li
-      className="rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/40"
+      className={cn(
+        'rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/40',
+        highlighted && 'border-primary ring-2 ring-primary transition-shadow motion-reduce:transition-none',
+      )}
       data-testid="library-item"
+      data-item-id={item.itemId}
+      data-highlighted={highlighted ? 'true' : undefined}
     >
       <div className="flex items-start gap-3">
         {selectMode && (

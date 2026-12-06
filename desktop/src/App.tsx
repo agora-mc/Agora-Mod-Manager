@@ -39,6 +39,7 @@ import { InstallFlow } from './components/InstallFlow';
 import { CrashInvestigator } from './components/CrashInvestigator';
 import { requestEditorTab } from './lib/editorDeepLink';
 import { showToast, ToastContainer } from './components/Toast';
+import { requestLibraryItem } from './lib/libraryItemRequest';
 import { useDestination, type Destination, type GameTabId, type Tab } from './lib/useDestination';
 import { MINECRAFT_GAME_ID } from './features/games/shared/types';
 import { useGameShell } from './features/games/shared/useGameShell';
@@ -57,6 +58,7 @@ import { useInstanceHealthMonitor } from './lib/useInstanceHealthMonitor';
 import { useRegistryState } from './lib/useRegistryState';
 import { BrandMark } from './components/BrandMark';
 import { PackImportReports, PackInstallProvider } from './components/PackInstallProgress';
+import { TooltipProvider } from './components/ui/tooltip';
 import { GUIDE_TOPICS } from './data/guideContent';
 import { LabShell } from './features/interactive/lab/LabShell';
 import type { StandardDestination } from './features/interactive/domain/intents';
@@ -971,6 +973,8 @@ function AppContent() {
 
   return (
     <PackInstallProvider>
+      {/* One tooltip host for the whole app: the Library picker's rows carry one. */}
+      <TooltipProvider delayDuration={400}>
       {pluginLaunchGate.dialog}
       {controlifyOffer && (
         <ControlifyOfferDialog
@@ -1141,6 +1145,12 @@ function AppContent() {
                 page={destination.page}
                 onNavigatePage={(page) => navigateToGameInstance(destination.gameId, destination.instanceId, page)}
                 onBack={() => navigateToGameTab(destination.gameId, 'instances' satisfies GameTabId)}
+                onOpenLibrary={(itemId) => {
+                  // The Library page shows this item's card when it mounts, and takes the request
+                  // there: once, rather than on every later visit to the tab.
+                  requestLibraryItem(destination.gameId, itemId);
+                  navigateToGameTab(destination.gameId, 'library');
+                }}
               />
             ) : destination.type === 'plugin-page' ? (
               <PluginPage contributionId={destination.contributionId} onGoHome={() => navigateToTab('home')} />
@@ -1344,6 +1354,7 @@ function AppContent() {
       <TourOverlay />
       </AmbienceProvider>
       </TourProvider>
+      </TooltipProvider>
     </PackInstallProvider>
   );
 }
