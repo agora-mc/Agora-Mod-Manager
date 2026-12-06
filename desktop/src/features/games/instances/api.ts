@@ -637,6 +637,8 @@ export async function getSteamLaunchInfo(instanceId: string): Promise<SteamLaunc
 export interface LastWrapInfo {
   supported: boolean;
   at: string | null;
+  /** True while the run has not ended: the wrapper wrote its start and no end yet. */
+  startedOnly: boolean;
   modsApplied: boolean;
   mechanism: string;
   note: string | null;
@@ -648,6 +650,9 @@ function lastWrapMismatch(reply: unknown): Mismatch {
   if (typeof reply.supported !== 'boolean') return 'supported is missing or not true/false';
   if (!(reply.at === null || typeof reply.at === 'string')) {
     return 'at is missing, not text and not null';
+  }
+  if (typeof reply.startedOnly !== 'boolean') {
+    return 'startedOnly is missing or not true/false';
   }
   if (typeof reply.modsApplied !== 'boolean') {
     return 'modsApplied is missing or not true/false';

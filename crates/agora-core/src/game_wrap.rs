@@ -1102,8 +1102,14 @@ fn wrap_through(
         id: session_id.as_deref(),
         prefix: prefix.as_deref(),
     };
+    // Record the start before anything runs: if Steam stops this wrapper, the instance must not go
+    // on showing an older run's outcome as if it were this launch's.
+    report.started(ctx);
     let started = std::time::Instant::now();
-    let outcome = linux_view::native().view_and_run(ctx, &definition, &request);
+    // The view's own account of the deploy (its plugin warnings) goes through the run's log, so it
+    // is where the player can read it rather than on a standard error Steam throws away.
+    let outcome =
+        linux_view::native().view_and_run(ctx, &definition, &request, &mut |line| report.say(line));
 
     match outcome {
         Ok(ViewOutcome::Ran(run)) => {
@@ -2007,14 +2013,26 @@ fn remap_arg(arg: &str, install: &Path, farm: &Path) -> String {
 
 pub(crate) fn report_plugin_warnings(
     outcome: &crate::game_deploy::DeployOutcome,
-    mut report: Option<&mut WrapReport>,
+    report: Option<&mut WrapReport>,
+) {
+    match report {
+        Some(report) => narrate_plugin_warnings(outcome, &mut |line| report.say(line)),
+        None => narrate_plugin_warnings(outcome, &mut |line| eprintln!("{line}")),
+    }
+}
+
+/// One deploy's plugin warnings, said through `narrate`.
+///
+/// The wrapper hands the view a sink for this ([`crate::linux_view::Narration`]), so a warning the
+/// mounted view hit is in the run's log entry exactly as it is on the step-down path, instead of
+/// reaching only a standard error Steam throws away.
+pub(crate) fn narrate_plugin_warnings(
+    outcome: &crate::game_deploy::DeployOutcome,
+    narrate: &mut dyn FnMut(&str),
 ) {
     if let Some(sync) = outcome.plugins() {
         for warning in &sync.warnings {
-            match report.as_deref_mut() {
-                Some(report) => report.say(format!("Warning: {warning}")),
-                None => eprintln!("Warning: {warning}"),
-            }
+            narrate(&format!("Warning: {warning}"));
         }
     }
 }
@@ -2178,6 +2196,7 @@ impl WrapReport {
         };
         let record = crate::wrap_log::LastLaunch {
             at: self.at,
+            started_only: false,
             mods_applied,
             mechanism,
             note: match &self.instance {
@@ -2189,6 +2208,27 @@ impl WrapReport {
         if let Some(instance_id) = instance {
             crate::wrap_log::write_last_launch(ctx, &instance_id, &record);
         }
+    }
+
+    /// Record that this run has started for its instance, before anything about its end is known.
+    ///
+    /// The wrapper writes this when it opens the session, so a launch Steam stops (or one that dies)
+    /// leaves "started, no end recorded" rather than an older run's line, which would claim the game
+    /// had the mods when this launch may not have. `finish` replaces it with the outcome.
+    fn started(&self, ctx: &Ctx) {
+        let Some(instance_id) = &self.instance else {
+            return;
+        };
+        let record = crate::wrap_log::LastLaunch {
+            at: self.at.clone(),
+            started_only: true,
+            // Not known yet, and never assumed: the page says "started", not "with your mods".
+            mods_applied: false,
+            mechanism: String::new(),
+            note: None,
+            entry: self.entry.text().to_string(),
+        };
+        crate::wrap_log::write_last_launch(ctx, instance_id, &record);
     }
 
     /// The game's only instance, when a run chose none: the outcome can only have been for that
@@ -2705,5 +2745,113 @@ exit 0
             record.entry
         );
         assert!(record.entry.contains("  exit: 0"), "{}", record.entry);
+    }
+
+    /// The wrapper records that a run started before it runs anything, so a launch Steam stops
+    /// cannot leave an older run's line claiming the game had the mods.
+    #[test]
+    fn a_started_run_replaces_an_older_outcome_and_says_it_has_not_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        crate::wrap_log::write_last_launch(
+            &ctx,
+            "yesterday",
+            &crate::wrap_log::LastLaunch {
+                at: "2026-12-02T18:00:00Z".into(),
+                started_only: false,
+                mods_applied: true,
+                mechanism: "kernel overlayfs with userxattr".into(),
+                note: None,
+                entry: "2026-12-02T18:00:00Z agora games wrap\n".into(),
+            },
+        );
+        assert!(
+            crate::wrap_log::read_last_launch(&ctx, "yesterday")
+                .expect("the older run is recorded")
+                .mods_applied
+        );
+
+        let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+        report.chosen_because(
+            "yesterday",
+            &PendingRoute::Steam,
+            "a pending launch from 1s ago",
+        );
+        report.started(&ctx);
+
+        let started = crate::wrap_log::read_last_launch(&ctx, "yesterday")
+            .expect("the started run is recorded");
+        assert!(started.started_only, "the run has not ended");
+        assert!(
+            !started.mods_applied,
+            "an unfinished run never claims the mods were shown"
+        );
+        assert_eq!(started.at, report.at);
+        assert!(
+            started.entry.contains("instance: 'yesterday'"),
+            "the entry says which instance: {}",
+            started.entry
+        );
+
+        // The end replaces it, so the page never keeps "started" for a run that finished.
+        report.finish(
+            &ctx,
+            &Ok(WrapOutcome::PassedThrough {
+                reason: UNPINNED_PASSTHROUGH.to_string(),
+                exit_code: Some(0),
+            }),
+        );
+        let ended = crate::wrap_log::read_last_launch(&ctx, "yesterday")
+            .expect("the ended run is recorded");
+        assert!(!ended.started_only);
+        assert_eq!(ended.note.as_deref(), Some(UNPINNED_PASSTHROUGH));
+    }
+
+    /// A deploy's plugin warnings go through the sink the view is given, so the mounted-view path
+    /// puts them in the run's log entry exactly as the step-down path does.
+    #[test]
+    fn a_deploys_plugin_warnings_are_written_into_the_runs_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+        report.chosen_because("one", &PendingRoute::Steam, "a pending launch from 1s ago");
+
+        let outcome = crate::game_deploy::DeployOutcome::UpToDate {
+            plugins: Some(crate::game_plugins::PluginSyncReport {
+                added: Vec::new(),
+                removed: Vec::new(),
+                warnings: vec!["Plugins.txt could not be written: the file is read-only".into()],
+            }),
+        };
+        narrate_plugin_warnings(&outcome, &mut |line| report.say(line));
+
+        assert!(
+            report
+                .entry
+                .text()
+                .contains("Warning: Plugins.txt could not be written: the file is read-only"),
+            "the warning is in the entry: {}",
+            report.entry.text()
+        );
+
+        // And the record carries that entry, so the page's details show the warning too.
+        report.finish(
+            &ctx,
+            &Ok(WrapOutcome::PassedThrough {
+                reason: UNPINNED_PASSTHROUGH.to_string(),
+                exit_code: Some(0),
+            }),
+        );
+        let record =
+            crate::wrap_log::read_last_launch(&ctx, "one").expect("the run is recorded on it");
+        assert!(
+            record
+                .entry
+                .contains("Warning: Plugins.txt could not be written"),
+            "{}",
+            record.entry
+        );
     }
 }

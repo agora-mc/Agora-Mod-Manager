@@ -191,16 +191,25 @@ fn is_permission_error(reason: &str) -> bool {
     matches!(errno.trim(), "1" | "13")
 }
 
+/// Where the view says what it had to do, such as the plugin-list warnings its deploy produced.
+///
+/// The wrapper's sink writes to the run's log entry and to standard error, so a launch Steam
+/// started leaves the same account in both: `eprintln!` here would reach only the standard error
+/// Steam throws away.
+pub type Narration<'a> = &'a mut dyn FnMut(&str);
+
 /// The Linux view, as a platform primitive the deployment code calls.
 pub trait LinuxView: Send + Sync {
     /// Build the instance's link deployment and run `request.command` with an overlay
     /// mounted over `request.target`, inside a private user and mount namespace. The
-    /// call waits for the command and returns its exit status.
+    /// call waits for the command and returns its exit status. Whatever the deploy had to
+    /// say about the instance's plugin list is said through `narrate`.
     fn view_and_run(
         &self,
         ctx: &Ctx,
         definition: &GameDefinition,
         request: &ViewRequest,
+        narrate: Narration<'_>,
     ) -> Result<ViewOutcome, ViewError>;
 }
 
@@ -236,6 +245,7 @@ mod unsupported {
             _ctx: &Ctx,
             _definition: &GameDefinition,
             _request: &ViewRequest,
+            _narrate: Narration<'_>,
         ) -> Result<ViewOutcome, ViewError> {
             Ok(ViewOutcome::SteppedDown(StepDown {
                 reason: "the Linux game view is only available on Linux".to_string(),
@@ -271,6 +281,7 @@ mod linux_impl {
             ctx: &Ctx,
             definition: &GameDefinition,
             request: &ViewRequest,
+            narrate: Narration<'_>,
         ) -> Result<ViewOutcome, ViewError> {
             validate(request)?;
             // The lower layer is the instance's farm with the writable layer left out.
@@ -288,7 +299,7 @@ mod linux_impl {
                 DeployMode::Virtual,
                 true,
             )?;
-            crate::game_wrap::report_plugin_warnings(&outcome, None);
+            crate::game_wrap::narrate_plugin_warnings(&outcome, narrate);
             let lower = crate::game_deploy::deployment_dir(ctx, &request.instance_id)?
                 .ok_or_else(|| ViewError::NoDeployment(request.instance_id.clone()))?;
             let instance_dir = ctx

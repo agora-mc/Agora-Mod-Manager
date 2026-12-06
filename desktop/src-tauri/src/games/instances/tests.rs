@@ -840,6 +840,7 @@ fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
     let mounted = LastWrap {
         supported: true,
         at: Some("2026-12-03T19:20:00Z".into()),
+        started_only: false,
         mods_applied: true,
         mechanism: "kernel overlayfs with userxattr".into(),
         note: None,
@@ -853,6 +854,7 @@ fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
     let untouched = LastWrap {
         supported: true,
         at: Some("2026-12-03T19:40:00Z".into()),
+        started_only: false,
         mods_applied: false,
         mechanism: "untouched".into(),
         note: Some("no pending launch and no default instance for this game".into()),
@@ -863,12 +865,29 @@ fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
         reply_fixture("last-wrap-without-mods.json")
     );
 
+    // A run the wrapper started and has not ended: the page says so instead of showing an older
+    // run's outcome or claiming the mods were shown.
+    let started = LastWrap {
+        supported: true,
+        at: Some("2026-12-03T19:50:00Z".into()),
+        started_only: true,
+        mods_applied: false,
+        mechanism: String::new(),
+        note: None,
+        entry: Some("2026-12-03T19:50:00Z agora games wrap\n  command: SkyrimSE.exe, 1 argument(s)\n  arguments: -test\n  instance: 'skyrim-se-1', a pending launch from 2s ago\n  route: Steam store app\n  loader: 'skse': SKSE is installed, so the game starts through its loader\n".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&started).expect("the reply serializes"),
+        reply_fixture("last-wrap-started.json")
+    );
+
     // Off Linux there is nothing to show, and the page hides the line on this flag alone.
     assert_eq!(
         serde_json::to_value(LastWrap::not_on_this_platform()).expect("the reply serializes"),
         serde_json::json!({
             "supported": false,
             "at": null,
+            "startedOnly": false,
             "modsApplied": true,
             "mechanism": "",
             "note": null,

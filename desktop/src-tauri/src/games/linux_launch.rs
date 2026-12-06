@@ -63,6 +63,9 @@ pub struct LastWrap {
     /// When the run started, the stamp its log entry's header carries. `None` when the wrapper has
     /// not run this instance.
     pub at: Option<String>,
+    /// True while the run has not ended: the wrapper recorded its start and wrote no end, so the
+    /// game may still be running or the wrapper was stopped before it could say how it ended.
+    pub started_only: bool,
     /// True when the game saw the instance's content, through the view or a step down.
     pub mods_applied: bool,
     /// How it ran: the view's mechanism, the step-down rung, or `untouched`.
@@ -79,6 +82,7 @@ impl LastWrap {
         Self {
             supported: false,
             at: None,
+            started_only: false,
             mods_applied: true,
             mechanism: String::new(),
             note: None,
@@ -104,6 +108,7 @@ pub(super) fn last_wrap(ctx: &Ctx, instance_id: &str) -> LastWrap {
         Some(record) => LastWrap {
             supported: true,
             at: Some(record.at),
+            started_only: record.started_only,
             mods_applied: record.mods_applied,
             mechanism: record.mechanism,
             note: record.note,

@@ -249,7 +249,7 @@ describe('the replies the Rust side serializes', () => {
     await expect(getSteamLaunchInfo('skyrim-se-1')).rejects.toThrow(': appId is missing, not text and not null.');
   });
 
-  it.each(['last-wrap.json', 'last-wrap-without-mods.json'])(
+  it.each(['last-wrap.json', 'last-wrap-without-mods.json', 'last-wrap-started.json'])(
     'reads the %s last wrapper launch',
     async (name) => {
       const reply = plainFixture(name);

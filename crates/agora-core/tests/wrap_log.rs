@@ -336,6 +336,7 @@ fn the_record_is_read_back_unchanged() {
     h.make_instance("skyrim-one");
     let record = wrap_log::LastLaunch {
         at: "2026-12-03T19:10:11Z".into(),
+        started_only: false,
         mods_applied: true,
         mechanism: "kernel overlayfs with userxattr".into(),
         note: None,

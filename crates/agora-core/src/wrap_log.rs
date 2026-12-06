@@ -250,6 +250,13 @@ pub fn start(ctx: &Ctx) -> Entry {
 pub struct LastLaunch {
     /// When the run started, the stamp its log entry's header carries.
     pub at: String,
+    /// True while the run is in progress: the record was written when the session opened, and no
+    /// end has been recorded for it. The wrapper writes one before it runs anything, so a launch
+    /// Steam stops leaves this record instead of an older run's line, and rewrites it as ended when
+    /// the game's exit is known. A record written before this field existed lacks it and reads as
+    /// an ended run (`false`, the safe reading: nothing is shown as still running).
+    #[serde(default)]
+    pub started_only: bool,
     /// True when the game saw the instance's content, through the view or a step-down.
     pub mods_applied: bool,
     /// How it ran: the view's mechanism, the step-down rung, or `untouched`.

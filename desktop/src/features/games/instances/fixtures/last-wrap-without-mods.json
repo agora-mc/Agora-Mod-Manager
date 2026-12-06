@@ -1,6 +1,7 @@
 {
   "supported": true,
   "at": "2026-12-03T19:40:00Z",
+  "startedOnly": false,
   "modsApplied": false,
   "mechanism": "untouched",
   "note": "no pending launch and no default instance for this game",

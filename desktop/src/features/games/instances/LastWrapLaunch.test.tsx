@@ -23,6 +23,7 @@ function mounted(): LastWrapInfo {
   return {
     supported: true,
     at: '2026-12-03T19:20:00Z',
+    startedOnly: false,
     modsApplied: true,
     mechanism: 'kernel overlayfs with userxattr',
     note: null,
@@ -34,6 +35,7 @@ function withoutMods(): LastWrapInfo {
   return {
     supported: true,
     at: '2026-12-03T19:40:00Z',
+    startedOnly: false,
     modsApplied: false,
     mechanism: 'untouched',
     note: 'no pending launch and no default instance for this game',
@@ -84,6 +86,28 @@ describe('LastWrapLaunch', () => {
         'Last launch: with your mods, from linked files: unprivileged user namespaces are unavailable: errno 1.',
       ),
     ).toBeInTheDocument();
+  });
+
+  it('says a run that has not ended has not ended, with its details', async () => {
+    mocked.mockResolvedValue({
+      supported: true,
+      at: '2026-12-03T19:50:00Z',
+      startedOnly: true,
+      modsApplied: false,
+      mechanism: '',
+      note: null,
+      entry: '2026-12-03T19:50:00Z agora games wrap\n  instance: \'skyrim-se-1\', a pending launch from 2s ago\n',
+    });
+    render(<LastWrapLaunch instanceId="skyrim-se-1" />);
+
+    const line = await screen.findByText(/^Last launch: started .+, still running/);
+    expect(line).toHaveTextContent('See the wrap log.');
+    expect(line).not.toHaveTextContent('with your mods');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Show details' }));
+    expect(screen.getByTestId('last-wrap-entry').textContent).toContain(
+      "instance: 'skyrim-se-1', a pending launch from 2s ago",
+    );
   });
 
   it('draws nothing off Linux', async () => {

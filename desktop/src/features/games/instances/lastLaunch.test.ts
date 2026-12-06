@@ -1,7 +1,7 @@
 /**
  * The one line for the last launch through `agora games wrap`. It must never claim the mods were
- * shown when they were not: the view, a step down, and a launch the wrapper left untouched are
- * three different sentences.
+ * shown when they were not: the view, a step down, a launch the wrapper left untouched, and one
+ * that has not ended are four different sentences.
  */
 import { describe, expect, it } from 'vitest';
 import { lastLaunchLine } from './lastLaunch';
@@ -11,6 +11,7 @@ function info(overrides: Partial<LastWrapInfo> = {}): LastWrapInfo {
   return {
     supported: true,
     at: '2026-12-03T19:20:00Z',
+    startedOnly: false,
     modsApplied: true,
     mechanism: 'kernel overlayfs with userxattr',
     note: null,
@@ -34,6 +35,17 @@ describe('lastLaunchLine', () => {
         }),
       ),
     ).toBe('Last launch: without your mods: no pending launch and no default instance for this game.');
+  });
+
+  it('says a run that has not ended has not ended, and where to read more', () => {
+    const line = lastLaunchLine(
+      info({ startedOnly: true, modsApplied: false, mechanism: '', note: null }),
+    );
+    expect(line).toMatch(
+      /^Last launch: started .+, still running or stopped before Agora could record how it ended\. See the wrap log\.$/,
+    );
+    // Never "with your mods": whether the game saw them is not known yet.
+    expect(line).not.toContain('with your mods');
   });
 
   it('says a step down still showed the mods, and from what', () => {

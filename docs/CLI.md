@@ -445,6 +445,12 @@ linked files: <why>.` after a step down, or `Last launch: without your mods: <wh
 launch through the wrapper. The same outcome is recorded beside the instance, in
 `instances/<id>/logs/last-wrap.json`, with whether the mods were applied and the reason.
 
+The wrapper records that a run started before it runs anything, and rewrites the record when the
+game's exit is known. A launch that Steam stops, or one that dies before Agora can record how it
+ended, therefore leaves `Last launch: started <time>, still running or stopped before Agora could
+record how it ended. See the wrap log.` — never an older run's line claiming the game had the mods.
+The start's log entry holds what the wrapper had decided by then.
+
 **Steam on Linux.** Set the game's Steam Properties → Launch Options to
 `agora games wrap %command%`. Run `agora games instance launch <id>` in Agora. It records the
 instance for two minutes and asks Steam to start the game. Agora reports the options it read and
