@@ -15,7 +15,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Boxes, Compass, ExternalLink, Library as LibraryGlyph, Puzzle } from 'lucide-react';
+import { Boxes, Compass, ExternalLink, Library as LibraryGlyph, Puzzle, ShieldCheck } from 'lucide-react';
 import { EmptyState, PageHero, PageHeroAction } from '@/components/instance-kit';
 import { BrowseIcon } from '@/components/browse/BrowseIcon';
 import { CuratedBadge } from '@/components/browse/BrowseContextLabels';
@@ -646,6 +646,8 @@ function CatalogResult({ reply, onInstallWithoutFrameworks, onDismiss, onOpenEnt
   // The wizard's state. This component only renders once the install is done, and a new install
   // unmounts it first, so each run starts with the wizard open.
   const [wizard, setWizard] = useState<'open' | 'closed' | 'installed'>('open');
+  // A verified file's basis and hash are collapsed: "Verified" already said the rest.
+  const [hashDetails, setHashDetails] = useState(false);
   // A manual-link question is answered in its own dialog; a card never gets one.
   if (
     reply.state === 'manual_download'
@@ -707,12 +709,32 @@ function CatalogResult({ reply, onInstallWithoutFrameworks, onDismiss, onOpenEnt
             Installed {reply.itemName} into {reply.mountPath}.
           </p>
           <div className="rounded-lg border border-border p-3" data-testid="catalog-hash">
-            <p className={outcome.tone === 'verified' ? 'font-medium text-emerald-700 dark:text-emerald-300' : 'font-medium'}>
-              {outcome.headline}
-            </p>
-            <p className="text-muted-foreground">{outcome.basis}</p>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p
+                className={outcome.tone === 'verified' ? 'flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300' : 'font-medium'}
+                data-testid="catalog-hash-headline"
+              >
+                {outcome.tone === 'verified' && <ShieldCheck className="size-4 shrink-0" aria-hidden="true" />}
+                {outcome.headline}
+              </p>
+              {outcome.tone === 'verified' && (
+                <button
+                  type="button"
+                  aria-expanded={hashDetails}
+                  onClick={() => setHashDetails((shown) => !shown)}
+                  className="text-xs font-medium text-muted-foreground underline-offset-4 hover:underline"
+                >
+                  Details
+                </button>
+              )}
+            </div>
+            {(outcome.tone !== 'verified' || hashDetails) && (
+              <p className="text-muted-foreground">{outcome.basis}</p>
+            )}
             {outcome.acceptedPast && <p className="text-amber-700 dark:text-amber-300">{outcome.acceptedPast}</p>}
-            <p className="font-mono text-xs text-muted-foreground">sha-256 {reply.hash.sha256.slice(0, 16)}…</p>
+            {(outcome.tone !== 'verified' || hashDetails) && (
+              <p className="font-mono text-xs text-muted-foreground">sha-256 {reply.hash.sha256.slice(0, 16)}…</p>
+            )}
           </div>
           {warnings.length > 0 && <ul className="space-y-1">{warnings}</ul>}
           <UnmetFrameworks unmet={reply.unmetFrameworks} onOpenEntry={onOpenEntry} installedAnyway />

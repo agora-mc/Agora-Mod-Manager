@@ -627,8 +627,15 @@ test.describe('Browse curated items', () => {
 
     await row.getByRole('button', { name: 'Install', exact: true }).click();
     await expect(page.getByTestId('catalog-placed')).toContainText('Installed SKSE64 into Data.');
-    await expect(page.getByTestId('catalog-hash')).toContainText('Verified: the file matches a hash on record.');
+    // One green line, and a check rather than a text tick.
+    const hashHeadline = page.getByTestId('catalog-hash-headline');
+    await expect(hashHeadline).toHaveText(/^Verified$/);
+    await expect(hashHeadline.locator('svg')).toHaveCount(1);
+    // The basis and the hash are behind "Details", collapsed to start with.
+    await expect(page.getByTestId('catalog-hash')).not.toContainText('GitHub published this SHA-256');
+    await page.getByTestId('catalog-hash').getByRole('button', { name: 'Details' }).click();
     await expect(page.getByTestId('catalog-hash')).toContainText('GitHub published this SHA-256');
+    await expect(page.getByTestId('catalog-hash')).toContainText('sha-256 abababababababab…');
   });
 
   test('downloads a manual_link file itself: chooses it, sees no checksum, then installs', async ({ page }) => {
@@ -866,6 +873,10 @@ test.describe('Browse curated items', () => {
     await page.getByTestId('catalog-entry').getByRole('button', { name: 'Install', exact: true }).click();
     await expect(page.getByTestId('catalog-hash')).toContainText('Not verified: no published hash');
     await expect(page.getByTestId('catalog-hash')).not.toContainText('Verified:');
+    // A warning keeps everything on show: the basis, the hash, and no Details button to hide it.
+    await expect(page.getByTestId('catalog-hash')).toContainText('no published hash; the file is recorded as it is');
+    await expect(page.getByTestId('catalog-hash')).toContainText('sha-256 cdcdcdcdcdcdcdcd');
+    await expect(page.getByTestId('catalog-hash').getByRole('button', { name: 'Details' })).toHaveCount(0);
   });
 
   test('an archive with an installer opens the FOMOD wizard for that archive', async ({ page }) => {

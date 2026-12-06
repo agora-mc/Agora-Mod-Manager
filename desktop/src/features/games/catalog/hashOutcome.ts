@@ -2,6 +2,10 @@
  * How the Library shows the hash check of an installed file. The words come from agora-core's
  * `HashReport` (the `verified` flag and the `basis` text); this only decides which headline goes
  * with them, so a file is never called verified when the core did not verify it.
+ *
+ * A verified file's headline is the whole message ("Verified", with a check and in green); the
+ * core's basis and the hash are behind the block's "Details" button. An unverified file is a
+ * warning, so its basis stays visible.
  */
 
 import type { CatalogHash, HashOrigin } from './api';
@@ -24,7 +28,7 @@ export function hashOutcome(hash: CatalogHash): HashOutcome {
   return {
     tone: hash.verified ? 'verified' : 'unverified',
     headline: hash.verified
-      ? 'Verified: the file matches a hash on record.'
+      ? 'Verified'
       : 'Not verified: no published hash checked this file.',
     basis: hash.basis,
     acceptedPast: hash.confirmedPast
