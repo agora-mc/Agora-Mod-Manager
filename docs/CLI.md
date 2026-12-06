@@ -529,7 +529,9 @@ Proton. Bottles sets `WINEPREFIX` to the bottle directory in its Wine environmen
 [Heroic launcher](https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/blob/HEAD/src/backend/launcher.ts#L1087-L1120),
 [Bottles Wine command](https://github.com/bottlesdevs/Bottles/blob/HEAD/bottles/backend/wine/winecommand.py#L787-L789).
 
-Launching through Proton or an external Wine launcher has yet to be tested on real hardware.
+Launching through an external Wine or Proton launcher such as Lutris, Heroic or Bottles has yet to
+be tested on real hardware. Launching a Steam game through Steam and Proton has: Agora no longer
+warns about that route.
 
 Every `games instance plugins` command takes `--list <id>` to name one of a game's load orders, when its plugin declares more than one. Without it, the game's first list is used.
 
