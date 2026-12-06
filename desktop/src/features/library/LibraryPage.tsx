@@ -53,6 +53,7 @@ import {
 } from './api';
 import { formatSize, plural } from './format';
 import { LibraryItemCard } from './LibraryItemCard';
+import { describeAddQueue, runAddQueue, type AddStep } from './addQueue';
 
 type LoadState =
   | { status: 'loading' }
@@ -114,7 +115,9 @@ export function LibraryPage({
   const [instanceWarnings, setInstanceWarnings] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [view, setView] = useState<LibraryView>('game');
-  const [addTarget, setAddTarget] = useState<LibraryItem | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [addingTo, setAddingTo] = useState<LibraryItem[] | null>(null);
   const [pickedInstance, setPickedInstance] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -186,30 +189,80 @@ export function LibraryPage({
     setActionError(null);
   };
 
+  // The instances every one of the chosen items can go to: an item for another game takes its
+  // instances out of the list rather than being sent somewhere it does not belong.
+  const instancesEveryItemFits = (chosen: LibraryItem[]) => {
+    const [first, ...rest] = chosen;
+    if (!first) return [];
+    return candidatesFor(first).filter((instance) => rest.every((item) =>
+      candidatesFor(item).some((candidate) => candidate.instanceId === instance.instanceId)));
+  };
+
+  const selectedItems = items.filter((item) => selectedIds.has(item.itemId));
+
+  const toggleSelectMode = () => {
+    setSelectMode((on) => !on);
+    setSelectedIds(new Set());
+    clearMessages();
+  };
+
+  const toggleSelected = (itemId: string) => {
+    setSelectedIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  };
+
   const openAdd = (item: LibraryItem) => {
-    const candidates = candidatesFor(item);
-    setAddTarget(item);
-    setPickedInstance(candidates.length === 1 ? candidates[0].instanceId : '');
+    openAddMany([item]);
+  };
+
+  // Several items go to an instance every one of them can go to, so a mod for another game is
+  // never offered; nothing is guessed from the game whose Library is open.
+  const openAddMany = (chosen: LibraryItem[]) => {
+    const shared = instancesEveryItemFits(chosen);
+    setAddingTo(chosen);
+    setPickedInstance(shared.length === 1 ? shared[0].instanceId : '');
     clearMessages();
   };
 
   const closeAdd = () => {
-    setAddTarget(null);
+    setAddingTo(null);
     setPickedInstance('');
   };
 
+  /** Add one library item to one instance, through the path a single add takes. */
+  const addItemToInstance = async (item: LibraryItem, instance: LibraryInstance): Promise<AddStep> => {
+    const outcome = await addLibraryItem(item, instance);
+    return outcome.status === 'needs_installer' ? 'needs_installer' : 'added';
+  };
+
   const confirmAdd = async () => {
-    if (!addTarget) return;
+    if (addingTo === null || addingTo.length === 0) return;
     const instance = instances.find((candidate) => candidate.instanceId === pickedInstance);
     if (!instance) return;
     setBusy('add-to-instance');
     clearMessages();
     try {
-      const outcome = await addLibraryItem(addTarget, instance);
-      if (outcome.status === 'needs_installer') {
-        setNotice(`${addTarget.name} has an installer. Open ${instance.name}'s content to answer its questions.`);
+      if (addingTo.length === 1) {
+        const item = addingTo[0];
+        const outcome = await addLibraryItem(item, instance);
+        if (outcome.status === 'needs_installer') {
+          setNotice(`${item.name} has an installer. Open ${instance.name}'s content to answer its questions.`);
+        } else {
+          setNotice(`Added ${item.name} to ${instance.name}.`);
+        }
       } else {
-        setNotice(`Added ${addTarget.name} to ${instance.name}.`);
+        // The same queue the instance's own picker uses: one item at a time, one summary line.
+        const report = await runAddQueue(addingTo, (item) => addItemToInstance(item, instance));
+        const answer = report.needsInstaller > 0
+          ? `Open ${instance.name}'s content to answer ${report.needsInstaller === 1 ? 'its questions' : 'their questions'}.`
+          : null;
+        setNotice([describeAddQueue(report), answer].filter(Boolean).join(' ') || null);
+        setSelectMode(false);
+        setSelectedIds(new Set());
       }
       closeAdd();
       await load();
@@ -434,7 +487,12 @@ Those snapshots will no longer be able to restore this item.`,
     await load();
   };
 
-  const addCandidates = addTarget ? candidatesFor(addTarget) : [];
+  const addCandidates = addingTo ? instancesEveryItemFits(addingTo) : [];
+  const addingSeveral = addingTo !== null && addingTo.length > 1;
+  // No instance can take all of them: either they are for different games, or a game they are all
+  // for has no instance yet. The two need different advice, so they say different things.
+  const addingAcrossGames = addingTo !== null
+    && new Set(addingTo.flatMap((item) => (item.gameIds.length === 0 ? [gameId] : item.gameIds))).size > 1;
   const selectedUnused = unusedSelected.size;
   const addButtons = !isMinecraft && (
     <>
@@ -526,10 +584,36 @@ Those snapshots will no longer be able to restore this item.`,
               ))}
             </div>
           )}
+          <Button
+            variant="outline"
+            aria-pressed={selectMode}
+            onClick={toggleSelectMode}
+            disabled={busy !== null}
+            className="shrink-0"
+          >
+            Select
+          </Button>
           <Button variant="outline" onClick={() => void load()} className="shrink-0">
             <RefreshCw aria-hidden="true" />
             Refresh
           </Button>
+        </div>
+      )}
+
+      {selectMode && selectedItems.length > 0 && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3"
+          data-testid="library-selection-bar"
+        >
+          <p className="text-sm font-medium">{selectedItems.length} selected</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => openAddMany(selectedItems)} disabled={busy !== null}>
+              Add to instance…
+            </Button>
+            <Button variant="outline" onClick={toggleSelectMode} disabled={busy !== null}>
+              Cancel
+            </Button>
+          </div>
         </div>
       )}
 
@@ -677,6 +761,9 @@ Those snapshots will no longer be able to restore this item.`,
                     }
                     busy={busy !== null}
                     report={reports[item.itemId]}
+                    selectMode={selectMode}
+                    selected={selectedIds.has(item.itemId)}
+                    onToggleSelect={() => toggleSelected(item.itemId)}
                     onAdd={() => openAdd(item)}
                     onCheck={(full) => void check(item, full)}
                     onRemove={() => void remove(item)}
@@ -688,15 +775,27 @@ Those snapshots will no longer be able to restore this item.`,
         </>
       )}
 
-      <Dialog open={addTarget !== null} onOpenChange={(open) => { if (!open) closeAdd(); }}>
+      <Dialog open={addingTo !== null} onOpenChange={(open) => { if (!open) closeAdd(); }}>
         <DialogContent className="w-[min(28rem,calc(100vw-2rem))]">
           <DialogHeader>
-            <DialogTitle>Add to instance</DialogTitle>
+            <DialogTitle>
+              {addingSeveral ? `Add ${addingTo?.length ?? 0} items to an instance` : 'Add to instance'}
+            </DialogTitle>
             <DialogDescription>
-              {addTarget ? `Choose an instance for ${addTarget.name}.` : ''}
+              {addingTo === null
+                ? ''
+                : addingSeveral
+                  ? `Choose an instance for the ${addingTo.length} items you selected.`
+                  : `Choose an instance for ${addingTo[0].name}.`}
             </DialogDescription>
           </DialogHeader>
-          {addCandidates.length === 0 ? (
+          {addingSeveral && addCandidates.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              {addingAcrossGames
+                ? 'These items don’t share a game. Select items for one game.'
+                : 'No matching instance yet. Create one first.'}
+            </p>
+          ) : addCandidates.length === 0 ? (
             <p className="text-sm text-muted-foreground">No matching instance yet. Create one first.</p>
           ) : (
             <>
@@ -723,7 +822,9 @@ Those snapshots will no longer be able to restore this item.`,
                   Cancel
                 </Button>
                 <Button onClick={() => void confirmAdd()} disabled={busy !== null || !pickedInstance}>
-                  {busy === 'add-to-instance' ? 'Adding…' : 'Add to instance'}
+                  {busy === 'add-to-instance'
+                    ? 'Adding…'
+                    : addingSeveral ? `Add ${addingTo?.length ?? 0} items` : 'Add to instance'}
                 </Button>
               </div>
             </>

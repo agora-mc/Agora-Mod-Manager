@@ -83,6 +83,10 @@ export interface LibraryItemCardProps {
   onAdd: () => void;
   onCheck: (full: boolean) => void;
   onRemove: () => void;
+  /** The page is picking items to add together, so the card carries a checkbox. */
+  selectMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: () => void;
 }
 
 export function LibraryItemCard({
@@ -95,6 +99,9 @@ export function LibraryItemCard({
   onAdd,
   onCheck,
   onRemove,
+  selectMode = false,
+  selected = false,
+  onToggleSelect,
 }: LibraryItemCardProps) {
   const otherGames = item.gameIds.filter((id) => id !== gameId);
   const shownPlugins = item.pluginFiles.slice(0, PLUGINS_SHOWN);
@@ -107,6 +114,16 @@ export function LibraryItemCard({
       data-testid="library-item"
     >
       <div className="flex items-start gap-3">
+        {selectMode && (
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={() => onToggleSelect?.()}
+            aria-label={`Select ${item.name}`}
+            className="mt-4"
+            disabled={busy}
+          />
+        )}
         <LibraryIcon item={item} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -171,7 +188,7 @@ export function LibraryItemCard({
             variant="outline"
             size="sm"
             onClick={onAdd}
-            disabled={busy || addDisabledReason !== null}
+            disabled={busy || selectMode || addDisabledReason !== null}
             title={addDisabledReason ?? undefined}
           >
             Add to instance…
@@ -181,7 +198,7 @@ export function LibraryItemCard({
               className="rounded-md p-2 text-muted-foreground hover:bg-accent disabled:opacity-50"
               aria-label={`More for ${item.name}`}
               title="More"
-              disabled={busy}
+              disabled={busy || selectMode}
             >
               <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
             </DropdownMenuTrigger>
