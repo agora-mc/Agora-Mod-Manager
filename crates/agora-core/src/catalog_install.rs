@@ -1561,13 +1561,41 @@ fn manual_compatibility(item: &GameCatalogItem) -> LauncherResult<&GameCompatibi
         })
 }
 
-/// The file-name pattern a `manual_link` entry expects from the file the player brings. It is what
-/// [`manual_file_name_matches`] is given, and what the Downloads folder is searched for.
-pub fn manual_asset(item: &GameCatalogItem) -> LauncherResult<&str> {
-    Ok(manual_compatibility(item)?
-        .asset
-        .as_deref()
-        .expect("filtered for an asset"))
+/// The file-name pattern of the file the player brings for one instance, chosen the way the install
+/// chooses its compatibility entry: the instance's store and version.
+///
+/// `None` when the install would refuse the instance on compatibility grounds — no readable runtime
+/// version, or no entry that matches — so the look offers nothing rather than another store's or
+/// version's build. An instance of another game is the same refusal the install gives.
+pub fn manual_asset_for_instance<'a>(
+    ctx: &Ctx,
+    item: &'a GameCatalogItem,
+    instance_id: &str,
+) -> LauncherResult<Option<&'a str>> {
+    let manifest = game_instance::get_manifest(ctx, instance_id)
+        .map_err(|e| generic("ERR_INSTANCE_NOT_FOUND", e))?;
+    if item.game != manifest.game.as_str() {
+        return Err(LauncherError::Generic {
+            code: "ERR_CATALOG_WRONG_GAME".into(),
+            message: format!(
+                "'{}' is an entry for {}, and instance '{}' is a {} instance.",
+                item.id,
+                item.game,
+                instance_id,
+                manifest.game.as_str()
+            ),
+        });
+    }
+    // The same two steps the install makes, not a second reading of them.
+    let Some(runtime) = compatibility_runtime(ctx, &manifest)? else {
+        return Ok(None);
+    };
+    match choose_compatibility(item, &runtime, false) {
+        // `choose_compatibility` answers with the index it chose in the entry's own list.
+        Ok((index, _, _)) => Ok(item.game_compatibility[index].asset.as_deref()),
+        Err(error) if error.code() == "ERR_CATALOG_NO_COMPATIBLE_ENTRY" => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether `file_name` is the file a `manual_link` entry whose pattern is `asset` names.

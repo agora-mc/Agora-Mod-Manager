@@ -97,7 +97,7 @@ export function ManualDownloadDialog({
     let cancelled = false;
     const poll = async () => {
       try {
-        const hit = await lookupManualDownload({ gameId, entryId: entry.id });
+        const hit = await lookupManualDownload({ gameId, instanceId, entryId: entry.id });
         if (!cancelled && hit) setFound(hit);
       } catch {
         // Nothing to show: the next poll asks again.
@@ -109,7 +109,7 @@ export function ManualDownloadDialog({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [open, looking, found, gameId, entry.id]);
+  }, [open, looking, found, gameId, instanceId, entry.id]);
 
   const pageUrl = entry.pageUrl ?? '';
   const host = pageHost(pageUrl);

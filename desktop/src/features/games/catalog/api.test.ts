@@ -66,20 +66,20 @@ describe('lookupManualDownload', () => {
   it('accepts the offer the desktop command really sends (fixtures/manual-download-found.json, pinned by a Rust test)', async () => {
     const reply = fixture('manual-download-found.json');
     invokeMock.mockResolvedValueOnce(reply);
-    await expect(lookupManualDownload({ gameId: 'skyrim-se', entryId: 'skse' })).resolves.toEqual(reply);
+    await expect(lookupManualDownload({ gameId: 'skyrim-se', instanceId: 'inst-1', entryId: 'skse' })).resolves.toEqual(reply);
     expect(invokeMock).toHaveBeenCalledWith('games_catalog_manual_download_lookup', {
-      request: { gameId: 'skyrim-se', entryId: 'skse' },
+      request: { gameId: 'skyrim-se', instanceId: 'inst-1', entryId: 'skse' },
     });
   });
 
   it('reads no file yet as nothing found', async () => {
     invokeMock.mockResolvedValueOnce(null);
-    await expect(lookupManualDownload({ gameId: 'skyrim-se', entryId: 'skse' })).resolves.toBeNull();
+    await expect(lookupManualDownload({ gameId: 'skyrim-se', instanceId: 'inst-1', entryId: 'skse' })).resolves.toBeNull();
   });
 
   it('rejects a reply that names no path rather than offering an install with none', async () => {
     invokeMock.mockResolvedValueOnce({ fileName: 'SKSE64-30379-2-3-1.7z', size: 10 });
-    await expect(lookupManualDownload({ gameId: 'skyrim-se', entryId: 'skse' })).rejects.toThrow(
+    await expect(lookupManualDownload({ gameId: 'skyrim-se', instanceId: 'inst-1', entryId: 'skse' })).rejects.toThrow(
       'games_catalog_manual_download_lookup did not return a file.',
     );
   });
