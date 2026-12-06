@@ -10,7 +10,6 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Check } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
@@ -710,43 +709,50 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                     const picked = !added && selectedIds.has(item.itemId);
                     const cursor = !added && item.itemId === cursorId;
                     return (
-                      <button
+                      // The row is a container, not one clickable box: the checkbox is a control of
+                      // its own, so a click on it is not swallowed by the row. `presentation` keeps
+                      // the row's own div out of the accessibility tree, leaving the option where
+                      // the listbox expects it.
+                      <div
                         key={item.itemId}
-                        type="button"
-                        role="option"
-                        aria-selected={picked}
-                        data-cursor={cursor ? 'true' : undefined}
-                        disabled={added}
-                        onClick={() => {
-                          if (!added) toggleChoice(item.itemId);
-                        }}
+                        role="presentation"
                         className={cn(
-                          'block w-full rounded-md px-2 py-1.5 text-left text-sm wrap-anywhere transition-colors',
+                          'flex items-start gap-2 rounded-md px-2 py-1.5 transition-colors',
                           added && 'text-muted-foreground',
                           picked && 'bg-accent text-accent-foreground',
                           !added && !picked && (cursor ? 'bg-accent/60' : 'hover:bg-accent'),
                         )}
                       >
-                        <span className="flex items-start gap-2">
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border',
-                              picked ? 'border-primary bg-primary text-primary-foreground' : 'border-input',
-                            )}
-                          >
-                            {picked && <Check className="h-3 w-3" />}
+                        {/* The app's checkbox (`features/library/LibraryItemCard.tsx`): a native
+                            input, so it fills from `checked` and its tick follows the theme's
+                            accent in light and dark alike. */}
+                        <input
+                          type="checkbox"
+                          checked={picked}
+                          disabled={added}
+                          onChange={() => toggleChoice(item.itemId)}
+                          aria-label={`Select ${item.name}`}
+                          className="mt-1 shrink-0"
+                        />
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={picked}
+                          data-cursor={cursor ? 'true' : undefined}
+                          disabled={added}
+                          onClick={() => {
+                            if (!added) toggleChoice(item.itemId);
+                          }}
+                          className="min-w-0 flex-1 text-left text-sm wrap-anywhere"
+                        >
+                          <span className="block" data-testid="library-choice-name">{item.name}</span>
+                          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                            {item.version && <span>{item.version}</span>}
+                            {item.sourceLabel !== '' && <span>{item.sourceLabel}</span>}
+                            {added && <span>Already added</span>}
                           </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="block" data-testid="library-choice-name">{item.name}</span>
-                            <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                              {item.version && <span>{item.version}</span>}
-                              {item.sourceLabel !== '' && <span>{item.sourceLabel}</span>}
-                              {added && <span>Already added</span>}
-                            </span>
-                          </span>
-                        </span>
-                      </button>
+                        </button>
+                      </div>
                     );
                   })}
                 </div>

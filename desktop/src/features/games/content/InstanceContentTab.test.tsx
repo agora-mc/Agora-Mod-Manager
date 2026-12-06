@@ -253,6 +253,33 @@ describe('the "Add from your library" list', () => {
     expect(screen.queryByRole('listbox', { name: PICKER })).toBeNull();
   });
 
+  it('shows a row’s checkbox checked while the row is chosen, and empty once it is not', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    mountTab();
+    await screen.findByLabelText('Search your library');
+
+    // A real checkbox, bound to the choice: the box a person clicks is the one that fills.
+    const box = screen.getByRole('checkbox', { name: 'Select alternate Start' });
+    expect(box).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).not.toBeChecked();
+
+    // Choosing the row fills its box, and only its box.
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    expect(box).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).not.toBeChecked();
+
+    // The box itself chooses and unchoses the row.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Better UI' }));
+    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add 2 to instance' })).toBeEnabled();
+    fireEvent.click(box);
+    expect(box).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
+  });
+
   it('moves the cursor with the arrow keys, toggles with Space, and adds with Enter', async () => {
     replies.games_library_list = () => libraryReply(
       libraryRow('s1', 'alternate Start', ['skyrim-se']),
