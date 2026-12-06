@@ -532,6 +532,7 @@ pub fn run() {
             mod_install::commands::check_mod_compat,
             mod_install::commands::batch_check_compat,
             commands::pick_open_file,
+            commands::pick_open_files,
             instances::commands::set_custom_instance_icon,
             instances::commands::set_custom_mod_icon,
             instances::commands::get_custom_icon,

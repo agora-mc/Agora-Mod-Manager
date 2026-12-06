@@ -8,6 +8,7 @@ import {
   formatBytes,
   listInstanceContent,
   moveInstanceContent,
+  pickArchives,
   verifyStored,
 } from './api';
 
@@ -51,6 +52,22 @@ describe('instance content calls', () => {
     invokeMock.mockResolvedValueOnce({ itemId: '0151b2a0', checked: 1, hashed: 0, problems: [] });
     await verifyStored('0151b2a0', false);
     expect(invokeMock).toHaveBeenLastCalledWith('games_content_verify', { itemId: '0151b2a0', full: false });
+  });
+
+  it('asks the several-file picker for mod archives, and keeps only real paths', async () => {
+    invokeMock.mockResolvedValueOnce(['/mods/Odin.zip', '', '/mods/Sky.7z']);
+    await expect(pickArchives()).resolves.toEqual(['/mods/Odin.zip', '/mods/Sky.7z']);
+    expect(invokeMock).toHaveBeenCalledWith('pick_open_files', {
+      title: 'Choose mod archives',
+      extensions: ['zip', '7z', 'rar'],
+    });
+  });
+
+  it('treats a cancelled several-file picker as nothing picked, and a broken reply as an error', async () => {
+    invokeMock.mockResolvedValueOnce([]);
+    await expect(pickArchives()).resolves.toEqual([]);
+    invokeMock.mockResolvedValueOnce({ path: '/mods/Odin.zip' });
+    await expect(pickArchives()).rejects.toThrow('did not return a list of files');
   });
 });
 

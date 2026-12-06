@@ -38,6 +38,26 @@ pub async fn pick_open_file(
     Ok(picked.map(|h| h.path().to_string_lossy().to_string()))
 }
 
+/// Open a native file picker for several files and return the chosen paths, or an empty list if
+/// cancelled.
+///
+/// The single-file picker returns one path, so importing a folder of archives into an instance
+/// needs a command of its own rather than a flag that would change its return type under the
+/// callers it already has.
+#[tauri::command]
+pub async fn pick_open_files(title: String, extensions: Vec<String>) -> LauncherResult<Vec<String>> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(&title);
+    if !extensions.is_empty() {
+        let exts: Vec<&str> = extensions.iter().map(|s| s.as_str()).collect();
+        dialog = dialog.add_filter("Allowed", &exts);
+    }
+    let picked = dialog.pick_files().await.unwrap_or_default();
+    Ok(picked
+        .into_iter()
+        .map(|handle| handle.path().to_string_lossy().to_string())
+        .collect())
+}
+
 /// Open a native directory picker for a launcher data root.
 #[tauri::command]
 pub async fn pick_directory(title: String) -> LauncherResult<Option<String>> {

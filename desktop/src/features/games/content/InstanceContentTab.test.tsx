@@ -118,6 +118,38 @@ function gamesError(code: string, message: string, details?: Record<string, unkn
   return { code, message, details };
 }
 
+/** The last part of a picked path, as an import names the file it read. */
+function pathName(path: unknown): string {
+  return String(path).split('/').pop() ?? '';
+}
+
+/** `games_content_add`'s reply: a stored item, whether it was new or the library had it already. */
+function storedReply(itemId: string, name: string, status: 'added' | 'existing') {
+  return {
+    status,
+    item: {
+      itemId,
+      name,
+      fileCount: 2,
+      totalSize: 1024,
+      sourceKind: 'archive',
+      sourceLabel: `Archive: ${name}`,
+      addedAtUnixMs: 1,
+      gameIds: ['skyrim-se'],
+    },
+    objectsNew: status === 'added' ? 2 : 0,
+    objectsRestored: status === 'existing' ? 2 : 0,
+    skipped: [],
+  };
+}
+
+/** The import and add commands in the order they were called. */
+function importAndAddOrder(): string[] {
+  return invokeMock.mock.calls
+    .map(([command]) => command)
+    .filter((command) => command === 'games_content_add' || command === 'games_instance_content_add');
+}
+
 describe('the "Add from your library" list', () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -617,5 +649,98 @@ describe('InstanceContentTab', () => {
       instanceId: 'inst-1',
       itemId: 'cccc3333',
     });
+  });
+});
+
+describe('importing mods on the Content tab', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    replies = {
+      games_instance_content_list: () => ({ instanceId: 'inst-1', items: [] }),
+      games_library_list: () => libraryReply(),
+      games_tools_list: () => ({ instanceId: 'inst-1', tools: [], known: [] }),
+    };
+    route();
+  });
+
+  it('imports each picked archive and then adds them one at a time', async () => {
+    replies.pick_open_files = () => ['/mods/Odin.zip', '/mods/SkyUI.7z'];
+    replies.games_content_add = (args) => storedReply(pathName(args.sourcePath), pathName(args.sourcePath), 'added');
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    expect(await screen.findByText('Added 2.')).toBeInTheDocument();
+    expect(importAndAddOrder()).toEqual([
+      'games_content_add',
+      'games_content_add',
+      'games_instance_content_add',
+      'games_instance_content_add',
+    ]);
+    expect(addedIds()).toEqual(['Odin.zip', 'SkyUI.7z']);
+  });
+
+  it('adds the library’s own copy instead of importing a file it already has', async () => {
+    replies.pick_open_files = () => ['/mods/Odin.zip'];
+    replies.games_content_add = () => storedReply('odin1111', 'Odin Patch', 'existing');
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    expect(await screen.findByText('Added 1. Odin Patch was already in your library.')).toBeInTheDocument();
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'games_content_add')).toHaveLength(1);
+    expect(addedIds()).toEqual(['odin1111']);
+  });
+
+  it('does nothing when the picker is cancelled', async () => {
+    replies.pick_open_files = () => [];
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('pick_open_files', expect.anything()));
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'games_content_add')).toHaveLength(0);
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('imports a folder through the same path', async () => {
+    replies.pick_directory = () => '/mods/SkyUI';
+    replies.games_content_add = () => storedReply('skyui999', 'SkyUI', 'added');
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByText('Import adds the files to your library and to this instance.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import a folder…' }));
+
+    expect(await screen.findByText('Added 1.')).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith('games_content_add', {
+      sourcePath: '/mods/SkyUI',
+      name: null,
+      gameId: 'skyrim-se',
+      withoutUnwritableNames: false,
+    });
+    expect(addedIds()).toEqual(['skyui999']);
+  });
+
+  it('names a file the import could not read and imports the rest', async () => {
+    replies.pick_open_files = () => ['/mods/Odin.zip', '/mods/Broken.rar'];
+    replies.games_content_add = (args) => {
+      if (pathName(args.sourcePath) === 'Broken.rar') throw new Error('the archive could not be read');
+      return storedReply(pathName(args.sourcePath), pathName(args.sourcePath), 'added');
+    };
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByRole('button', { name: 'Import mods…' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import mods…' }));
+
+    expect(await screen.findByText('Added 1. 1 failed: Broken.rar: the archive could not be read.'))
+      .toBeInTheDocument();
+    expect(addedIds()).toEqual(['Odin.zip']);
   });
 });

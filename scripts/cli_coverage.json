@@ -957,6 +957,9 @@
     "pick_open_file": {
       "gui": "file dialog"
     },
+    "pick_open_files": {
+      "gui": "file dialog, choosing several files at once"
+    },
     "ping_server": {
       "gap": "pinging a server"
     },
