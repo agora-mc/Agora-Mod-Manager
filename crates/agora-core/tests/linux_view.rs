@@ -387,7 +387,7 @@ fn ran(outcome: ViewOutcome) -> Option<ViewRun> {
 }
 
 fn run_view(fixture: &Fixture, request: &ViewRequest) -> ViewOutcome {
-    match linux_view::native().view_and_run(&fixture.ctx, &fixture.def, request) {
+    match linux_view::native().view_and_run(&fixture.ctx, &fixture.def, request, &mut |_| {}) {
         Ok(outcome) => outcome,
         Err(error) => panic!("the view failed: {error}"),
     }
@@ -426,7 +426,7 @@ fn empty_input_is_an_error_never_a_clean_result() {
         per_user_files: vec![],
     };
     let error = linux_view::native()
-        .view_and_run(&ctx, &def, &request)
+        .view_and_run(&ctx, &def, &request, &mut |_| {})
         .expect_err("a missing target is not a view");
     assert!(
         matches!(error, linux_view::ViewError::InvalidTarget(ref path) if path == &missing),
@@ -442,7 +442,7 @@ fn empty_input_is_an_error_never_a_clean_result() {
         instance_copy: tmp.path().join("missing-copy.txt"),
     }];
     let error = linux_view::native()
-        .view_and_run(&ctx, &def, &missing_copy)
+        .view_and_run(&ctx, &def, &missing_copy, &mut |_| {})
         .expect_err("a missing per-user copy is not a view");
     assert!(
         matches!(error, linux_view::ViewError::UnreadablePerUserFile(_)),
@@ -453,7 +453,7 @@ fn empty_input_is_an_error_never_a_clean_result() {
     no_program.target = target;
     no_program.command.program = PathBuf::new();
     let error = linux_view::native()
-        .view_and_run(&ctx, &def, &no_program)
+        .view_and_run(&ctx, &def, &no_program, &mut |_| {})
         .expect_err("an empty program is not a command");
     assert!(
         matches!(error, linux_view::ViewError::EmptyProgram),
@@ -819,7 +819,7 @@ fn a_symlinked_per_user_file_is_refused_before_any_mount() {
     };
 
     let error = linux_view::native()
-        .view_and_run(&fixture.ctx, &fixture.def, &request)
+        .view_and_run(&fixture.ctx, &fixture.def, &request, &mut |_| {})
         .expect_err("a symlinked per-user copy is not a plain file to bind");
     assert!(
         matches!(error, linux_view::ViewError::UnreadablePerUserFile(ref path) if path == &linked),
@@ -845,7 +845,7 @@ fn a_program_that_does_not_exist_is_a_launch_failure_not_a_run() {
         },
         per_user_files: vec![],
     };
-    match linux_view::native().view_and_run(&fixture.ctx, &fixture.def, &request) {
+    match linux_view::native().view_and_run(&fixture.ctx, &fixture.def, &request, &mut |_| {}) {
         Err(error) => {
             let text = error.to_string();
             assert!(
@@ -1023,7 +1023,7 @@ fn target_is_unchanged_outside_the_namespace() {
     let def = fixture.def.clone();
     let handle = std::thread::spawn(move || {
         linux_view::native()
-            .view_and_run(&ctx, &def, &request)
+            .view_and_run(&ctx, &def, &request, &mut |_| {})
             .expect("the view must run")
     });
 

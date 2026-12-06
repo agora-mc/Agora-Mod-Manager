@@ -1351,15 +1351,15 @@ mod tests {
             );
         }
 
-        // The old table classified 51 codes, plus one declared since. If the registry stops
+        // The old table classified 51 codes, plus two declared since. If the registry stops
         // declaring one of them the loop above cannot notice, so the count is pinned too.
         let classified = agora_core::error_code::ALL
             .iter()
             .filter(|code| pre_registry_exit_table(code.as_str()) != 1)
             .count();
         assert_eq!(
-            classified, 52,
-            "the table classifies 52 codes; the registry declares {classified} of them"
+            classified, 53,
+            "the table classifies 53 codes; the registry declares {classified} of them"
         );
 
         // A string no declaration holds is still unclassified, not a new code.
