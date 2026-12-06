@@ -133,17 +133,6 @@ const BOOT_REPLIES = {
   list_plugin_contributions: [],
   get_connectivity_status: { state: 'unknown', last_outcome_at: null },
   list_recent_play: [],
-  // The wrapper's last run. The mock platform is Windows, where the wrapper does not run, so the
-  // instance page draws nothing for it.
-  games_instance_last_wrap: {
-    supported: false,
-    at: null,
-    startedOnly: false,
-    modsApplied: true,
-    mechanism: '',
-    note: null,
-    entry: null,
-  },
 };
 
 /** Starts the app on Skyrim (its Home), then opens its Instances tab, with the given command answers. */
