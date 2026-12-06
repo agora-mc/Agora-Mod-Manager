@@ -624,3 +624,18 @@ Both switches ship **off**: `plugins_enabled` and `network_plugins_enabled`.
 game adapters. These are a separate initiative and block none of the above. The
 plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike in
 `scripts/spikes/game-support/`.
+
+## Linux tool builds (MASTER_SPEC §26)
+
+- [ ] **Generic overlay capture.** Diff the merged view before and after a run and turn changed
+  files and deletions into generated layers, including directory renames and opaque directories.
+- [ ] **Other launchers.** Use the configured Wine or Proton runner and prefix for Lutris, Heroic
+  and Bottles.
+- [ ] **Namespace refusal.** Offer a private copied deployment when the Linux view cannot mount,
+  with translated tool paths and isolated per-user files.
+- [ ] **Steam runner discovery without a prior wrap.** Follow Protontricks' compatibility mappings,
+  Steam defaults and installed runtime metadata. Check the existing prefix against the resolved
+  runner before using it.
+- [ ] **More curated tool builds.** Wire TexGen and DynDOLOD's `-o`, BodySlide's
+  `--targetdir`, SSEEdit's `-o`, and investigate Synthesis's file output and Nemesis's
+  `-stage=` behavior before enabling either.

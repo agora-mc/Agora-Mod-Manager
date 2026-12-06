@@ -467,6 +467,8 @@ pub enum LockResource {
     InstanceLocations,
     /// Serializes the pending Linux wrapper hand-off across the desktop, CLI and wrapper.
     PendingGameLaunch,
+    /// A Wine prefix shared by Steam launches and the tools that use that prefix.
+    ProtonPrefix(PathBuf),
     /// Exclusive access for per-user game files journaled swap.
     GameUserFiles(GameId, StoreId),
     /// Exclusive access while a plugin's files are swapped (install, update, rollback), so a
@@ -506,6 +508,11 @@ impl LockResource {
             LockResource::ContentStore => Ok("content-store".into()),
             LockResource::InstanceLocations => Ok("instance-locations".into()),
             LockResource::PendingGameLaunch => Ok("pending-game-launch".into()),
+            LockResource::ProtonPrefix(prefix) => {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(prefix.as_os_str().as_encoded_bytes());
+                Ok(format!("proton-prefix-{digest:x}"))
+            }
             LockResource::GameUserFiles(game, store) => {
                 app_paths::validate_path_component(game.as_str())?;
                 app_paths::validate_path_component(store.as_str())?;

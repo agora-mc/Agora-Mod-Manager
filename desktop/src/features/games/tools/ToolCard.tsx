@@ -32,7 +32,7 @@ import {
 } from './api';
 import { ToolInputsForm } from './ToolInputsForm';
 import {
-  CAPTURE_CHOICES,
+  captureChoices,
   messageOf,
   RUN_ONLY_LINE,
   runDetailLines,
@@ -126,7 +126,8 @@ export function ToolCard({
     : row.status === null ? `Build ${row.name}` : row.status === 'current' ? `Run ${row.name} again` : `Rebuild ${row.name}`;
   // A run-only tool and a tool that is not installed show no build status: there is nothing to build.
   const showStatus = !runOnly && !unavailable;
-  const helpText = CAPTURE_CHOICES.find((choice) => choice.value === capture)?.help ?? '';
+  const choices = captureChoices(typeof navigator !== 'undefined' && navigator.platform.startsWith('Linux'));
+  const helpText = choices.find((choice) => choice.value === capture)?.help ?? '';
 
   const openSwap = (refusal: string | null, why: string, costs: SwapCosts | null = null) => {
     setQuestion({ kind: 'swap', refusal, why, costs, costsError: null });
@@ -387,7 +388,7 @@ export function ToolCard({
                   className="rounded-lg border border-border bg-background px-2 py-1.5"
                   aria-describedby={`tool-capture-help-${row.toolId}`}
                 >
-                  {CAPTURE_CHOICES.map((choice) => (
+                  {choices.map((choice) => (
                     <option key={choice.value} value={choice.value}>{choice.label}</option>
                   ))}
                 </select>

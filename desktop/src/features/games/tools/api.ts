@@ -31,7 +31,7 @@ export interface ToolInput {
 }
 
 /** What captured a run that ran. */
-export type CaptureMethod = 'vfs' | 'links' | 'swap';
+export type CaptureMethod = 'vfs' | 'links' | 'swap' | 'linux_view';
 
 export interface ToolRow {
   toolId: string;
@@ -287,7 +287,7 @@ function isRunReport(value: unknown): value is RunReport {
   return isString(value.toolId)
     && isString(value.name)
     && isString(value.run)
-    && (value.capture === 'vfs' || value.capture === 'links' || value.capture === 'swap')
+    && (value.capture === 'vfs' || value.capture === 'links' || value.capture === 'swap' || value.capture === 'linux_view')
     && isNullableString(value.captureReason)
     && typeof value.promoted === 'boolean'
     && isNullableString(value.current)

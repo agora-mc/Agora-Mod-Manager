@@ -128,7 +128,24 @@ fn create_context(tmp: &TempDir, def: &GameDefinition) -> CoreContext {
         behaviours: None,
         games: vec![def.clone()],
         frameworks: vec![],
-        tools: vec![],
+        tools: def
+            .tool_ids
+            .iter()
+            .map(|id| {
+                let mut package: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../../packages/official/skyrim-se/games/package.json"
+                ))
+                .unwrap();
+                let tool = package["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|tool| tool["id"] == id.as_str())
+                    .unwrap();
+                tool["game"] = serde_json::json!(def.id.as_str());
+                serde_json::from_value(tool.take()).unwrap()
+            })
+            .collect(),
     };
     let mut builder = GameRegistry::builder();
     builder
@@ -224,11 +241,21 @@ impl Fixture {
     }
 
     fn with_source(direct: bool) -> Self {
+        Self::with_tools(direct, false)
+    }
+
+    fn with_tools(direct: bool, tools: bool) -> Self {
         let tmp = tempfile::Builder::new()
             .prefix("agora-linux-wrap-")
             .tempdir_in("/tmp")
             .expect("a Linux temp folder under /tmp");
-        let def = test_definition();
+        let mut def = test_definition();
+        if tools {
+            def.tool_ids = ["pandora", "pgpatcher"]
+                .into_iter()
+                .map(|id| agora_game_api::ToolId::new(id).unwrap())
+                .collect();
+        }
         let ctx = create_context(&tmp, &def);
         let mut install = install_fixture(&tmp, &def);
         if direct {
@@ -680,6 +707,289 @@ fn ran_or_skip(outcome: WrapOutcome) -> Option<WrapOutcome> {
         }
         other => Some(other),
     }
+}
+
+fn build_tool(
+    fixture: &Fixture,
+    id: &str,
+) -> Result<agora_core::game_tools::RunOutcome, agora_core::game_tools::ToolError> {
+    use agora_core::game_tools::{self, CaptureMode};
+    game_tools::run(
+        &fixture.ctx,
+        &fixture.instance_id,
+        fixture.ctx.games.game(&game_id()).unwrap(),
+        &agora_game_api::ToolId::new(id).unwrap(),
+        CaptureMode::Auto,
+        false,
+        &agora_core::game_launch::SystemLauncher,
+        &agora_core::event_sink::CancellationToken::new(),
+    )
+}
+
+#[test]
+fn linux_tool_requires_one_steam_wrap_before_deploying() {
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    let error = build_tool(&fixture, "pandora").unwrap_err().to_string();
+    assert!(
+        error.contains("once from Steam with Agora's launch options"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Then build Pandora Behaviour Engine again."),
+        "{error}"
+    );
+    assert!(!fixture.install.join("spawned").try_exists().unwrap());
+}
+
+#[test]
+fn linux_tool_leaves_external_pgpatcher_configuration_with_the_owner() {
+    use agora_core::game_tools::{self, CaptureMode};
+    use agora_core::game_user_tools::{self, NewUserTool};
+
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    let exe = fixture._tmp.path().join("PGPatcher.exe");
+    std::fs::write(&exe, b"external tool").unwrap();
+    let external = game_user_tools::add(
+        &fixture.ctx,
+        &fixture.instance_id,
+        NewUserTool {
+            name: "External PGPatcher".into(),
+            exe: exe.display().to_string(),
+            args: vec![],
+            output_is_mod: false,
+            output_folder: None,
+            keeps_output: true,
+        },
+    )
+    .unwrap();
+    let error = game_tools::run_user_tool(
+        &fixture.ctx,
+        &fixture.instance_id,
+        fixture.ctx.games.game(&game_id()).unwrap(),
+        &external.id,
+        CaptureMode::Auto,
+        false,
+        false,
+        &agora_core::game_launch::SystemLauncher,
+        &agora_core::event_sink::CancellationToken::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("Set the output folder in PGPatcher's own settings"),
+        "{error}"
+    );
+}
+
+fn record_proton(fixture: &Fixture, with_runtime: bool) -> Option<PathBuf> {
+    let steam = fixture._tmp.path().join("Steam");
+    let proton = steam.join("steamapps/common/Fake Proton/proton");
+    std::fs::create_dir(fixture.prefix.join("dosdevices")).unwrap();
+    std::os::unix::fs::symlink("/", fixture.prefix.join("dosdevices/z:")).unwrap();
+    script(
+        &proton,
+        r#"
+set -eu
+test "$1" = waitforexitandrun
+shift
+case "$1" in
+  */Game.bin) exit 0 ;;
+esac
+root=${STEAM_COMPAT_INSTALL_PATH:?}
+evidence=${STEAM_COMPAT_CLIENT_INSTALL_PATH:?}/evidence
+printf '%s\n' "$@" > "$evidence"
+printf '%s\n' "$SteamAppId" "$SteamGameId" "$STEAM_COMPAT_DATA_PATH" >> "$evidence"
+userfile="$STEAM_COMPAT_DATA_PATH/pfx/drive_c/users/steamuser/Documents/Saved Games/Wrap Test/config.txt"
+test "$(cat "$userfile")" = 'instance config'
+printf 'discard this too' > "$userfile"
+printf 'ignore me' > "$root/outside-output.txt"
+case "$1" in
+  */PGPatcher.exe)
+    cat "${1%/*}/cfg/settings.json" > "$evidence.json"
+    out=$(sed -n '/"output": {/,/^[[:space:]]*}/s/.*"dir": "\(Z:.*\)".*/\1/p' "$evidence.json")
+    out=$(printf '%s' "${out#Z:}" | sed 's/\\\\/\//g') ;;
+  *)
+    test "$2" = --output
+    out=$(printf '%s' "${3#Z:}" | tr '\\' '/') ;;
+esac
+test -d "$out"
+mkdir -p "$out/meshes/actors/character/behaviors"
+printf '\127\340\340\127\020\300\300\020' > "$out/meshes/actors/character/behaviors/0_master.hkx"
+if test -f "${STEAM_COMPAT_CLIENT_INSTALL_PATH}/fail"; then exit 7; fi
+"#,
+    );
+    let game = fixture.install.join("Game.bin");
+    let mut command = vec![];
+    let runtime = steam.join("steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point");
+    if with_runtime {
+        let wrapper = steam.join("ubuntu12_32/steam-launch-wrapper");
+        let reaper = steam.join("ubuntu12_32/reaper");
+        script(&wrapper, "shift\nexec \"$@\"\n");
+        script(&reaper, "shift 3\nexec \"$@\"\n");
+        script(&runtime, "shift 2\nexec \"$@\"\n");
+        command.extend([
+            wrapper.display().to_string(),
+            "--".into(),
+            reaper.display().to_string(),
+            "SteamLaunch".into(),
+            "AppId=4242".into(),
+            "--".into(),
+            runtime.display().to_string(),
+            "--verb=waitforexitandrun".into(),
+            "--".into(),
+        ]);
+    }
+    command.extend([
+        proton.display().to_string(),
+        "waitforexitandrun".into(),
+        game.display().to_string(),
+    ]);
+    fixture.pending();
+    let old: Vec<_> = [
+        "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+        "STEAM_COMPAT_DATA_PATH",
+        "STEAM_COMPAT_TOOL_PATHS",
+        "SteamAppId",
+    ]
+    .into_iter()
+    .map(|key| (key, std::env::var_os(key)))
+    .collect();
+    std::env::set_var("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam);
+    std::env::set_var("STEAM_COMPAT_DATA_PATH", fixture.prefix.parent().unwrap());
+    std::env::set_var("STEAM_COMPAT_TOOL_PATHS", proton.parent().unwrap());
+    std::env::set_var("SteamAppId", "4242");
+    let host = QuickJsHost::new();
+    let outcome = game_wrap::wrap(&fixture.ctx, &fixture.live(&[], &[], &host), &command);
+    for (key, value) in old {
+        if let Some(value) = value {
+            std::env::set_var(key, value);
+        } else {
+            std::env::remove_var(key);
+        }
+    }
+    ran_or_skip(outcome.unwrap()).map(|outcome| {
+        assert_eq!(outcome.exit_code(), 0);
+        if with_runtime {
+            std::fs::remove_file(steam.join("ubuntu12_32/steam-launch-wrapper")).unwrap();
+            std::fs::remove_file(steam.join("ubuntu12_32/reaper")).unwrap();
+        }
+        proton
+    })
+}
+
+#[test]
+fn linux_tool_reuses_steam_runtime_and_keeps_only_validated_pandora_output() {
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    let Some(proton) = record_proton(&fixture, true) else {
+        return;
+    };
+    let item = add_content_folder(
+        &fixture.ctx,
+        "Pandora",
+        &[(
+            "Data/Pandora Behaviour Engine+/Pandora Behaviour Engine+.exe",
+            b"fake tool",
+        )],
+    );
+    add_content(&fixture.ctx, &fixture.instance_id, &item, None, None).unwrap();
+    let built = build_tool(&fixture, "pandora").unwrap();
+    assert!(built.promoted, "{built:?}");
+    assert_eq!(
+        built.written,
+        ["Data/meshes/actors/character/behaviors/0_master.hkx"]
+    );
+    let evidence = std::fs::read_to_string(fixture._tmp.path().join("Steam/evidence")).unwrap();
+    assert!(evidence.contains("\n--output\nZ:\\"), "{evidence}");
+    assert!(evidence.contains("\n--tesv\nZ:\\"), "{evidence}");
+    assert!(evidence.contains("\n4242\n4242\n"), "{evidence}");
+    assert_eq!(
+        std::fs::read(&fixture.real_config).unwrap(),
+        b"player original"
+    );
+    assert_eq!(
+        std::fs::read(&fixture.instance_config).unwrap(),
+        b"instance config"
+    );
+    assert!(!fixture
+        .install
+        .join("outside-output.txt")
+        .try_exists()
+        .unwrap());
+    std::fs::write(fixture._tmp.path().join("Steam/fail"), b"").unwrap();
+    let failed = build_tool(&fixture, "pandora").unwrap();
+    assert_eq!(failed.exit_code, Some(7));
+    assert!(!failed.promoted);
+    assert_eq!(failed.current, built.current);
+    assert!(failed.offers.is_empty());
+    std::fs::remove_file(fixture._tmp.path().join("Steam/evidence")).unwrap();
+    std::env::set_var(REFUSE_OVERLAY_ENV, "1");
+    let refused = build_tool(&fixture, "pandora").unwrap_err().to_string();
+    std::env::remove_var(REFUSE_OVERLAY_ENV);
+    assert!(refused.contains(REFUSE_OVERLAY_ENV), "{refused}");
+    assert!(!fixture
+        ._tmp
+        .path()
+        .join("Steam/evidence")
+        .try_exists()
+        .unwrap());
+    let drive = fixture.prefix.join("drive_c");
+    let moved = fixture.prefix.join("renamed-drive");
+    std::fs::rename(&drive, &moved).unwrap();
+    let error = build_tool(&fixture, "pandora").unwrap_err().to_string();
+    assert!(error.contains("drive_c"), "{error}");
+    std::fs::rename(moved, drive).unwrap();
+    std::fs::remove_file(&proton).unwrap();
+    let error = build_tool(&fixture, "pandora").unwrap_err().to_string();
+    assert!(error.contains(&proton.display().to_string()), "{error}");
+}
+
+#[test]
+fn linux_tool_overlays_pgpatcher_config_with_proton_and_no_runtime() {
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    let Some(_) = record_proton(&fixture, false) else {
+        return;
+    };
+    let original = br#"{"params":{"output":{"dir":"keep this"},"custom":true}}"#;
+    let item = add_content_folder(
+        &fixture.ctx,
+        "PGPatcher",
+        &[
+            ("Data/PGPatcher/PGPatcher.exe", b"fake tool"),
+            ("Data/PGPatcher/cfg/settings.json", original),
+        ],
+    );
+    add_content(&fixture.ctx, &fixture.instance_id, &item, None, None).unwrap();
+    let built = build_tool(&fixture, "pgpatcher").unwrap();
+    assert!(built.promoted, "{built:?}");
+    let evidence =
+        std::fs::read_to_string(fixture._tmp.path().join("Steam/evidence.json")).unwrap();
+    let settings: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(
+        settings["params"]["game"]["dir"],
+        format!(
+            "Z:{}",
+            fixture.install.display().to_string().replace('/', "\\")
+        )
+    );
+    assert!(settings["params"]["output"]["dir"]
+        .as_str()
+        .unwrap()
+        .starts_with("Z:\\"));
+    assert_eq!(settings["params"]["custom"], true);
+    let source = agora_core::game_deploy::visible_file_source(
+        &fixture.ctx,
+        &fixture.instance_id,
+        &test_definition(),
+        agora_core::game_deploy::DeployMode::Virtual,
+        "Data/PGPatcher/cfg/settings.json",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(std::fs::read(source).unwrap(), original);
 }
 
 #[test]

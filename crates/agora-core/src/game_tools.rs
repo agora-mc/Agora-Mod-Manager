@@ -46,6 +46,8 @@ use crate::game_user_tools::UserTool;
 use crate::install_watch::{InstallChanges, InstallWatch};
 use crate::instance_runtime::{BusyCause, InstanceGuard, MayMutate};
 
+mod linux;
+
 /// Failed runs kept in `failed-<run>` folders, the newest first (MASTER_SPEC §26.9).
 pub const FAILED_RUNS_KEPT: usize = 3;
 /// Written paths a run reports in full; the rest are counted.
@@ -250,6 +252,22 @@ pub enum CaptureMode {
 }
 
 impl CaptureMode {
+    /// Linux uses the Steam tool runner for automatic capture.
+    fn uses_linux_view(self, linux: bool) -> Result<bool, ToolError> {
+        match (linux, self) {
+            (true, Self::Auto) => Ok(true),
+            (true, _) => Err(ToolError::Invalid(
+                "Linux tools use automatic capture. Choose Let Agora choose (--capture auto)."
+                    .into(),
+            )),
+            (false, _) => Ok(false),
+        }
+    }
+
+    pub fn validate_platform(self) -> Result<(), ToolError> {
+        self.uses_linux_view(cfg!(target_os = "linux")).map(|_| ())
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             CaptureMode::Vfs => "vfs",
@@ -271,6 +289,17 @@ impl CaptureMode {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn linux_auto_capture_selects_its_view_before_vfs_or_swap() {
+    assert!(CaptureMode::Auto.uses_linux_view(true).unwrap());
+    for choice in [CaptureMode::Vfs, CaptureMode::Swap, CaptureMode::Links] {
+        assert!(choice.uses_linux_view(true).is_err(), "{choice:?}");
+        assert!(!choice.uses_linux_view(false).unwrap());
+    }
+    assert!(!CaptureMode::Auto.uses_linux_view(false).unwrap());
+}
+
 /// What captured a run's writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -278,6 +307,7 @@ pub enum CaptureMethod {
     Vfs,
     Links,
     Swap,
+    LinuxView,
 }
 
 /// Something a tool run offers once a tool keeps failing (MASTER_SPEC §26.9, decision 3). An offer is
@@ -540,6 +570,7 @@ pub fn user_tool_definition(
             ToolOutput::GeneratedLayer
         },
         output_arg: None,
+        linux_build: None,
         output_patterns: Vec::new(),
         id,
         game: definition.id.clone(),
@@ -619,11 +650,15 @@ fn user_configured_folder(
         });
     match user.and_then(|candidate| candidate.output_folder) {
         Some(folder) if !folder.trim().is_empty() => Ok(folder),
-        _ => Err(ToolError::Invalid(format!(
-            "Set the output folder in {}'s own settings, then add {} in Your tools with that same folder.",
-            tool.name, tool.name
-        ))),
+        _ => Err(configured_folder_needed(tool)),
     }
+}
+
+fn configured_folder_needed(tool: &ToolDefinition) -> ToolError {
+    ToolError::Invalid(format!(
+        "Set the output folder in {}'s own settings, then add {} in Your tools with that same folder.",
+        tool.name, tool.name
+    ))
 }
 
 /// Lexically normalise `.` and `..` without touching the disk, so a missing folder can never hide a
@@ -3198,9 +3233,34 @@ fn run_user_inner(
     fallback: Option<&str>,
 ) -> Result<RunOutcome, ToolError> {
     let user = find_user_tool(ctx, instance_id, user_tool_id)?;
-    if let Some(known) = user.known_tool_id.as_deref() {
+    let absolute = crate::game_user_tools::is_absolute_exe(&user.exe);
+    let mut known = user.known_tool_id.clone();
+    if cfg!(target_os = "linux") && absolute && known.is_none() {
+        known = crate::game_user_tools::known_external_tool(ctx, definition, &user.exe);
+    }
+    if let Some(known) = known.as_deref() {
         if let Ok(id) = ToolId::new(known) {
             if let Some(declared) = ctx.games.tool(&definition.id, &id).cloned() {
+                if cfg!(target_os = "linux") && absolute {
+                    if matches!(
+                        &declared.output,
+                        ToolOutput::Mod {
+                            user_configured: true,
+                            ..
+                        }
+                    ) && (!user.output_is_mod
+                        || user
+                            .output_folder
+                            .as_deref()
+                            .is_none_or(|folder| folder.trim().is_empty()))
+                    {
+                        return Err(configured_folder_needed(&declared));
+                    }
+                    return Err(ToolError::Invalid(format!(
+                        "Start {} outside Agora, or install it in this instance to build it through Steam's Proton.",
+                        declared.name,
+                    )));
+                }
                 let declared = as_installed(ctx, instance_id, definition, declared);
                 return run_inner(
                     ctx,
@@ -3223,7 +3283,7 @@ fn run_user_inner(
         }
     }
     let tool = user_tool_definition(definition, &user)?;
-    let external = if crate::game_user_tools::is_absolute_exe(&user.exe) {
+    let external = if absolute {
         Some(PathBuf::from(&user.exe))
     } else {
         None
@@ -3273,6 +3333,7 @@ fn run_inner(
     scope_item: Option<&str>,
     player_authored: bool,
 ) -> Result<RunOutcome, ToolError> {
+    let linux_view = capture.uses_linux_view(cfg!(target_os = "linux"))?;
     if capture == CaptureMode::Swap && !swap_costs_acknowledged {
         return Err(ToolError::SwapNotConfirmed);
     }
@@ -3301,12 +3362,16 @@ fn run_inner(
     // into it. What the player chose is theirs; a package's literals and input defaults are not.
     let declared = declared_tool_launch(tool, &stored);
     let mut effective = tool.clone();
-    let (output_dir, configured) = match &tool.output {
-        ToolOutput::GeneratedLayer => (None, None),
-        ToolOutput::Mod {
-            folder,
-            user_configured,
-        } => {
+    let (output_dir, configured) = match (linux_view, &tool.output) {
+        (true, _) => (None, None),
+        (_, ToolOutput::GeneratedLayer) => (None, None),
+        (
+            _,
+            ToolOutput::Mod {
+                folder,
+                user_configured,
+            },
+        ) => {
             if let Some(template) = &tool.output_arg {
                 // DynDOLOD and TexGen take the folder as an argument (`-o:"[path]"`,
                 // https://dyndolod.info/Help/Command-Line-Argument). Agora gives each run its own
@@ -3381,6 +3446,17 @@ fn run_inner(
     }
 
     let tool = &effective;
+
+    if linux_view {
+        if external.is_some() || player_authored {
+            return Err(ToolError::Invalid(
+                "Linux builds currently support tools installed in the instance with a curated build recipe.".into(),
+            ));
+        }
+        return linux::run(
+            ctx, guard, definition, tool, &base, &declared, cancel, scope_item,
+        );
+    }
 
     // Decided before anything is deployed (MASTER_SPEC §26.9, decision 1). Under `auto` a virtual instance
     // runs every tool under the virtual file system; a linked or copied instance runs a tool that uses its

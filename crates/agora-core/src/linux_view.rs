@@ -213,6 +213,47 @@ pub trait LinuxView: Send + Sync {
     ) -> Result<ViewOutcome, ViewError>;
 }
 
+/// The Steam wrapper has already admitted the launch under the instance guard.
+pub(crate) fn view_and_run_locked(
+    ctx: &Ctx,
+    guard: &crate::instance_runtime::InstanceGuard,
+    definition: &GameDefinition,
+    request: &ViewRequest,
+    narrate: Narration<'_>,
+) -> Result<ViewOutcome, ViewError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::game_view(ctx, Some(guard), definition, request, narrate)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = guard;
+        native().view_and_run(ctx, definition, request, narrate)
+    }
+}
+
+/// Run a tool over the prepared farm and game's persistent writes, in a private upper.
+pub(crate) fn run_tool_view(
+    ctx: &Ctx,
+    request: &ViewRequest,
+    farm: &std::path::Path,
+    writable: &std::path::Path,
+    upper: &std::path::Path,
+    work: &std::path::Path,
+) -> Result<ViewOutcome, ViewError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::run_view(ctx, request, &[writable, farm], upper, work)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, request, farm, writable, upper, work);
+        Err(ViewError::Setup(
+            "the Linux tool view is available on Linux".into(),
+        ))
+    }
+}
+
 /// The implementation for the platform this build is for.
 pub fn native() -> &'static dyn LinuxView {
     #[cfg(target_os = "linux")]
@@ -283,64 +324,96 @@ mod linux_impl {
             request: &ViewRequest,
             narrate: Narration<'_>,
         ) -> Result<ViewOutcome, ViewError> {
-            validate(request)?;
-            // The lower layer is the instance's farm with the writable layer left out.
-            // `DeployMode::Virtual` is exactly that plan: the writable layer is shown
-            // on top by the view instead of being placed in the farm.
-            //
-            // The wrapper records its session before this call so a crash during the
-            // view is diagnosable, so the deploy must allow the session it opened
-            // itself; `wrap` already refused while any other session was live. The
-            // instance lock is still taken.
-            let outcome = crate::game_deploy::deploy_while_running(
+            game_view(ctx, None, definition, request, narrate)
+        }
+    }
+
+    pub(super) fn game_view(
+        ctx: &Ctx,
+        guard: Option<&crate::instance_runtime::InstanceGuard>,
+        definition: &GameDefinition,
+        request: &ViewRequest,
+        narrate: Narration<'_>,
+    ) -> Result<ViewOutcome, ViewError> {
+        validate(request)?;
+        // The lower layer is the instance's farm with the writable layer left out.
+        // `DeployMode::Virtual` is exactly that plan: the writable layer is shown
+        // on top by the view instead of being placed in the farm.
+        //
+        // The wrapper records its session before this call so a crash during the
+        // view is diagnosable, so the deploy must allow the session it opened
+        // itself; `wrap` already refused while any other session was live. The
+        // instance lock is still taken.
+        let outcome = match guard {
+            Some(guard) => {
+                crate::game_deploy::deploy_checked_locked::<ViewError>(
+                    ctx,
+                    guard,
+                    definition,
+                    DeployMode::Virtual,
+                    |_| Ok(()),
+                )??
+                .0
+            }
+            None => crate::game_deploy::deploy_while_running(
                 ctx,
                 &request.instance_id,
                 definition,
                 DeployMode::Virtual,
                 true,
-            )?;
-            crate::game_wrap::narrate_plugin_warnings(&outcome, narrate);
-            let lower = crate::game_deploy::deployment_dir(ctx, &request.instance_id)?
-                .ok_or_else(|| ViewError::NoDeployment(request.instance_id.clone()))?;
-            let instance_dir = ctx
-                .paths
-                .instance_dir(&request.instance_id)
-                .map_err(|e| ViewError::Setup(e.to_string()))?;
-            let upper = instance_dir.join("writable");
-            // One work folder per wrapper process. Wiping a shared one would break a concurrent
-            // tool run or a second game session that still has it mounted.
-            let work = instance_dir.join(format!("view-work.{}", std::process::id()));
-            std::fs::create_dir_all(&upper)?;
-            // Overlay needs an empty work folder. One left by a stopped view is not trusted
-            // (a half-written copy-up is not something to carry into the next run). Never follow
-            // a link here: `remove_dir_all` through it would delete a folder Agora does not own.
-            if let Ok(meta) = std::fs::symlink_metadata(&work) {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    std::fs::remove_file(&work)?;
-                } else {
-                    std::fs::remove_dir_all(&work)?;
-                }
+            )?,
+        };
+        crate::game_wrap::narrate_plugin_warnings(&outcome, narrate);
+        let lower = crate::game_deploy::deployment_dir(ctx, &request.instance_id)?
+            .ok_or_else(|| ViewError::NoDeployment(request.instance_id.clone()))?;
+        let instance_dir = ctx
+            .paths
+            .instance_dir(&request.instance_id)
+            .map_err(|e| ViewError::Setup(e.to_string()))?;
+        let upper = instance_dir.join("writable");
+        // One work folder per wrapper process. Wiping a shared one would break a concurrent
+        // tool run or a second game session that still has it mounted.
+        let work = instance_dir.join(format!("view-work.{}", std::process::id()));
+        std::fs::create_dir_all(&upper)?;
+        // Overlay needs an empty work folder. One left by a stopped view is not trusted
+        // (a half-written copy-up is not something to carry into the next run). Never follow
+        // a link here: `remove_dir_all` through it would delete a folder Agora does not own.
+        if let Ok(meta) = std::fs::symlink_metadata(&work) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                std::fs::remove_file(&work)?;
+            } else {
+                std::fs::remove_dir_all(&work)?;
             }
-            std::fs::create_dir_all(&work)?;
+        }
+        std::fs::create_dir_all(&work)?;
 
-            let refuse =
-                std::env::var_os(REFUSE_OVERLAY_ENV).is_some_and(|value| !value.is_empty());
-            let refuse_kernel =
-                std::env::var_os(REFUSE_KERNEL_OVERLAY_ENV).is_some_and(|value| !value.is_empty());
-            let prepared = Prepared::new(request, &lower, &upper, &work, refuse, refuse_kernel)?;
-            // A namespace the kernel refuses through AppArmor policy says so, instead of leaving
-            // the player with "unprivileged user namespaces are unavailable: errno 1".
-            match run_prepared(prepared) {
-                Ok(ViewOutcome::SteppedDown(step)) => Ok(ViewOutcome::SteppedDown(StepDown {
-                    reason: explain_namespace_failure(ctx, step.reason),
-                    next: step.next,
-                })),
-                Ok(ran) => Ok(ran),
-                Err(ViewError::Setup(message)) => {
-                    Err(ViewError::Setup(explain_namespace_failure(ctx, message)))
-                }
-                Err(other) => Err(other),
+        run_view(ctx, request, &[&lower], &upper, &work)
+    }
+
+    pub(super) fn run_view(
+        ctx: &Ctx,
+        request: &ViewRequest,
+        lowers: &[&Path],
+        upper: &Path,
+        work: &Path,
+    ) -> Result<ViewOutcome, ViewError> {
+        validate(request)?;
+        let refuse = std::env::var_os(REFUSE_OVERLAY_ENV).is_some_and(|value| !value.is_empty());
+        let refuse_kernel =
+            std::env::var_os(REFUSE_KERNEL_OVERLAY_ENV).is_some_and(|value| !value.is_empty());
+        let prepared = Prepared::new(request, lowers, upper, work, refuse, refuse_kernel)?;
+        // A namespace the kernel refuses through AppArmor policy says so, instead of leaving
+        // the player with "unprivileged user namespaces are unavailable: errno 1".
+        match run_prepared(prepared) {
+            Ok(ViewOutcome::SteppedDown(step)) => Ok(ViewOutcome::SteppedDown(StepDown {
+                reason: explain_namespace_failure(ctx, step.reason),
+                next: step.next,
+            })),
+            Ok(ran) => Ok(ran),
+            Err(ViewError::Setup(message)) => {
+                Err(ViewError::Setup(explain_namespace_failure(ctx, message)))
             }
+            Err(other) => Err(other),
         }
     }
 
@@ -413,21 +486,26 @@ mod linux_impl {
     impl Prepared {
         fn new(
             request: &ViewRequest,
-            lower: &Path,
+            lowers: &[&Path],
             upper: &Path,
             work: &Path,
             refuse: bool,
             refuse_kernel: bool,
         ) -> Result<Self, ViewError> {
+            let lower = lowers
+                .iter()
+                .map(|path| escaped(path))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(":");
             let kernel_data = format!(
                 "lowerdir={},upperdir={},workdir={},userxattr",
-                escaped(lower)?,
+                lower,
                 escaped(upper)?,
                 escaped(work)?
             );
             let fuse_data = format!(
                 "lowerdir={},upperdir={},workdir={}",
-                escaped(lower)?,
+                lower,
                 escaped(upper)?,
                 escaped(work)?
             );

@@ -579,6 +579,7 @@ selected runtime; `user_data` means a known user folder, resolved by Agora.
 | `launch` | launch recipe | required | How the tool runs |
 | `output` | tool output | optional | What a successful run produces; default `generated_layer` |
 | `output_arg` | string | optional | An argument such as `-o:"{output}"` that names Agora's output folder |
+| `linux_build` | object | optional | A dedicated Proton output recipe. `argument` gives the existing `flag` followed by the output folder and the game-relative `mount` where the generated files belong. `json` gives the executable-relative settings `path` and the nested JSON key lists `game` and `output`. Agora updates a copy in the run's overlay |
 | `relevant_settings` | list of strings | optional | `file:section:key` settings its output depends on |
 | `after_tools` | list of strings | optional | Tools whose output this one sits above |
 | `conflicts_with` | list of strings | optional | Tools whose output would contend with this one |

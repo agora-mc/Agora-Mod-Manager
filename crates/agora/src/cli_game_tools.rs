@@ -297,6 +297,9 @@ pub(crate) fn instance_tools_command(
                     "--capture must be auto, vfs, links or swap, not '{capture}'"
                 ))
             });
+            capture
+                .validate_platform()
+                .unwrap_or_else(|error| fail(error.to_string()));
             let cancel = agora_core::event_sink::CancellationToken::new();
             let launcher = &agora_core::game_launch::SystemLauncher;
             // `confirmed` is passed true only on the paths below that showed the swap's costs and got a yes.
@@ -590,6 +593,9 @@ pub(crate) fn print_tool_run(outcome: &agora_core::game_tools::RunOutcome) {
         }
         (agora_core::game_tools::CaptureMethod::Vfs, _) => {
             println!("Its writes were captured under the virtual file system.");
+        }
+        (agora_core::game_tools::CaptureMethod::LinuxView, _) => {
+            println!("Its output was captured from the dedicated folder through the Linux view.");
         }
         (agora_core::game_tools::CaptureMethod::Swap, _) => {
             println!(

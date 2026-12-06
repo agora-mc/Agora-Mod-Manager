@@ -1,0 +1,353 @@
+//! Build a curated tool's output with the Steam command recorded by the wrapper.
+
+use std::ffi::OsString;
+
+use agora_game_api::{LaunchValue, LinuxToolBuild};
+
+use super::*;
+use crate::linux_view::{self, CommandSpec, ViewOutcome, ViewRequest};
+use crate::wrap_log;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    ctx: &Ctx,
+    guard: &InstanceGuard,
+    definition: &GameDefinition,
+    tool: &ToolDefinition,
+    base: &BaseManifest,
+    declared: &LaunchRecipe,
+    cancel: &CancellationToken,
+    scope_item: Option<&str>,
+) -> Result<RunOutcome, ToolError> {
+    let instance_id = guard.instance_id();
+    let build = tool.linux_build.as_ref().ok_or_else(|| {
+        ToolError::Invalid(format!(
+            "{} does not have a Linux build recipe yet.",
+            tool.name
+        ))
+    })?;
+    // Linux never runs a tool in the same prefix as a live wrapper. An explicit Windows-style
+    // "run while playing" answer cannot override this check.
+    crate::instance_runtime::ensure_game_not_running(ctx, instance_id, "building tool output")
+        .map_err(ToolError::Invalid)?;
+    let runner = wrap_log::read_tool_runner(ctx, instance_id).map_err(ToolError::Invalid)?
+        .ok_or_else(|| ToolError::Invalid(format!(
+            "Start {} once from Steam with Agora's launch options, so Agora can see which Proton it uses. Then build {} again.",
+            definition.name, tool.name,
+        )))?;
+    let install = &base.source_location;
+    let prefix = runner.validate(install).map_err(|error| {
+        ToolError::Invalid(format!("{error}. Start {} from Steam with Agora's launch options to record its current Proton command.", definition.name))
+    })?;
+    let _prefix_lock = crate::game_wrap::lock_proton_prefix(ctx, &prefix)
+        .map_err(|error| ToolError::Other(error.to_string()))?;
+    let z_drive = prefix.join("dosdevices/z:");
+    let z_root = std::fs::canonicalize(&z_drive).map_err(|error| {
+        ToolError::Invalid(format!(
+            "The Proton Z: drive '{}' could not be read: {error}",
+            z_drive.display()
+        ))
+    })?;
+    if z_root != Path::new("/") {
+        return Err(ToolError::Invalid(
+            "The Proton prefix needs Z: mapped to the Linux filesystem root.".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(ToolError::Invalid("The tool build was cancelled.".into()));
+    }
+
+    game_tool_swap::recover_game(ctx, definition)?;
+    let deployed = deploy_locked(ctx, guard, definition, DeployMode::Virtual)?;
+    crate::game_wrap::narrate_plugin_warnings(&deployed, &mut |line| eprintln!("{line}"));
+    let farm = deployment_folder(base, instance_id)?;
+    let roots = LaunchRoots {
+        runtime: farm.clone(),
+        install: Some(farm.clone()),
+        base: Some(farm.clone()),
+    };
+    let launch = resolve_tool_launch(tool, &roots, None, declared, true)?;
+    let exe = mounted_path(&launch.program, &farm, install)?;
+    let cwd = mounted_path(&launch.cwd, &farm, install)?;
+    let instance_dir = ctx.paths.instance_dir(instance_id)?;
+    let temporary = tempfile::Builder::new()
+        .prefix("tool-view-")
+        .tempdir_in(&instance_dir)?;
+    let upper = temporary.path().join("upper");
+    let work = temporary.path().join("work");
+    let staging = temporary.path().join("output");
+    let writable = instance_dir.join("writable");
+    for directory in [&upper, &work, &staging, &writable] {
+        std::fs::create_dir_all(directory)?;
+    }
+    let fingerprint = input_fingerprint_scoped(ctx, instance_id, definition, tool, scope_item)?;
+    let mut args = runner.command_prefix[1..].to_vec();
+    args.push(path_text(&exe)?.into());
+    let mut tool_args = translated_args(&tool.launch, &launch.args, &farm, install)?;
+    let mod_output = match build {
+        LinuxToolBuild::Argument { flag, mount } => {
+            let output = staging.join(mount.as_str());
+            std::fs::create_dir_all(&output)?;
+            let position = tool_args
+                .iter()
+                .position(|arg| arg == flag)
+                .and_then(|index| tool_args.get_mut(index + 1))
+                .ok_or_else(|| {
+                    ToolError::Invalid(format!("{} needs an output path after {flag}.", tool.name))
+                })?;
+            *position = windows_path(&output)?;
+            None
+        }
+        LinuxToolBuild::Json { path, game, output } => {
+            let exe = launch
+                .program
+                .strip_prefix(&farm)
+                .map_err(|error| ToolError::Invalid(error.to_string()))?;
+            let relative = exe
+                .parent()
+                .expect("the tool executable has a parent")
+                .join(path.as_str());
+            let mut settings = read_settings(&writable, &farm, &relative)?;
+            set_string(&mut settings, game, windows_path(install)?)?;
+            set_string(&mut settings, output, windows_path(&staging)?)?;
+            let destination = upper.join(relative);
+            std::fs::create_dir_all(destination.parent().expect("the settings have a parent"))?;
+            std::fs::write(destination, serde_json::to_vec_pretty(&settings)?)?;
+            Some(staging.as_path())
+        }
+    };
+    args.extend(tool_args);
+    // The wrapper binds the instance copy over an existing prefix file. Use a disposable copy for
+    // tool runs, so writes to plugin lists and INIs are discarded along with the game overlay.
+    let mut mounts = crate::game_wrap::per_user_mounts(
+        ctx,
+        instance_id,
+        definition,
+        &StoreId::steam(),
+        Some(&prefix),
+    )
+    .map_err(|error| ToolError::Other(error.to_string()))?;
+    for (index, mount) in mounts.iter_mut().enumerate() {
+        let copy = temporary.path().join(format!("user-{index}"));
+        std::fs::copy(&mount.instance_copy, &copy)?;
+        mount.instance_copy = copy;
+    }
+    let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    environment.retain(|key, _| {
+        let key = key.to_string_lossy();
+        !key.starts_with("STEAM_COMPAT_")
+            && !key.starts_with("PRESSURE_VESSEL_")
+            && !matches!(
+                key.as_ref(),
+                "WINEPREFIX" | "LD_PRELOAD" | "STEAM_RUNTIME" | "SteamAppId" | "SteamGameId"
+            )
+    });
+    environment.extend(
+        launch
+            .env
+            .into_iter()
+            .map(|(key, value)| (key.into(), value)),
+    );
+    environment.extend(
+        runner
+            .launch_environment()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
+    // Pressure-vessel needs to see the dedicated output even when Agora's data folder is outside
+    // the normal home-directory mounts.
+    environment.insert(
+        "PRESSURE_VESSEL_FILESYSTEMS_RW".into(),
+        staging.as_os_str().into(),
+    );
+    let request = ViewRequest {
+        instance_id: instance_id.into(),
+        target: install.clone(),
+        command: CommandSpec {
+            program: PathBuf::from(&runner.command_prefix[0]),
+            args,
+            environment: Some(environment.into_iter().collect()),
+            working_directory: Some(cwd),
+        },
+        per_user_files: mounts,
+    };
+    let viewed = linux_view::run_tool_view(ctx, &request, &farm, &writable, &upper, &work)
+        .map_err(|error| ToolError::Other(error.to_string()))?;
+    let ran = match viewed {
+        ViewOutcome::Ran(ran) => ran,
+        ViewOutcome::SteppedDown(step) => return Err(ToolError::Other(step.reason)),
+    };
+    let exit = TreeExit {
+        code: ran.status.code(),
+        cancelled: cancel.is_cancelled(),
+        output: game_launch::CapturedOutput::default(),
+    };
+    // The output directory itself can be replaced by the process. Only admit regular files in
+    // the original location, even on a failed build kept for diagnostics.
+    check_output_tree(&staging)?;
+    let run = new_run_id();
+    let dir = tool_dir(&instance_dir, tool.id.as_str());
+    std::fs::create_dir_all(&dir)?;
+    let settled = settle_run(
+        ctx,
+        instance_id,
+        definition,
+        tool,
+        &dir,
+        &staging,
+        &fingerprint,
+        &run,
+        &exit,
+        mod_output,
+    )?;
+    Ok(outcome(
+        &tool.id,
+        tool,
+        run,
+        &exit,
+        settled,
+        CaptureMethod::LinuxView,
+        None,
+    ))
+}
+
+fn mounted_path(path: &Path, farm: &Path, install: &Path) -> Result<PathBuf, ToolError> {
+    path.strip_prefix(farm)
+        .map(|relative| install.join(relative))
+        .map_err(|_| {
+            ToolError::Invalid(format!(
+                "'{}' is outside the instance's game view.",
+                path.display()
+            ))
+        })
+}
+
+fn path_text(path: &Path) -> Result<&str, ToolError> {
+    path.to_str().ok_or_else(|| {
+        ToolError::Invalid(format!(
+            "The tool needs a UTF-8 path for '{}'.",
+            path.display()
+        ))
+    })
+}
+
+fn windows_path(path: &Path) -> Result<String, ToolError> {
+    let text = path_text(path)?;
+    if !path.is_absolute() || text.contains(['\\', ':']) {
+        return Err(ToolError::Invalid(format!(
+            "The tool cannot use '{}' as a Windows path.",
+            path.display()
+        )));
+    }
+    Ok(format!("Z:{}", text.replace('/', "\\")))
+}
+
+fn translated_args(
+    recipe: &LaunchRecipe,
+    resolved: &[OsString],
+    farm: &Path,
+    install: &Path,
+) -> Result<Vec<String>, ToolError> {
+    if recipe.arguments.len() != resolved.len() {
+        return Err(ToolError::Invalid(
+            "This Linux tool needs a fixed argument list.".into(),
+        ));
+    }
+    recipe
+        .arguments
+        .iter()
+        .zip(resolved)
+        .map(|(argument, arg)| match argument {
+            LaunchValue::Literal { .. } => Ok(path_text(Path::new(arg))?.into()),
+            LaunchValue::Path {
+                path,
+                prefix,
+                suffix,
+            } => {
+                let GamePath::Runtime { path } = path else {
+                    return Err(ToolError::Invalid(
+                        "A Linux tool path must be in the instance view.".into(),
+                    ));
+                };
+                let mounted = mounted_path(&farm.join(path.as_str()), farm, install)?;
+                Ok(format!("{prefix}{}{suffix}", windows_path(&mounted)?))
+            }
+            _ => Err(ToolError::Invalid(
+                "This Linux tool needs literal or game-relative path arguments.".into(),
+            )),
+        })
+        .collect()
+}
+
+fn read_settings(
+    writable: &Path,
+    farm: &Path,
+    relative: &Path,
+) -> Result<serde_json::Value, ToolError> {
+    for root in [writable, farm] {
+        let path = root.join(relative);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                return serde_json::from_slice(&bytes).map_err(|error| {
+                    ToolError::Invalid(format!(
+                        "Cannot read tool settings '{}': {error}",
+                        path.display()
+                    ))
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(serde_json::json!({}))
+}
+
+fn set_string(
+    settings: &mut serde_json::Value,
+    keys: &[String],
+    value: String,
+) -> Result<(), ToolError> {
+    let (last, parents) = keys
+        .split_last()
+        .ok_or_else(|| ToolError::Invalid("A tool settings field is missing.".into()))?;
+    let mut current = settings;
+    for key in parents {
+        let map = current.as_object_mut().ok_or_else(|| {
+            ToolError::Invalid(format!(
+                "Tool settings '{}' need to contain a JSON object.",
+                keys.join(".")
+            ))
+        })?;
+        current = map.entry(key).or_insert_with(|| serde_json::json!({}));
+    }
+    let map = current.as_object_mut().ok_or_else(|| {
+        ToolError::Invalid(format!(
+            "Tool settings '{}' need to contain a JSON object.",
+            keys.join(".")
+        ))
+    })?;
+    map.insert(last.clone(), serde_json::Value::String(value));
+    Ok(())
+}
+
+fn check_output_tree(path: &Path) -> Result<(), ToolError> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(ToolError::Invalid(format!(
+            "The tool output '{}' must be a directory.",
+            path.display()
+        )));
+    }
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            check_output_tree(&entry.path())?;
+        } else if !kind.is_file() {
+            return Err(ToolError::Invalid(format!(
+                "The tool output '{}' is not a regular file.",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
