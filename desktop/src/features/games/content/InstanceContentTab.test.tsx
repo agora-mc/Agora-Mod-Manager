@@ -216,7 +216,7 @@ describe('the "Add from your library" list', () => {
     expect(addChoiceNames()).toEqual(['Skyrim Sewers', 'SkyUI']);
   });
 
-  it('matches the version and the source a row shows, as well as its name', async () => {
+  it('still matches the version and the source, which the row no longer shows', async () => {
     replies.games_library_list = () => libraryReply(
       libraryRow('s1', 'SkyUI', ['skyrim-se'], { version: '6.2.1', sourceLabel: 'Archive: ui.7z' }),
       libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: '1.4.2', sourceLabel: 'Archive: camera.7z' }),
@@ -229,21 +229,6 @@ describe('the "Add from your library" list', () => {
     expect(addChoiceNames()).toEqual(['Enhanced Camera']);
   });
 
-  it('shows each row’s version and kind, muted, when the row has them', async () => {
-    replies.games_library_list = () => libraryReply(
-      libraryRow('s1', 'SkyUI', ['skyrim-se'], { version: '6.2.1' }),
-      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: null }),
-    );
-    mountTab();
-    const withVersion = await screen.findByRole('option', { name: /^SkyUI/ });
-    const line = within(withVersion).getByText('6.2.1');
-    expect(line.parentElement).toHaveClass('text-muted-foreground');
-    expect(within(withVersion).getByText('Archive: sky.7z')).toBeInTheDocument();
-    const withoutVersion = screen.getByRole('option', { name: /^Enhanced Camera/ });
-    expect(within(withoutVersion).queryByText('null')).toBeNull();
-    expect(within(withoutVersion).getByText('Archive: sky.7z')).toBeInTheDocument();
-  });
-
   it('says nothing matches rather than showing an empty box', async () => {
     replies.games_library_list = () => libraryReply(libraryRow('s1', 'SkyUI', ['skyrim-se']));
     mountTab();
@@ -251,6 +236,53 @@ describe('the "Add from your library" list', () => {
     fireEvent.change(search, { target: { value: 'zzz' } });
     expect(screen.getByText('Nothing in your library matches “zzz”.')).toBeInTheDocument();
     expect(screen.queryByRole('listbox', { name: PICKER })).toBeNull();
+  });
+
+  it('shows an item’s saved description in place of the version, and no line when there is none', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se'], {
+        description: 'The modern Skyrim interface, rebuilt from the ground up.',
+        version: '6.2.1',
+        sourceLabel: 'Archive: ui.7z',
+      }),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { version: '1.4.2' }),
+    );
+    mountTab();
+
+    const withDescription = await screen.findByRole('option', { name: /^SkyUI/ });
+    const line = within(withDescription).getByText('The modern Skyrim interface, rebuilt from the ground up.');
+    // Muted, one line with an ellipsis, and the whole text on hover.
+    expect(line).toHaveClass('text-muted-foreground', 'truncate');
+    expect(line).toHaveAttribute('title', 'The modern Skyrim interface, rebuilt from the ground up.');
+    // The old second line repeated the name: it is gone, and so are the version and the source.
+    expect(within(withDescription).queryByText('6.2.1')).toBeNull();
+    expect(within(withDescription).queryByText('Archive: ui.7z')).toBeNull();
+
+    // No saved description means one line only: the name, and nothing pretending to be a second.
+    const withoutDescription = screen.getByRole('option', { name: /^Enhanced Camera/ });
+    expect(withoutDescription.childElementCount).toBe(1);
+    expect(withoutDescription).toHaveTextContent(/^Enhanced Camera$/);
+  });
+
+  it('keeps “Already added” on the row’s first line, beside the name', async () => {
+    replies.games_instance_content_list = () => ({ instanceId: 'inst-1', items: [rowA] });
+    replies.games_library_list = () => libraryReply(
+      libraryRow('aaaa1111', 'Odin Patch', ['skyrim-se'], { description: null }),
+      libraryRow('cccc3333', 'Sky Mod', ['skyrim-se'], { description: 'A bigger sky.' }),
+    );
+    mountTab();
+    await screen.findByLabelText('Search your library');
+
+    const added = await screen.findByRole('option', { name: /^Odin Patch/ });
+    const badge = within(added).getByText('Already added');
+    // The first line holds the name and the badge together; the row has no second line.
+    expect(badge.parentElement).toBe(within(added).getByTestId('library-choice-name').parentElement);
+    expect(added.childElementCount).toBe(1);
+
+    // A row that can still be added carries a description and no badge.
+    const offered = screen.getByRole('option', { name: /^Sky Mod/ });
+    expect(within(offered).queryByText('Already added')).toBeNull();
+    expect(within(offered).getByText('A bigger sky.')).toBeInTheDocument();
   });
 
   it('shows a row’s checkbox checked while the row is chosen, and empty once it is not', async () => {

@@ -10,6 +10,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
@@ -708,6 +709,10 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                     const added = inInstance.has(item.itemId);
                     const picked = !added && selectedIds.has(item.itemId);
                     const cursor = !added && item.itemId === cursorId;
+                    // The description the Library saved, if it saved one: no item invents text.
+                    const description = typeof item.description === 'string' && item.description.trim() !== ''
+                      ? item.description
+                      : null;
                     return (
                       // The row is a container, not one clickable box: the checkbox is a control of
                       // its own, so a click on it is not swallowed by the row. `presentation` keeps
@@ -745,12 +750,22 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                           }}
                           className="min-w-0 flex-1 text-left text-sm wrap-anywhere"
                         >
-                          <span className="block" data-testid="library-choice-name">{item.name}</span>
-                          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                            {item.version && <span>{item.version}</span>}
-                            {item.sourceLabel !== '' && <span>{item.sourceLabel}</span>}
-                            {added && <span>Already added</span>}
+                          <span className="flex flex-wrap items-center gap-2">
+                            <span className="block" data-testid="library-choice-name">{item.name}</span>
+                            {added && (
+                              <Badge variant="outline" className="font-normal text-muted-foreground">
+                                Already added
+                              </Badge>
+                            )}
                           </span>
+                          {description !== null && (
+                            <span
+                              className="mt-0.5 block truncate text-xs text-muted-foreground"
+                              title={description}
+                            >
+                              {description}
+                            </span>
+                          )}
                         </button>
                       </div>
                     );
