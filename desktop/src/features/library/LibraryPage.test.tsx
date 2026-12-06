@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
@@ -11,6 +12,7 @@ vi.mock('@/features/downloads/useNewDownloads', () => ({
 
 import { LibraryPage } from './LibraryPage';
 import { ConfirmProvider } from '@/components/ui/confirm';
+import { requestLibraryItem, takeLibraryItemRequest } from '@/lib/libraryItemRequest';
 
 const first = {
   itemId: 'a'.repeat(64),
@@ -712,6 +714,75 @@ describe('items that cannot go to one instance together', () => {
     expect(await screen.findByText('These items don’t share a game. Select items for one game.'))
       .toBeInTheDocument();
     expect(screen.queryByLabelText('Target instance')).toBeNull();
+  });
+});
+
+describe('an item an instance picker asked to see', () => {
+  /** jsdom does not scroll; the call itself is what the page promises. */
+  let scrolled: Element[];
+
+  beforeEach(() => {
+    scrolled = [];
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: function scrollIntoView(this: HTMLElement) {
+        scrolled.push(this);
+      },
+    });
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  });
+
+  const cardFor = (itemId: string) =>
+    screen.getAllByTestId('library-item').find((card) => card.getAttribute('data-item-id') === itemId);
+
+  it('scrolls to its card and rings it for a moment, then stops', async () => {
+    requestLibraryItem('minecraft', second.itemId);
+    render(<LibraryPage />);
+    await screen.findByText('A saved description.');
+
+    const card = await waitFor(() => {
+      const found = cardFor(second.itemId);
+      expect(found).toHaveAttribute('data-highlighted', 'true');
+      return found as HTMLElement;
+    });
+    expect(scrolled).toEqual([card]);
+    // No other card is ringed: the answer is for one item.
+    expect(screen.getAllByTestId('library-item').filter((row) => row.getAttribute('data-highlighted') === 'true'))
+      .toHaveLength(1);
+
+    // The ring is a passing answer to the click, not a lasting mark.
+    await waitFor(
+      () => expect(cardFor(second.itemId)).not.toHaveAttribute('data-highlighted'),
+      { timeout: 4000 },
+    );
+    // Asked once: coming back to the page does not scroll and ring it again.
+    expect(takeLibraryItemRequest('minecraft')).toBeNull();
+  });
+
+  it('shows a card the current filter hides, rather than doing nothing', async () => {
+    requestLibraryItem('minecraft', untied.itemId);
+    render(<LibraryPage />);
+    await screen.findByText('A saved description.');
+
+    // The item is tied to no game, so the page switches to that filter to show its card.
+    await waitFor(() => expect(cardFor(untied.itemId)).toHaveAttribute('data-highlighted', 'true'));
+    expect(screen.getByRole('button', { name: /Not tied to a game/ })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('does nothing visible for an id this Library does not show', async () => {
+    requestLibraryItem('minecraft', 'f'.repeat(64));
+    render(<LibraryPage />);
+    await screen.findByText('A saved description.');
+
+    expect(screen.getAllByTestId('library-item').every((card) => card.getAttribute('data-highlighted') === null))
+      .toBe(true);
+    expect(scrolled).toEqual([]);
+    // Nothing is left waiting: the next visit shows the page as it always is.
+    expect(takeLibraryItemRequest('minecraft')).toBeNull();
   });
 });
 

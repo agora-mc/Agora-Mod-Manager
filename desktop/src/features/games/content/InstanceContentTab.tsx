@@ -10,8 +10,10 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Library } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import {
@@ -61,6 +63,11 @@ export interface InstanceContentTabProps {
   /** The game the instance belongs to. The instance's own record says which game it is. */
   gameId: string;
   instanceId: string;
+  /**
+   * Show one item's card on this game's Library page. The Library page owns the scroll and the
+   * ring; getting there is the shell's job, so the tab only asks.
+   */
+  onOpenLibrary?: (itemId: string) => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -94,7 +101,7 @@ function addedNotice(outcome: Extract<InstanceAddOutcome, { status: 'added' }>, 
     : `Added ${name}.`;
 }
 
-export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabProps) {
+export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: InstanceContentTabProps) {
   const { confirm } = useConfirm();
   const [content, setContent] = useState<InstanceContentList | null>(null);
   const [contentError, setContentError] = useState<string | null>(null);
@@ -714,10 +721,10 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                       ? item.description
                       : null;
                     return (
-                      // The row is a container, not one clickable box: the checkbox is a control of
-                      // its own, so a click on it is not swallowed by the row. `presentation` keeps
-                      // the row's own div out of the accessibility tree, leaving the option where
-                      // the listbox expects it.
+                      // The row is a container, not one clickable box: the checkbox and the
+                      // "View in library" button are controls of their own, so a click lands on
+                      // the one it was aimed at. `presentation` keeps the row's own div out of the
+                      // accessibility tree, leaving the option where the listbox expects it.
                       <div
                         key={item.itemId}
                         role="presentation"
@@ -730,13 +737,15 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                       >
                         {/* The app's checkbox (`features/library/LibraryItemCard.tsx`): a native
                             input, so it fills from `checked` and its tick follows the theme's
-                            accent in light and dark alike. */}
+                            accent in light and dark alike. The row's own button is the keyboard
+                            control (Space toggles it), so this repeats no stop in the tab order. */}
                         <input
                           type="checkbox"
                           checked={picked}
                           disabled={added}
                           onChange={() => toggleChoice(item.itemId)}
                           aria-label={`Select ${item.name}`}
+                          tabIndex={-1}
                           className="mt-1 shrink-0"
                         />
                         <button
@@ -767,6 +776,24 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                             </span>
                           )}
                         </button>
+                        {/* Beside the option, never inside it: opening the card is not choosing
+                            the row, so a click here must not toggle the choice. Shown only when
+                            there is somewhere to open it: no dead button. */}
+                        {onOpenLibrary !== undefined && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label="View in library"
+                                onClick={() => onOpenLibrary(item.itemId)}
+                                className="shrink-0 rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+                              >
+                                <Library className="h-4 w-4" aria-hidden="true" />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent>View in library</TooltipContent>
+                          </Tooltip>
+                        )}
                       </div>
                     );
                   })}

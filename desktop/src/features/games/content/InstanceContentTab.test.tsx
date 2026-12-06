@@ -6,6 +6,7 @@ const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import { ConfirmProvider } from '@/components/ui/confirm';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { InstanceContentTab } from './InstanceContentTab';
 
 /** Replies by command name. A function is called with the command's arguments. */
@@ -73,10 +74,13 @@ function libraryReply(...items: unknown[]) {
   return { items, damaged: [], warnings: [] };
 }
 
-function mountTab() {
+/** The tab, with the tooltip host the app gives it (a row carries one on "View in library"). */
+function mountTab(props: { onOpenLibrary?: (itemId: string) => void } = {}) {
   return render(
     <ConfirmProvider>
-      <InstanceContentTab gameId="skyrim-se" instanceId="inst-1" />
+      <TooltipProvider delayDuration={0}>
+        <InstanceContentTab gameId="skyrim-se" instanceId="inst-1" {...props} />
+      </TooltipProvider>
     </ConfirmProvider>,
   );
 }
@@ -180,7 +184,9 @@ describe('the "Add from your library" list', () => {
     );
     render(
       <ConfirmProvider>
-        <InstanceContentTab gameId="minecraft" instanceId="inst-1" />
+        <TooltipProvider delayDuration={0}>
+          <InstanceContentTab gameId="minecraft" instanceId="inst-1" />
+        </TooltipProvider>
       </ConfirmProvider>,
     );
     await screen.findByLabelText('Search your library');
@@ -283,6 +289,27 @@ describe('the "Add from your library" list', () => {
     const offered = screen.getByRole('option', { name: /^Sky Mod/ });
     expect(within(offered).queryByText('Already added')).toBeNull();
     expect(within(offered).getByText('A bigger sky.')).toBeInTheDocument();
+  });
+
+  it('opens a row’s card in the Library without choosing the row', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    const onOpenLibrary = vi.fn();
+    mountTab({ onOpenLibrary });
+    await screen.findByLabelText('Search your library');
+
+    const [firstView] = screen.getAllByRole('button', { name: 'View in library' });
+    expect(screen.getAllByRole('button', { name: 'View in library' })).toHaveLength(2);
+    fireEvent.click(firstView);
+
+    // It asks the shell for this item's card, and only that: the row is still not chosen, so Add
+    // has nothing to add.
+    expect(onOpenLibrary).toHaveBeenCalledWith('s1');
+    expect(onOpenLibrary).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('checkbox', { name: 'Select alternate Start' })).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
   });
 
   it('shows a row’s checkbox checked while the row is chosen, and empty once it is not', async () => {
