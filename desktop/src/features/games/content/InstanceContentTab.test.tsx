@@ -93,6 +93,31 @@ function addChoiceNames(): string[] {
   return screen.getAllByTestId('library-choice-name').map((node) => node.textContent ?? '');
 }
 
+/** `games_instance_content_add`'s reply for an item the game's rules could place. */
+function addedReply(itemId: unknown) {
+  return {
+    status: 'added',
+    itemId,
+    layerId: `content:${String(itemId)}`,
+    mountPath: 'Data',
+    sourcePath: '',
+    placementReason: null,
+    thunderstore: null,
+  };
+}
+
+/** The items added to the instance, in the order the add command was called for them. */
+function addedIds(): string[] {
+  return invokeMock.mock.calls
+    .filter(([command]) => command === 'games_instance_content_add')
+    .map(([, args]) => (args as { itemId: string }).itemId);
+}
+
+/** A refusal as the core sends one. */
+function gamesError(code: string, message: string, details?: Record<string, unknown>) {
+  return { code, message, details };
+}
+
 describe('the "Add from your library" list', () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -187,32 +212,30 @@ describe('the "Add from your library" list', () => {
     expect(screen.queryByRole('listbox', { name: PICKER })).toBeNull();
   });
 
-  it('moves through the rows with the arrow keys, selects with Enter, and adds the selected row', async () => {
+  it('moves the cursor with the arrow keys, toggles with Space, and adds with Enter', async () => {
     replies.games_library_list = () => libraryReply(
       libraryRow('s1', 'alternate Start', ['skyrim-se']),
       libraryRow('s2', 'Better UI', ['skyrim-se']),
     );
-    replies.games_instance_content_add = (args) => ({
-      status: 'added',
-      itemId: args.itemId,
-      layerId: `content:${String(args.itemId)}`,
-      mountPath: 'Data',
-      sourcePath: '',
-      placementReason: null,
-      thunderstore: null,
-    });
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
     mountTab();
     const search = await screen.findByLabelText('Search your library');
     expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
 
-    fireEvent.keyDown(search, { key: 'Enter' });
+    // Before the arrows are used, a space is a space: the search box is a text field.
+    fireEvent.keyDown(search, { key: ' ' });
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    expect(addChoices()[0]).toHaveAttribute('data-cursor', 'true');
+    fireEvent.keyDown(search, { key: ' ' });
     expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
     fireEvent.keyDown(search, { key: 'ArrowDown' });
-    expect(addChoices()[1]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[1]).toHaveAttribute('data-cursor', 'true');
     fireEvent.keyDown(search, { key: 'ArrowUp' });
-    expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[0]).toHaveAttribute('data-cursor', 'true');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add to instance' }));
+    fireEvent.keyDown(search, { key: 'Enter' });
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('games_instance_content_add', {
       instanceId: 'inst-1',
       itemId: 's1',
@@ -227,9 +250,9 @@ describe('the "Add from your library" list', () => {
     mountTab();
     const search = await screen.findByLabelText('Search your library');
     fireEvent.keyDown(search, { key: 'ArrowUp' });
-    expect(addChoices()[1]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[1]).toHaveAttribute('data-cursor', 'true');
     fireEvent.keyDown(search, { key: 'ArrowDown' });
-    expect(addChoices()[0]).toHaveAttribute('aria-selected', 'true');
+    expect(addChoices()[0]).toHaveAttribute('data-cursor', 'true');
   });
 
   it('forgets a selection the new search text hides, so Add cannot add an unseen item', async () => {
@@ -243,6 +266,149 @@ describe('the "Add from your library" list', () => {
     expect(screen.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
     fireEvent.change(search, { target: { value: 'camera' } });
     expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
+  });
+
+  it('adds every chosen row in the order shown, and says once what it did', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Better UI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByLabelText('Search your library');
+
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('option', { name: /^Better UI/ }));
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['true', 'true']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2 to instance' }));
+
+    expect(await screen.findByText('Added 2.')).toBeInTheDocument();
+    expect(addedIds()).toEqual(['s1', 's2']);
+  });
+
+  it('keeps the single item’s own line when only one row is chosen', async () => {
+    replies.games_library_list = () => libraryReply(libraryRow('s1', 'alternate Start', ['skyrim-se']));
+    replies.games_instance_content_add = (args) => addedReply(args.itemId);
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to instance' }));
+    expect(await screen.findByText('Added alternate Start.')).toBeInTheDocument();
+  });
+
+  it('opens the installer in the middle of the queue and carries on once it is closed', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('f2', 'Enhanced Installer', ['skyrim-se']),
+      libraryRow('s3', 'SkyUI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => (args.itemId === 'f2'
+      ? { status: 'needs_installer', itemId: 'f2', reason: 'it has a fomod installer', topLevel: ['fomod'] }
+      : addedReply(args.itemId));
+    replies.games_fomod_show = () => ({
+      installer: {
+        itemId: 'f2',
+        title: 'Sky Installer',
+        author: null,
+        version: null,
+        description: null,
+        requires: null,
+        alwaysInstalledCount: 0,
+        conditionalInstallCount: 0,
+        steps: [],
+      },
+      suggestedChoices: [],
+    });
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    for (const name of [/^alternate Start/, /^Enhanced Installer/, /^SkyUI/]) {
+      fireEvent.click(screen.getByRole('option', { name }));
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add 3 to instance' }));
+
+    const wizard = await screen.findByTestId('fomod-wizard');
+    // The queue stopped at the installer's questions: the item after it has not been added yet.
+    expect(addedIds()).toEqual(['s1', 'f2']);
+
+    fireEvent.click(within(wizard).getByRole('button', { name: 'Close' }));
+
+    await waitFor(() => expect(addedIds()).toEqual(['s1', 'f2', 's3']));
+    expect(await screen.findByText('Added 2. 1 needs its installer answered.')).toBeInTheDocument();
+  });
+
+  it('selects all of the rows the search leaves, and Clear drops them', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'SkyUI', ['skyrim-se'], { sourceLabel: 'Archive: ui.7z' }),
+      libraryRow('s2', 'Enhanced Camera', ['skyrim-se'], { sourceLabel: 'Archive: camera.7z' }),
+      libraryRow('s3', 'Skyrim Sewers', ['skyrim-se'], { sourceLabel: 'Archive: sewers.7z' }),
+    );
+    mountTab();
+    const search = await screen.findByLabelText('Search your library');
+    fireEvent.change(search, { target: { value: 'sky' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select all shown' }));
+
+    expect(addChoiceNames()).toEqual(['Skyrim Sewers', 'SkyUI']);
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['true', 'true']);
+    expect(screen.getByRole('button', { name: 'Add 2 to instance' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
+    expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
+  });
+
+  it('names the item that failed and adds the rest', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('s2', 'Broken Mod', ['skyrim-se']),
+      libraryRow('s3', 'SkyUI', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => {
+      if (args.itemId === 's2') throw new Error('the archive could not be read');
+      return addedReply(args.itemId);
+    };
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    for (const name of [/^alternate Start/, /^Broken Mod/, /^SkyUI/]) {
+      fireEvent.click(screen.getByRole('option', { name }));
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Add 3 to instance' }));
+
+    expect(await screen.findByText('Added 2. 1 failed: Broken Mod: the archive could not be read.'))
+      .toBeInTheDocument();
+    expect(addedIds()).toEqual(['s1', 's2', 's3']);
+  });
+
+  it('shows the placement note for the item that needs it and then carries on', async () => {
+    replies.games_library_list = () => libraryReply(
+      libraryRow('s1', 'alternate Start', ['skyrim-se']),
+      libraryRow('u1', 'Loose Files', ['skyrim-se']),
+    );
+    replies.games_instance_content_add = (args) => {
+      if (args.itemId === 'u1') {
+        throw gamesError('placement_unknown', 'nothing says where Loose.esp goes', {
+          topLevel: ['Loose.esp'],
+          note: 'The archive has no Data folder and no plugin file.',
+        });
+      }
+      return addedReply(args.itemId);
+    };
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
+    fireEvent.click(screen.getByRole('option', { name: /^Loose Files/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2 to instance' }));
+
+    const dialog = await screen.findByTestId('placement-unknown');
+    expect(dialog).toHaveTextContent('The archive has no Data folder and no plugin file.');
+    // The note's own Close button, not the dialog's X: either one lets the queue carry on.
+    fireEvent.click(within(dialog).getAllByRole('button', { name: 'Close' })[0]);
+
+    expect(await screen.findByText(
+      'Added 1. 1 failed: Loose Files: The archive has no Data folder and no plugin file.',
+    )).toBeInTheDocument();
   });
 });
 

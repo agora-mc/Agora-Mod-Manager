@@ -176,6 +176,22 @@ export const pickArchive = () => invoke<string | null>('pick_open_file', {
   extensions: ['zip', '7z', 'rar'],
 });
 
+/**
+ * Ask the user for several archives at once (empty if they cancel). The single-file picker cannot
+ * return more than one path, so this is its own command; a reply that is not a list of paths is an
+ * error rather than "they picked nothing".
+ */
+export async function pickArchives(): Promise<string[]> {
+  const reply: unknown = await invoke<unknown>('pick_open_files', {
+    title: 'Choose mod archives',
+    extensions: ['zip', '7z', 'rar'],
+  });
+  if (!Array.isArray(reply) || reply.some((path) => typeof path !== 'string')) {
+    throw new Error('pick_open_files did not return a list of files.');
+  }
+  return (reply as string[]).filter((path) => path.trim() !== '');
+}
+
 /** Ask the user for a folder (null if they cancel). Uses the app's existing picker command. */
 export const pickFolder = () => invoke<string | null>('pick_directory', { title: 'Choose a mod folder' });
 
