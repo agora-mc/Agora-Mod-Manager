@@ -639,3 +639,7 @@ plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike 
 - [ ] **More curated tool builds.** Wire TexGen and DynDOLOD's `-o`, BodySlide's
   `--targetdir`, SSEEdit's `-o`, and investigate Synthesis's file output and Nemesis's
   `-stage=` behavior before enabling either.
+- [ ] **AppImage on Ubuntu 24.04+.** The AppImage runs from a `/tmp` mount whose path changes every
+  run, so no fixed AppArmor `@{exec_path}` covers it and the Linux view is refused there. Covering it
+  needs the app to install a profile for its own path with the user's consent (pkexec), or a stable
+  helper binary the profile can name.

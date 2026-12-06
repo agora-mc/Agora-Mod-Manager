@@ -369,6 +369,21 @@ jobs:
             echo "::error::The .deb does not install usr/bin/agora at version ${TAG#v}."
             exit 1
           }
+          # Ubuntu 24.04 and later refuse the Linux view's user namespace to a program without
+          # its own AppArmor profile, so the package ships one and loads it after installing.
+          PROFILE="$EXTRACTED/etc/apparmor.d/agora"
+          test -f "$PROFILE" || {
+            echo "::error::The .deb does not install /etc/apparmor.d/agora."
+            exit 1
+          }
+          grep -q 'agora-desktop' "$PROFILE" || {
+            echo "::error::The installed AppArmor profile does not name agora-desktop."
+            exit 1
+          }
+          dpkg-deb -I "$DEB" postinst | grep -q 'apparmor_parser -r' || {
+            echo "::error::The .deb postinst does not load the AppArmor profile."
+            exit 1
+          }
 
   # ------------------------------------------------------------------
   # Build CLI

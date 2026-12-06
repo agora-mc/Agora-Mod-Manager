@@ -13,3 +13,7 @@ crates/*/tests/crash_fixtures/** -text
 # Loader fixtures are upstream files kept byte for byte; a CRLF checkout would
 # hand the loader install tests a file upstream never published.
 crates/agora-game-minecraft/tests/fixtures/** -text
+
+# The AppArmor profile and the maintainer scripts are read by the Linux package
+# managers, and a CRLF `#!/bin/sh` script does not run there. Keep them LF.
+packaging/linux/** text eol=lf

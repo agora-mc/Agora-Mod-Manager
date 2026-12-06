@@ -142,7 +142,12 @@ pub const APPARMOR_USERNS_SYSCTL: &str = "/proc/sys/kernel/apparmor_restrict_unp
 /// What the player is told when the namespace Agora's Linux view needs is denied by Ubuntu's
 /// AppArmor policy. A program without a profile of its own gets no mount rights in a user
 /// namespace, and the game then runs without the instance's content.
-pub const APPARMOR_BLOCKED: &str = "Ubuntu's AppArmor blocks the user namespace Agora's Linux view needs. Install Agora's AppArmor profile (see docs/CLI.md, Linux setup) and launch again.";
+///
+/// The steps are the ones that work from an installed package, which is where the desktop app and
+/// the CLI both come from: the `.deb` and `.rpm` install the profile at `/etc/apparmor.d/agora`
+/// (`packaging/linux/apparmor/agora`, loaded by `load-profile.sh`), so reinstalling the package
+/// restores it and `apparmor_parser -r` loads it without one.
+pub const APPARMOR_BLOCKED: &str = "Ubuntu's AppArmor blocks the user namespace Agora's Linux view needs. Reinstall Agora's package, or load its profile: sudo apparmor_parser -r /etc/apparmor.d/agora (see docs/CLI.md, Linux setup).";
 
 /// Whether this host's kernel refuses unprivileged user namespaces through AppArmor.
 ///

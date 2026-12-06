@@ -442,22 +442,41 @@ of its own gets no mount rights in a user namespace. Without the profile below, 
 with a permission error and Agora runs the game from linked files instead of the view — which still
 works, but the wrapper cannot bind the instance's per-user files inside the namespace, so it
 refuses a shortcut or external-launcher run that needs them. Agora names this cause in the wrap log,
-in the step-down message and on the instance's last-launch line. Install the profile once:
+in the step-down message and on the instance's last-launch line.
+
+The Linux packages install the profile as `/etc/apparmor.d/agora` and load it after installing (and
+unload it when the package is removed), so a package install needs nothing from you. It covers both
+programs a package installs: `/usr/bin/agora-desktop`, the desktop app, which makes the namespace in
+its own process when you build a tool from the app, and `/usr/bin/agora`, the CLI beside it. If the
+namespace is still refused, reinstalling the package restores the profile; you can load it yourself
+too:
 
 ```bash
-sudo cp packaging/linux/apparmor/agora /etc/apparmor.d/agora
+sudo apparmor_parser -r /etc/apparmor.d/agora
+```
+
+Install it by hand when Agora did not come from a package — a CLI archive, an AppImage, a
+development build or `cargo install`. The file is
+[`packaging/linux/apparmor/agora`](../packaging/linux/apparmor/agora); from the folder holding your
+copy of it:
+
+```bash
+sudo cp agora /etc/apparmor.d/agora
 sudo apparmor_parser -r /etc/apparmor.d/agora
 ```
 
 The profile is unconfined except for `userns,`, the same shape as Ubuntu's own per-application
-profiles for `code` and `steam`, and it is at
-[`packaging/linux/apparmor/agora`](../packaging/linux/apparmor/agora). It names the `agora` binary
-at `/usr/bin/agora` (where the Linux packages install it) and `/usr/local/bin/agora`: if your copy
-lives elsewhere (a development build, or `cargo install`, which puts it in `~/.cargo/bin`), change the
-`@{exec_path}` line in `/etc/apparmor.d/agora` to match `which agora` before loading it. Check that the kernel really did
-restrict it with `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` (`1` means it does),
-and that the profile loaded with `sudo apparmor_parser -r -W /etc/apparmor.d/agora` (a syntax error
-is reported there and nothing changes).
+profiles for `code` and `steam`. It names `/usr/bin/agora`, `/usr/bin/agora-desktop` and the
+`/usr/local/bin` copies of both, which is where the test setup script puts them. A copy somewhere
+else — an AppImage, which runs from a mount under `/tmp`, or `cargo install`, which puts the binary
+in `~/.cargo/bin` — needs the `@{exec_path}` line in `/etc/apparmor.d/agora` changed to its path
+before loading it: `which agora` prints the CLI's path, and Settings → Services → AI assistant prints
+the desktop app's. Upgrading the package rewrites `/etc/apparmor.d/agora`, so make that change again
+after an upgrade. Check that the kernel really did restrict it with
+`cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` (`1` means it does), and that the profile
+loaded with `sudo apparmor_parser -r -W /etc/apparmor.d/agora` (a syntax error is reported there and
+nothing changes). Where the profile is loaded and the view is still refused, `dmesg | grep -i
+apparmor` names the denial.
 
 **What the wrapper did: the wrap log.** Every `agora games wrap` run appends one entry to
 `logs/wrap.log` in Agora's data folder (`agora paths` prints it), whether it mounted the view, ran

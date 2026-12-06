@@ -33,6 +33,7 @@ import deploy_release_assets
 import catalog_delta
 import check_cli_coverage
 import check_architecture as cak
+import check_linux_packaging as clp
 import finalize_release_assets as fra
 import publish_updater_manifest as pum
 import refresh_loader_manifests
@@ -5079,6 +5080,184 @@ class TestPathRuleGuard(unittest.TestCase):
                 (),
             )
         self.assertEqual(failed, 0)
+
+
+class TestLinuxPackaging(unittest.TestCase):
+    """check_linux_packaging keeps the AppArmor profile, its message and the .deb/.rpm in step.
+
+    The fixture is the repository's own files, copied into a temporary root; each test breaks one
+    of the three in the copy, so the real profile, scripts and configuration are what is checked.
+    """
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    COPIES = (
+        "packaging/linux/apparmor/agora",
+        "packaging/linux/apparmor/load-profile.sh",
+        "packaging/linux/apparmor/unload-profile.sh",
+        "desktop/src-tauri/tauri.conf.json",
+        "crates/agora-core/src/linux_view.rs",
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        for relative in self.COPIES:
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.REPO_ROOT / relative, target)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def edit(self, relative, old, new):
+        path = self.root / relative
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text, f"{relative} no longer holds {old!r}")
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    def edit_json(self, relative, mutate):
+        path = self.root / relative
+        config = json.loads(path.read_text(encoding="utf-8"))
+        mutate(config)
+        path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    def problems(self):
+        return clp.check(self.root)
+
+    def test_the_repository_is_in_step(self):
+        self.assertEqual(clp.check(self.REPO_ROOT), [])
+
+    def test_brace_alternation_expands_to_every_path(self):
+        self.assertEqual(
+            sorted(clp.expand_braces("/usr/{,local/}bin/agora{,-desktop}")),
+            [
+                "/usr/bin/agora",
+                "/usr/bin/agora-desktop",
+                "/usr/local/bin/agora",
+                "/usr/local/bin/agora-desktop",
+            ],
+        )
+
+    def test_a_profile_that_names_only_the_cli_is_reported(self):
+        # The bug this task fixes: the desktop app made the namespace and had no profile.
+        self.edit("packaging/linux/apparmor/agora", "{,-desktop}", "")
+        problems = self.problems()
+        self.assertTrue(
+            any("/usr/bin/agora-desktop" in problem for problem in problems), problems
+        )
+        self.assertTrue(
+            any("/usr/local/bin/agora-desktop" in problem for problem in problems), problems
+        )
+
+    def test_a_profile_that_grants_no_userns_is_reported(self):
+        self.edit("packaging/linux/apparmor/agora", "  userns,\n", "\n")
+        self.assertTrue(any("userns" in problem for problem in self.problems()))
+
+    def test_a_deb_that_installs_no_profile_is_reported(self):
+        def mutate(config):
+            del config["bundle"]["linux"]["deb"]["files"]["/etc/apparmor.d/agora"]
+
+        self.edit_json("desktop/src-tauri/tauri.conf.json", mutate)
+        self.assertTrue(
+            any("deb.files" in problem for problem in self.problems()), self.problems()
+        )
+
+    def test_a_files_entry_that_installs_another_file_is_reported(self):
+        def mutate(config):
+            config["bundle"]["linux"]["rpm"]["files"]["/etc/apparmor.d/agora"] = (
+                "../../packaging/linux/apparmor/load-profile.sh"
+            )
+
+        self.edit_json("desktop/src-tauri/tauri.conf.json", mutate)
+        self.assertTrue(
+            any("not packaging/linux/apparmor/agora" in problem for problem in self.problems()),
+            self.problems(),
+        )
+
+    def test_a_package_with_no_post_install_script_is_reported(self):
+        def mutate(config):
+            del config["bundle"]["linux"]["deb"]["postInstallScript"]
+
+        self.edit_json("desktop/src-tauri/tauri.conf.json", mutate)
+        self.assertTrue(
+            any("postInstallScript" in problem for problem in self.problems()), self.problems()
+        )
+
+    def test_a_package_with_no_remove_script_is_reported(self):
+        def mutate(config):
+            for hook in ("preRemoveScript", "postRemoveScript"):
+                config["bundle"]["linux"]["rpm"].pop(hook, None)
+
+        self.edit_json("desktop/src-tauri/tauri.conf.json", mutate)
+        self.assertTrue(
+            any("no remove script" in problem for problem in self.problems()), self.problems()
+        )
+
+    def test_a_script_that_exits_nonzero_is_reported(self):
+        self.edit("packaging/linux/apparmor/load-profile.sh", "exit 0\n", "exit 1\n")
+        self.assertTrue(
+            any("exits nonzero" in problem for problem in self.problems()), self.problems()
+        )
+
+    def test_a_script_without_the_apparmor_guard_is_reported(self):
+        self.edit(
+            "packaging/linux/apparmor/load-profile.sh",
+            "if [ ! -e /sys/kernel/security/apparmor ] || ! command -v apparmor_parser >/dev/null 2>&1; then",
+            "if false; then",
+        )
+        problems = self.problems()
+        self.assertTrue(any("/sys/kernel/security/apparmor" in p for p in problems), problems)
+        self.assertTrue(any("command -v apparmor_parser" in p for p in problems), problems)
+
+    def test_a_load_script_that_does_not_load_the_profile_is_reported(self):
+        self.edit(
+            "packaging/linux/apparmor/load-profile.sh",
+            'apparmor_parser -r "$PROFILE"',
+            'apparmor_parser --help "$PROFILE"',
+        )
+        problems = self.problems()
+        self.assertTrue(any("apparmor_parser -r" in p for p in problems), problems)
+
+    def test_a_parser_call_without_a_fallback_is_reported(self):
+        self.edit(
+            "packaging/linux/apparmor/load-profile.sh",
+            'apparmor_parser -r "$PROFILE" || echo',
+            'apparmor_parser -r "$PROFILE" # echo',
+        )
+        self.assertTrue(
+            any("no `||` fallback" in p for p in self.problems()), self.problems()
+        )
+
+    def test_the_unload_script_must_remove_the_profile_not_load_it(self):
+        self.edit(
+            "packaging/linux/apparmor/unload-profile.sh",
+            'apparmor_parser -R "$PROFILE"',
+            'apparmor_parser -r "$PROFILE"',
+        )
+        self.assertTrue(
+            any("apparmor_parser -R" in problem for problem in self.problems()), self.problems()
+        )
+
+    def test_a_script_with_crlf_line_endings_is_reported(self):
+        path = self.root / "packaging/linux/apparmor/load-profile.sh"
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        self.assertTrue(
+            any("CRLF" in problem for problem in self.problems()), self.problems()
+        )
+
+    def test_a_message_that_names_no_installed_profile_is_reported(self):
+        # The wording this task replaced: it sent people to a path only a source checkout has.
+        self.edit(
+            "crates/agora-core/src/linux_view.rs",
+            "Reinstall Agora's package, or load its profile: sudo apparmor_parser -r /etc/apparmor.d/agora (see docs/CLI.md, Linux setup).",
+            "Install Agora's AppArmor profile (see docs/CLI.md, Linux setup) and launch again.",
+        )
+        problems = self.problems()
+        self.assertTrue(
+            any("/etc/apparmor.d/agora" in p for p in problems), problems
+        )
+        self.assertTrue(any("how to load the profile" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

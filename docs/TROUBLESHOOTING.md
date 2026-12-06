@@ -236,9 +236,12 @@ error and runs the command untouched. `agora games instance launch <ID> --plain`
 start, which the wrapper honours; use it to check the game without SKSE or another framework loader.
 
 A **step-down** means the overlay could not be mounted over the game folder (for example because
-user namespaces are unavailable). Agora says why and runs from linked files, or copies when links
-cannot work. Nothing is written to the game's install before the step-down is announced. The
-game's Windows `Documents` and `LocalAppData` files live inside
+user namespaces are unavailable). On Ubuntu 24.04 and later that is usually AppArmor: the packages
+install `/etc/apparmor.d/agora` and load it, so reinstall Agora or load the profile with
+`sudo apparmor_parser -r /etc/apparmor.d/agora` — see
+[the CLI reference](CLI.md#games). Agora says why and runs from
+linked files, or copies when links cannot work. Nothing is written to the game's install before the
+step-down is announced. The game's Windows `Documents` and `LocalAppData` files live inside
 `steamapps/compatdata/<appid>/pfx/drive_c/users/steamuser`, and crash sources are read there.
 
 ### A script gets unexpected results
