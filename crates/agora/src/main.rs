@@ -1331,6 +1331,7 @@ mod tests {
             "ERR_USER_DECISION_REQUIRED" => 71,
             // Declared after the registry (MASTER_SPEC 32.3); frozen here like the rest.
             "ERR_ZIP_UNSAFE_NAMES" => 30,
+            "ERR_STEAM_SANDBOXED" => 71,
             _ => 1,
         }
     }
