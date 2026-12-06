@@ -120,6 +120,7 @@ pub mod task_scheduler;
 pub mod test_seams;
 pub mod version_changelogs;
 pub mod version_match;
+pub mod wrap_log;
 
 #[cfg(test)]
 mod instance_location_tests;

@@ -85,6 +85,9 @@ struct Seams {
     process_view_hits: AtomicUsize,
     /// The grace period an object collection gives a newly written object.
     object_grace: Mutex<Option<std::time::Duration>>,
+    /// Ubuntu's AppArmor restriction on unprivileged user namespaces, when a test stands in for it.
+    apparmor_userns_restriction: Mutex<Option<bool>>,
+    apparmor_userns_restriction_hits: AtomicUsize,
     object_collection_after_live: Mutex<Option<ObjectCollectionHook>>,
     /// Between a user-files catch-up's check of a session and the lock its restore takes: the
     /// window where another restore can finish that session and another one start.
@@ -358,6 +361,41 @@ impl TestSeams {
     /// How many times an installed process-table stand-in was read with this context.
     pub fn process_view_hits(&self) -> usize {
         self.0.process_view_hits.load(Ordering::Relaxed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ubuntu's AppArmor restriction on unprivileged user namespaces
+// ---------------------------------------------------------------------------
+
+impl TestSeams {
+    /// Stand in for `/proc/sys/kernel/apparmor_restrict_unprivileged_userns`, or clear it to read
+    /// the file.
+    ///
+    /// The seam exists because the answer decides what the player is told when the Linux view
+    /// cannot create its user namespace, and only some hosts (Ubuntu 24.04 and later) restrict it:
+    /// a test must be able to say "this host restricts it" on a machine that does not.
+    pub fn set_apparmor_userns_restriction(&self, restricted: Option<bool>) {
+        *slot(&self.0.apparmor_userns_restriction) = restricted;
+    }
+
+    /// What this context says the restriction is, `None` to read the kernel's own file. The lock is
+    /// taken only when a test installed one, which also counts the hit.
+    pub(crate) fn apparmor_userns_restriction(&self) -> Option<bool> {
+        let installed = *slot(&self.0.apparmor_userns_restriction);
+        if installed.is_some() {
+            self.0
+                .apparmor_userns_restriction_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        installed
+    }
+
+    /// How many times an installed answer was read with this context.
+    pub fn apparmor_userns_restriction_hits(&self) -> usize {
+        self.0
+            .apparmor_userns_restriction_hits
+            .load(Ordering::Relaxed)
     }
 }
 

@@ -50,6 +50,87 @@ pub(super) fn steam_status(
     Ok(steam_launch_info(&status))
 }
 
+/// The last launch through `agora games wrap` for one instance, and that run's own log entry.
+///
+/// The wrapper writes an entry per run to `logs/wrap.log` and records the outcome beside the
+/// instance, because Steam throws a game's standard error away: without this the page could not
+/// say that a launch had no mods, or why. `supported` is false on every platform the wrapper does
+/// not run on, where the page shows nothing.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastWrap {
+    pub supported: bool,
+    /// When the run started, the stamp its log entry's header carries. `None` when the wrapper has
+    /// not run this instance.
+    pub at: Option<String>,
+    /// True while the run has not ended: the wrapper recorded its start and wrote no end, so the
+    /// game may still be running or the wrapper was stopped before it could say how it ended.
+    pub started_only: bool,
+    /// True when the game saw the instance's content, through the view or a step down.
+    pub mods_applied: bool,
+    /// How it ran: the view's mechanism, the step-down rung, or `untouched`.
+    pub mechanism: String,
+    /// Why the content was not shown, or why the view stepped down.
+    pub note: Option<String>,
+    /// The run's log entry, for "Show details".
+    pub entry: Option<String>,
+}
+
+impl LastWrap {
+    /// Nothing to show: the wrapper does not run here.
+    pub(super) fn not_on_this_platform() -> Self {
+        Self {
+            supported: false,
+            at: None,
+            started_only: false,
+            mods_applied: true,
+            mechanism: String::new(),
+            note: None,
+            entry: None,
+        }
+    }
+
+    /// The wrapper runs here but has not wrapped this instance yet.
+    fn nothing_recorded() -> Self {
+        Self {
+            supported: true,
+            ..Self::not_on_this_platform()
+        }
+    }
+}
+
+/// The last wrapper run recorded for an instance, read only.
+pub(super) fn last_wrap(ctx: &Ctx, instance_id: &str) -> LastWrap {
+    if !cfg!(target_os = "linux") {
+        return LastWrap::not_on_this_platform();
+    }
+    match agora_core::wrap_log::read_last_launch(ctx, instance_id) {
+        Some(record) => LastWrap {
+            supported: true,
+            at: Some(record.at),
+            started_only: record.started_only,
+            mods_applied: record.mods_applied,
+            mechanism: record.mechanism,
+            note: record.note,
+            entry: Some(record.entry),
+        },
+        // A record that cannot be read is "the wrapper has not run this instance", not a guess.
+        None => LastWrap::nothing_recorded(),
+    }
+}
+
+/// What the last launch through `agora games wrap` did for an instance, and that run's log entry.
+/// Steam throws the game's standard error away, so this is the only place the page can learn that a
+/// launch had no mods and why. Empty off Linux, where the wrapper does not run.
+#[tauri::command]
+pub async fn games_instance_last_wrap(
+    app: tauri::AppHandle,
+    instance_id: String,
+) -> Result<LastWrap, GamesError> {
+    super::instances::blocking(move || Ok(last_wrap(&crate::core_context(&app)?, &instance_id)))
+        .await
+}
+
 /// Nothing to read: Agora launches through Steam only on Linux, so the page shows no panel.
 pub(super) fn no_steam_launch_options() -> SteamLaunchInfo {
     SteamLaunchInfo {

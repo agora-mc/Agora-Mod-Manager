@@ -47,6 +47,42 @@ pub(crate) fn run_wrap_command(
     std::process::exit(outcome.exit_code());
 }
 
+/// Show what `agora games wrap` did on its last runs, and where the log is.
+///
+/// The wrapper's own account of a launch is the only place a Linux player can find out why a game
+/// started without mods: Steam throws the game's standard error away.
+pub(crate) fn run_wrap_log_command(
+    ctx: &agora_core::ctx::Ctx,
+    lines: usize,
+    json: bool,
+) -> anyhow::Result<()> {
+    let path = ctx.paths.wrap_log_path();
+    // At least one: `--lines 0` is not a request for nothing, and an empty selection would read as
+    // "Agora has not wrapped a game yet" over a log that has entries.
+    let entries = agora_core::wrap_log::entries(&path, lines.max(1));
+    if json {
+        let out = serde_json::json!({
+            "path": path.display().to_string(),
+            "entries": entries
+                .iter()
+                .map(|entry| serde_json::json!({ "at": entry.at, "text": entry.text }))
+                .collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    println!("The wrap log is {}.", path.display());
+    if entries.is_empty() {
+        println!("Agora has not wrapped a game yet.");
+        return Ok(());
+    }
+    for entry in entries {
+        println!();
+        print!("{}", entry.text);
+    }
+    Ok(())
+}
+
 pub(crate) struct InstanceLaunchArgs {
     pub(crate) instance_id: String,
     pub(crate) wait: bool,

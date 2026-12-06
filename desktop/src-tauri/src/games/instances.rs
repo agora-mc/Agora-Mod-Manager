@@ -32,7 +32,7 @@ use tauri::Emitter;
 use super::error::{GamesError, CORE_FAILED, TASK_FAILED};
 
 use super::linux_launch;
-pub use super::linux_launch::SteamLaunchInfo;
+pub use super::linux_launch::{LastWrap, SteamLaunchInfo};
 
 /// No instance has this id.
 pub const INSTANCE_NOT_FOUND: &str = "instance_not_found";
@@ -535,7 +535,7 @@ pub async fn games_instance_launch(
     .await
 }
 
-async fn blocking<T, F>(work: F) -> Result<T, GamesError>
+pub(super) async fn blocking<T, F>(work: F) -> Result<T, GamesError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, GamesError> + Send + 'static,

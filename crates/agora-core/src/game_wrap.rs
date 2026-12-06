@@ -81,6 +81,17 @@ pub enum PendingRoute {
     Launcher,
 }
 
+impl PendingRoute {
+    /// How the launcher reached the wrapper, for the wrap log.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Steam => "Steam store app".to_string(),
+            Self::Shortcut { app_id, .. } => format!("Steam shortcut {app_id}"),
+            Self::Launcher => "another launcher".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WrapError {
     #[error("no command was given; configure the launcher to pass its game command after 'agora games wrap'")]
@@ -901,21 +912,38 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Run Steam's command through the chosen instance, or untouched when there is none.
+///
+/// Every decision this makes is written to the wrap log ([`crate::wrap_log`]) and, when it can be
+/// attributed, recorded beside the instance: Steam throws a game's standard error away, so a
+/// launch that had no mods used to leave no way to find out why.
 pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapOutcome, WrapError> {
+    let mut report = WrapReport::start(ctx, command);
+    let outcome = wrap_through(ctx, live, command, &mut report);
+    report.finish(ctx, &outcome);
+    outcome
+}
+
+/// The wrapper run itself, reported as it goes.
+fn wrap_through(
+    ctx: &Ctx,
+    live: &LivePacks<'_>,
+    command: &[String],
+    report: &mut WrapReport,
+) -> Result<WrapOutcome, WrapError> {
     let Some(mut program) = command.first().map(PathBuf::from) else {
         return Err(WrapError::NoCommand);
     };
     let args: Vec<String> = command.iter().skip(1).cloned().collect();
 
     let cwd = std::env::current_dir()?;
-    let (instance_id, plain, route) = match choose_instance(ctx, command, &cwd)? {
+    let (instance_id, plain, route) = match choose_instance(ctx, command, &cwd, report)? {
         WrapperLaunch::Instance {
             instance_id,
             plain,
             route,
         } => (instance_id, plain, route),
-        WrapperLaunch::PassThrough(reason) => {
-            return Ok(run_passthrough(&program, &args, None, reason))
+        WrapperLaunch::PassThrough { reason, .. } => {
+            return Ok(run_passthrough(&program, &args, None, reason, report));
         }
     };
 
@@ -948,6 +976,7 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
             &args,
             None,
             "the Linux game view is only available on Linux",
+            report,
         ));
     }
 
@@ -1018,14 +1047,31 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
         base: Some(install.clone()),
     };
     let substitution = loader_substitution(&definition, &roots, &facts, plain, &args);
-    if let Some(alternative) = &substitution.applied {
-        eprintln!(
-            "agora games wrap: Starting through '{}': {}.",
-            alternative.id, alternative.reason
-        );
-    }
-    if let Some(reason) = &substitution.reason {
-        eprintln!("agora games wrap: {reason}. Starting the game's own executable instead.");
+    match (&substitution.applied, &substitution.reason) {
+        (Some(alternative), _) => {
+            report.line(
+                "loader",
+                format!("'{}': {}", alternative.id, alternative.reason),
+            );
+            report.say(format!(
+                "agora games wrap: Starting through '{}': {}.",
+                alternative.id, alternative.reason
+            ));
+        }
+        (None, Some(reason)) => {
+            report.line("loader", format!("none: {reason}"));
+            report.say(format!(
+                "agora games wrap: {reason}. Starting the game's own executable instead."
+            ));
+        }
+        (None, None) => report.line(
+            "loader",
+            if plain {
+                "none: the launch asked for the game's own executable"
+            } else {
+                "none: the instance's deployment declares no launch alternative"
+            },
+        ),
     }
     let command_args = substitution.args;
 
@@ -1056,8 +1102,14 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
         id: session_id.as_deref(),
         prefix: prefix.as_deref(),
     };
+    // Record the start before anything runs: if Steam stops this wrapper, the instance must not go
+    // on showing an older run's outcome as if it were this launch's.
+    report.started(ctx);
     let started = std::time::Instant::now();
-    let outcome = linux_view::native().view_and_run(ctx, &definition, &request);
+    // The view's own account of the deploy (its plugin warnings) goes through the run's log, so it
+    // is where the player can read it rather than on a standard error Steam throws away.
+    let outcome =
+        linux_view::native().view_and_run(ctx, &definition, &request, &mut |line| report.say(line));
 
     match outcome {
         Ok(ViewOutcome::Ran(run)) => {
@@ -1103,11 +1155,11 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
                     step.reason
                 ))));
             }
-            eprintln!(
+            report.say(format!(
                 "The Linux game view could not mount over the game folder ({}). Running from {} instead; writes go into that deployment.",
                 step.reason,
                 step.next.plain_name()
-            );
+            ));
             run_step_down(
                 ctx,
                 live,
@@ -1119,6 +1171,7 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
                 &step.reason,
                 session,
                 started,
+                report,
             )
         }
         Err(crate::linux_view::ViewError::Deploy(
@@ -1138,7 +1191,8 @@ pub fn wrap(ctx: &Ctx, live: &LivePacks<'_>, command: &[String]) -> Result<WrapO
                 &program,
                 &args,
                 request.command.environment.as_deref(),
-                "the instance is not pinned to a base, so its content cannot be shown",
+                UNPINNED_PASSTHROUGH,
+                report,
             ))
         }
         Err(error) => {
@@ -1258,13 +1312,21 @@ enum WrapperLaunch {
         plain: bool,
         route: PendingRoute,
     },
-    PassThrough(&'static str),
+    PassThrough {
+        reason: &'static str,
+        /// The game the command belongs to, when Agora could tell. A run that finds exactly one
+        /// instance of it can still be recorded there, even though it did not play it.
+        game: Option<GameId>,
+    },
 }
 
 impl From<PendingLaunch> for WrapperLaunch {
     fn from(pending: PendingLaunch) -> Self {
         if pending.without_mods {
-            Self::PassThrough("the player chose --without-mods")
+            Self::PassThrough {
+                reason: "the player chose --without-mods",
+                game: GameId::new(&pending.game).ok(),
+            }
         } else {
             Self::Instance {
                 instance_id: pending.instance_id,
@@ -1276,7 +1338,12 @@ impl From<PendingLaunch> for WrapperLaunch {
 }
 
 /// The pending launch's choice, or the default instance for the game the command belongs to.
-fn choose_instance(ctx: &Ctx, command: &[String], cwd: &Path) -> Result<WrapperLaunch, WrapError> {
+fn choose_instance(
+    ctx: &Ctx,
+    command: &[String],
+    cwd: &Path,
+    report: &mut WrapReport,
+) -> Result<WrapperLaunch, WrapError> {
     let app_id = std::env::var("SteamAppId").ok();
     let lock = pending_lock(ctx)?;
     let pending = read_pending(ctx)?;
@@ -1307,6 +1374,14 @@ fn choose_instance(ctx: &Ctx, command: &[String], cwd: &Path) -> Result<WrapperL
             });
         if matches {
             remove_pending(ctx)?;
+            report.chosen_because(
+                &pending.instance_id,
+                &pending.route,
+                format!(
+                    "a pending launch from {}s ago",
+                    pending_age_seconds(ctx, pending.created_unix_ms)
+                ),
+            );
             return Ok(pending.clone().into());
         }
     }
@@ -1319,18 +1394,29 @@ fn choose_instance(ctx: &Ctx, command: &[String], cwd: &Path) -> Result<WrapperL
             .as_ref()
             .filter(|game| game.as_str() != pending.game)
         {
-            eprintln!(
+            report.say(format!(
                 "The pending launch names '{}', but Steam is starting '{}'; using the default instance instead.",
                 pending.game,
                 game.as_str()
-            );
+            ));
         } else {
+            report.chosen_because(
+                &pending.instance_id,
+                &pending.route,
+                format!(
+                    "a pending launch from {}s ago",
+                    pending_age_seconds(ctx, pending.created_unix_ms)
+                ),
+            );
             return Ok(pending.into());
         }
     }
     drop(lock);
 
-    if let Some(id) = identified.and_then(|game| default_instance(ctx, &game)) {
+    if let Some(id) = identified
+        .as_ref()
+        .and_then(|game| default_instance(ctx, game))
+    {
         let manifest = game_instance::get_manifest(ctx, &id)?;
         let (install, app_id) = instance_install(ctx, &manifest)?;
         if app_id.is_some()
@@ -1338,16 +1424,35 @@ fn choose_instance(ctx: &Ctx, command: &[String], cwd: &Path) -> Result<WrapperL
                 .map_err(WrapError::Prefix)?
                 .is_some()
         {
+            report.chosen_because(&id, &PendingRoute::Steam, "this game's default instance");
             return Ok(WrapperLaunch::Instance {
                 instance_id: id,
                 plain: false,
                 route: PendingRoute::Steam,
             });
         }
+        report.instance_none(
+            &format!("'{id}' is this game's default, but Steam does not list the game"),
+            identified.as_ref(),
+        );
+        return Ok(WrapperLaunch::PassThrough {
+            reason: "no pending launch and no default instance for this game",
+            game: identified,
+        });
     }
-    Ok(WrapperLaunch::PassThrough(
+    report.instance_none(
         "no pending launch and no default instance for this game",
-    ))
+        identified.as_ref(),
+    );
+    Ok(WrapperLaunch::PassThrough {
+        reason: "no pending launch and no default instance for this game",
+        game: identified,
+    })
+}
+
+/// How old a pending launch was when the wrapper read it, in whole seconds.
+fn pending_age_seconds(ctx: &Ctx, created_unix_ms: i64) -> i64 {
+    (now_ms(ctx) - created_unix_ms).max(0) / 1000
 }
 
 fn wrapper_prefix(
@@ -1584,6 +1689,7 @@ fn run_step_down(
     reason: &str,
     session: WrapSession<'_>,
     started: std::time::Instant,
+    report: &mut WrapReport,
 ) -> Result<WrapOutcome, WrapError> {
     let install = &request.target;
     let program = &request.command.program;
@@ -1595,7 +1701,7 @@ fn run_step_down(
     // another session was live, and the instance lock is still taken here.
     let outcome =
         crate::game_deploy::deploy_while_running(ctx, instance_id, definition, mode, true)?;
-    report_plugin_warnings(&outcome);
+    report_plugin_warnings(&outcome, Some(report));
     let farm = crate::game_deploy::deployment_dir(ctx, instance_id)?.ok_or_else(|| {
         crate::game_deploy::DeployError::Other(format!(
             "the deployment for '{instance_id}' was not built"
@@ -1905,10 +2011,28 @@ fn remap_arg(arg: &str, install: &Path, farm: &Path) -> String {
     }
 }
 
-pub(crate) fn report_plugin_warnings(outcome: &crate::game_deploy::DeployOutcome) {
+pub(crate) fn report_plugin_warnings(
+    outcome: &crate::game_deploy::DeployOutcome,
+    report: Option<&mut WrapReport>,
+) {
+    match report {
+        Some(report) => narrate_plugin_warnings(outcome, &mut |line| report.say(line)),
+        None => narrate_plugin_warnings(outcome, &mut |line| eprintln!("{line}")),
+    }
+}
+
+/// One deploy's plugin warnings, said through `narrate`.
+///
+/// The wrapper hands the view a sink for this ([`crate::linux_view::Narration`]), so a warning the
+/// mounted view hit is in the run's log entry exactly as it is on the step-down path, instead of
+/// reaching only a standard error Steam throws away.
+pub(crate) fn narrate_plugin_warnings(
+    outcome: &crate::game_deploy::DeployOutcome,
+    narrate: &mut dyn FnMut(&str),
+) {
     if let Some(sync) = outcome.plugins() {
         for warning in &sync.warnings {
-            eprintln!("Warning: {warning}");
+            narrate(&format!("Warning: {warning}"));
         }
     }
 }
@@ -1918,10 +2042,11 @@ fn run_passthrough(
     args: &[String],
     environment: Option<&[(OsString, OsString)]>,
     reason: &str,
+    report: &mut WrapReport,
 ) -> WrapOutcome {
-    eprintln!(
+    report.say(format!(
         "agora games wrap: {reason}. Starting the game untouched, without this instance's mods."
-    );
+    ));
     let mut command = Command::new(program);
     command.args(args);
     if let Some(environment) = environment {
@@ -1936,10 +2061,10 @@ fn run_passthrough(
             exit_code: status.code(),
         },
         Err(error) => {
-            eprintln!(
+            report.say(format!(
                 "agora games wrap: the command '{}' could not be started: {error}",
                 program.display()
-            );
+            ));
             WrapOutcome::PassedThrough {
                 reason: reason.to_string(),
                 exit_code: None,
@@ -1948,12 +2073,218 @@ fn run_passthrough(
     }
 }
 
+/// Why a run leaves the launcher's command alone when the instance is not pinned to a base: there is
+/// no deployment to show, so the game cannot get the instance's content. Recorded as the note the
+/// instance page shows, so the player reads the same reason in the log and on the page.
+pub const UNPINNED_PASSTHROUGH: &str =
+    "the instance is not pinned to a base, so its content cannot be shown";
+
+/// The note recorded for an instance Steam started with nothing pending, when the game has exactly
+/// one instance: it is the only instance the outcome can have come from.
+pub const NO_PENDING_SINGLE_INSTANCE: &str =
+    "Steam started this game without a pending launch, and it has no default instance";
+
+/// One wrapper run's report: the entry it appends to the wrap log, and the outcome recorded beside
+/// the instance it played. Every line the wrapper used to print only to standard error is written
+/// here too, and standard error keeps the same text, so a terminal launch reads as it always did.
+///
+/// The entry is written as the run goes, so a launch Steam stops still leaves what it decided.
+pub(crate) struct WrapReport {
+    at: String,
+    entry: crate::wrap_log::Entry,
+    /// The instance this run was for, once one was chosen.
+    instance: Option<String>,
+    /// The game the command belonged to, when no instance was chosen.
+    game: Option<GameId>,
+}
+
+impl WrapReport {
+    fn start(ctx: &Ctx, command: &[String]) -> Self {
+        let at = crate::wrap_log::timestamp(ctx);
+        let mut entry = crate::wrap_log::WrapLog::for_paths(&ctx.paths).start(&at);
+        match command.split_first() {
+            Some((program, args)) => {
+                entry.line(
+                    "command",
+                    format!(
+                        "{}, {} argument(s)",
+                        command_program_name(program),
+                        args.len()
+                    ),
+                );
+                entry.line("arguments", quoted_arguments(args));
+            }
+            None => entry.line("command", "none"),
+        }
+        Self {
+            at,
+            entry,
+            instance: None,
+            game: None,
+        }
+    }
+
+    /// Print one sentence on standard error and put it in the log: the same words both places.
+    fn say(&mut self, text: impl std::fmt::Display) {
+        let text = text.to_string();
+        eprintln!("{text}");
+        self.entry.say(text);
+    }
+
+    /// A fact only the log needs.
+    fn line(&mut self, key: &str, value: impl std::fmt::Display) {
+        self.entry.line(key, value);
+    }
+
+    /// The instance this run plays, how the launcher reached the wrapper, and how the instance was
+    /// chosen.
+    fn chosen_because(
+        &mut self,
+        instance_id: &str,
+        route: &PendingRoute,
+        why: impl std::fmt::Display,
+    ) {
+        self.instance = Some(instance_id.to_string());
+        self.line("instance", format!("'{instance_id}', {why}"));
+        self.line("route", route.describe());
+    }
+
+    /// No instance was chosen, and this is why. The game is remembered so the outcome can still be
+    /// attributed when it has exactly one instance.
+    fn instance_none(&mut self, reason: &str, game: Option<&GameId>) {
+        self.game = game.cloned();
+        self.line("instance", format!("none, {reason}"));
+    }
+
+    /// Finish the entry and record the outcome beside the instance it belongs to, when there is one.
+    fn finish(mut self, ctx: &Ctx, outcome: &Result<WrapOutcome, WrapError>) {
+        let (mods_applied, mechanism, note) = match outcome {
+            Ok(WrapOutcome::Ran {
+                mechanism,
+                exit_code,
+                stepped_down,
+                restore_error,
+                ..
+            }) => {
+                match stepped_down {
+                    Some(reason) => {
+                        self.line("result", format!("stepped down to {mechanism}: {reason}"))
+                    }
+                    None => self.line("result", format!("view mounted ({mechanism})")),
+                }
+                if let Some(error) = restore_error {
+                    self.line("restore", error);
+                }
+                self.line("exit", exit_text(*exit_code));
+                (true, mechanism.clone(), stepped_down.clone())
+            }
+            Ok(WrapOutcome::PassedThrough { reason, exit_code }) => {
+                self.line("result", format!("ran untouched: {reason}"));
+                self.line("exit", exit_text(*exit_code));
+                (false, "untouched".to_string(), Some(reason.clone()))
+            }
+            Err(error) => {
+                self.line("error", error.to_string());
+                self.line("exit", "none, the launch did not start");
+                (false, "untouched".to_string(), Some(error.to_string()))
+            }
+        };
+        let entry = self.entry.text().to_string();
+        let instance = match &self.instance {
+            Some(instance_id) => Some(instance_id.clone()),
+            None => self.only_instance_of_game(ctx),
+        };
+        let record = crate::wrap_log::LastLaunch {
+            at: self.at,
+            started_only: false,
+            mods_applied,
+            mechanism,
+            note: match &self.instance {
+                Some(_) => note,
+                None => Some(NO_PENDING_SINGLE_INSTANCE.to_string()),
+            },
+            entry,
+        };
+        if let Some(instance_id) = instance {
+            crate::wrap_log::write_last_launch(ctx, &instance_id, &record);
+        }
+    }
+
+    /// Record that this run has started for its instance, before anything about its end is known.
+    ///
+    /// The wrapper writes this when it opens the session, so a launch Steam stops (or one that dies)
+    /// leaves "started, no end recorded" rather than an older run's line, which would claim the game
+    /// had the mods when this launch may not have. `finish` replaces it with the outcome.
+    fn started(&self, ctx: &Ctx) {
+        let Some(instance_id) = &self.instance else {
+            return;
+        };
+        let record = crate::wrap_log::LastLaunch {
+            at: self.at.clone(),
+            started_only: true,
+            // Not known yet, and never assumed: the page says "started", not "with your mods".
+            mods_applied: false,
+            mechanism: String::new(),
+            note: None,
+            entry: self.entry.text().to_string(),
+        };
+        crate::wrap_log::write_last_launch(ctx, instance_id, &record);
+    }
+
+    /// The game's only instance, when a run chose none: the outcome can only have been for that
+    /// one. More than one instance, or none, means nothing is attributed.
+    fn only_instance_of_game(&self, ctx: &Ctx) -> Option<String> {
+        let game = self.game.as_ref()?;
+        let instances: Vec<_> = game_instance::list(ctx)
+            .ok()?
+            .into_iter()
+            .filter(|record| &record.game == game)
+            .collect();
+        match instances.as_slice() {
+            [only] => Some(only.instance_id.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The file name of the program a launcher ran, for the log's command line.
+fn command_program_name(program: &str) -> String {
+    Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| program.to_string())
+}
+
+/// The command's arguments as one line, quoted where a space would otherwise run two together.
+fn quoted_arguments(args: &[String]) -> String {
+    if args.is_empty() {
+        return "none".to_string();
+    }
+    args.iter()
+        .map(|arg| {
+            if arg.contains(char::is_whitespace) {
+                format!("\"{arg}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn exit_text(exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(code) => code.to_string(),
+        None => "none, the command ended without an exit code".to_string(),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WrapSession<'a> {
     id: Option<&'a str>,
     prefix: Option<&'a Path>,
 }
-
 #[allow(clippy::too_many_arguments)]
 fn finish_session(
     ctx: &Ctx,
@@ -2288,9 +2619,13 @@ mod tests {
             },
         )
         .unwrap();
+        let mut report = WrapReport::start(&ctx, &["not-a-game".into()]);
         assert_eq!(
-            choose_instance(&ctx, &["not-a-game".into()], tmp.path()).unwrap(),
-            WrapperLaunch::PassThrough("the player chose --without-mods"),
+            choose_instance(&ctx, &["not-a-game".into()], tmp.path(), &mut report).unwrap(),
+            WrapperLaunch::PassThrough {
+                reason: "the player chose --without-mods",
+                game: GameId::new("a-game").ok(),
+            },
         );
         assert!(take_pending(&ctx).is_none());
     }
@@ -2367,6 +2702,157 @@ exit 0
         assert_eq!(
             remap_arg(&elsewhere.display().to_string(), &install, &farm),
             elsewhere.display().to_string()
+        );
+    }
+
+    /// An instance that is not pinned to a base has no deployment to show, so the wrapper runs the
+    /// launcher's command and the instance page must say the mods were not applied and why. The
+    /// report is where that record is made, whichever platform reached the branch.
+    #[test]
+    fn a_passthrough_for_an_unpinned_instance_is_recorded_on_the_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+        report.chosen_because(
+            "unpinned-one",
+            &PendingRoute::Steam,
+            "a pending launch from 1s ago",
+        );
+        report.finish(
+            &ctx,
+            &Ok(WrapOutcome::PassedThrough {
+                reason: UNPINNED_PASSTHROUGH.to_string(),
+                exit_code: Some(0),
+            }),
+        );
+
+        let record = crate::wrap_log::read_last_launch(&ctx, "unpinned-one")
+            .expect("the run is recorded on the instance it was for");
+        assert!(!record.mods_applied);
+        assert_eq!(record.note.as_deref(), Some(UNPINNED_PASSTHROUGH));
+        assert!(
+            record
+                .entry
+                .contains("  instance: 'unpinned-one', a pending launch from 1s ago"),
+            "{}",
+            record.entry
+        );
+        assert!(
+            record
+                .entry
+                .contains(&format!("  result: ran untouched: {UNPINNED_PASSTHROUGH}")),
+            "{}",
+            record.entry
+        );
+        assert!(record.entry.contains("  exit: 0"), "{}", record.entry);
+    }
+
+    /// The wrapper records that a run started before it runs anything, so a launch Steam stops
+    /// cannot leave an older run's line claiming the game had the mods.
+    #[test]
+    fn a_started_run_replaces_an_older_outcome_and_says_it_has_not_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        crate::wrap_log::write_last_launch(
+            &ctx,
+            "yesterday",
+            &crate::wrap_log::LastLaunch {
+                at: "2026-12-02T18:00:00Z".into(),
+                started_only: false,
+                mods_applied: true,
+                mechanism: "kernel overlayfs with userxattr".into(),
+                note: None,
+                entry: "2026-12-02T18:00:00Z agora games wrap\n".into(),
+            },
+        );
+        assert!(
+            crate::wrap_log::read_last_launch(&ctx, "yesterday")
+                .expect("the older run is recorded")
+                .mods_applied
+        );
+
+        let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+        report.chosen_because(
+            "yesterday",
+            &PendingRoute::Steam,
+            "a pending launch from 1s ago",
+        );
+        report.started(&ctx);
+
+        let started = crate::wrap_log::read_last_launch(&ctx, "yesterday")
+            .expect("the started run is recorded");
+        assert!(started.started_only, "the run has not ended");
+        assert!(
+            !started.mods_applied,
+            "an unfinished run never claims the mods were shown"
+        );
+        assert_eq!(started.at, report.at);
+        assert!(
+            started.entry.contains("instance: 'yesterday'"),
+            "the entry says which instance: {}",
+            started.entry
+        );
+
+        // The end replaces it, so the page never keeps "started" for a run that finished.
+        report.finish(
+            &ctx,
+            &Ok(WrapOutcome::PassedThrough {
+                reason: UNPINNED_PASSTHROUGH.to_string(),
+                exit_code: Some(0),
+            }),
+        );
+        let ended = crate::wrap_log::read_last_launch(&ctx, "yesterday")
+            .expect("the ended run is recorded");
+        assert!(!ended.started_only);
+        assert_eq!(ended.note.as_deref(), Some(UNPINNED_PASSTHROUGH));
+    }
+
+    /// A deploy's plugin warnings go through the sink the view is given, so the mounted-view path
+    /// puts them in the run's log entry exactly as the step-down path does.
+    #[test]
+    fn a_deploys_plugin_warnings_are_written_into_the_runs_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+        crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+        let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+        report.chosen_because("one", &PendingRoute::Steam, "a pending launch from 1s ago");
+
+        let outcome = crate::game_deploy::DeployOutcome::UpToDate {
+            plugins: Some(crate::game_plugins::PluginSyncReport {
+                added: Vec::new(),
+                removed: Vec::new(),
+                warnings: vec!["Plugins.txt could not be written: the file is read-only".into()],
+            }),
+        };
+        narrate_plugin_warnings(&outcome, &mut |line| report.say(line));
+
+        assert!(
+            report
+                .entry
+                .text()
+                .contains("Warning: Plugins.txt could not be written: the file is read-only"),
+            "the warning is in the entry: {}",
+            report.entry.text()
+        );
+
+        // And the record carries that entry, so the page's details show the warning too.
+        report.finish(
+            &ctx,
+            &Ok(WrapOutcome::PassedThrough {
+                reason: UNPINNED_PASSTHROUGH.to_string(),
+                exit_code: Some(0),
+            }),
+        );
+        let record =
+            crate::wrap_log::read_last_launch(&ctx, "one").expect("the run is recorded on it");
+        assert!(
+            record
+                .entry
+                .contains("Warning: Plugins.txt could not be written"),
+            "{}",
+            record.entry
         );
     }
 }

@@ -135,16 +135,81 @@ impl ViewError {
     }
 }
 
+/// Where Ubuntu publishes whether AppArmor governs unprivileged user namespaces (24.04 and later,
+/// `kernel.apparmor_restrict_unprivileged_userns`).
+pub const APPARMOR_USERNS_SYSCTL: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
+/// What the player is told when the namespace Agora's Linux view needs is denied by Ubuntu's
+/// AppArmor policy. A program without a profile of its own gets no mount rights in a user
+/// namespace, and the game then runs without the instance's content.
+pub const APPARMOR_BLOCKED: &str = "Ubuntu's AppArmor blocks the user namespace Agora's Linux view needs. Install Agora's AppArmor profile (see docs/CLI.md, Linux setup) and launch again.";
+
+/// Whether this host's kernel refuses unprivileged user namespaces through AppArmor.
+///
+/// A test installs the answer on the context
+/// ([`set_apparmor_userns_restriction`](crate::test_seams::TestSeams::set_apparmor_userns_restriction));
+/// production reads the kernel's own file. An unreadable file is "not restricted": the reply only
+/// decides whether to name AppArmor as the cause, and a host that cannot say does not.
+pub fn apparmor_restricts_userns(ctx: &Ctx) -> bool {
+    if let Some(restricted) = ctx.test_seams.apparmor_userns_restriction() {
+        return restricted;
+    }
+    std::fs::read_to_string(APPARMOR_USERNS_SYSCTL).is_ok_and(|text| text.trim() == "1")
+}
+
+/// The reason a namespace setup failed, naming Ubuntu's AppArmor restriction when that is what
+/// refused it.
+///
+/// Only a permission error from creating or entering the namespace can be AppArmor's doing; any
+/// other errno keeps its own reason, so a different failure is never blamed on the profile.
+pub fn explain_namespace_failure(ctx: &Ctx, reason: String) -> String {
+    if !is_permission_error(&reason) || !apparmor_restricts_userns(ctx) {
+        return reason;
+    }
+    format!("{APPARMOR_BLOCKED} ({reason})")
+}
+
+/// Whether a reason the view wrote names a permission errno for the namespace itself.
+///
+/// The view's child reports its failures as `<what happened>: errno <n>` (`EPERM` is 1, `EACCES`
+/// is 13). A reason about anything else — a mount, a command that would not start — is not this.
+fn is_permission_error(reason: &str) -> bool {
+    const NAMESPACE_FAILURES: [&str; 3] = [
+        "unprivileged user namespaces are unavailable",
+        "cannot map the caller's uid",
+        "cannot map the caller's gid",
+    ];
+    if !NAMESPACE_FAILURES
+        .iter()
+        .any(|failure| reason.contains(failure))
+    {
+        return false;
+    }
+    let Some((_, errno)) = reason.rsplit_once("errno ") else {
+        return false;
+    };
+    matches!(errno.trim(), "1" | "13")
+}
+
+/// Where the view says what it had to do, such as the plugin-list warnings its deploy produced.
+///
+/// The wrapper's sink writes to the run's log entry and to standard error, so a launch Steam
+/// started leaves the same account in both: `eprintln!` here would reach only the standard error
+/// Steam throws away.
+pub type Narration<'a> = &'a mut dyn FnMut(&str);
+
 /// The Linux view, as a platform primitive the deployment code calls.
 pub trait LinuxView: Send + Sync {
     /// Build the instance's link deployment and run `request.command` with an overlay
     /// mounted over `request.target`, inside a private user and mount namespace. The
-    /// call waits for the command and returns its exit status.
+    /// call waits for the command and returns its exit status. Whatever the deploy had to
+    /// say about the instance's plugin list is said through `narrate`.
     fn view_and_run(
         &self,
         ctx: &Ctx,
         definition: &GameDefinition,
         request: &ViewRequest,
+        narrate: Narration<'_>,
     ) -> Result<ViewOutcome, ViewError>;
 }
 
@@ -180,6 +245,7 @@ mod unsupported {
             _ctx: &Ctx,
             _definition: &GameDefinition,
             _request: &ViewRequest,
+            _narrate: Narration<'_>,
         ) -> Result<ViewOutcome, ViewError> {
             Ok(ViewOutcome::SteppedDown(StepDown {
                 reason: "the Linux game view is only available on Linux".to_string(),
@@ -215,6 +281,7 @@ mod linux_impl {
             ctx: &Ctx,
             definition: &GameDefinition,
             request: &ViewRequest,
+            narrate: Narration<'_>,
         ) -> Result<ViewOutcome, ViewError> {
             validate(request)?;
             // The lower layer is the instance's farm with the writable layer left out.
@@ -232,7 +299,7 @@ mod linux_impl {
                 DeployMode::Virtual,
                 true,
             )?;
-            crate::game_wrap::report_plugin_warnings(&outcome);
+            crate::game_wrap::narrate_plugin_warnings(&outcome, narrate);
             let lower = crate::game_deploy::deployment_dir(ctx, &request.instance_id)?
                 .ok_or_else(|| ViewError::NoDeployment(request.instance_id.clone()))?;
             let instance_dir = ctx
@@ -261,7 +328,19 @@ mod linux_impl {
             let refuse_kernel =
                 std::env::var_os(REFUSE_KERNEL_OVERLAY_ENV).is_some_and(|value| !value.is_empty());
             let prepared = Prepared::new(request, &lower, &upper, &work, refuse, refuse_kernel)?;
-            run_prepared(prepared)
+            // A namespace the kernel refuses through AppArmor policy says so, instead of leaving
+            // the player with "unprivileged user namespaces are unavailable: errno 1".
+            match run_prepared(prepared) {
+                Ok(ViewOutcome::SteppedDown(step)) => Ok(ViewOutcome::SteppedDown(StepDown {
+                    reason: explain_namespace_failure(ctx, step.reason),
+                    next: step.next,
+                })),
+                Ok(ran) => Ok(ran),
+                Err(ViewError::Setup(message)) => {
+                    Err(ViewError::Setup(explain_namespace_failure(ctx, message)))
+                }
+                Err(other) => Err(other),
+            }
         }
     }
 
@@ -1232,5 +1311,79 @@ mod linux_impl {
             // A sibling whose name merely starts the same is not the mount.
             assert_eq!(count_mount_lines(mountinfo, b"/games/A\\040Game Two"), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod apparmor_tests {
+    use super::*;
+
+    fn context() -> crate::ctx::CoreContext {
+        // Nothing here reads or writes the data folder: the reason only asks the context's seam.
+        crate::ctx::CoreContext::for_testing(std::path::PathBuf::from("apparmor-test"))
+    }
+
+    #[test]
+    fn a_permission_denied_namespace_names_apparmor_when_the_seam_says_restricted() {
+        let ctx = context();
+        ctx.test_seams.set_apparmor_userns_restriction(Some(true));
+        let reason = explain_namespace_failure(
+            &ctx,
+            "unprivileged user namespaces are unavailable: errno 1".to_string(),
+        );
+        assert!(
+            reason.contains(APPARMOR_BLOCKED),
+            "the reason names AppArmor and the profile: {reason}"
+        );
+        assert!(
+            reason.contains("docs/CLI.md"),
+            "the reason says where the profile is documented: {reason}"
+        );
+        assert_eq!(
+            ctx.test_seams.apparmor_userns_restriction_hits(),
+            1,
+            "the seam was consulted, so this is not a passing test of a dead seam"
+        );
+    }
+
+    #[test]
+    fn the_same_failure_on_a_host_that_does_not_restrict_keeps_its_own_reason() {
+        let ctx = context();
+        ctx.test_seams.set_apparmor_userns_restriction(Some(false));
+        let reason = "unprivileged user namespaces are unavailable: errno 1".to_string();
+        assert_eq!(explain_namespace_failure(&ctx, reason.clone()), reason);
+        assert_eq!(ctx.test_seams.apparmor_userns_restriction_hits(), 1);
+    }
+
+    #[test]
+    fn an_errno_that_is_not_a_permission_error_is_never_blamed_on_apparmor() {
+        let ctx = context();
+        ctx.test_seams.set_apparmor_userns_restriction(Some(true));
+        for reason in [
+            "unprivileged user namespaces are unavailable: errno 22",
+            "kernel overlayfs with userxattr (errno 1); fuse-overlayfs (not on PATH)",
+            "cannot bind the instance copy over '/home/p/.local/share/Steam/x': errno 1",
+            "the mount namespace could not be made private",
+        ] {
+            assert_eq!(
+                explain_namespace_failure(&ctx, reason.to_string()),
+                reason,
+                "{reason} is not the namespace being denied"
+            );
+        }
+        assert_eq!(
+            ctx.test_seams.apparmor_userns_restriction_hits(),
+            0,
+            "a reason that is not a permission error asks the kernel nothing"
+        );
+    }
+
+    #[test]
+    fn the_capability_error_from_a_uid_map_is_the_same_denial() {
+        let ctx = context();
+        ctx.test_seams.set_apparmor_userns_restriction(Some(true));
+        let reason =
+            explain_namespace_failure(&ctx, "cannot map the caller's uid: errno 13".to_string());
+        assert!(reason.contains(APPARMOR_BLOCKED), "{reason}");
     }
 }

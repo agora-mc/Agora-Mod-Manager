@@ -399,6 +399,9 @@
     "games_instance_steam_status": {
       "cli": "games wrap"
     },
+    "games_instance_last_wrap": {
+      "cli": "games wrap-log"
+    },
     "games_instance_stop": {
       "gap": "stopping a running game"
     },

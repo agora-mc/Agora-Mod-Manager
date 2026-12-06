@@ -58,6 +58,7 @@ const NEW_COMMANDS: &[&[&str]] = &[
     &["games", "instance", "user-tools", "run"],
     &["games", "instance", "user-tools", "outputs"],
     &["games", "instance", "user-tools", "use-output"],
+    &["games", "wrap-log"],
 ];
 
 #[test]

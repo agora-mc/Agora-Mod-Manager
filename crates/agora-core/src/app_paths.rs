@@ -415,6 +415,19 @@ impl AppPaths {
         self.plugins_root().join("logs")
     }
 
+    /// The launcher's own log folder (`logs/`).
+    pub fn logs_root(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    /// What every `agora games wrap` run appends to (`logs/wrap.log`).
+    ///
+    /// A file rather than stderr because Steam throws a game's stderr away, and the wrapper's
+    /// decisions are the only way to tell why a launch had no mods.
+    pub fn wrap_log_path(&self) -> PathBuf {
+        self.logs_root().join("wrap.log")
+    }
+
     // ------------------------------------------------------------------
     // Validated helpers (user-controlled input — may return Err)
     // ------------------------------------------------------------------
