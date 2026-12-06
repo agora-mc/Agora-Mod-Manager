@@ -138,6 +138,15 @@ describe('the "Add from your library" list', () => {
     expect(screen.queryByText(/already in this instance/)).toBeNull();
   });
 
+  it('draws its own background, so the game’s art does not show through the rows', async () => {
+    replies.games_library_list = () => libraryReply(libraryRow('s1', 'SkyUI', ['skyrim-se']));
+    mountTab();
+    await screen.findByLabelText('Search your library');
+    // The token the app's popovers and menus use (`components/ui/dropdown-menu.tsx`,
+    // `select.tsx`): the box is opaque over whatever is behind it.
+    expect(screen.getByRole('listbox', { name: PICKER })).toHaveClass('bg-popover');
+  });
+
   it('narrows the list to what was typed, ignoring case', async () => {
     replies.games_library_list = () => libraryReply(
       libraryRow('s1', 'SkyUI', ['skyrim-se'], { sourceLabel: 'Archive: ui.7z' }),

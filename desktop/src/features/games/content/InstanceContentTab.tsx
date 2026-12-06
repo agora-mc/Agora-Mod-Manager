@@ -481,7 +481,7 @@ export function InstanceContentTab({ gameId, instanceId }: InstanceContentTabPro
                 ref={listRef}
                 role="listbox"
                 aria-label="Library items for this game"
-                className="max-h-64 space-y-0.5 overflow-y-auto overflow-x-hidden rounded-lg border border-border p-1"
+                className="max-h-64 space-y-0.5 overflow-y-auto overflow-x-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground"
               >
                 {matching.map((item) => {
                   const added = inInstance.has(item.itemId);
