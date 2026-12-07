@@ -995,26 +995,23 @@ fn wrap_through(
         .map(|prefix| lock_proton_prefix(ctx, prefix))
         .transpose()?;
     let tool_runner = if route == PendingRoute::Steam {
-        prefix
-            .as_deref()
-            .zip(prefix_app)
-            .and_then(|(prefix, app)| {
-                let game = command.iter().map(Path::new).find(|path| {
-                    path.parent() == Some(install.as_path())
-                        && path
-                            .to_str()
-                            .is_some_and(|arg| is_game_executable_arg(arg, &definition))
-                })?;
-                crate::wrap_log::ToolRunnerTemplate::from_steam(
-                    command,
-                    game,
-                    prefix,
-                    app,
-                    std::env::vars_os().filter_map(|(key, value)| {
-                        Some((key.to_str()?.to_owned(), value.to_str()?.to_owned()))
-                    }),
-                )
-            })
+        prefix.as_deref().zip(prefix_app).and_then(|(prefix, app)| {
+            let game = command.iter().map(Path::new).find(|path| {
+                path.parent() == Some(install.as_path())
+                    && path
+                        .to_str()
+                        .is_some_and(|arg| is_game_executable_arg(arg, &definition))
+            })?;
+            crate::wrap_log::ToolRunnerTemplate::from_steam(
+                command,
+                game,
+                prefix,
+                app,
+                std::env::vars_os().filter_map(|(key, value)| {
+                    Some((key.to_str()?.to_owned(), value.to_str()?.to_owned()))
+                }),
+            )
+        })
     } else {
         None
     };
@@ -1941,7 +1938,13 @@ fn save_review_steam_wrapper_honors_custom_compatdata() {
         std::fs::create_dir_all(path).unwrap();
     }
     let select = |compatdata: Option<&OsStr>| {
-        wrapper_prefix(&PendingRoute::Steam, &install, Some("4242"), compatdata, None)
+        wrapper_prefix(
+            &PendingRoute::Steam,
+            &install,
+            Some("4242"),
+            compatdata,
+            None,
+        )
     };
     assert_eq!(
         select(Some(custom.parent().unwrap().as_os_str())).unwrap(),
@@ -1954,7 +1957,10 @@ fn save_review_steam_wrapper_honors_custom_compatdata() {
         tmp.path().join("missing").as_os_str(),
     ] {
         let error = select(Some(invalid)).unwrap_err();
-        assert!(error.to_string().contains("STEAM_COMPAT_DATA_PATH"), "{error}");
+        assert!(
+            error.to_string().contains("STEAM_COMPAT_DATA_PATH"),
+            "{error}"
+        );
     }
 }
 
