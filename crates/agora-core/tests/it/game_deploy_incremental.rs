@@ -583,8 +583,18 @@ fn a_game_edit_and_a_game_deletion_in_the_farm_survive_an_update_in_place() {
         let game = deployment_dir(ctx, id).unwrap().unwrap();
         std::fs::write(game.join("writeable_base.txt"), b"edited by the game").unwrap();
         std::fs::remove_file(game.join("Data/a/one.txt")).unwrap();
-        std::fs::remove_file(game.join("Data/a/two.txt")).unwrap();
-        std::fs::write(game.join("Data/a/two.txt"), b"replaced by the game").unwrap();
+        let linked = game.join("Data/a/two.txt");
+        let modified = std::fs::metadata(&linked).unwrap().modified().unwrap();
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::write(&linked, b"x2").unwrap();
+        let replacement = std::fs::File::options().write(true).open(&linked).unwrap();
+        replacement
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(
+            replacement.metadata().unwrap().modified().unwrap(),
+            modified
+        );
     });
     let c = item(&f, "ModC", &[("Data/c/two.txt", b"c2")]);
     both(&f, |ctx, id| add_content(ctx, id, &c, None, None).unwrap());
@@ -602,13 +612,10 @@ fn a_game_edit_and_a_game_deletion_in_the_farm_survive_an_update_in_place() {
         b"edited by the game"
     );
     assert!(!game_dir(&f, &f.x).join("Data/a/one.txt").exists());
-    assert_eq!(
-        farm_bytes(&f, &f.x, "Data/a/two.txt"),
-        b"replaced by the game"
-    );
+    assert_eq!(farm_bytes(&f, &f.x, "Data/a/two.txt"), b"x2");
     assert_eq!(
         std::fs::read(writable.join("Data/a/two.txt")).unwrap(),
-        b"replaced by the game"
+        b"x2"
     );
     assert_eq!(std::fs::read(store_file).unwrap(), b"a2");
 }

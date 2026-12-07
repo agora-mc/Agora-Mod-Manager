@@ -841,6 +841,7 @@ fn the_instance_page_header_replies_in_the_shape_the_page_parses() {
 #[test]
 fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
     let mounted = LastWrap {
+        retry: None,
         supported: true,
         at: Some("2026-12-03T19:20:00Z".into()),
         started_only: false,
@@ -855,6 +856,7 @@ fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
     );
 
     let untouched = LastWrap {
+        retry: None,
         supported: true,
         at: Some("2026-12-03T19:40:00Z".into()),
         started_only: false,
@@ -871,6 +873,7 @@ fn the_last_wrap_reply_is_the_shape_the_instances_page_parses() {
     // A run the wrapper started and has not ended: the page says so instead of showing an older
     // run's outcome or claiming the mods were shown.
     let started = LastWrap {
+        retry: None,
         supported: true,
         at: Some("2026-12-03T19:50:00Z".into()),
         started_only: true,

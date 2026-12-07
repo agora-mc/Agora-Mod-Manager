@@ -25,7 +25,7 @@ import {
 } from './api';
 import { clearGameLaunches, dismissGameLaunch, gameLaunchState, startGameLaunch, useGameLaunch, type LaunchOptions } from './launchController';
 
-type InstanceLaunchOptions = Omit<LaunchOptions, 'deployment' | 'launchAnyway' | 'viaLauncher'>;
+type InstanceLaunchOptions = Omit<LaunchOptions, 'deployment' | 'launchAnyway'>;
 
 export interface InstanceSnapshot {
   detail: InstanceDetail;
@@ -64,6 +64,7 @@ export interface InstanceSession {
   refreshInstance: () => void;
   changeDeployment: (choice: DeploymentChoice) => Promise<void>;
   launch: (deployment?: DeploymentMode, options?: InstanceLaunchOptions) => Promise<void>;
+  retryLaunch: (answer: InstanceLaunchOptions) => Promise<void>;
   answerFallback: (next: DeploymentMode, always: boolean) => Promise<void>;
   dismissReply: () => void;
 }
@@ -230,6 +231,11 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     if (answer.status === 'launched') refreshDetail();
   }, [instanceId, launchAnyway, refreshDetail]);
 
+  const retryLaunch = useCallback((answer: InstanceLaunchOptions) => {
+    const { deployment, ...previous } = gameLaunchState(instanceId).retryOptions ?? {};
+    return launch(deployment, { ...previous, ...answer });
+  }, [instanceId, launch]);
+
   // The question the virtual file system raises: run once from the next rung, always from it, or
   // stop. Nothing runs until the user picks one.
   const answerFallback = useCallback(async (next: DeploymentMode, always: boolean) => {
@@ -270,9 +276,10 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     refreshInstance: refreshDetail,
     changeDeployment,
     launch,
+    retryLaunch,
     answerFallback,
     dismissReply,
-  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, canLaunchWithoutMods, canSkipRedirected, canStartAlongside, launchAnyway, reload, refreshDetail, changeDeployment, launch, answerFallback, dismissReply]);
+  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, canLaunchWithoutMods, canSkipRedirected, canStartAlongside, launchAnyway, reload, refreshDetail, changeDeployment, launch, retryLaunch, answerFallback, dismissReply]);
 
   return <InstanceSessionContext.Provider value={session}>{children}</InstanceSessionContext.Provider>;
 }

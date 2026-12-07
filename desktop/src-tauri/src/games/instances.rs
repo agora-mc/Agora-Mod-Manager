@@ -479,12 +479,12 @@ pub struct InstanceLaunchRequest {
     launch_anyway: bool,
     deployment: Option<String>,
     skip_before_launch: Option<bool>,
-    skip_redirected: Option<bool>,
+    pub(super) skip_redirected: Option<bool>,
     before_launch: Option<std::collections::BTreeMap<String, String>>,
-    via_launcher: Option<bool>,
-    without_mods: Option<bool>,
+    pub(super) via_launcher: Option<bool>,
+    pub(super) without_mods: Option<bool>,
     /// The player's answer to "another instance of this game is running". Leaving it out asks.
-    alongside: Option<bool>,
+    pub(super) alongside: Option<bool>,
 }
 
 #[tauri::command]
@@ -501,7 +501,7 @@ pub async fn games_instance_launch(
         .flatten();
     let before_launch = if options.skip_before_launch.unwrap_or(false) {
         game_instance::BeforeLaunchChoice::Skip
-    } else if let Some(answers) = options.before_launch {
+    } else if let Some(answers) = &options.before_launch {
         let mut parsed = std::collections::BTreeMap::new();
         for (tool, answer) in answers {
             let answer = match answer.as_str() {
@@ -518,7 +518,7 @@ pub async fn games_instance_launch(
                     ))
                 }
             };
-            parsed.insert(tool, answer);
+            parsed.insert(tool.clone(), answer);
         }
         game_instance::BeforeLaunchChoice::Answers(parsed)
     } else {
@@ -535,9 +535,7 @@ pub async fn games_instance_launch(
                 redirects: super::parity::redirects(options.skip_redirected.unwrap_or(false)),
                 ..Default::default()
             },
-            options.via_launcher.unwrap_or(false),
-            options.without_mods.unwrap_or(false),
-            options.alongside.unwrap_or(false),
+            &options,
         )
     })
     .await
@@ -954,9 +952,7 @@ fn launch_instance(
     app: &tauri::AppHandle,
     instance_id: &str,
     options: LaunchOptions,
-    via_launcher: bool,
-    without_mods: bool,
-    alongside: bool,
+    request: &InstanceLaunchRequest,
 ) -> Result<LaunchReply, GamesError> {
     let ctx = crate::core_context(app)?;
     let record = load_record(&ctx, instance_id)?;
@@ -964,9 +960,7 @@ fn launch_instance(
     if is_running(&ctx, &record, &manifest)? {
         return Err(running_error(instance_id));
     }
-    if let Some(reply) =
-        linux_launch::handoff(&ctx, instance_id, via_launcher, without_mods, alongside)?
-    {
+    if let Some(reply) = linux_launch::handoff(&ctx, instance_id, request)? {
         return Ok(reply);
     }
     let definition = ctx
@@ -979,7 +973,7 @@ fn launch_instance(
         instance_id,
         definition,
         options,
-        alongside,
+        request.alongside.unwrap_or(false),
         &|| agora_core::game_discovery::discover_with_folders(&ctx.paths),
         &agora_core::game_launch::SystemLauncher,
     ) {

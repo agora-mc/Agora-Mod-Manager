@@ -258,6 +258,9 @@ pub struct DeployedFileRecord {
     pub placement: Placement,
     pub size: u64,
     pub modified_unix_ms: i64,
+    /// A replacement of a hard link can preserve both the length and the modification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_identity: Option<crate::game_base::FileIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,7 +525,7 @@ pub fn plan(
     definition: &GameDefinition,
     mode: DeployMode,
 ) -> Result<DeploymentPlan, DeployError> {
-    plan_inner(ctx, instance_id, definition, mode, None, None, true)
+    plan_with_copy(ctx, instance_id, definition, mode, None)
 }
 
 /// A plan for a script's `game:read` scope. It leaves `view` load orders out: rendering one runs
@@ -533,7 +536,16 @@ pub(crate) fn plan_for_reads(
     definition: &GameDefinition,
     mode: DeployMode,
 ) -> Result<DeploymentPlan, DeployError> {
-    plan_inner(ctx, instance_id, definition, mode, None, None, false)
+    plan_inner(
+        ctx,
+        instance_id,
+        definition,
+        mode,
+        None,
+        None,
+        false,
+        RedirectedFolders::Refuse,
+    )
 }
 
 /// [`plan`], with one content layer deployed as if its `own_copy` were on: its files are copies in
@@ -545,7 +557,16 @@ pub(crate) fn plan_with_copy(
     mode: DeployMode,
     copy_layer: Option<&str>,
 ) -> Result<DeploymentPlan, DeployError> {
-    plan_inner(ctx, instance_id, definition, mode, copy_layer, None, true)
+    plan_inner(
+        ctx,
+        instance_id,
+        definition,
+        mode,
+        copy_layer,
+        None,
+        true,
+        RedirectedFolders::Refuse,
+    )
 }
 
 /// A run's would-be output, planned in place of one tool's current output (MASTER_SPEC §26.9). The
@@ -573,9 +594,11 @@ pub(crate) fn plan_would_be(
         None,
         Some(would_be),
         true,
+        RedirectedFolders::Refuse,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_inner(
     ctx: &Ctx,
     instance_id: &str,
@@ -584,6 +607,7 @@ fn plan_inner(
     copy_layer: Option<&str>,
     would_be: Option<WouldBe<'_>>,
     render_views: bool,
+    redirects: RedirectedFolders,
 ) -> Result<DeploymentPlan, DeployError> {
     // A measurement for the benchmark and the launch tests, which count the plans one operation
     // makes; the product never reads it. It belongs to the context, so a test counts its own.
@@ -851,10 +875,26 @@ fn plan_inner(
     // 5. Writable layer files. The game's own writes are the newest change, so they are above the
     // overrides layer in every strategy. Under the VFS this layer is the upper layer, not placed in
     // the farm, so the farm (and its fingerprint) does not change when the game writes.
-    let writable_dir = instance_dir.join("writable");
-    if would_be.is_none() && mode != DeployMode::Virtual && writable_dir.exists() {
+    let writable_dir = if would_be.is_some() {
+        None
+    } else {
+        let root = instance_dir.join("writable");
+        if redirects == RedirectedFolders::Skip
+            && mode != DeployMode::Virtual
+            && redirecting_component(&instance_dir, &root)?.is_some()
+        {
+            None
+        } else {
+            refuse_reparse_on_the_way(&instance_dir, &root)?;
+            Some(root)
+        }
+    };
+    if let Some(writable_dir) = writable_dir
+        .as_deref()
+        .filter(|_| mode != DeployMode::Virtual)
+    {
         let mut writable_files = Vec::new();
-        walk_writable_dir(&writable_dir, Path::new(""), &mut writable_files)?;
+        walk_writable_dir(writable_dir, Path::new(""), &mut writable_files)?;
         if !writable_files.is_empty() {
             layers.push(LayerContribution {
                 layer_id: "writable".to_string(),
@@ -969,15 +1009,23 @@ fn plan_inner(
     }
     // The VFS records a deletion as a marker in the writable layer; it hides lower files in every
     // mode. A writable file that is still there (the game recreated the path) is not hidden.
-    let writable_markers = if would_be.is_some() {
-        Vec::new()
-    } else {
-        let mut markers = read_whiteout_markers(&writable_dir)?;
+    let writable_markers = if let Some(writable_dir) = writable_dir.as_deref() {
+        let marker_dir = writable_dir.join(WHITEOUT_DIR);
+        let mut markers = if redirects == RedirectedFolders::Skip
+            && redirecting_component(&instance_dir, &marker_dir)?.is_some()
+        {
+            Vec::new()
+        } else {
+            refuse_reparse_on_the_way(&instance_dir, &marker_dir)?;
+            read_whiteout_markers(&marker_dir)?
+        };
         // The Linux view's overlay records a deletion the same way the game does: a char-device
         // whiteout (kernel overlayfs) or an empty `.wh.<name>` file (fuse-overlayfs). Both mean
         // the path stays deleted when this instance later deploys with links or copies.
-        markers.extend(read_overlay_whiteouts(&writable_dir)?);
+        markers.extend(read_overlay_whiteouts(writable_dir)?);
         markers
+    } else {
+        Vec::new()
     };
     for marker in writable_markers {
         let prefix = format!("{marker}/");
@@ -1211,10 +1259,12 @@ fn walk_writable_dir(
     } else {
         root.join(rel)
     };
-    if !cur.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(&cur)? {
+    let entries = match std::fs::read_dir(&cur) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
         let entry = entry?;
         let abs_path = entry.path();
         let meta = entry.metadata()?;
@@ -1370,14 +1420,14 @@ fn read_overlay_whiteouts(writable_dir: &Path) -> Result<Vec<String>, DeployErro
     }
 
     let mut out = Vec::new();
-    if writable_dir.is_dir() {
+    if writable_dir.try_exists()? {
         walk(writable_dir, "", &mut out)?;
     }
     Ok(out)
 }
 
 /// The paths (case-folded, `/`-separated) the VFS has recorded as deleted in `writable_dir`.
-fn read_whiteout_markers(writable_dir: &Path) -> Result<Vec<String>, DeployError> {
+fn read_whiteout_markers(dir: &Path) -> Result<Vec<String>, DeployError> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), DeployError> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -1404,10 +1454,9 @@ fn read_whiteout_markers(writable_dir: &Path) -> Result<Vec<String>, DeployError
         Ok(())
     }
 
-    let dir = writable_dir.join(WHITEOUT_DIR);
     let mut out = Vec::new();
-    if dir.is_dir() {
-        walk(&dir, "", &mut out)?;
+    if dir.try_exists()? {
+        walk(dir, "", &mut out)?;
     }
     Ok(out)
 }
@@ -1440,7 +1489,7 @@ pub fn visible_paths(
     mode: DeployMode,
 ) -> Result<Vec<String>, DeployError> {
     let plan = plan(ctx, instance_id, definition, mode)?;
-    visible_paths_of(ctx, instance_id, &plan)
+    visible_paths_of(ctx, instance_id, &plan, RedirectedFolders::Refuse)
 }
 
 /// [`visible_paths`] for a plan already made for `instance_id` in the deployment's mode.
@@ -1448,6 +1497,7 @@ pub(crate) fn visible_paths_of(
     ctx: &Ctx,
     instance_id: &str,
     plan: &DeploymentPlan,
+    redirects: RedirectedFolders,
 ) -> Result<Vec<String>, DeployError> {
     let mut paths: Vec<String> = Vec::new();
     let instance_dir = ctx
@@ -1455,7 +1505,10 @@ pub(crate) fn visible_paths_of(
         .instance_dir(instance_id)
         .map_err(|e| DeployError::Other(e.to_string()))?;
     let writable_dir = instance_dir.join("writable");
-    if writable_dir.exists() {
+    if redirects == RedirectedFolders::Refuse
+        || redirecting_component(&instance_dir, &writable_dir)?.is_none()
+    {
+        refuse_reparse_on_the_way(&instance_dir, &writable_dir)?;
         let mut writable_files = Vec::new();
         walk_writable_dir(&writable_dir, Path::new(""), &mut writable_files)?;
         paths.extend(
@@ -1886,7 +1939,14 @@ fn deploy_locked_checked<E>(
         Err(e) => return Ok(Err(e)),
     };
 
-    if target.game_dir.exists() {
+    let game_present = deployment_entry(&target.deployment_dir, "game", RedirectedFolders::Refuse)
+        .and_then(require)
+        .and_then(|path| Ok(path.try_exists()?));
+    let game_present = match game_present {
+        Ok(present) => present,
+        Err(error) => return Ok(Err(error)),
+    };
+    if game_present {
         let running = crate::game_launch::processes_running_from(&target.game_dir);
         // A process Agora could not identify may be running from the farm: refused the same way.
         if running.may_be_running() {
@@ -1895,11 +1955,20 @@ fn deploy_locked_checked<E>(
     }
 
     // A `view` list is written before the plan so the plan can carry its rendered file.
-    if let Err(e) = sync_view_orders_locked(ctx, instance_id, definition, &target) {
+    if let Err(e) = sync_view_orders_locked(ctx, instance_id, definition, &target, redirects) {
         return Ok(Err(e));
     }
 
-    let plan = match plan_with_copy(ctx, instance_id, definition, mode, copy_layer) {
+    let plan = match plan_inner(
+        ctx,
+        instance_id,
+        definition,
+        mode,
+        copy_layer,
+        None,
+        true,
+        redirects,
+    ) {
         Ok(plan) => plan,
         Err(e) => return Ok(Err(e)),
     };
@@ -2024,7 +2093,16 @@ fn build_deployment(
         let harvested = harvest_changes(ctx, instance_id, &deployment_dir, &manifest, redirects)?;
         // If anything was harvested into the writable layer, re-compute the plan
         if !harvested.report.is_empty() {
-            current_plan = plan_with_copy(ctx, instance_id, definition, mode, copy_layer)?;
+            current_plan = plan_inner(
+                ctx,
+                instance_id,
+                definition,
+                mode,
+                copy_layer,
+                None,
+                true,
+                redirects,
+            )?;
         }
         match plan_in_place(ctx, &game_dir, &harvested, &current_plan, &base_id) {
             Some((kept, remove, place)) => {
@@ -2223,6 +2301,11 @@ fn place_one(source: &Path, dest: &Path, file: &PlannedFile) -> Result<PlacedFil
             placement,
             size: meta.len(),
             modified_unix_ms: get_modified_unix_ms(&meta),
+            linked_identity: if linked {
+                crate::game_base::get_file_identity(dest)
+            } else {
+                None
+            },
         },
         linked,
         size: file.size,
@@ -2403,6 +2486,7 @@ fn sync_view_orders_locked(
     instance_id: &str,
     definition: &GameDefinition,
     target: &DeployTarget,
+    redirects: RedirectedFolders,
 ) -> Result<(), DeployError> {
     if !definition
         .load_orders
@@ -2413,7 +2497,16 @@ fn sync_view_orders_locked(
     }
     // A plan without the freshly synced view files still names every content file, which is all
     // `desired_plugins` reads.
-    let plan = plan_with_copy(ctx, instance_id, definition, DeployMode::Links, None)?;
+    let plan = plan_inner(
+        ctx,
+        instance_id,
+        definition,
+        DeployMode::Links,
+        None,
+        None,
+        true,
+        redirects,
+    )?;
     sync_view_orders_from(ctx, instance_id, definition, target, &plan)
 }
 
@@ -2476,28 +2569,9 @@ pub(crate) fn sync_view_orders(
     ctx: &Ctx,
     instance_id: &str,
     definition: &GameDefinition,
+    redirects: RedirectedFolders,
 ) -> Result<(), DeployError> {
-    sync_view_orders_while_running(ctx, instance_id, definition, false)
-}
-
-/// [`sync_view_orders`], with the user's explicit answer to a running game.
-pub(crate) fn sync_view_orders_while_running(
-    ctx: &Ctx,
-    instance_id: &str,
-    definition: &GameDefinition,
-    allow_while_running: bool,
-) -> Result<(), DeployError> {
-    let guard = guard_for(ctx, instance_id, "view-load-order", allow_while_running)?;
-    sync_view_orders_with_guard(ctx, &guard, definition)
-}
-
-/// [`sync_view_orders`] for a caller that already holds the instance guard.
-pub(crate) fn sync_view_orders_with_guard(
-    ctx: &Ctx,
-    guard: &InstanceGuard,
-    definition: &GameDefinition,
-) -> Result<(), DeployError> {
-    let instance_id = guard.instance_id();
+    let _guard = guard_for(ctx, instance_id, "view-load-order", false)?;
     if !definition
         .load_orders
         .iter()
@@ -2506,7 +2580,7 @@ pub(crate) fn sync_view_orders_with_guard(
         return Ok(());
     }
     let target = deploy_target(ctx, instance_id)?;
-    sync_view_orders_locked(ctx, instance_id, definition, &target)
+    sync_view_orders_locked(ctx, instance_id, definition, &target, redirects)
 }
 
 /// Name the plugins the content layers deploy in the instance's plugin list (when the game
@@ -2730,9 +2804,6 @@ fn walk_farm(
     } else {
         root.join(rel)
     };
-    if !cur.exists() {
-        return Ok(());
-    }
     for entry in std::fs::read_dir(&cur)? {
         let entry = entry?;
         let abs_path = entry.path();
@@ -2939,9 +3010,22 @@ fn harvest_changes(
     }
 
     // 1. Files the game folder changed or added: copied to the writable layer. A recorded file is
-    // changed when its size or time differs; a changed base file is also named in the report.
+    // changed when its size, time or hard-link identity differs. A changed base file is also
+    // named in the report.
     let diff = compare_farm(&game_dir, &record, &mut |file, recorded| {
-        Ok(file.size != recorded.size || file.modified_unix_ms != recorded.modified_unix_ms)
+        if file.size != recorded.size || file.modified_unix_ms != recorded.modified_unix_ms {
+            return Ok(true);
+        }
+        if let Some(identity) = recorded.linked_identity {
+            return Ok(crate::game_base::get_file_identity(&file.abs_path) != Some(identity));
+        }
+        // Older records have no identity. The content source still names its original bytes.
+        if let (Placement::Link, FileSource::Content { sha256, .. }) =
+            (recorded.placement, &recorded.source)
+        {
+            return Ok(crate::helpers::hash_file_sha256(&file.abs_path)? != *sha256);
+        }
+        Ok(false)
     })?;
     for change in diff.changes {
         match change {
@@ -4628,6 +4712,7 @@ mod case_fold_review_tests {
                 placement: Placement::Copy,
                 size: 3,
                 modified_unix_ms: 0,
+                linked_identity: None,
             }],
             deployed_at_unix_ms: 0,
         };

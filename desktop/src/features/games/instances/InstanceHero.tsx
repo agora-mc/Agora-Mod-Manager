@@ -236,14 +236,14 @@ export function InstanceHero({ onShowChecks }: { onShowChecks: () => void }) {
                     type="button"
                     variant="outline"
                     disabled={busy !== null || detail.running}
-                    onClick={() => void session.launch(undefined, { skipRedirected: true })}
+                    onClick={() => void session.retryLaunch({ skipRedirected: true })}
                   >
                     Skip those files
                   </Button>
                 </div>
               )}
               {session.canStartAlongside && (
-                <Button type="button" variant="outline" disabled={busy !== null || detail.running} onClick={() => void session.launch(undefined, { alongside: true })}>
+                <Button type="button" variant="outline" disabled={busy !== null || detail.running} onClick={() => void session.retryLaunch({ alongside: true })}>
                   Start anyway
                 </Button>
               )}

@@ -498,7 +498,7 @@ fn file_presence(path: &Path, what: &str) -> Result<bool, UserFilesError> {
 /// way: a dangling link or a non-directory anywhere above the destination is "can't tell", never a
 /// path rebuilt from unresolved ancestor names. A genuinely missing folder is fine for a file that
 /// never existed, because no bytes are written there.
-fn resolved_destination(path: &Path, what: &str) -> Result<PathBuf, UserFilesError> {
+pub(crate) fn resolved_destination(path: &Path, what: &str) -> Result<PathBuf, UserFilesError> {
     match std::fs::canonicalize(path) {
         Ok(canonical) => Ok(canonical),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -892,7 +892,12 @@ fn publish_without_replacing(tmp: &Path, path: &Path) -> std::io::Result<()> {
     // on every Unix filesystem. Recovery's no-replace rename refuses on targets without
     // `RENAME_NOREPLACE`/`RENAME_EXCL`, so it is only the fallback for a folder that cannot link.
     match std::fs::hard_link(tmp, path) {
-        Ok(()) => std::fs::remove_file(tmp),
+        Ok(()) => {
+            // The destination is already published. A cleanup error must not make the
+            // caller leave that file out of its recovery journal.
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
         Err(error)
             if matches!(
                 error.kind(),

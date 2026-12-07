@@ -767,6 +767,7 @@ pub fn as_deployment_record(record: &CopyRecord) -> DeploymentRecord {
                 placement: Placement::Copy,
                 size: f.size,
                 modified_unix_ms: f.modified_unix_ms,
+                linked_identity: None,
             })
             .collect(),
         deployed_at_unix_ms: 0,

@@ -136,6 +136,7 @@ pub(super) fn run(
     }
     let environment = tool_environment(std::env::vars_os(), &runner, &staging);
     let request = ViewRequest {
+        redirects: crate::game_deploy::RedirectedFolders::Refuse,
         instance_id: instance_id.into(),
         target: install.clone(),
         command: CommandSpec {

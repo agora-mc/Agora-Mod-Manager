@@ -647,6 +647,14 @@ export interface LastWrapInfo {
   mechanism: string;
   note: string | null;
   entry: string | null;
+  retry?: WrapLaunchRetry;
+}
+
+export interface WrapLaunchRetry {
+  reason: 'redirectedFolder' | 'anotherInstanceRunning';
+  viaLauncher: boolean;
+  alongside: boolean;
+  skipRedirected: boolean;
 }
 
 function lastWrapMismatch(reply: unknown): Mismatch {
@@ -668,6 +676,13 @@ function lastWrapMismatch(reply: unknown): Mismatch {
   if (!(reply.entry === null || typeof reply.entry === 'string')) {
     return 'entry is missing, not text and not null';
   }
+  if (reply.retry !== undefined && (
+    !isRecord(reply.retry)
+    || (reply.retry.reason !== 'redirectedFolder' && reply.retry.reason !== 'anotherInstanceRunning')
+    || typeof reply.retry.viaLauncher !== 'boolean'
+    || typeof reply.retry.alongside !== 'boolean'
+    || typeof reply.retry.skipRedirected !== 'boolean'
+  )) return 'retry is invalid';
   return null;
 }
 

@@ -65,6 +65,7 @@ pub struct PerUserMount {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewRequest {
     pub instance_id: String,
+    pub redirects: crate::game_deploy::RedirectedFolders,
     /// The game folder the overlay is mounted over, inside the namespace.
     pub target: PathBuf,
     pub command: CommandSpec,
@@ -356,9 +357,7 @@ mod linux_impl {
                     guard,
                     definition,
                     DeployMode::Virtual,
-                    // The wrapper has no answer to carry yet: refuse a redirected folder (the safe
-                    // default) until the pending launch records the player's skip answer.
-                    crate::game_deploy::RedirectedFolders::Refuse,
+                    request.redirects,
                     |_| Ok(()),
                 )??
                 .0
@@ -369,7 +368,7 @@ mod linux_impl {
                 definition,
                 DeployMode::Virtual,
                 true,
-                crate::game_deploy::RedirectedFolders::Refuse,
+                request.redirects,
             )?,
         };
         crate::game_wrap::narrate_plugin_warnings(&outcome, narrate);

@@ -638,6 +638,9 @@ pub fn restore_while_running(
     // refuse while the game is running: writing saves under a live game corrupts them. The one
     // activity check also sees an open session with no journaled files and a Linux view session,
     // and refuses when a store that would answer cannot be read.
+    let _admission =
+        crate::instance_runtime::lock_game_activity(ctx, &definition.id, "restore-saves")
+            .map_err(|error| SaveBackupError::Other(error.to_string()))?;
     let _guard = if allow_while_running {
         InstanceGuard::for_mutation_while_running(ctx, instance_id, "restore_save_backup")
     } else {

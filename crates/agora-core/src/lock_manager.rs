@@ -459,6 +459,8 @@ pub enum LockResource {
     Materialization,
     /// Per-instance lock for install/remove/update operations.
     Instance(String),
+    /// Serializes starting a game and restoring its saves. Take before any instance lock.
+    GameActivity(GameId),
     /// Exclusive access to the content store for adding or removing items.
     ContentStore,
     /// Exclusive access while scanning live and deleted instances or moving between their roots.
@@ -504,6 +506,10 @@ impl LockResource {
             LockResource::Instance(id) => {
                 app_paths::validate_path_component(id)?;
                 Ok(format!("instance-{id}"))
+            }
+            LockResource::GameActivity(game) => {
+                app_paths::validate_path_component(game.as_str())?;
+                Ok(format!("game-activity-{game}"))
             }
             LockResource::ContentStore => Ok("content-store".into()),
             LockResource::InstanceLocations => Ok("instance-locations".into()),

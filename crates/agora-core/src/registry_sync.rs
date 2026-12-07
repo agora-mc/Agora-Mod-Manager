@@ -1639,14 +1639,26 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Make the readable `registry.db` match the signed header and return the exact bytes that were
-/// checked, so the caller opens the database those bytes hold rather than whatever the file
-/// contains a moment later.
-///
-/// The database is hashed from the bytes this call returns. There is deliberately no cache keyed on
-/// the file's length and modification time: a different file with both unchanged would inherit the
-/// hash of the one it replaced, the signature check would pronounce it verified, and SQLite would
-/// then open it.
+fn read_database_cache(path: &Path, signed_len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    // An unrelated file can replace the cache. Read at most the signed size plus one byte,
+    // enough to reject trailing data without allocating for an arbitrarily large replacement.
+    std::fs::File::open(path)?
+        .take(signed_len.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != signed_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "catalog size differs from the signed size",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Return the catalog bytes that match the signed header, repairing the readable cache if needed.
+/// Each open hashes those bytes because a replaced file can preserve its size and mtime.
 fn ensure_database(
     app_data_dir: &Path,
     bundle_path: &Path,
@@ -1657,7 +1669,7 @@ fn ensure_database(
     let db_path =
         paths::registry_db_path(app_data_dir).map_err(|_| LauncherError::RegistryMissing)?;
     let signed = header.db_sha256.to_ascii_lowercase();
-    match std::fs::read(&db_path) {
+    match read_database_cache(&db_path, header.db_len) {
         Ok(bytes) if hex::encode(Sha256::digest(&bytes)) == signed => return Ok(bytes),
         // Anything else — a different database, a truncated one, or one this process may not read
         // — is not the bytes the header names. An unreadable database is not an absent one, but it
@@ -2389,7 +2401,7 @@ fn cached_catalog_summary_with_trust(
         // that keeps both would otherwise inherit the hash of the file it
         // replaced.
         let db_path = paths::registry_db_path(app_data_dir).ok()?;
-        let bytes = match std::fs::read(&db_path) {
+        let bytes = match read_database_cache(&db_path, header.db_len) {
             Ok(bytes) => bytes,
             // A database that cannot be read is not the signed one, and not a
             // catalog to report ready either.
@@ -2930,28 +2942,12 @@ fn open_bundle_once(
             message: floor_stale_message(),
         });
     }
-    // The bytes that were hash-checked are the ones opened, and the connection is asked to prove
-    // it: SQLite answers with the database it actually opened, so a file replaced between the hash
-    // and the open (by a download manager, a sync tool, another Agora) cannot be read as verified.
     let database = ensure_database(app_data_dir, bundle_path, &header, None, trust)?;
-    let db_path =
-        paths::registry_db_path(app_data_dir).map_err(|_| LauncherError::RegistryMissing)?;
-    let conn = db::registry_connection(&db_path).map_err(|error| LauncherError::Generic {
-        code: "ERR_REGISTRY_UNREADABLE".into(),
-        message: format!("The verified catalog could not be opened: {error}"),
-    })?;
-    let opened = db::database_image(&conn).map_err(|error| LauncherError::Generic {
-        code: "ERR_REGISTRY_UNREADABLE".into(),
-        message: format!("The verified catalog could not be read back: {error}"),
-    })?;
-    if opened != database {
-        return Err(LauncherError::Generic {
+    let conn =
+        db::registry_connection_from_bytes(&database).map_err(|error| LauncherError::Generic {
             code: "ERR_REGISTRY_UNREADABLE".into(),
-            message: "The readable catalog changed while it was being opened. Run `agora registry \
-                      sync` to write it again from the signed bundle; it was not used."
-                .into(),
-        });
-    }
+            message: format!("The verified catalog could not be opened: {error}"),
+        })?;
     Ok(VerifiedRegistry {
         conn: Some(conn),
         freshness: RegistryFreshness::from_header(&header),
@@ -6112,6 +6108,29 @@ mod tests {
             payload,
             "the readable database is the signed bytes again"
         );
+    }
+
+    #[test]
+    fn an_open_verified_catalog_keeps_its_signed_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = test_key(65);
+        let payload = sample_db();
+        let header = fresh_header(&key, &payload);
+        write_bundle(dir.path(), "registry.bundle", &key, &header, &payload);
+
+        let registry = open_verified_registry_with_key(dir.path(), &test_public(&key)).unwrap();
+        replace_database_with_a_forgery(dir.path(), &header);
+        let conn = registry.connection();
+        let built_at: String = conn
+            .query_row(
+                "SELECT value_json FROM system_config WHERE key = 'built_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(built_at.contains("2026-11-16T12:00:00"), "{built_at}");
+        conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+        assert!(conn.execute("DELETE FROM system_config", []).is_err());
     }
 
     /// The same replacement must not be reported as a catalog ready to use either: the readiness
