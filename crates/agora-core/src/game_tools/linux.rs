@@ -39,6 +39,17 @@ pub(super) fn run(
     let prefix = runner
         .validate(ctx, install, &definition.name)
         .map_err(ToolError::Invalid)?;
+    // Folders Steam listed for the game's container or as libraries that this run will not use.
+    // They are said once each, here and in the wrap log beside the launch that recorded them: the
+    // player can see what the tool is missing, and the build goes on.
+    if !runner.left_out().is_empty() {
+        let at = wrap_log::timestamp(ctx);
+        let mut entry = wrap_log::WrapLog::for_paths(&ctx.paths).start_tool(&at);
+        for notice in runner.left_out() {
+            eprintln!("{notice}");
+            entry.say(notice);
+        }
+    }
     let _prefix_lock = crate::game_wrap::lock_proton_prefix(ctx, &prefix)
         .map_err(|error| ToolError::Other(error.to_string()))?;
     let z_drive = prefix.join("dosdevices/z:");
@@ -398,6 +409,7 @@ mod tests {
                 ("SteamAppId".into(), "42".into()),
                 ("LD_AUDIT".into(), "recorded-audit".into()),
             ]),
+            ..Default::default()
         };
         let environment: BTreeMap<_, _> = tool_environment(
             [

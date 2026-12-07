@@ -876,7 +876,7 @@ fn linux_tool_refuses_a_recorded_steam_proton_symlink_to_an_outside_file() {
     let _serial = serial();
     let fixture = Fixture::with_tools(false, true);
     let steam = fixture._tmp.path().join("Steam");
-    let proton = steam.join("steamapps/common/Fake Proton/proton");
+    let proton = steam.join("steamapps/common/Proton Test/proton");
     let outside = fixture._tmp.path().join("outside");
     std::fs::create_dir_all(proton.parent().unwrap()).unwrap();
     std::fs::write(&outside, b"outside Steam").unwrap();
@@ -948,7 +948,7 @@ fn linux_tool_leaves_external_pgpatcher_configuration_with_the_owner() {
 
 fn record_proton(fixture: &Fixture, with_runtime: bool) -> Option<PathBuf> {
     let steam = fixture._tmp.path().join("Steam");
-    let proton = steam.join("steamapps/common/Fake Proton/proton");
+    let proton = steam.join("steamapps/common/Proton Test/proton");
     std::fs::create_dir(fixture.prefix.join("dosdevices")).unwrap();
     std::os::unix::fs::symlink("/", fixture.prefix.join("dosdevices/z:")).unwrap();
     script(

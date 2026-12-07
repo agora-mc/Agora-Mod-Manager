@@ -314,7 +314,7 @@ mod linux_impl {
     use std::process::ExitStatus;
 
     use nix::fcntl::OFlag;
-    use nix::sys::wait::{waitpid, WaitStatus};
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
     use nix::unistd::{fork, getegid, geteuid, pipe2, ForkResult, Pid};
 
     use super::*;
@@ -958,16 +958,21 @@ mod linux_impl {
         } else {
             match try_fuse(prepared) {
                 Ok(daemon) => Some(daemon),
-                Err(fuse) => step_down(
-                    status,
-                    &[
-                        Piece::Text(b"kernel overlayfs with userxattr (errno "),
-                        Piece::Number(kernel_error),
-                        Piece::Text(b"); fuse-overlayfs ("),
-                        Piece::Text(fuse.reason()),
-                        Piece::Text(b")"),
-                    ],
-                ),
+                Err(fuse) => {
+                    // The reason is rendered on the stack: the child must not allocate.
+                    let mut text = [0u8; REASON_BYTES];
+                    let reason = fuse.reason(&mut text);
+                    step_down(
+                        status,
+                        &[
+                            Piece::Text(b"kernel overlayfs with userxattr (errno "),
+                            Piece::Number(kernel_error),
+                            Piece::Text(b"); fuse-overlayfs ("),
+                            Piece::Text(reason),
+                            Piece::Text(b")"),
+                        ],
+                    )
+                }
             }
         };
 
@@ -1051,20 +1056,55 @@ mod linux_impl {
 
     /// Mount calls return -1 and set errno; a non-zero `error` from the kernel attempt is that
     /// errno (or ENOTSUP when the test hook skips it).
+    /// The reason the fuse rung is not the one that ran. Rendered in place: the child may not
+    /// allocate, so a message that names a number is built in the caller's buffer.
     enum FuseFailure {
         NotOnPath,
         Fork,
+        /// The daemon ended before it mounted anything: its exit status, or `None` when a signal
+        /// ended it. Nothing will ever appear in the mount table, so waiting is pointless.
+        Ended(Option<i32>),
         Timeout,
     }
 
+    /// Long enough for "its daemon exited with status 255".
+    const REASON_BYTES: usize = 48;
+
     impl FuseFailure {
-        fn reason(&self) -> &'static [u8] {
+        fn reason<'a>(&self, buffer: &'a mut [u8; REASON_BYTES]) -> &'a [u8] {
             match self {
                 FuseFailure::NotOnPath => b"not on PATH",
                 FuseFailure::Fork => b"cannot start its daemon",
+                FuseFailure::Ended(Some(code)) => {
+                    const HEAD: &[u8] = b"its daemon exited with status ";
+                    buffer[..HEAD.len()].copy_from_slice(HEAD);
+                    let end = write_decimal(buffer, HEAD.len(), *code as u32);
+                    &buffer[..end]
+                }
+                FuseFailure::Ended(None) => b"its daemon was killed by a signal",
                 FuseFailure::Timeout => b"its mount did not appear within 2 seconds",
             }
         }
+    }
+
+    /// Write `value` in decimal into `buffer` from `at`, and return the index after it. The digits
+    /// are produced least-significant first in a fixed-size array, so nothing is allocated.
+    fn write_decimal(buffer: &mut [u8], at: usize, value: u32) -> usize {
+        let mut digits = [0u8; 10];
+        let mut len = 0;
+        let mut rest = value;
+        loop {
+            digits[len] = b'0' + (rest % 10) as u8;
+            len += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        for index in 0..len {
+            buffer[at + index] = digits[len - 1 - index];
+        }
+        at + len
     }
 
     /// Mount with `fuse-overlayfs`, if it is installed. The daemon is forked here, in the mount
@@ -1076,17 +1116,23 @@ mod linux_impl {
             .fuse_program
             .as_ref()
             .ok_or(FuseFailure::NotOnPath)?;
+        // The daemon's parent is the process that becomes the game. Its pid is read before the
+        // fork: once reparented, `getppid()` cannot tell "my parent is that process" from "my
+        // parent died and a subreaper took me", because it reports the subreaper's pid, not 1.
+        let parent = unsafe { c::getpid() };
         let daemon = unsafe { c::fork() };
         if daemon < 0 {
             return Err(FuseFailure::Fork);
         }
         if daemon == 0 {
-            // If the process that would become the game is already gone, this daemon has no
-            // reason to live. Otherwise the kernel kills it when that process dies.
-            if unsafe { c::getppid() } == 1 {
+            // Arm the death signal first. If the process that would become the game died between
+            // the fork and this call, the kernel has already sent that signal (and this one is
+            // too late); checking first would leave the orphan unarmed and its mount in place.
+            unsafe { c::prctl(c::PR_SET_PDEATHSIG, c::SIGKILL) };
+            // Then check: this daemon has no reason to live without that process.
+            if unsafe { c::getppid() } != parent {
                 unsafe { c::_exit(127) };
             }
-            unsafe { c::prctl(c::PR_SET_PDEATHSIG, c::SIGKILL) };
             // fuse-overlayfs(1): `-f`, `--foreground` keeps the daemon in the foreground instead
             // of detaching. Without it the pid below is the short-lived wrapper, so both
             // PR_SET_PDEATHSIG and the later stop signal bind to the wrong process and the real
@@ -1112,6 +1158,17 @@ mod linux_impl {
             if mount_count(&prepared.fuse_mountinfo_probe) > before {
                 return Ok(daemon);
             }
+            // A daemon that could not start — no `/dev/fuse`, bad options, a helper that is not
+            // what it says — is already gone and will never mount. Its exit is knowable here, so
+            // report it instead of spending the rest of the two seconds waiting. Reaping it now
+            // also keeps it from being left as a zombie.
+            match waitpid(Pid::from_raw(daemon), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) => {}
+                Ok(status) => return Err(FuseFailure::Ended(exit_code_of(status))),
+                // It is our child, so this cannot happen; treat it as still running rather than
+                // claiming an exit that was not observed.
+                Err(_) => {}
+            }
             let delay = c::timespec {
                 tv_sec: 0,
                 tv_nsec: 10_000_000,
@@ -1124,6 +1181,16 @@ mod linux_impl {
         // step-down.
         let _ = waitpid(Pid::from_raw(daemon), None);
         Err(FuseFailure::Timeout)
+    }
+
+    /// The exit status a finished daemon reported, or `None` when a signal ended it.
+    fn exit_code_of(status: WaitStatus) -> Option<i32> {
+        match status {
+            WaitStatus::Exited(_, code) => Some(code),
+            WaitStatus::Signaled(_, _, _) => None,
+            WaitStatus::StillAlive => None,
+            _ => None,
+        }
     }
 
     /// How many mounts of `target` (already escaped as in `mountinfo`) the child's own mount
@@ -1352,6 +1419,28 @@ mod linux_impl {
             );
             assert_eq!(read, 12);
             assert_eq!(calls, 3);
+        }
+
+        /// The step-down names the daemon's own exit, and the text is built without allocating:
+        /// it has to fit in the caller's buffer, because the child may not allocate.
+        #[test]
+        fn the_step_down_names_a_daemon_that_exited() {
+            let mut text = [0u8; REASON_BYTES];
+            assert_eq!(
+                FuseFailure::Ended(Some(3)).reason(&mut text),
+                b"its daemon exited with status 3"
+            );
+            // Three digits, and it still fits.
+            let mut text = [0u8; REASON_BYTES];
+            assert_eq!(
+                FuseFailure::Ended(Some(255)).reason(&mut text),
+                b"its daemon exited with status 255"
+            );
+            let mut text = [0u8; REASON_BYTES];
+            assert_eq!(
+                FuseFailure::Ended(None).reason(&mut text),
+                b"its daemon was killed by a signal"
+            );
         }
 
         #[test]

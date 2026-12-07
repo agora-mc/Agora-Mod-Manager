@@ -716,6 +716,10 @@ async fn async_main() {
     }
 }
 
+/// Each large arm is awaited through `Box::pin`, so its state lives on the heap. Unoptimised, an
+/// inline arm's future is reserved in this frame — every large arm at once cost hundreds of KB of
+/// stack before any command work began, which overflowed the 1 MB Windows main thread.
+/// `clippy::large_futures` (crate root) fails the build if an arm stops being boxed.
 async fn run_command(
     cli: Cli,
     paths: &agora_core::app_paths::AppPaths,
@@ -739,10 +743,10 @@ async fn run_command(
             Box::pin(cli_instances::run_loader_command(action, ctx, output_fmt)).await?
         }
         Commands::Plugin { action } => {
-            cli_plugins::run_plugin_action(action, ctx, output_fmt).await?
+            Box::pin(cli_plugins::run_plugin_action(action, ctx, output_fmt)).await?
         }
         Commands::Provider { action } => {
-            cli_plugins::run_provider_command(action, ctx, output_fmt).await?;
+            Box::pin(cli_plugins::run_provider_command(action, ctx, output_fmt)).await?;
         }
         Commands::Settings { action } => {
             Box::pin(cli_loadout::run_settings_command(action, ctx, output_fmt)).await?
@@ -799,9 +803,9 @@ async fn run_command(
             world,
             server,
         } => {
-            cli_instances::run_launch_command(
+            Box::pin(cli_instances::run_launch_command(
                 ctx, instance, yes, timings, world, server, output_fmt,
-            )
+            ))
             .await?
         }
         Commands::Auth { action } => {
@@ -817,7 +821,7 @@ async fn run_command(
             .await?
         }
         Commands::Skill => print!("{AGENT_SKILL}"),
-        Commands::Mcp { action } => cli_loadout::run_mcp_command(action, ctx).await?,
+        Commands::Mcp { action } => Box::pin(cli_loadout::run_mcp_command(action, ctx)).await?,
         Commands::Runtime { action } => {
             Box::pin(cli_instances::run_runtime_command(action, ctx, output_fmt)).await?
         }
@@ -834,17 +838,20 @@ async fn run_command(
             .await?
         }
         Commands::Backup { action } => {
-            cli_packs::run_backup(action, data_dir, ctx, output_fmt).await?
+            Box::pin(cli_packs::run_backup(action, data_dir, ctx, output_fmt)).await?
         }
         Commands::Import {
             action: Some(action),
             ..
-        } => cli_packs::run_import(action, ctx, output_fmt).await?,
+        } => Box::pin(cli_packs::run_import(action, ctx, output_fmt)).await?,
         Commands::Governance { action } => {
-            cli_govniche::run_governance_command(action, ctx, output_fmt).await?
+            Box::pin(cli_govniche::run_governance_command(
+                action, ctx, output_fmt,
+            ))
+            .await?
         }
         Commands::Technic { action } => {
-            cli_govniche::run_technic_command(action, ctx, output_fmt).await?
+            Box::pin(cli_govniche::run_technic_command(action, ctx, output_fmt)).await?
         }
         Commands::Export {
             instance,
@@ -881,7 +888,16 @@ async fn run_command(
         Commands::Games {
             action,
             while_running,
-        } => cli_games::run_games_command(action, ctx, paths, json, while_running).await?,
+        } => {
+            Box::pin(cli_games::run_games_command(
+                action,
+                ctx,
+                paths,
+                json,
+                while_running,
+            ))
+            .await?
+        }
         Commands::Template { action } => cli_tools::run_template_command(action, ctx, output_fmt)?,
         Commands::World { action } => {
             cli_worlds::run_world_command(action, ctx, &cli_instances::trash_adapter(), output_fmt)?

@@ -402,6 +402,19 @@ then close the game. After a successful wrapped run, Agora saves the Proton comm
 instance's `logs/tool-runner.json`, beside `last-wrap.json`. If Steam changes or removes Proton,
 run the instance from Steam again to refresh the record.
 
+The record is not trusted blindly when it is read back. The Proton script must be one of Steam's own
+compatibility tools — a `Proton…` folder in a library, or a custom tool in `compatibilitytools.d`
+that declares itself with `compatibilitytool.vdf` or `toolmanifest.vdf` — never a file that happens to
+be called `proton` inside a game's or a mod's folder. The client install path must be a Steam client
+Agora can see, and every recorded tool path must be inside a Steam library or custom-tools folder. A
+record that fails any of these is refused and names the value and the reason; starting the instance
+from Steam once more rewrites it. The values that only decide what a run can see are not refusals: a
+folder Steam listed for the game's container (`STEAM_COMPAT_MOUNTS`) or as a library
+(`STEAM_COMPAT_LIBRARY_PATHS`) that is not the game's and not Steam's is left out — never mounted —
+and the build goes on, saying once per folder which one it left out, in the build's output and in the
+wrap log. Steam's container configuration for the game (`STEAM_COMPAT_CONFIG`, `STEAM_COMPAT_FLAGS`)
+is not copied into the record or replayed, because a tool run sets up its own.
+
 Run `agora games instance tools run <instance> pandora` or substitute `pgpatcher`.
 Linux accepts `--capture auto` and the JSON report names this capture `linux_view`.
 The tool uses the recorded Steam Linux Runtime when present,

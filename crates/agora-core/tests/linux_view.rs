@@ -956,6 +956,88 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+/// Write an executable stand-in: what a `fuse-overlayfs` that cannot mount looks like from here.
+fn write_executable(path: &Path, script: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    write(path, script);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A `fuse-overlayfs` that cannot mount — no `/dev/fuse`, bad options, a broken helper — exits at
+/// once. The daemon is this process's own child, so its exit is knowable immediately: waiting out
+/// the whole two-second budget and then reporting a timeout hides the real reason and costs the
+/// player two seconds on every launch on such a host. The daemon must also be reaped, never left
+/// behind as a zombie.
+#[test]
+fn a_fuse_daemon_that_exits_at_once_fails_fast_and_names_its_exit() {
+    let _serial = serial();
+    struct ClearEnv;
+    impl Drop for ClearEnv {
+        fn drop(&mut self) {
+            std::env::remove_var(REFUSE_KERNEL_OVERLAY_ENV);
+        }
+    }
+    std::env::set_var(REFUSE_KERNEL_OVERLAY_ENV, "1");
+    let _clear = ClearEnv;
+
+    let fixture = Fixture::new();
+    let stand_in = fixture._tmp.path().join("fuse-bin");
+    write_executable(&stand_in.join("fuse-overlayfs"), b"#!/bin/sh\nexit 3\n");
+    let target = fixture._tmp.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
+        instance_id: fixture.instance_id.clone(),
+        target: target.clone(),
+        command: fixture.command("exit 0\n"),
+        per_user_files: vec![],
+    };
+    request.command.environment = Some(vec![
+        (
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", stand_in.display()).into(),
+        ),
+        ("TARGET".into(), target.as_os_str().to_owned()),
+    ]);
+
+    let started = Instant::now();
+    let outcome = run_view(&fixture, &request);
+    let elapsed = started.elapsed();
+
+    let step = match outcome {
+        ViewOutcome::SteppedDown(step) => step,
+        ViewOutcome::Ran(run) => panic!(
+            "a fuse daemon that mounted nothing was reported as a run (exit {:?})",
+            run.status.code()
+        ),
+    };
+    let namespaces = step.reason.contains("user namespace")
+        || step.reason.contains("uid")
+        || step.reason.contains("gid");
+    if namespaces && std::env::var_os(KNOWN_RESTRICTED_ENV).is_some() {
+        eprintln!(
+            "SKIPPED on a host marked known-restricted by {KNOWN_RESTRICTED_ENV}: {}",
+            step.reason
+        );
+        return;
+    }
+    assert!(
+        step.reason.contains("fuse-overlayfs"),
+        "the step-down must name the fuse attempt: {}",
+        step.reason
+    );
+    assert!(
+        step.reason.contains("exited with status 3"),
+        "the step-down must name why the daemon died: {}",
+        step.reason
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "the failure took {elapsed:?}: a daemon that has already exited must not be waited for"
+    );
+}
+
 #[test]
 fn fuse_finds_its_mount_when_the_game_folder_has_a_space() {
     let _serial = serial();
