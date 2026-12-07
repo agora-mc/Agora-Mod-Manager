@@ -327,12 +327,32 @@ fn an_ended_process_is_named_in_the_log() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// No configuration at all (a child started with its own environment block): nothing to
-/// enforce, so the DLL installs nothing and the program runs normally.
+/// No configuration at all and no launcher handoff waiting for it: nothing to enforce, so the
+/// process is ended rather than left running unhooked. The reason is logged for whoever started
+/// it, the launcher naming the log in `AGORA_VFS_LOG`.
 #[test]
 #[ignore = "starts a suspended process under agora_vfs.dll"]
-fn no_configuration_installs_nothing_and_the_program_runs() {
-    assert_eq!(run_with_dll_as_first_import(None), Some(0));
+fn no_configuration_ends_the_process_before_it_runs() {
+    let dir = std::env::temp_dir().join(format!("agora-vfs-unconfigured-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("vfs.log");
+    let _ = std::fs::remove_file(&log);
+    let code = run_with_dll_as_first_import_logging(None, Some(&log));
+    assert_eq!(code, Some(EXIT_UNPROTECTED), "the process was not ended");
+    let text = std::fs::read_to_string(&log).expect("the DLL logged why it ended the process");
+    let (_, exe) = artifacts();
+    let line = text
+        .lines()
+        .find(|l| l.contains("ending the process "))
+        .unwrap_or_else(|| panic!("no ending line in {text:?}"));
+    assert!(
+        line.ends_with(&format!(
+            "ending the process {}: no configuration reached this process",
+            exe.display()
+        )),
+        "{line}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

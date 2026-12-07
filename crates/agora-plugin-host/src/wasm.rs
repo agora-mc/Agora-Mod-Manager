@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use wasmtime::{
@@ -60,8 +60,12 @@ const EPOCH_TICK_MILLIS: u64 = 20;
 /// run room to compile its module while still bounding that pile.
 const MAX_CONCURRENT_COMPILES: usize = 2;
 
-static ENGINE: OnceLock<Engine> = OnceLock::new();
-static TICKER: OnceLock<()> = OnceLock::new();
+/// The process's engine, or why it could not be built. A failure is kept, so every later call
+/// reports it instead of running modules on an engine without the sandbox's settings.
+static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+/// Whether the epoch ticker thread is running. A failed spawn leaves this
+/// false, so the next module call tries again.
+static TICKER_STARTED: Mutex<bool> = Mutex::new(false);
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 static COMPILE_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -417,8 +421,8 @@ async fn execute<S: StdinStream + 'static>(
     slots: Arc<Semaphore>,
     text_only: bool,
 ) -> Result<WasmRunResult, WasmError> {
-    let engine = engine(data_root);
-    start_ticker(&engine);
+    let engine = engine(data_root)?;
+    start_ticker(&engine)?;
     let deadline = tokio::time::Instant::now() + remaining;
 
     // Wait for a compile slot inside the same deadline as the run. A call that
@@ -650,51 +654,98 @@ impl Drop for StagingDir {
     }
 }
 
-fn engine(data_root: &Path) -> Engine {
-    ENGINE
-        .get_or_init(|| {
-            let mut config = Config::new();
-            config.epoch_interruption(true);
-            // The preview 1 adapter is built on the component model.
-            config.wasm_component_model(true);
-            // Features this sandbox has no use for are off; a module that
-            // needs them is refused at load rather than given a way out.
-            config.wasm_simd(false);
-            config.wasm_relaxed_simd(false);
-            config.wasm_memory64(false);
-            config.wasm_multi_memory(false);
+/// The sandbox's engine settings: epoch interruption for deadlines, and every feature the sandbox
+/// has no use for turned off.
+fn hardened_config() -> Config {
+    let mut config = Config::new();
+    config.epoch_interruption(true);
+    // The preview 1 adapter is built on the component model.
+    config.wasm_component_model(true);
+    // Features this sandbox has no use for are off; a module that
+    // needs them is refused at load rather than given a way out.
+    config.wasm_simd(false);
+    config.wasm_relaxed_simd(false);
+    config.wasm_memory64(false);
+    config.wasm_multi_memory(false);
+    config
+}
 
-            let cache_dir = data_root.join("wasm-cache");
-            if std::fs::create_dir_all(&cache_dir).is_ok() {
-                let mut cache_config = CacheConfig::new();
-                cache_config.with_directory(&cache_dir);
-                if let Ok(cache) = Cache::new(cache_config) {
-                    config.cache(Some(cache));
-                }
-            }
-            Engine::new(&config).unwrap_or_else(|e| {
-                // A config this small cannot fail for a reason the user could
-                // act on; fall back to the defaults rather than refusing every
-                // module for the rest of the process.
-                eprintln!("agora: could not configure the WebAssembly engine: {e}");
-                Engine::default()
-            })
-        })
+/// Build the engine with the hardened settings, first with the compile cache and then, if that is
+/// refused, without it. Never with other settings: an engine without epoch interruption would let a
+/// module run past its deadline, so a failure here fails every module call instead.
+fn build_engine(
+    data_root: &Path,
+    make: impl Fn(&Config) -> wasmtime::Result<Engine>,
+) -> Result<Engine, String> {
+    let mut config = hardened_config();
+    let cache_dir = data_root.join("wasm-cache");
+    let mut cached = false;
+    if std::fs::create_dir_all(&cache_dir).is_ok() {
+        let mut cache_config = CacheConfig::new();
+        cache_config.with_directory(&cache_dir);
+        if let Ok(cache) = Cache::new(cache_config) {
+            config.cache(Some(cache));
+            cached = true;
+        }
+    }
+    match make(&config) {
+        Ok(engine) => Ok(engine),
+        Err(first) if cached => make(&hardened_config()).map_err(|second| {
+            format!(
+                "could not configure the WebAssembly engine: {second} (with the compile cache: {first})"
+            )
+        }),
+        Err(first) => Err(format!("could not configure the WebAssembly engine: {first}")),
+    }
+}
+
+fn engine(data_root: &Path) -> Result<Engine, WasmError> {
+    ENGINE
+        .get_or_init(|| build_engine(data_root, Engine::new))
         .clone()
+        .map_err(|message| WasmError::new("internal", message))
+}
+
+/// Make sure the epoch ticker is running, or say why it is not: a module run
+/// without it never reaches its deadline.
+fn start_ticker(engine: &Engine) -> Result<(), WasmError> {
+    let engine = engine.clone();
+    start_ticker_once(&TICKER_STARTED, move || spawn_ticker(&engine))
+}
+
+/// The bookkeeping behind [`start_ticker`], with the spawn injected so a test
+/// can see what a failure does. Only a successful spawn is recorded, so a
+/// failure here does not leave every later module without a deadline; the next
+/// call tries again.
+fn start_ticker_once(
+    started: &Mutex<bool>,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), WasmError> {
+    let mut started = started.lock().unwrap_or_else(|e| e.into_inner());
+    if *started {
+        return Ok(());
+    }
+    spawn().map_err(|e| {
+        WasmError::new(
+            "internal",
+            format!("the module deadline clock could not start: {e}"),
+        )
+    })?;
+    *started = true;
+    Ok(())
 }
 
 /// Epoch interruption needs something to advance the clock. One thread for the
 /// process is enough; it costs a sleep and an atomic add per tick.
-fn start_ticker(engine: &Engine) {
-    TICKER.get_or_init(|| {
-        let engine = engine.clone();
-        let _ = std::thread::Builder::new()
-            .name("agora-wasm-epoch".into())
-            .spawn(move || loop {
-                std::thread::sleep(EPOCH_TICK);
-                engine.increment_epoch();
-            });
-    });
+fn spawn_ticker(engine: &Engine) -> std::io::Result<()> {
+    let engine = engine.clone();
+    std::thread::Builder::new()
+        .name("agora-wasm-epoch".into())
+        .spawn(move || loop {
+            std::thread::sleep(EPOCH_TICK);
+            engine.increment_epoch();
+        })
+        .map(|_| ())
 }
 
 fn limits(raw: Option<RawLimits>) -> Result<(u64, Duration, StageLimits), WasmError> {
@@ -940,6 +991,86 @@ mod tests {
         assert!(is_safe_relative("a/b.txt"));
     }
 
+    /// A ticker thread that could not be spawned once must not be remembered as
+    /// started: that would silently leave every later module without a
+    /// deadline, with nothing left to fail on.
+    #[test]
+    fn a_ticker_that_could_not_start_is_not_recorded_as_started() {
+        let started = Mutex::new(false);
+        let error = start_ticker_once(&started, || Err(std::io::Error::other("no threads left")))
+            .expect_err("a ticker that never started must be reported");
+        assert_eq!(error.code, "internal", "{}", error.message);
+        assert!(
+            !*started.lock().unwrap_or_else(|e| e.into_inner()),
+            "a failed spawn must not mark the ticker started"
+        );
+
+        // The next module call tries again, and a running ticker is not
+        // started a second time.
+        let spawns = std::cell::Cell::new(0);
+        let spawn = || {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        };
+        start_ticker_once(&started, spawn).expect("the retry starts the ticker");
+        start_ticker_once(&started, spawn).expect("an already started ticker is fine");
+        assert_eq!(spawns.get(), 1, "the ticker must not be spawned twice");
+    }
+
+    /// An engine the runtime refuses is an error for every module call, never a fallback to default
+    /// settings: those have no epoch interruption, so a module would run past its deadline.
+    #[test]
+    fn an_engine_the_runtime_refuses_is_an_error_not_an_unprotected_default() {
+        let data = tempfile::tempdir().unwrap();
+        let tries = std::cell::Cell::new(0);
+        let message = build_engine(data.path(), |_| {
+            tries.set(tries.get() + 1);
+            Err(wasmtime::Error::msg("refused"))
+        })
+        .expect_err("no engine may be built");
+        assert!(
+            message.contains("could not configure the WebAssembly engine"),
+            "{message}"
+        );
+        assert_eq!(
+            tries.get(),
+            2,
+            "with the compile cache, then without it, and nothing else"
+        );
+    }
+
+    /// A refused compile cache costs only the cache: the retry uses the same hardened settings, and the
+    /// engine it builds still interrupts a module at its deadline.
+    #[test]
+    fn a_refused_cache_retries_the_same_hardened_settings_without_it() {
+        let data = tempfile::tempdir().unwrap();
+        let tries = std::cell::Cell::new(0);
+        let engine = build_engine(data.path(), |config| {
+            tries.set(tries.get() + 1);
+            if tries.get() == 1 {
+                Err(wasmtime::Error::msg("cache refused"))
+            } else {
+                Engine::new(config)
+            }
+        })
+        .expect("the retry builds the engine");
+        assert_eq!(tries.get(), 2);
+        // The retry used the hardened settings, not the defaults: a module that needs SIMD (off in
+        // the sandbox, on by default) is refused. `(module (func (result v128) v128.const i64x2 0 0))`.
+        let mut simd = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        simd.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b]);
+        simd.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        simd.extend_from_slice(&[0x0a, 0x16, 0x01, 0x14, 0x00, 0xfd, 0x0c]);
+        simd.extend_from_slice(&[0x00; 16]);
+        simd.push(0x0b);
+        assert!(
+            Module::new(&engine, &simd).is_err(),
+            "the retried engine accepted a SIMD module, so it was not built with the sandbox's settings"
+        );
+        // The control: the same bytes are a valid module wherever SIMD is on.
+        assert!(Module::new(&Engine::new(&Config::new()).unwrap(), &simd).is_ok());
+    }
+
     /// A stdin that is open and never ready, like a pipe a writer holds.
     struct StallingStdin;
 
@@ -1076,7 +1207,8 @@ mod tests {
         // the module below keeps this from warming the cache for it.
         let probe = large_module(1, FUNCTIONS);
         let started = std::time::Instant::now();
-        Module::new(&engine(data.path()), &probe).expect("the probe module compiles");
+        Module::new(&engine(data.path()).expect("the engine"), &probe)
+            .expect("the probe module compiles");
         let compile_time = started.elapsed();
         let limit = deadline_inside_a_compile(compile_time);
 
@@ -1148,11 +1280,14 @@ mod tests {
         const FUNCTIONS: u32 = 12_000;
         // The engine's first compile pays Cranelift and cache startup, which
         // would make the probe look far slower than the compile it measures.
-        Module::new(&engine(data), large_module(variant + 2, 1))
-            .expect("the warm-up module compiles");
+        Module::new(
+            &engine(data).expect("the engine"),
+            large_module(variant + 2, 1),
+        )
+        .expect("the warm-up module compiles");
         let probe = large_module(variant, FUNCTIONS);
         let started = Instant::now();
-        Module::new(&engine(data), &probe).expect("the probe module compiles");
+        Module::new(&engine(data).expect("the engine"), &probe).expect("the probe module compiles");
         let compile_time = started.elapsed();
         let limit = deadline_inside_a_compile(compile_time);
 

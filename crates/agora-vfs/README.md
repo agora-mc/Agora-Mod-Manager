@@ -159,8 +159,10 @@ cargo test -p agora-core --test game_deploy -- --ignored  # real injection, incl
 ```
 
 - `tests/matrix.rs`: the six-topology write matrix.
-- `tests/early_import.rs`: startup failures, an independent load without configuration, and an
-  empty-environment child that reads the merged view and redirects its static DLL's early write.
+- `tests/early_import.rs`: startup failures, an independent load without configuration (the process
+  is ended, `0xA6F50001`, with the reason logged), and an empty-environment child that is handed its
+  configuration by the parent's mapping, reads the merged view and redirects its static DLL's early
+  write.
 - `tests/bitness.rs`: a 64-bit parent with a 32-bit child (through the 32-bit helper), a 32-bit parent
   with a 64-bit child (through the 64-bit helper), a missing 32-bit DLL (the child is ended and the
   reason names the path), and a helper that hangs (`agora-vfs-sleeper`, a bin that

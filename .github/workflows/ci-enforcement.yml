@@ -31,10 +31,11 @@ on:
       - "compiler/**"
       - "packages/**"
       - "registry/official-plugins/**"
-      # Embedded at compile time via include_str!/include_bytes! (agora-core's
-      # crash_diagnostics.rs; agora-game-minecraft's loader_manifests.rs and
-      # runtime_catalog.rs), so a
-      # change here changes every Rust artifact the release ships.
+      # `crash-signatures/` feeds the compiler and agora-core's
+      # `every_signature_file_in_the_repository_converts_and_lints` test;
+      # `loader-manifests/` and `runtime-catalog/` are embedded at compile time
+      # via include_str!/include_bytes! by agora-game-minecraft. A change here
+      # changes what CI and the release ship.
       - "crash-signatures/**"
       - "loader-manifests/**"
       - "runtime-catalog/**"
@@ -55,10 +56,11 @@ on:
       - "compiler/**"
       - "packages/**"
       - "registry/official-plugins/**"
-      # Embedded at compile time via include_str!/include_bytes! (agora-core's
-      # crash_diagnostics.rs; agora-game-minecraft's loader_manifests.rs and
-      # runtime_catalog.rs), so a
-      # change here changes every Rust artifact the release ships.
+      # `crash-signatures/` feeds the compiler and agora-core's
+      # `every_signature_file_in_the_repository_converts_and_lints` test;
+      # `loader-manifests/` and `runtime-catalog/` are embedded at compile time
+      # via include_str!/include_bytes! by agora-game-minecraft. A change here
+      # changes what CI and the release ship.
       - "crash-signatures/**"
       - "loader-manifests/**"
       - "runtime-catalog/**"
@@ -218,6 +220,16 @@ jobs:
           cargo build -p agora-vfs --target i686-pc-windows-msvc
       - name: VFS write matrix
         run: cargo test -p agora-vfs --test matrix -- --ignored --test-threads=1
+      # The suite's other ignored tests: what a DLL that cannot do its job does, the alias
+      # mounts asked of the real DLL, and the cross-bitness children. All are self-contained
+      # (temp folders, copies of cmd.exe, Agora's own probe and helper) and need neither
+      # administrator rights nor a game install, so every one of them runs here.
+      - name: Early-import failures
+        run: cargo test -p agora-vfs --test early_import -- --ignored --test-threads=1
+      - name: Alias mounts
+        run: cargo test -p agora-vfs --test alias -- --ignored --test-threads=1
+      - name: Bitness
+        run: cargo test -p agora-vfs --test bitness -- --ignored --test-threads=1
       - name: Real injection (game deploy)
         env:
           AGORA_VFS_DLL: ${{ github.workspace }}/target/debug/agora_vfs.dll
