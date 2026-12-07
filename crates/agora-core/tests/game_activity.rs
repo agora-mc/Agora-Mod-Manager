@@ -11,7 +11,7 @@ use agora_core::loadout::game::{self, GameLoadout, GameLoadoutIni};
 use agora_core::save_backup;
 use agora_core::session_ledger::{self, LaunchManifest, Owner};
 use agora_game_api::{
-    BaseReference, GameDefinition, GameId, GamePackage, InstallId, PackageDefinition,
+    BaseReference, GameDefinition, GameId, GamePackage, GamePath, InstallId, PackageDefinition,
     RuntimeIdentity, StoreId,
 };
 use tempfile::TempDir;
@@ -47,9 +47,22 @@ impl Harness {
     }
 
     fn make_instance(&self, id: &str) {
+        self.make_instance_of_game(id, &GameId::new("skyrim-se").unwrap());
+    }
+
+    /// One instance, of a named game: another game's saves live in their own folder, so a test can
+    /// tell "same game" from "same folder".
+    fn make_instance_of_game(&self, id: &str, game: &GameId) {
         let dir = self.ctx.paths.instance_dir(id).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        let game = GameId::new("skyrim-se").unwrap();
+        // The product this game is sold under, so the install id names a real store entry.
+        let product = self
+            .ctx
+            .games
+            .game(game)
+            .and_then(|definition| definition.stores.first())
+            .map(|store| store.product.clone())
+            .unwrap_or_else(|| "489830".into());
         let runtime = RuntimeIdentity {
             game: game.clone(),
             store: StoreId::steam(),
@@ -57,12 +70,12 @@ impl Harness {
             build: None,
         };
         let mut manifest = GameInstanceManifest::new(
-            game,
+            game.clone(),
             id,
             id,
             Some(runtime),
             BaseReference::Unpinned {
-                install: InstallId::new("steam:489830").unwrap(),
+                install: InstallId::new(format!("steam:{product}")).unwrap(),
                 reason: "test".into(),
             },
         );
@@ -78,7 +91,7 @@ impl Harness {
         conn.execute(
             "INSERT INTO instances (instance_id, game, name, created_at, last_launched_at)
              VALUES (?1, ?2, ?3, datetime('now'), NULL)",
-            rusqlite::params![id, "skyrim-se", id],
+            rusqlite::params![id, game.as_str(), id],
         )
         .unwrap();
         conn.execute(
@@ -142,26 +155,55 @@ impl GamePackage for TestPackage {
 }
 
 fn registry(def: &GameDefinition) -> Arc<GameRegistry> {
+    registry_of(&[def.clone(), other_game()])
+}
+
+/// A second game, with its own save folder, so "a live session of another game" is a real case.
+fn other_game() -> GameDefinition {
+    let mut def = skyrim();
+    def.id = GameId::new("other-game").unwrap();
+    def.name = "Another Game".into();
+    def.stores = vec![agora_game_api::StoreIdentifier {
+        store: StoreId::steam(),
+        product: "999111".into(),
+        install_markers: Vec::new(),
+    }];
+    for rule in &mut def.save_location {
+        rule.shared_dir = GamePath::UserData {
+            location: agora_game_api::UserDataLocation::Documents,
+            path: agora_game_api::RelPath::new("My Games/Another Game/Saves").unwrap(),
+        };
+        rule.relative_to = GamePath::UserData {
+            location: agora_game_api::UserDataLocation::Documents,
+            path: agora_game_api::RelPath::new("My Games/Another Game").unwrap(),
+        };
+    }
+    def
+}
+
+fn registry_of(defs: &[GameDefinition]) -> Arc<GameRegistry> {
     let mut builder = GameRegistry::builder();
-    let package = PackageDefinition {
-        id: format!("test.{}", def.id),
-        version: semver::Version::new(0, 1, 0),
-        api_range: semver::VersionReq::parse(">=0.1, <0.2").unwrap(),
-        parents: vec![],
-        game_templates: Default::default(),
-        behaviours: None,
-        games: vec![def.clone()],
-        frameworks: vec![],
-        tools: vec![],
-    };
-    builder
-        .add(
-            PackageSource::Compiled {
-                crate_name: "test".into(),
-            },
-            Arc::new(TestPackage(package)),
-        )
-        .unwrap();
+    for def in defs {
+        let package = PackageDefinition {
+            id: format!("test.{}", def.id),
+            version: semver::Version::new(0, 1, 0),
+            api_range: semver::VersionReq::parse(">=0.1, <0.2").unwrap(),
+            parents: vec![],
+            game_templates: Default::default(),
+            behaviours: None,
+            games: vec![def.clone()],
+            frameworks: vec![],
+            tools: vec![],
+        };
+        builder
+            .add(
+                PackageSource::Compiled {
+                    crate_name: format!("test.{}", def.id),
+                },
+                Arc::new(TestPackage(package)),
+            )
+            .unwrap();
+    }
     Arc::new(builder.build())
 }
 
@@ -262,6 +304,54 @@ fn save_review_restore_refuses_another_live_instance_using_shared_saves() {
     let error = save_backup::restore(&h.ctx, "restoring", &def, &backup.id).unwrap_err();
     assert!(error.to_string().contains("playing"), "{error}");
     assert_eq!(std::fs::read(save).unwrap(), b"current");
+}
+
+/// The protection is about one physical folder, and only one game's instances share it: another
+/// game's live session is no reason to refuse.
+#[test]
+fn save_review_restore_ignores_a_live_session_of_another_game() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance_of_game("elsewhere", &GameId::new("other-game").unwrap());
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("elsewhere");
+
+    let restored = save_backup::restore(&h.ctx, "restoring", &def, &backup.id)
+        .expect("another game's session does not use this game's save folder");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
+}
+
+/// ... and a session of another game whose folder cannot even be read is still not this game's
+/// business: only one game's instances share one physical save folder.
+#[test]
+fn save_review_restore_ignores_an_unreadable_session_of_another_game() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance_of_game("elsewhere", &GameId::new("other-game").unwrap());
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("elsewhere");
+    std::fs::remove_file(
+        h.ctx
+            .paths
+            .instance_dir("elsewhere")
+            .unwrap()
+            .join("instance_manifest.json"),
+    )
+    .unwrap();
+
+    let restored = save_backup::restore(&h.ctx, "restoring", &def, &backup.id)
+        .expect("another game's unreadable folder cannot be this game's save folder");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
 }
 
 /// Only the folder matters: a live session that saves somewhere else does not hold this folder.

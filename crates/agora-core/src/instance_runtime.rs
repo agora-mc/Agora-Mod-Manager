@@ -1240,20 +1240,32 @@ pub(crate) fn active_save_instances(ctx: &Ctx) -> Result<Vec<String>, String> {
 }
 
 /// The live session, other than `instance_id`, that saves into `folder`; `None` when every other
-/// live session's save folder is known and different.
+/// live session of the same game is known to save elsewhere.
 ///
-/// Instances of one game normally share one physical save folder, so another instance's game
-/// writing there is enough to ruin a restore into it. A session whose folder cannot be resolved
-/// may be using it, which is an error and never permission. A game that declares no save location
-/// for its store keeps no saves in any declared folder, so it cannot share one.
+/// Instances of one game normally share one physical save folder, so another instance of that game
+/// writing there is enough to ruin a restore into it. Another game's instances keep their saves
+/// elsewhere and are ignored. A session of this game whose folder cannot be resolved may be using
+/// it, which is an error and never permission, and so is a session whose game cannot be read.
 pub(crate) fn session_using_folder(
     ctx: &Ctx,
     instance_id: &str,
+    game: &agora_game_api::GameId,
     folder: &std::path::Path,
 ) -> Result<Option<String>, String> {
     for other in active_save_instances(ctx)? {
         if other == instance_id {
             continue;
+        }
+        match crate::game_instance::game_of(ctx, &other)? {
+            Some(other_game) if &other_game != game => continue,
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "could not tell which game '{other}' runs, so it cannot be ruled out as a \
+                     user of {}",
+                    folder.display()
+                ))
+            }
         }
         match save_folder_of(ctx, &other) {
             Ok(Some(path)) => {
@@ -1280,15 +1292,16 @@ fn save_folder_of(
 ) -> Result<Option<PathBuf>, crate::game_saves::SavesError> {
     use crate::game_saves::SavesError;
 
-    let record = crate::game_instance::get(ctx, instance_id)
-        .map_err(|error| SavesError::Other(error.to_string()))?
-        .ok_or_else(|| SavesError::NotFound(instance_id.to_string()))?;
-    let definition = ctx.games.game(&record.game).ok_or_else(|| {
-        SavesError::Other(format!(
-            "Agora has no game definition for '{}'",
-            record.game
-        ))
-    })?;
+    let Some(game) = crate::game_instance::game_of(ctx, instance_id).map_err(SavesError::Other)?
+    else {
+        return Err(SavesError::Other(format!(
+            "instance '{instance_id}' is not in the instance table"
+        )));
+    };
+    let definition = ctx
+        .games
+        .game(&game)
+        .ok_or_else(|| SavesError::Other(format!("Agora has no game definition for '{game}'")))?;
     match crate::game_saves::in_use_folder(ctx, instance_id, definition) {
         Err(SavesError::NoSaveLocation { .. }) => Ok(None),
         resolved => resolved.map(Some),

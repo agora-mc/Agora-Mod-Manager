@@ -681,8 +681,9 @@ pub fn restore_while_running(
     // corruption the instance guard refuses for this instance's own game, so it is refused under
     // the same override. A session whose folder cannot be resolved may be using it, which fails.
     if !allow_while_running {
-        if let Some(other) = crate::instance_runtime::session_using_folder(ctx, instance_id, folder)
-            .map_err(SaveBackupError::Other)?
+        if let Some(other) =
+            crate::instance_runtime::session_using_folder(ctx, instance_id, &definition.id, folder)
+                .map_err(SaveBackupError::Other)?
         {
             return Err(SaveBackupError::SaveFolderInUse {
                 instance_id: other,
