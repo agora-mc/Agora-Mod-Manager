@@ -587,9 +587,11 @@ pub(crate) async fn run_loadout_command(
                             (Some(definition), Some(store)) => {
                                 agora_core::game_saves::rule_for(definition, store)
                                     .and_then(|rule| {
-                                        agora_core::game_saves::own_folder_scoped(
-                                            rule,
+                                        agora_core::game_saves::own_folder_for_instance(
+                                            ctx,
                                             &instance,
+                                            rule,
+                                            store,
                                             state.save_folder.as_deref(),
                                         )
                                         .ok()

@@ -3798,9 +3798,14 @@ pub fn run_profiles(
                         });
                         continue;
                     };
-                    let folder =
-                        crate::game_saves::own_folder_scoped(rule, &instance_id, Some(profile))
-                            .map_err(|e| ImportError::Other(e.to_string()))?;
+                    let folder = crate::game_saves::own_folder_for_instance(
+                        ctx,
+                        &instance_id,
+                        rule,
+                        &profile_plan.store_id,
+                        Some(profile),
+                    )
+                    .map_err(|e| ImportError::Other(e.to_string()))?;
                     if !base.copy_saves {
                         let note = if profile_plan.saves.files > 0 {
                             format!(

@@ -183,7 +183,8 @@ pub fn clone_instance(
     let clone_save_folder = if needs_own_saves {
         let scope = source_manifest.save_scope.as_deref();
         let prefix = game_saves::save_prefix(ctx, source_id, &store)?;
-        let folders = game_saves::save_folders(definition, &store, source_id, scope, prefix.clone())?;
+        let folders =
+            game_saves::save_folders(definition, &store, source_id, scope, prefix.clone())?;
         let clone_folders = game_saves::save_folders(definition, &store, &new_id, None, prefix)?;
         let destination = &clone_folders.in_use(game_instance::SavesChoice::Own)?.path;
         if game_saves::checked_metadata(

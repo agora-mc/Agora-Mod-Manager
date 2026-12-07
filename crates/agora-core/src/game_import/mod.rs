@@ -2508,8 +2508,13 @@ pub fn mo2_run_profiles(
                             let Some(from) = &profile_plan.saves.from else {
                                 continue;
                             };
-                            let folder =
-                                game_saves::own_folder_scoped(rule, &instance_id, Some(profile))?;
+                            let folder = game_saves::own_folder_for_instance(
+                                ctx,
+                                &instance_id,
+                                rule,
+                                &store,
+                                Some(profile),
+                            )?;
                             let entries = saves_entries(from)?;
                             let mut created_dir = false;
                             let written = per_profile_external.entry(profile.clone()).or_default();

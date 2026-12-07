@@ -58,6 +58,18 @@ pub enum SaveBackupError {
     BackupNotFound(String),
     #[error("'{0}' is not a backup id")]
     InvalidBackupId(String),
+    /// Another instance's game is running and saves into the folder this backup belongs in.
+    /// Overridable by the caller's explicit `while_running`, like a running game of the instance's
+    /// own; named here so an adapter can offer that choice instead of matching on the message.
+    #[error(
+        "'{instance_id}' is running and its game saves into {}, the folder this backup belongs \
+         in. Close it, then restore again.",
+        folder.display()
+    )]
+    SaveFolderInUse {
+        instance_id: String,
+        folder: PathBuf,
+    },
     #[error("{0}")]
     Other(String),
     #[error("cannot read {}: {source}", path.display())]
@@ -607,6 +619,18 @@ pub fn restore(
     definition: &GameDefinition,
     backup_id: &str,
 ) -> Result<SaveRestore, SaveBackupError> {
+    restore_while_running(ctx, instance_id, definition, backup_id, false)
+}
+
+/// Restore with the caller's explicit approval to write saves while a game is running: this
+/// instance's own game, or another instance's that saves into the same folder.
+pub fn restore_while_running(
+    ctx: &Ctx,
+    instance_id: &str,
+    definition: &GameDefinition,
+    backup_id: &str,
+    allow_while_running: bool,
+) -> Result<SaveRestore, SaveBackupError> {
     if !is_valid_id(backup_id) {
         return Err(SaveBackupError::InvalidBackupId(backup_id.to_string()));
     }
@@ -614,8 +638,12 @@ pub fn restore(
     // refuse while the game is running: writing saves under a live game corrupts them. The one
     // activity check also sees an open session with no journaled files and a Linux view session,
     // and refuses when a store that would answer cannot be read.
-    let _guard = InstanceGuard::for_mutation(ctx, instance_id, "restore_save_backup")
-        .map_err(|error| SaveBackupError::Other(error.to_string()))?;
+    let _guard = if allow_while_running {
+        InstanceGuard::for_mutation_while_running(ctx, instance_id, "restore_save_backup")
+    } else {
+        InstanceGuard::for_mutation(ctx, instance_id, "restore_save_backup")
+    }
+    .map_err(|error| SaveBackupError::Other(error.to_string()))?;
     let root = backup_root(ctx, instance_id)?;
     let dir = root.join(backup_id);
     if game_saves::checked_metadata(&dir, &root)?.is_none() {
@@ -649,6 +677,19 @@ pub fn restore(
         .find(|area| area.path == recorded)
         .ok_or_else(|| SaveBackupError::Other(format!("backup {backup_id} names a folder that does not belong to this instance's save rule")))?;
     let folder = &area.path;
+    // Another instance of the same game writes to this folder too: its game being live is the same
+    // corruption the instance guard refuses for this instance's own game, so it is refused under
+    // the same override. A session whose folder cannot be resolved may be using it, which fails.
+    if !allow_while_running {
+        if let Some(other) = crate::instance_runtime::session_using_folder(ctx, instance_id, folder)
+            .map_err(SaveBackupError::Other)?
+        {
+            return Err(SaveBackupError::SaveFolderInUse {
+                instance_id: other,
+                folder: folder.clone(),
+            });
+        }
+    }
     let files_dir = dir.join(BACKUP_FILES);
     let mut files = Vec::new();
     for file in &stored.files {

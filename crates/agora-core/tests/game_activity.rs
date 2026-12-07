@@ -97,6 +97,20 @@ impl Harness {
             .join("Saves")
     }
 
+    /// Give the instance its own save folder, as `games instance saves` would.
+    fn set_saves_choice(&self, id: &str, choice: SavesChoice) {
+        let path = self
+            .ctx
+            .paths
+            .instance_dir(id)
+            .unwrap()
+            .join("instance_manifest.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut manifest: GameInstanceManifest = serde_json::from_str(&text).unwrap();
+        manifest.saves = choice;
+        std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    }
+
     /// Open a session the way a Linux view does: only the ledger row, no user-files journal. The
     /// owner is this live process, so the session has not ended.
     fn open_view_session(&self, instance_id: &str) {
@@ -248,6 +262,73 @@ fn save_review_restore_refuses_another_live_instance_using_shared_saves() {
     let error = save_backup::restore(&h.ctx, "restoring", &def, &backup.id).unwrap_err();
     assert!(error.to_string().contains("playing"), "{error}");
     assert_eq!(std::fs::read(save).unwrap(), b"current");
+}
+
+/// Only the folder matters: a live session that saves somewhere else does not hold this folder.
+#[test]
+fn save_review_restore_is_allowed_when_the_live_session_saves_elsewhere() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    h.set_saves_choice("playing", SavesChoice::Own);
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+
+    let restored = save_backup::restore(&h.ctx, "restoring", &def, &backup.id)
+        .expect("a session saving into its own folder does not hold the shared one");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
+}
+
+/// A live session whose save folder cannot be resolved may be using this one: refuse, name it, and
+/// say it could not tell.
+#[test]
+fn save_review_restore_refuses_when_the_live_sessions_folder_cannot_be_resolved() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+    std::fs::remove_file(
+        h.ctx
+            .paths
+            .instance_dir("playing")
+            .unwrap()
+            .join("instance_manifest.json"),
+    )
+    .unwrap();
+
+    let error = save_backup::restore(&h.ctx, "restoring", &def, &backup.id).unwrap_err();
+    assert!(error.to_string().contains("could not tell"), "{error}");
+    assert!(error.to_string().contains("playing"), "{error}");
+    assert_eq!(std::fs::read(save).unwrap(), b"current");
+}
+
+/// The protection has the override every other activity refusal has: the user can say yes.
+#[test]
+fn save_review_restore_while_another_instance_runs_is_allowed_when_the_user_says_so() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+
+    let restored = save_backup::restore_while_running(&h.ctx, "restoring", &def, &backup.id, true)
+        .expect("the user's explicit answer allows the restore");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
 }
 
 /// A journal that cannot be read is not "no session". A save restore must refuse and say it could

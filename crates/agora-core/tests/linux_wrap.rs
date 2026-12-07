@@ -382,7 +382,10 @@ fn save_review_steam_saves_use_the_prefix_and_refuse_a_broken_prefix() {
     let ctx = &fixture.ctx;
     let id = &fixture.instance_id;
     assert_eq!(save_backup::save_folder(ctx, id, &def).unwrap(), saves);
-    assert_eq!(game_saves::status(ctx, id, &def).unwrap().in_use.path, saves);
+    assert_eq!(
+        game_saves::status(ctx, id, &def).unwrap().in_use.path,
+        saves
+    );
     let backup = save_backup::backup(ctx, id, &def).unwrap();
     assert_eq!(backup.source, saves);
     std::fs::write(&save, b"changed").unwrap();

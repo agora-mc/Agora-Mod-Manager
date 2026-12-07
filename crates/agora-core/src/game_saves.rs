@@ -1016,6 +1016,35 @@ fn edit_save_setting(
 mod tests {
     use super::*;
 
+    /// A Windows game under Proton keeps its saves inside the prefix, not in the Linux home. The
+    /// swap resolves the prefix; a save folder that ignored it would report and restore the player's
+    /// `~/Documents` while the game writes into `pfx/drive_c/users/steamuser/Documents`.
+    #[test]
+    fn save_review_a_prefix_resolves_the_save_folder_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("compatdata/489830/pfx");
+        let path = GamePath::UserData {
+            location: agora_game_api::UserDataLocation::Documents,
+            path: agora_game_api::RelPath::new("My Games/Skyrim Special Edition/Saves").unwrap(),
+        };
+        let documents = prefix.join("drive_c/users/steamuser/Documents");
+        let expected = documents.join("My Games/Skyrim Special Edition/Saves");
+        std::fs::create_dir_all(&expected).unwrap();
+
+        let (folder, root) = resolve(&path, Some(&prefix)).unwrap();
+        assert_eq!(folder, expected);
+        assert_eq!(root, documents);
+
+        // No prefix is the host folder, unchanged: that is what Windows and GOG do.
+        let (folder, _) = resolve(&path, None).unwrap();
+        assert_eq!(
+            folder,
+            user_data_root(&agora_game_api::UserDataLocation::Documents)
+                .unwrap()
+                .join("My Games/Skyrim Special Edition/Saves")
+        );
+    }
+
     #[test]
     fn a_plain_id_is_its_own_folder_name() {
         assert_eq!(save_folder_name("survival-run"), "survival-run");
