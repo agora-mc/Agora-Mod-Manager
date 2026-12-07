@@ -894,6 +894,67 @@ fn a_delete_cut_off_before_the_row_went_can_still_be_restored() {
         .is_dir());
 }
 
+/// Only "not found" is evidence that a crashed delete moved an instance folder. A folder recovery
+/// cannot examine — a permission denial, a sharing violation, any other error — says nothing, and
+/// reading it as "gone" deletes the row of an instance that has since reused the id.
+#[cfg(debug_assertions)]
+#[test]
+fn a_folder_recovery_cannot_examine_keeps_the_row_of_the_instance_that_reuses_the_id() {
+    use std::sync::atomic::Ordering;
+
+    let f = Fixture::new();
+    // An instance was deleted, so its entry holds files and its row is gone.
+    write_instance(&f.ctx, &manifest("grounded-1", "Grounded"));
+    let entry_id = game_instance::delete(&f.ctx, "grounded-1")
+        .expect("the delete")
+        .trash_entry_id
+        .expect("an entry");
+    // Then the id was used again, by an instance that is live now.
+    write_instance(&f.ctx, &manifest("grounded-1", "Grounded Again"));
+    let hits = f
+        .ctx
+        .test_seams
+        .deny_path_probe(f.ctx.paths.instance_dir("grounded-1").expect("a dir"));
+
+    let (actions, warnings) = trash::recover_interrupted_reporting(&f.ctx);
+
+    assert!(
+        hits.load(Ordering::Relaxed) > 0,
+        "recovery must ask the operating system about the folder"
+    );
+    let live = game_instance::get(&f.ctx, "grounded-1").expect("a read");
+    assert_eq!(
+        live.as_ref().map(|record| record.name.as_str()),
+        Some("Grounded Again"),
+        "the live instance's row was deleted on an unreadable folder: {actions:?}"
+    );
+    let conn = agora_core::db::local_state_connection(&f.ctx.paths.local_state_db())
+        .expect("a connection");
+    let bases: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM game_instance_bases WHERE instance_id = 'grounded-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the base count");
+    assert_eq!(bases, 1, "its base record must survive too");
+    drop(conn);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains(&entry_id) && warning.contains("left alone")),
+        "the entry recovery could not judge is reported: {warnings:?}"
+    );
+    assert!(
+        f.ctx
+            .paths
+            .recently_deleted_games_root()
+            .join(&entry_id)
+            .is_dir(),
+        "the entry stays as it is"
+    );
+}
+
 #[test]
 fn a_session_is_counted_once_when_two_callers_end_it_together() {
     let f = Fixture::new();

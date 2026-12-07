@@ -1050,10 +1050,7 @@ fn store_from_markers(ctx: &Ctx, game: &GameId, source: &Path) -> Option<agora_g
     for entry in marker_stores(ctx, game) {
         let mut all_present = true;
         for marker in &entry.install_markers {
-            match ctx
-                .test_seams
-                .probe_store_marker(&source.join(marker.as_str()))
-            {
+            match ctx.test_seams.probe_path(&source.join(marker.as_str())) {
                 Probe::Present(_) => {}
                 Probe::Absent => all_present = false,
                 Probe::CantTell(_) => return None,

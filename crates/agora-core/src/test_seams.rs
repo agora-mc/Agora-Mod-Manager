@@ -53,7 +53,7 @@ struct Seams {
     write_fault_hits: AtomicUsize,
     plan_calls: AtomicUsize,
     #[cfg(debug_assertions)]
-    store_marker_denial: Mutex<Option<(PathBuf, Arc<AtomicUsize>)>>,
+    path_denial: Mutex<Option<(PathBuf, Arc<AtomicUsize>)>>,
     update_fault: Mutex<Option<usize>>,
     update_fault_armed: AtomicBool,
     update_stops: AtomicUsize,
@@ -103,16 +103,21 @@ struct Seams {
 }
 
 impl TestSeams {
+    /// Make [`probe_path`](Self::probe_path) report "could not tell" for one path, so every
+    /// reader that must not turn an error into "nothing there" (MASTER_SPEC §32.13) can be tested
+    /// against a permission denial or a sharing violation. The returned counter says whether the
+    /// production code asked about that path at all.
     #[cfg(debug_assertions)]
-    pub fn deny_store_marker_probe(&self, path: PathBuf) -> Arc<AtomicUsize> {
+    pub fn deny_path_probe(&self, path: PathBuf) -> Arc<AtomicUsize> {
         let hits = Arc::new(AtomicUsize::new(0));
-        *slot(&self.0.store_marker_denial) = Some((path, hits.clone()));
+        *slot(&self.0.path_denial) = Some((path, hits.clone()));
         hits
     }
 
-    pub(crate) fn probe_store_marker(&self, path: &Path) -> agora_game_api::probe::Probe {
+    /// What the operating system says is at `path`, without an error becoming "nothing there".
+    pub(crate) fn probe_path(&self, path: &Path) -> agora_game_api::probe::Probe {
         #[cfg(debug_assertions)]
-        if let Some((denied, hits)) = slot(&self.0.store_marker_denial).as_ref() {
+        if let Some((denied, hits)) = slot(&self.0.path_denial).as_ref() {
             if crate::game_user_files::paths_eq_exact(path, denied) {
                 hits.fetch_add(1, Ordering::Relaxed);
                 return agora_game_api::probe::Probe::CantTell(
