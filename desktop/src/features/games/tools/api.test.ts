@@ -153,6 +153,23 @@ describe('runGameTool', () => {
     await expect(runGameTool('sk-1', 'nemesis', 'auto')).resolves.toEqual(refused);
   });
 
+  it('passes the Linux window scale and accepts a DPI restore warning', async () => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux x86_64');
+    vi.stubGlobal('devicePixelRatio', 1.5);
+    try {
+      const reply = {
+        status: 'finished',
+        outcome: { ...outcome, capture: 'linux_view', dpiWarning: 'Could not restore Windows tool DPI.' },
+      };
+      invokeMock.mockResolvedValueOnce(reply);
+      await expect(runGameTool('sk-1', 'pandora', 'auto')).resolves.toEqual(reply);
+      expect(invokeMock).toHaveBeenLastCalledWith('games_tools_run', expect.objectContaining({ scale: 150 }));
+    } finally {
+      vi.unstubAllGlobals();
+      platform.mockRestore();
+    }
+  });
+
   it('accepts a needs-swap answer', async () => {
     invokeMock.mockResolvedValueOnce({ status: 'needsSwap', tool: 'bodyslide' });
     await expect(runGameTool('sk-1', 'bodyslide', 'auto')).resolves.toEqual({ status: 'needsSwap', tool: 'bodyslide' });
@@ -163,6 +180,7 @@ describe('runGameTool', () => {
     ['a finished run with no outcome', { status: 'finished' }],
     ['an outcome missing its install changes', { status: 'finished', outcome: { ...outcome, installChanges: undefined } }],
     ['a capture the screen does not know', { status: 'finished', outcome: { ...outcome, capture: 'copy' } }],
+    ['a DPI warning that is not text', { status: 'finished', outcome: { ...outcome, dpiWarning: 150 } }],
     ['a refusal with no reason', { status: 'vfsRefused', next: null, offers: [] }],
     ['an unknown status', { status: 'promoted', outcome }],
   ])('rejects %s rather than reading it as a finished run', async (_label, reply) => {

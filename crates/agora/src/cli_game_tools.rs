@@ -43,6 +43,9 @@ pub(crate) enum InstanceToolsCmd {
         /// tool that works on the real install needs `swap`; `auto` asks before it uses it.
         #[arg(long, default_value = "auto", value_name = "auto|vfs|links|swap")]
         capture: String,
+        /// Linux Windows tool scale in percent. Defaults to the saved scale, or 100 for Auto.
+        #[arg(long, value_name = "percent", value_parser = clap::value_parser!(u16).range(100..=300))]
+        scale: Option<u16>,
         /// Confirm a swap without asking, after it has shown what it costs. Needed when there is no
         /// terminal to ask in.
         #[arg(long)]
@@ -289,7 +292,11 @@ pub(crate) fn instance_tools_command(
             }
         }
         InstanceToolsCmd::Run {
-            tool, capture, yes, ..
+            tool,
+            capture,
+            scale,
+            yes,
+            ..
         } => {
             let tool = tool_id(&tool);
             let capture = game_tools::CaptureMode::parse(&capture).unwrap_or_else(|| {
@@ -302,6 +309,7 @@ pub(crate) fn instance_tools_command(
                 .unwrap_or_else(|error| fail(error.to_string()));
             let cancel = agora_core::event_sink::CancellationToken::new();
             let launcher = &agora_core::game_launch::SystemLauncher;
+            let scale = scale.map_or(game_tools::ToolScale::Auto, game_tools::ToolScale::Explicit);
             // `confirmed` is passed true only on the paths below that showed the swap's costs and got a yes.
             let run_as = |capture: game_tools::CaptureMode, confirmed: bool| {
                 game_tools::run_while_running(
@@ -314,6 +322,7 @@ pub(crate) fn instance_tools_command(
                     launcher,
                     &cancel,
                     while_running,
+                    scale,
                 )
             };
             let mut outcome = if capture == game_tools::CaptureMode::Swap {
@@ -525,6 +534,9 @@ pub(crate) fn instance_tools_command(
 pub(crate) fn print_tool_run(outcome: &agora_core::game_tools::RunOutcome) {
     use agora_core::game_tools::REPORTED_PATHS;
 
+    if let Some(warning) = &outcome.dpi_warning {
+        println!("{warning}");
+    }
     let current = outcome.current.as_deref().unwrap_or("none");
     let written = outcome.written.len();
     if outcome.promoted {
@@ -1043,6 +1055,35 @@ mod tests {
     };
     use agora_core::game_tool_copy::{CopyKind, SwapCosts};
     use agora_core::game_tools::{CaptureMode, ToolError, ToolOffer};
+    use clap::Parser;
+
+    #[test]
+    fn tool_dpi_scale_flag_accepts_only_the_supported_range() {
+        #[derive(Parser)]
+        struct Arguments {
+            #[command(subcommand)]
+            action: super::InstanceToolsCmd,
+        }
+
+        let parse = |scale| {
+            Arguments::try_parse_from(["agora", "run", "inst-1", "pandora", "--scale", scale])
+        };
+        for (flag, percent) in [("100", 100), ("150", 150), ("300", 300)] {
+            assert!(matches!(
+                parse(flag).unwrap().action,
+                super::InstanceToolsCmd::Run { scale: Some(actual), .. } if actual == percent
+            ));
+        }
+        assert!(matches!(
+            Arguments::try_parse_from(["agora", "run", "inst-1", "pandora"])
+                .unwrap()
+                .action,
+            super::InstanceToolsCmd::Run { scale: None, .. }
+        ));
+        for flag in ["99", "301", "150.5"] {
+            assert!(parse(flag).is_err());
+        }
+    }
 
     fn costs(same_volume: bool, kept_copy_exists: bool, steam_running: bool) -> SwapCosts {
         SwapCosts {

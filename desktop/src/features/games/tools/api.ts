@@ -113,6 +113,7 @@ export interface RunReport {
   run: string;
   capture: CaptureMethod;
   captureReason: string | null;
+  dpiWarning?: string;
   promoted: boolean;
   current: string | null;
   previous: string | null;
@@ -289,6 +290,7 @@ function isRunReport(value: unknown): value is RunReport {
     && isString(value.run)
     && (value.capture === 'vfs' || value.capture === 'links' || value.capture === 'swap' || value.capture === 'linux_view')
     && isNullableString(value.captureReason)
+    && (value.dpiWarning === undefined || isString(value.dpiWarning))
     && typeof value.promoted === 'boolean'
     && isNullableString(value.current)
     && isNullableString(value.previous)
@@ -421,6 +423,9 @@ export async function runGameTool(
     refusal: options.refusal ?? null,
     confirmSwap: options.confirmSwap ?? false,
     itemId: options.itemId ?? null,
+    ...(navigator.platform.startsWith('Linux')
+      ? { scale: Math.min(300, Math.max(100, Math.round(window.devicePixelRatio * 100))) }
+      : {}),
   });
   return expectReply('games_tools_run', reply, isRunResult);
 }

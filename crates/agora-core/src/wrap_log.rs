@@ -326,7 +326,7 @@ const STEAM_DIRECTORY_LISTS: &[&str] = &[
 const STEAM_RUNNER_ENV: &[&str] = &["STEAM_COMPAT_CLIENT_INSTALL_PATH"];
 
 /// A Steam compatibility command without Steam's process trackers or the game's own arguments.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ToolRunnerTemplate {
     pub(crate) command_prefix: Vec<String>,

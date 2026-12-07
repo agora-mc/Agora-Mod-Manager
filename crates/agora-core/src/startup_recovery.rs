@@ -13,7 +13,7 @@
 //!    ([`GameRegistry::recover_at_startup`](crate::game_registry::GameRegistry::recover_at_startup)):
 //!    game-specific recovery stays in the game's package (the Minecraft package recovers its
 //!    interrupted launcher-import jobs there).
-//! 2. Interrupted tool swaps ([`game_tool_swap::recover_all_nowait`]).
+//! 2. Interrupted tool swaps ([`game_tool_swap::recover_all_nowait`]) and Linux tool DPI overrides.
 //! 3. User-files sessions of finished runs ([`game_user_files::recover_finished_sessions`]).
 //! 4. Interrupted staged applies in every instance ([`staged_apply::recover_instances`](crate::staged_apply::recover_instances)).
 //! 5. Interrupted Recently deleted (trash) entries
@@ -109,6 +109,9 @@ pub fn run_before_snapshot_migration(ctx: &Ctx) -> StartupRecoveryReport {
                 .warnings
                 .push(format!("A tool swap was not put back: {message}")),
         }
+    }
+    if cfg!(target_os = "linux") {
+        crate::game_tools::dpi::recover_at_startup(ctx, &mut report);
     }
 
     // 3. User-files sessions of runs that are no longer alive.
