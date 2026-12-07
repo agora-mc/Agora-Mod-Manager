@@ -772,12 +772,21 @@ fn write_user_file(
     path: &Path,
     bytes: &[u8],
 ) -> Result<Option<crate::game_base::FileIdentity>, UserFilesError> {
+    publish_user_file(path, bytes, true)
+}
+
+fn publish_user_file(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+) -> Result<Option<crate::game_base::FileIdentity>, UserFilesError> {
     // A symlinked user file is the player's setup: write through to the file it points at so the
     // link stays a link. The atomic rename below would otherwise replace the link itself with a
     // regular file. A dangling or cyclic link is refused with the reason and left as it is.
-    if std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
+    if replace
+        && std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
     {
         let target = std::fs::canonicalize(path).map_err(|source| UserFilesError::Write {
             path: path.to_path_buf(),
@@ -795,27 +804,31 @@ fn write_user_file(
         )));
     };
     std::fs::create_dir_all(parent)?;
-    let existing_permissions = match std::fs::metadata(path) {
-        Ok(metadata) => {
-            let permissions = metadata.permissions();
-            if permissions.readonly() {
+    let existing_permissions = if replace {
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                let permissions = metadata.permissions();
+                if permissions.readonly() {
+                    return Err(UserFilesError::Write {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "the file is read-only",
+                        ),
+                    });
+                }
+                Some(permissions)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
                 return Err(UserFilesError::Write {
                     path: path.to_path_buf(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "the file is read-only",
-                    ),
-                });
+                    source,
+                })
             }
-            Some(permissions)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(UserFilesError::Write {
-                path: path.to_path_buf(),
-                source,
-            })
-        }
+    } else {
+        None
     };
     let name = path
         .file_name()
@@ -850,7 +863,12 @@ fn write_user_file(
             });
         }
     }
-    if let Err(source) = std::fs::rename(&tmp, path) {
+    let published = if replace {
+        std::fs::rename(&tmp, path)
+    } else {
+        publish_without_replacing(&tmp, path)
+    };
+    if let Err(source) = published {
         let _ = std::fs::remove_file(&tmp);
         return Err(UserFilesError::Write {
             path: path.to_path_buf(),
@@ -859,6 +877,20 @@ fn write_user_file(
     }
     sync_directory(parent);
     Ok(created_identity.or_else(|| crate::game_base::get_file_identity(path)))
+}
+
+#[cfg(windows)]
+fn publish_without_replacing(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    crate::recovery::durable_rename_no_replace(tmp, path)
+}
+
+#[cfg(not(windows))]
+fn publish_without_replacing(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    // The link either publishes the complete file or leaves the existing name alone, even on
+    // systems where recovery's no-replace rename allows opting into a check-then-rename fallback.
+    std::fs::hard_link(tmp, path)?;
+    let _ = std::fs::remove_file(tmp);
+    Ok(())
 }
 
 /// Flush a directory entry where the platform supports it, so a rename is durable.
@@ -1532,97 +1564,7 @@ pub fn swap_in_locked(
             let final_backup = backup_dir.join(format!("{i}"));
             let temp_backup = backup_dir.join(format!("{i}.tmp"));
 
-            if present(&real_path)? {
-                let original_bytes = std::fs::read(&real_path)?;
-                let orig_hash = hash_bytes(&original_bytes);
-
-                // The player's hash is durable before any copy exists.
-                journal.files[i].existed = true;
-                journal.files[i].backup_path = None;
-                journal.files[i].original_sha256 = Some(orig_hash.clone());
-                journal.files[i].written_sha256 = String::new();
-                journal.files[i].swapped = false;
-                journal.files[i].state = Some(FileState::BackingUp);
-                journal.files[i].restored = false;
-                journal.files[i].real_resolved_path = resolved_path_for(&real_path);
-                write_journal(&ctx.test_seams, &journal_path, &journal)?;
-
-                // Copy to a new temp file, make it durable, verify it, record it, and only then
-                // move it to the final name. A torn copy never becomes the backup restore trusts,
-                // and an unrelated file already at the temp or final name is never overwritten.
-                if present(&temp_backup)? {
-                    return Err(UserFilesError::Other(format!(
-                        "cannot create backup '{}' because a file already exists there",
-                        temp_backup.display()
-                    )));
-                }
-                let temp_identity = {
-                    // A fresh file, not a permission-preserving copy: a read-only player file must
-                    // not make its backup read-only, because the backup is verified and then used.
-                    let mut source = std::fs::File::open(&real_path)?;
-                    let mut copy = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temp_backup)?;
-                    std::io::copy(&mut source, &mut copy)?;
-                    copy.sync_all()?;
-                    crate::game_base::get_file_identity_from_file(&copy)
-                };
-                let backup_bytes = std::fs::read(&temp_backup)?;
-                let b_hash = hash_bytes(&backup_bytes);
-                if b_hash != orig_hash {
-                    let _ = std::fs::remove_file(&temp_backup);
-                    return Err(UserFilesError::HashMismatch {
-                        path: temp_backup,
-                        real_path: real_path.clone(),
-                        expected: orig_hash,
-                        actual: b_hash,
-                    });
-                }
-                journal.files[i].temp_backup_path = Some(temp_backup.clone());
-                journal.files[i].temp_backup_identity = temp_identity;
-                write_journal(&ctx.test_seams, &journal_path, &journal)?;
-
-                if present(&final_backup)? {
-                    let _ = std::fs::remove_file(&temp_backup);
-                    return Err(UserFilesError::Other(format!(
-                        "cannot create backup '{}' because a file already exists there",
-                        final_backup.display()
-                    )));
-                }
-                crate::recovery::durable_rename(&temp_backup, &final_backup, false)
-                    .map_err(|error| UserFilesError::Other(error.to_string()))?;
-                let backup_identity =
-                    temp_identity.or_else(|| crate::game_base::get_file_identity(&final_backup));
-
-                journal.files[i].backup_path = Some(final_backup);
-                journal.files[i].backup_identity = backup_identity;
-                journal.files[i].temp_backup_path = None;
-                journal.files[i].temp_backup_identity = None;
-                journal.files[i].state = Some(FileState::BackedUp);
-                write_journal(&ctx.test_seams, &journal_path, &journal)?;
-
-                let instance_bytes = if present(&instance_copy_path)? {
-                    Some(std::fs::read(&instance_copy_path)?)
-                } else {
-                    None
-                };
-                let written_hash = match &instance_bytes {
-                    Some(bytes) => hash_bytes(bytes),
-                    // First launch keeps the user's settings: write nothing and
-                    // record original hash as what Agora "wrote".
-                    None => orig_hash.clone(),
-                };
-
-                journal.files[i].written_sha256 = written_hash;
-                journal.files[i].swapped = true;
-                journal.files[i].state = Some(FileState::Swapped);
-                write_journal(&ctx.test_seams, &journal_path, &journal)?;
-
-                if let Some(instance_bytes) = instance_bytes {
-                    write_user_file(&real_path, &instance_bytes)?;
-                }
-            } else {
+            if !present(&real_path)? {
                 let instance_bytes = if present(&instance_copy_path)? {
                     Some(std::fs::read(&instance_copy_path)?)
                 } else {
@@ -1651,17 +1593,115 @@ pub fn swap_in_locked(
                 journal.files[i].real_resolved_path = resolved_path_for(&real_path);
                 write_journal(&ctx.test_seams, &journal_path, &journal)?;
 
-                if let Some(instance_bytes) = instance_bytes {
-                    if let Some(parent) = real_path.parent() {
-                        std::fs::create_dir_all(parent)?;
+
+                let Some(instance_bytes) = instance_bytes else {
+                    continue;
+                };
+                match publish_user_file(&real_path, &instance_bytes, false) {
+                    Ok(created_identity) => {
+                        journal.files[i].created = true;
+                        journal.files[i].created_identity = created_identity;
+                        journal.files[i].swapped = true;
+                        journal.files[i].state = Some(FileState::Swapped);
+                        write_journal(&ctx.test_seams, &journal_path, &journal)?;
+                        continue;
                     }
-                    let created_identity = write_user_file(&real_path, &instance_bytes)?;
-                    journal.files[i].created = true;
-                    journal.files[i].created_identity = created_identity;
-                    journal.files[i].swapped = true;
-                    journal.files[i].state = Some(FileState::Swapped);
-                    write_journal(&ctx.test_seams, &journal_path, &journal)?;
+                    // Another program published the file. It needs the same backup as any
+                    // other existing user file before we can replace it.
+                    Err(UserFilesError::Write { source, .. })
+                        if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
                 }
+            }
+
+            let original_bytes = std::fs::read(&real_path)?;
+            let orig_hash = hash_bytes(&original_bytes);
+
+            // The player's hash is durable before any copy exists.
+            journal.files[i].existed = true;
+            journal.files[i].backup_path = None;
+            journal.files[i].original_sha256 = Some(orig_hash.clone());
+            journal.files[i].written_sha256 = String::new();
+            journal.files[i].swapped = false;
+            journal.files[i].state = Some(FileState::BackingUp);
+            journal.files[i].restored = false;
+            journal.files[i].real_resolved_path = resolved_path_for(&real_path);
+            write_journal(&ctx.test_seams, &journal_path, &journal)?;
+
+            // Copy to a new temp file, make it durable, verify it, record it, and only then
+            // move it to the final name. A torn copy never becomes the backup restore trusts,
+            // and an unrelated file already at the temp or final name is never overwritten.
+            if present(&temp_backup)? {
+                return Err(UserFilesError::Other(format!(
+                    "cannot create backup '{}' because a file already exists there",
+                    temp_backup.display()
+                )));
+            }
+            let temp_identity = {
+                // A fresh file, not a permission-preserving copy: a read-only player file must
+                // not make its backup read-only, because the backup is verified and then used.
+                let mut source = std::fs::File::open(&real_path)?;
+                let mut copy = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp_backup)?;
+                std::io::copy(&mut source, &mut copy)?;
+                copy.sync_all()?;
+                crate::game_base::get_file_identity_from_file(&copy)
+            };
+            let backup_bytes = std::fs::read(&temp_backup)?;
+            let b_hash = hash_bytes(&backup_bytes);
+            if b_hash != orig_hash {
+                let _ = std::fs::remove_file(&temp_backup);
+                return Err(UserFilesError::HashMismatch {
+                    path: temp_backup,
+                    real_path: real_path.clone(),
+                    expected: orig_hash,
+                    actual: b_hash,
+                });
+            }
+            journal.files[i].temp_backup_path = Some(temp_backup.clone());
+            journal.files[i].temp_backup_identity = temp_identity;
+            write_journal(&ctx.test_seams, &journal_path, &journal)?;
+
+            if present(&final_backup)? {
+                let _ = std::fs::remove_file(&temp_backup);
+                return Err(UserFilesError::Other(format!(
+                    "cannot create backup '{}' because a file already exists there",
+                    final_backup.display()
+                )));
+            }
+            crate::recovery::durable_rename(&temp_backup, &final_backup, false)
+                .map_err(|error| UserFilesError::Other(error.to_string()))?;
+            let backup_identity =
+                temp_identity.or_else(|| crate::game_base::get_file_identity(&final_backup));
+
+            journal.files[i].backup_path = Some(final_backup);
+            journal.files[i].backup_identity = backup_identity;
+            journal.files[i].temp_backup_path = None;
+            journal.files[i].temp_backup_identity = None;
+            journal.files[i].state = Some(FileState::BackedUp);
+            write_journal(&ctx.test_seams, &journal_path, &journal)?;
+
+            let instance_bytes = if present(&instance_copy_path)? {
+                Some(std::fs::read(&instance_copy_path)?)
+            } else {
+                None
+            };
+            let written_hash = match &instance_bytes {
+                Some(bytes) => hash_bytes(bytes),
+                // First launch keeps the user's settings: write nothing and
+                // record original hash as what Agora "wrote".
+                None => orig_hash.clone(),
+            };
+
+            journal.files[i].written_sha256 = written_hash;
+            journal.files[i].swapped = true;
+            journal.files[i].state = Some(FileState::Swapped);
+            write_journal(&ctx.test_seams, &journal_path, &journal)?;
+
+            if let Some(instance_bytes) = instance_bytes {
+                write_user_file(&real_path, &instance_bytes)?;
             }
         }
         // Every file is in: the swap hands the session over. The lock is released when this

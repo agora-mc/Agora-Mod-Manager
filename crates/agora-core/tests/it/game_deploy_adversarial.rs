@@ -456,6 +456,90 @@ fn probe_a_link_in_the_writable_layer_is_not_deployed() {
 }
 
 #[test]
+fn harvest_refuses_writable_redirection_when_copying() {
+    assert_harvest_rejects_writable_redirection(false);
+}
+
+#[test]
+fn harvest_refuses_writable_redirection_when_removing() {
+    assert_harvest_rejects_writable_redirection(true);
+}
+
+fn assert_harvest_rejects_writable_redirection(deleted_in_game: bool) {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, def, inst) = setup(&tmp);
+    let id = &inst.instance_id;
+    let writable = ctx.paths.instance_dir(id).unwrap().join("writable");
+    let nested = writable.join("nested");
+    let rel = "nested/settings.txt";
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(writable.join(rel), b"instance bytes").unwrap();
+    deploy(&ctx, id, &def, DeployMode::Links).unwrap();
+    let game = deployment_dir(&ctx, id).unwrap().unwrap();
+    if deleted_in_game {
+        std::fs::remove_file(game.join(rel)).unwrap();
+    } else {
+        std::fs::write(game.join(rel), b"longer edited game bytes").unwrap();
+    }
+    std::fs::remove_file(writable.join(rel)).unwrap();
+    std::fs::remove_dir(&nested).unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let victim = outside.join("settings.txt");
+    std::fs::write(&victim, b"outside bytes").unwrap();
+    make_folder_link(&nested, &outside);
+
+    let error = undeploy(&ctx, id).unwrap_err().to_string();
+    assert!(error.contains("nested") && error.contains("link"), "{error}");
+    assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
+    assert!(game.is_dir());
+}
+
+#[test]
+fn harvest_refuses_a_redirected_whiteout_folder() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, def, inst) = setup(&tmp);
+    let id = &inst.instance_id;
+    deploy(&ctx, id, &def, DeployMode::Links).unwrap();
+    let game = deployment_dir(&ctx, id).unwrap().unwrap();
+    std::fs::write(game.join("new.txt"), b"game bytes").unwrap();
+
+    let writable = ctx.paths.instance_dir(id).unwrap().join("writable");
+    std::fs::create_dir_all(&writable).unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let marker = outside.join("new.txt.wh");
+    std::fs::write(&marker, b"outside bytes").unwrap();
+    make_folder_link(&writable.join(".agvfs-wh"), &outside);
+
+    let error = undeploy(&ctx, id).unwrap_err().to_string();
+    assert!(error.contains(".agvfs-wh") && error.contains("link"), "{error}");
+    assert_eq!(std::fs::read(marker).unwrap(), b"outside bytes");
+    assert!(!writable.join("new.txt").exists());
+    assert!(game.is_dir());
+}
+
+#[test]
+fn undeploy_refuses_a_redirected_deployment_folder() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, def, inst) = setup(&tmp);
+    let id = &inst.instance_id;
+    deploy(&ctx, id, &def, DeployMode::Links).unwrap();
+    let game = deployment_dir(&ctx, id).unwrap().unwrap();
+    let deployment = game.parent().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::rename(deployment, &outside).unwrap();
+    let victim = outside.join("game/keep.txt");
+    std::fs::write(&victim, b"outside bytes").unwrap();
+    make_folder_link(deployment, &outside);
+
+    let error = undeploy(&ctx, id).unwrap_err().to_string();
+    assert!(error.contains(id) && error.contains("link"), "{error}");
+    assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
+    assert!(outside.join("deployment.json").is_file());
+}
+
+#[test]
 fn probe_a_minecraft_instance_does_not_block_content_removal() {
     let tmp = TempDir::new().unwrap();
     let (ctx, _def, _inst) = setup(&tmp);

@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agora_game_api::{
-    fold_path_case, BaseReference, CompiledGlob, GameDefinition, GameError, Layer, LayerId,
+    fold_path_case, join_under, BaseReference, CompiledGlob, GameDefinition, GameError, Layer, LayerId,
     LayerSource, LayerStack, LoadOrderDestination, RelPath, Suggestion, ToolId,
     DEFAULT_COPY_PATTERNS,
 };
@@ -328,8 +328,8 @@ fn validate_deployment_safety(
     deployment_dir: &Path,
     expected_instance_id: &str,
 ) -> Result<(), DeployError> {
-    let game_dir = deployment_dir.join("game");
-    if !game_dir.exists() {
+    let game_dir = deployment_entry(deployment_dir, "game")?;
+    if !game_dir.try_exists()? {
         return Ok(());
     }
 
@@ -347,8 +347,8 @@ fn validate_deployment_safety(
         )));
     }
 
-    let record_path = deployment_dir.join("deployment.json");
-    if !record_path.exists() {
+    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
+    if !record_path.try_exists()? {
         return Err(DeployError::InvalidDeploymentDir(format!(
             "refusing to delete '{}': 'deployment.json' does not exist beside it",
             game_dir.display()
@@ -369,6 +369,18 @@ fn validate_deployment_safety(
     }
 
     Ok(())
+}
+
+/// A farm entry is below the trusted bases root. Check the deployment's own ancestors as well
+/// as the entry so a moved deployment cannot send teardown through a junction or symlink.
+fn deployment_entry(deployment_dir: &Path, name: &str) -> Result<PathBuf, DeployError> {
+    let root = deployment_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| DeployError::InvalidDeploymentDir(deployment_dir.display().to_string()))?;
+    let path = deployment_dir.join(name);
+    refuse_reparse_on_the_way(root, &path)?;
+    Ok(path)
 }
 
 struct StagingGuard<'a> {
@@ -1326,17 +1338,6 @@ fn read_whiteout_markers(writable_dir: &Path) -> Result<Vec<String>, DeployError
     Ok(out)
 }
 
-/// Remove the VFS's whiteout marker for `rel`, because a file now exists there in the writable
-/// layer (a marker would hide it again under the VFS).
-fn clear_whiteout_marker(writable_dir: &Path, rel: &RelPath) {
-    let mut marker = writable_dir
-        .join(WHITEOUT_DIR)
-        .join(rel.as_str())
-        .into_os_string();
-    marker.push(WHITEOUT_SUFFIX);
-    let _ = std::fs::remove_file(PathBuf::from(marker));
-}
-
 // ---------------------------------------------------------------------------
 // Deploy and Undeploy
 // ---------------------------------------------------------------------------
@@ -1408,17 +1409,22 @@ fn is_ini_path(path: &str) -> bool {
 /// Refuse a symlink or junction on the way from `root` to `target`, naming it. A component that
 /// does not exist yet cannot point anywhere and ends the walk.
 fn refuse_reparse_on_the_way(root: &Path, target: &Path) -> Result<(), DeployError> {
-    let relative = target.strip_prefix(root).unwrap_or(target);
+    let relative = target
+        .strip_prefix(root)
+        .map_err(|e| DeployError::Other(format!("cannot use '{}': {e}", target.display())))?;
     let mut current = root.to_path_buf();
     for component in relative.components() {
         current.push(component);
         match std::fs::symlink_metadata(&current) {
-            Ok(_meta) => {
-                if is_reparse_point_or_symlink(&current) {
+            Ok(meta) => {
+                if agora_game_api::is_a_reparse_point(&meta)
+                    && agora_game_api::is_link(&current)
+                        .map_err(|e| DeployError::Other(e.to_string()))?
+                {
                     return Err(DeployError::Other(format!(
-                        "refusing to use {}: a link that points outside the instance is not allowed \
-                         under overrides/",
-                        current.display()
+                        "refusing to use '{}': '{}' is a link",
+                        target.display(),
+                        current.display(),
                     )));
                 }
             }
@@ -1715,7 +1721,6 @@ struct DeployTarget {
     base_manifest: BaseManifest,
     deployment_dir: PathBuf,
     game_dir: PathBuf,
-    record_path: PathBuf,
 }
 
 fn deploy_target(ctx: &Ctx, instance_id: &str) -> Result<DeployTarget, DeployError> {
@@ -1743,14 +1748,12 @@ fn deploy_target(ctx: &Ctx, instance_id: &str) -> Result<DeployTarget, DeployErr
     let bases_root = trusted_bases_root(ctx, &base_manifest, &base_id)?;
     let deployment_dir = bases_root.join("deployments").join(instance_id);
     let game_dir = deployment_dir.join("game");
-    let record_path = deployment_dir.join("deployment.json");
     Ok(DeployTarget {
         manifest,
         base_id,
         base_manifest,
         deployment_dir,
         game_dir,
-        record_path,
     })
 }
 
@@ -1815,14 +1818,18 @@ fn build_deployment(
         base_id,
         base_manifest,
         deployment_dir,
-        game_dir,
-        record_path,
+        ..
     } = target;
+    let game_dir = deployment_entry(&deployment_dir, "game")?;
+    let record_path = deployment_entry(&deployment_dir, "deployment.json")?;
+    let updating = deployment_entry(&deployment_dir, UPDATING_FILE)?;
+    let removing = deployment_entry(&deployment_dir, REMOVING_FILE)?;
+    let farm = deployment_entry(&deployment_dir, FARM_FILE)?;
     let mut current_plan = plan;
 
     // Check if current deployment is up to date. A marker left by an update that stopped partway
     // makes it not up to date (MASTER_SPEC §26.5).
-    if record_path.exists() && game_dir.exists() && !updating_marker(&deployment_dir).exists() {
+    if record_path.try_exists()? && game_dir.try_exists()? && !updating.try_exists()? {
         if let Ok(content) = std::fs::read_to_string(&record_path) {
             if let Ok(record) = serde_json::from_str::<DeploymentRecord>(&content) {
                 if record.fingerprint == current_plan.fingerprint
@@ -1865,14 +1872,14 @@ fn build_deployment(
     // there) is not trusted: it is discarded without a harvest, and built again. A farm being torn
     // down is finished the same way: its missing files are not the game's deletions. Otherwise the
     // farm is harvested first, then updated in place where it can be, and discarded where it cannot.
-    let harvest = if updating_marker(&deployment_dir).exists() {
+    let harvest = if updating.try_exists()? {
         discard_untrusted_farm(&deployment_dir)?;
         None
-    } else if removal_marker(&deployment_dir).exists() {
+    } else if removing.try_exists()? {
         // Finish the teardown the marker announced, without harvesting what is left of it.
         remove_farm_and_record(&deployment_dir)?;
         None
-    } else if record_path.exists() {
+    } else if record_path.try_exists()? {
         let harvested = harvest_changes(ctx, instance_id, &deployment_dir, &manifest)?;
         // If anything was harvested into the writable layer, re-compute the plan
         if !harvested.report.is_empty() {
@@ -1921,11 +1928,11 @@ fn build_deployment(
                 Some(harvested.report)
             }
         }
-    } else if game_dir.exists() {
+    } else if game_dir.try_exists()? {
         // A farm with no record is the state a stop between the rename and the record leaves. If
         // Agora's own marker says it built the folder it is rebuilt; otherwise it is moved aside,
         // never deleted, so no deploy is stuck behind it.
-        if farm_marker(&deployment_dir).exists() {
+        if farm.try_exists()? {
             discard_untrusted_farm(&deployment_dir)?;
         } else {
             move_unproven_farm_aside(&deployment_dir)?;
@@ -1937,8 +1944,8 @@ fn build_deployment(
 
     // Build the new deployment
     std::fs::create_dir_all(&deployment_dir)?;
-    if !farm_marker(&deployment_dir).exists() {
-        std::fs::write(farm_marker(&deployment_dir), instance_id.as_bytes())?;
+    if !farm.try_exists()? {
+        std::fs::write(farm, instance_id.as_bytes())?;
     }
     let unique = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let staging_dir = deployment_dir.join(format!("game.partial-{unique}"));
@@ -2460,24 +2467,24 @@ pub(crate) fn undeploy_locked(
 
     let bases_root = trusted_bases_root(ctx, &base_manifest, base_id)?;
     let deployment_dir = bases_root.join("deployments").join(instance_id);
-    let game_dir = deployment_dir.join("game");
-    let record_path = deployment_dir.join("deployment.json");
+    let game_dir = deployment_entry(&deployment_dir, "game")?;
+    let record_path = deployment_entry(&deployment_dir, "deployment.json")?;
 
-    if game_dir.exists() {
+    if game_dir.try_exists()? {
         let running = crate::game_launch::processes_running_from(&game_dir);
         if running.may_be_running() {
             return Err(DeployError::ProcessesRunning(running.describe()));
         }
     }
 
-    if removal_marker(&deployment_dir).exists() {
+    if deployment_entry(&deployment_dir, REMOVING_FILE)?.try_exists()? {
         // A teardown stopped part way. Finish it; what is missing from the half-removed farm is
         // not the game's deletions.
         remove_farm_and_record(&deployment_dir)?;
         return Ok(HarvestReport::default());
     }
 
-    if record_path.exists() {
+    if record_path.try_exists()? {
         harvest_internal(ctx, instance_id, &deployment_dir, &manifest)
     } else {
         Ok(HarvestReport::default())
@@ -2619,29 +2626,43 @@ pub(crate) fn discard_deployment(
     instance_id: &str,
 ) -> Result<(), DeployError> {
     validate_deployment_safety(deployment_dir, instance_id)?;
-    let game_dir = deployment_dir.join("game");
-    if game_dir.exists() {
-        std::fs::remove_dir_all(&game_dir)?;
+    let game_dir = deployment_entry(deployment_dir, "game")?;
+    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
+    if game_dir.try_exists()? {
+        std::fs::remove_dir_all(game_dir)?;
     }
-    let record_path = deployment_dir.join("deployment.json");
-    if record_path.exists() {
-        std::fs::remove_file(&record_path)?;
-    }
+    remove_file_if_present(&record_path)?;
     Ok(())
+}
+
+fn writable_entry(instance_dir: &Path, relative: &str) -> Result<PathBuf, DeployError> {
+    let path = RelPath::strict(format!("writable/{relative}"))
+        .map_err(|e| DeployError::Other(e.to_string()))?;
+    join_under(instance_dir, &path).map_err(|e| DeployError::Other(e.to_string()))
+}
+
+fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Copy a changed or new game file into the writable layer, and clear any deletion marker for it.
 fn copy_to_writable(
-    writable_dir: &Path,
+    instance_dir: &Path,
     file: &FarmFile,
     report: &mut HarvestReport,
 ) -> Result<(), DeployError> {
-    let dest = writable_dir.join(file.rel_path.as_str());
+    let rel = file.rel_path.as_str();
+    let marker = format!("{WHITEOUT_DIR}/{rel}{WHITEOUT_SUFFIX}");
+    writable_entry(instance_dir, &marker)?;
+    let dest = writable_entry(instance_dir, rel)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    copy_owned(&file.abs_path, &dest)?;
-    clear_whiteout_marker(writable_dir, &file.rel_path);
+    copy_owned(&file.abs_path, &writable_entry(instance_dir, rel)?)?;
+    remove_file_if_present(&writable_entry(instance_dir, &marker)?)?;
     report.copied_to_writable.push(file.rel_path.clone());
     Ok(())
 }
@@ -2678,8 +2699,6 @@ fn harvest_changes(
         .paths
         .instance_dir(instance_id)
         .map_err(|e| DeployError::Other(e.to_string()))?;
-    let writable_dir = instance_dir.join("writable");
-
     let mut report = HarvestReport::default();
     let mut new_whiteouts = Vec::new();
     let mut differing = HashSet::new();
@@ -2687,7 +2706,7 @@ fn harvest_changes(
 
     // A missing game folder is a deployment to build again, not a user who deleted every file:
     // reading it as deletions would white out the whole instance and delete its writable files.
-    if !game_dir.is_dir() {
+    if !game_dir.try_exists()? {
         differing = record
             .files
             .iter()
@@ -2710,25 +2729,19 @@ fn harvest_changes(
         match change {
             FarmChange::Changed { recorded, file } => {
                 differing.insert(path_key(recorded.path.as_str()));
-                match recorded.placement {
-                    Placement::Copy => copy_to_writable(&writable_dir, &file, &mut report)?,
-                    Placement::Link => {
-                        if let FileSource::Base {
-                            linked_to_store, ..
-                        } = recorded.source
-                        {
-                            copy_to_writable(&writable_dir, &file, &mut report)?;
-                            report.base_files_changed.push(BaseFileChanged {
-                                path: file.rel_path.clone(),
-                                linked_to_store,
-                            });
-                        }
-                    }
+                copy_to_writable(&instance_dir, &file, &mut report)?;
+                if let (Placement::Link, FileSource::Base { linked_to_store, .. }) =
+                    (recorded.placement, &recorded.source)
+                {
+                    report.base_files_changed.push(BaseFileChanged {
+                        path: file.rel_path.clone(),
+                        linked_to_store: *linked_to_store,
+                    });
                 }
             }
             FarmChange::Added(file) => {
                 unrecorded.push(file.rel_path.clone());
-                copy_to_writable(&writable_dir, &file, &mut report)?;
+                copy_to_writable(&instance_dir, &file, &mut report)?;
             }
         }
     }
@@ -2738,10 +2751,8 @@ fn harvest_changes(
         differing.insert(path_key(rec_file.path.as_str()));
         match rec_file.source {
             FileSource::Writable { .. } => {
-                let dest = writable_dir.join(rec_file.path.as_str());
-                if dest.exists() {
-                    let _ = std::fs::remove_file(&dest);
-                }
+                let dest = writable_entry(&instance_dir, rec_file.path.as_str())?;
+                remove_file_if_present(&dest)?;
                 report.writable_files_removed.push(rec_file.path.clone());
             }
             _ => {
@@ -2829,31 +2840,32 @@ fn harvest_internal(
 /// Delete a deployment's game folder and its record. The teardown is marked before anything goes,
 /// so a stop part way is finished as a teardown; a folder Agora cannot prove it built is refused.
 fn remove_farm_and_record(deployment_dir: &Path) -> Result<(), DeployError> {
-    let game_dir = deployment_dir.join("game");
-    let record_path = deployment_dir.join("deployment.json");
-    let marker = removal_marker(deployment_dir);
+    let game_dir = deployment_entry(deployment_dir, "game")?;
+    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
+    let marker = deployment_entry(deployment_dir, REMOVING_FILE)?;
+    let farm = deployment_entry(deployment_dir, FARM_FILE)?;
 
-    let marked = record_path.exists() || marker.exists();
-    if game_dir.exists() && !marked {
+    let record_present = record_path.try_exists()?;
+    let marker_present = marker.try_exists()?;
+    let game_present = game_dir.try_exists()?;
+    if game_present && !record_present && !marker_present {
         return Err(DeployError::InvalidDeploymentDir(format!(
             "refusing to delete '{}': no deployment record or teardown marker beside it",
             game_dir.display()
         )));
     }
-    if record_path.exists() {
-        if marker.exists() {
+    if record_present {
+        if marker_present {
             std::fs::remove_file(&record_path)?;
         } else {
             std::fs::rename(&record_path, &marker)?;
         }
     }
-    if game_dir.exists() {
+    if game_present {
         std::fs::remove_dir_all(&game_dir)?;
     }
-    for leftover in [&marker, &farm_marker(deployment_dir)] {
-        if leftover.exists() {
-            std::fs::remove_file(leftover)?;
-        }
+    for leftover in [&marker, &farm] {
+        remove_file_if_present(leftover)?;
     }
     Ok(())
 }
