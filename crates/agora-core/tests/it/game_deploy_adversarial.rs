@@ -490,7 +490,10 @@ fn assert_harvest_rejects_writable_redirection(deleted_in_game: bool) {
     make_folder_link(&nested, &outside);
 
     let error = undeploy(&ctx, id).unwrap_err().to_string();
-    assert!(error.contains("nested") && error.contains("link"), "{error}");
+    assert!(
+        error.contains("nested") && error.contains("link"),
+        "{error}"
+    );
     assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
     assert!(game.is_dir());
 }
@@ -513,7 +516,10 @@ fn harvest_refuses_a_redirected_whiteout_folder() {
     make_folder_link(&writable.join(".agvfs-wh"), &outside);
 
     let error = undeploy(&ctx, id).unwrap_err().to_string();
-    assert!(error.contains(".agvfs-wh") && error.contains("link"), "{error}");
+    assert!(
+        error.contains(".agvfs-wh") && error.contains("link"),
+        "{error}"
+    );
     assert_eq!(std::fs::read(marker).unwrap(), b"outside bytes");
     assert!(!writable.join("new.txt").exists());
     assert!(game.is_dir());
@@ -537,6 +543,38 @@ fn undeploy_refuses_a_redirected_deployment_folder() {
     assert!(error.contains(id) && error.contains("link"), "{error}");
     assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
     assert!(outside.join("deployment.json").is_file());
+}
+
+#[test]
+fn deploy_refuses_a_redirected_deployment_folder() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, def, inst) = setup(&tmp);
+    let id = &inst.instance_id;
+    deploy(&ctx, id, &def, DeployMode::Links).unwrap();
+    let game = deployment_dir(&ctx, id).unwrap().unwrap();
+    let deployment = game.parent().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::rename(deployment, &outside).unwrap();
+    let victim = outside.join("game/keep.txt");
+    std::fs::write(&victim, b"outside bytes").unwrap();
+    make_folder_link(deployment, &outside);
+    let names = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names(&outside);
+
+    // The deploy writes its staging folder, its record and its markers below this deployment.
+    let error = deploy(&ctx, id, &def, DeployMode::Links)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(id) && error.contains("link"), "{error}");
+    assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
+    assert_eq!(names(&outside), before, "nothing new was written outside");
 }
 
 #[test]

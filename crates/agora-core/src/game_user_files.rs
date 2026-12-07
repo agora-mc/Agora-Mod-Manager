@@ -881,16 +881,28 @@ fn publish_user_file(
 
 #[cfg(windows)]
 fn publish_without_replacing(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    // `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` refuses an existing name in the kernel, so
+    // a file another program created at the name is never replaced.
     crate::recovery::durable_rename_no_replace(tmp, path)
 }
 
 #[cfg(not(windows))]
 fn publish_without_replacing(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    // The link either publishes the complete file or leaves the existing name alone, even on
-    // systems where recovery's no-replace rename allows opting into a check-then-rename fallback.
-    std::fs::hard_link(tmp, path)?;
-    let _ = std::fs::remove_file(tmp);
-    Ok(())
+    // `link` publishes the complete file at the name, or leaves an existing name alone, atomically
+    // on every Unix filesystem. Recovery's no-replace rename refuses on targets without
+    // `RENAME_NOREPLACE`/`RENAME_EXCL`, so it is only the fallback for a folder that cannot link.
+    match std::fs::hard_link(tmp, path) {
+        Ok(()) => std::fs::remove_file(tmp),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            crate::recovery::durable_rename_no_replace(tmp, path)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Flush a directory entry where the platform supports it, so a rename is durable.
@@ -1592,7 +1604,6 @@ pub fn swap_in_locked(
                 journal.files[i].restored = false;
                 journal.files[i].real_resolved_path = resolved_path_for(&real_path);
                 write_journal(&ctx.test_seams, &journal_path, &journal)?;
-
 
                 let Some(instance_bytes) = instance_bytes else {
                     continue;

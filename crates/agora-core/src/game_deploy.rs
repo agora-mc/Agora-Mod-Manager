@@ -9,8 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agora_game_api::{
-    fold_path_case, join_under, BaseReference, CompiledGlob, GameDefinition, GameError, Layer, LayerId,
-    LayerSource, LayerStack, LoadOrderDestination, RelPath, Suggestion, ToolId,
+    fold_path_case, join_under, BaseReference, CompiledGlob, GameDefinition, GameError, Layer,
+    LayerId, LayerSource, LayerStack, LoadOrderDestination, RelPath, Suggestion, ToolId,
     DEFAULT_COPY_PATTERNS,
 };
 use serde::{Deserialize, Serialize};
@@ -2661,6 +2661,7 @@ fn copy_to_writable(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Asked again now the folders exist: what the walk could not see before is checked too.
     copy_owned(&file.abs_path, &writable_entry(instance_dir, rel)?)?;
     remove_file_if_present(&writable_entry(instance_dir, &marker)?)?;
     report.copied_to_writable.push(file.rel_path.clone());
@@ -2730,8 +2731,12 @@ fn harvest_changes(
             FarmChange::Changed { recorded, file } => {
                 differing.insert(path_key(recorded.path.as_str()));
                 copy_to_writable(&instance_dir, &file, &mut report)?;
-                if let (Placement::Link, FileSource::Base { linked_to_store, .. }) =
-                    (recorded.placement, &recorded.source)
+                if let (
+                    Placement::Link,
+                    FileSource::Base {
+                        linked_to_store, ..
+                    },
+                ) = (recorded.placement, &recorded.source)
                 {
                     report.base_files_changed.push(BaseFileChanged {
                         path: file.rel_path.clone(),
@@ -2891,16 +2896,6 @@ const FARM_FILE: &str = "deployment.json.farm";
 /// The updating marker of a deployment folder.
 fn updating_marker(deployment_dir: &Path) -> PathBuf {
     deployment_dir.join(UPDATING_FILE)
-}
-
-/// The teardown marker of a deployment folder.
-fn removal_marker(deployment_dir: &Path) -> PathBuf {
-    deployment_dir.join(REMOVING_FILE)
-}
-
-/// The marker that says Agora built the farm in this deployment folder.
-fn farm_marker(deployment_dir: &Path) -> PathBuf {
-    deployment_dir.join(FARM_FILE)
 }
 
 /// A path as the record and the plan compare it: case-folded, as the farm's own paths are keyed.
@@ -3282,22 +3277,14 @@ fn apply_marked(
 /// from it: its state is not known. The markers go last, so a stop during the discard leaves the
 /// next deploy to discard again.
 fn discard_untrusted_farm(deployment_dir: &Path) -> Result<(), DeployError> {
-    let record_path = deployment_dir.join("deployment.json");
-    if record_path.exists() {
-        std::fs::remove_file(&record_path)?;
-    }
-    let game_dir = deployment_dir.join("game");
-    if game_dir.exists() {
+    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
+    remove_file_if_present(&record_path)?;
+    let game_dir = deployment_entry(deployment_dir, "game")?;
+    if game_dir.try_exists()? {
         std::fs::remove_dir_all(&game_dir)?;
     }
-    for marker in [
-        updating_marker(deployment_dir),
-        removal_marker(deployment_dir),
-        farm_marker(deployment_dir),
-    ] {
-        if marker.exists() {
-            std::fs::remove_file(&marker)?;
-        }
+    for marker in [UPDATING_FILE, REMOVING_FILE, FARM_FILE] {
+        remove_file_if_present(&deployment_entry(deployment_dir, marker)?)?;
     }
     Ok(())
 }
@@ -3305,7 +3292,7 @@ fn discard_untrusted_farm(deployment_dir: &Path) -> Result<(), DeployError> {
 /// Move a farm folder Agora cannot prove it built out of the way, instead of deleting it. The
 /// folder is kept beside the deployment, named so a person can find it.
 fn move_unproven_farm_aside(deployment_dir: &Path) -> Result<PathBuf, DeployError> {
-    let game_dir = deployment_dir.join("game");
+    let game_dir = deployment_entry(deployment_dir, "game")?;
     let unique = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let aside = deployment_dir.join(format!("game.unproven-{unique}"));
     std::fs::rename(&game_dir, &aside)?;
