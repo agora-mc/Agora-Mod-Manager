@@ -87,6 +87,34 @@ describe('before-launch progress', () => {
   });
 });
 
+describe('another instance of the game is running', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    clearGameLaunches();
+  });
+
+  it('offers the answer and sends it when the player says start anyway', async () => {
+    invokeMock.mockRejectedValueOnce({
+      code: 'another_instance_running',
+      message: "The Elder Scrolls V: Skyrim Special Edition is already running as Main. Two copies of The Elder Scrolls V: Skyrim Special Edition share its saves and settings, so one may overwrite the other's.",
+    });
+
+    await startGameLaunch('inst-2');
+
+    const refused = gameLaunchState('inst-2');
+    expect(refused.canStartAlongside).toBe(true);
+    expect(refused.error).toContain('share its saves and settings');
+
+    invokeMock.mockResolvedValueOnce(reply({}));
+    await startGameLaunch('inst-2', { alongside: true });
+
+    expect(invokeMock).toHaveBeenLastCalledWith('inst-2', expect.objectContaining({
+      alongside: true,
+    }));
+    expect(gameLaunchState('inst-2').canStartAlongside).toBe(false);
+  });
+});
+
 describe('the starting notice ends with the run', () => {
   beforeEach(() => {
     invokeMock.mockReset();

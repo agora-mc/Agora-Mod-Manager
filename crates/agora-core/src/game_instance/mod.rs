@@ -183,6 +183,18 @@ pub enum InstanceError {
     NotFound(String),
     #[error("instance '{0}' is running; close the game first")]
     Running(String),
+    /// Another instance of the same game is live. Instances of one game share its save folder and
+    /// its per-user files, so two copies running at once can overwrite each other's.
+    #[error(
+        "{game} is already running as {instance}. Close it first, or start this one anyway with \
+         --alongside."
+    )]
+    AnotherInstanceRunning {
+        game: String,
+        instance: String,
+        /// The running instance's ID, for the machine-readable answer. The message names it.
+        instance_id: String,
+    },
     #[error("nothing is running for instance '{0}'")]
     NothingRunning(String),
     /// The session's process was not one Agora started, so it is never killed.
@@ -1150,6 +1162,14 @@ fn proton_prefix_with_store(
 ) -> Result<Option<PathBuf>, InstanceError> {
     if !cfg!(target_os = "linux") || session_store.is_some_and(|store| *store != StoreId::steam()) {
         return Ok(None);
+    }
+    // A Steam launch that ran in a prefix the player set in the launch options: that is where the
+    // game's files are, and the wrapper locked and mounted the same one. A recorded prefix that
+    // can no longer be used is an error, never a fall back to the library's other prefix.
+    if let Some(prefix) =
+        crate::game_wrap::recorded_steam_prefix(ctx, id).map_err(InstanceError::Other)?
+    {
+        return Ok(Some(prefix));
     }
     let manifest = match get_manifest(ctx, id) {
         Ok(manifest) => manifest,
@@ -2728,6 +2748,10 @@ pub fn launch_with_discovery(
 }
 
 /// Launch with explicit options, discovery and launcher.
+///
+/// This is the path for a caller with no user to ask, and the one the tests drive: it does not put
+/// the "another instance of this game is running" question. Every surface with a user uses
+/// [`launch_with_answer`] and passes their answer.
 pub fn launch_with(
     ctx: &Ctx,
     id: &str,
@@ -2736,8 +2760,51 @@ pub fn launch_with(
     discover_fn: &dyn Fn() -> DiscoveryReport,
     launcher: &dyn Launcher,
 ) -> Result<LaunchedInstance, InstanceError> {
+    launch_with_answer(ctx, id, definition, options, true, discover_fn, launcher)
+}
+
+/// Refuse when another instance of `definition`'s game has a live session, unless `alongside` is
+/// the user's explicit answer.
+///
+/// Instances of one game share its save folder and its per-user files, so two copies at once can
+/// overwrite the other's. Every launch route asks this before it starts anything: Agora's own
+/// launch, the Steam hand-off, and the wrapper when it picks an instance. A session whose liveness
+/// cannot be told refuses too, since nothing proves it is over.
+pub fn check_no_other_instance_running(
+    ctx: &Ctx,
+    id: &str,
+    definition: &GameDefinition,
+    alongside: bool,
+) -> Result<(), InstanceError> {
+    if alongside {
+        return Ok(());
+    }
+    match crate::instance_runtime::another_live_instance(ctx, id, &definition.id)
+        .map_err(InstanceError::Other)?
+    {
+        Some((instance_id, name)) => Err(InstanceError::AnotherInstanceRunning {
+            game: definition.name.clone(),
+            instance: name,
+            instance_id,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// [`launch_with`] with the user's answer to "another instance of this game is running".
+#[allow(clippy::too_many_arguments)]
+pub fn launch_with_answer(
+    ctx: &Ctx,
+    id: &str,
+    definition: &GameDefinition,
+    options: LaunchOptions,
+    alongside: bool,
+    discover_fn: &dyn Fn() -> DiscoveryReport,
+    launcher: &dyn Launcher,
+) -> Result<LaunchedInstance, InstanceError> {
     admit(ctx)?;
     let record = get(ctx, id)?.ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+    check_no_other_instance_running(ctx, id, definition, alongside)?;
 
     // An interrupted tool swap is put back before the launch deploys or swaps anything (MASTER_SPEC §26.9).
     crate::game_tool_swap::recover_game(ctx, definition)

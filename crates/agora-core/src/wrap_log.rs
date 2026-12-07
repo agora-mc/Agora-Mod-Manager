@@ -267,6 +267,13 @@ pub struct LastLaunch {
     pub note: Option<String>,
     /// The run's log entry, so "Show details" still works after the log rotates.
     pub entry: String,
+    /// The Wine prefix this run used, when Steam passed a custom `STEAM_COMPAT_DATA_PATH` in the
+    /// launch options. Proton opens the prefix the variable names, not the library's
+    /// `compatdata/<appid>`, so the game's saves and per-user files live in that one; the save
+    /// folder resolution follows this value. Absent (`None`) for a run that used the library's
+    /// prefix, and in records written before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_prefix: Option<PathBuf>,
 }
 
 /// The file's name inside an instance's `logs/` folder.
@@ -612,6 +619,25 @@ pub fn read_last_launch(ctx: &Ctx, instance_id: &str) -> Option<LastLaunch> {
     serde_json::from_str(&text).ok()
 }
 
+/// The last run recorded at `path`, for a caller that acts on what it says: `Ok(None)` when there is
+/// no record, an error when there is one that cannot be read, so a broken record is never mistaken
+/// for "the wrapper has not run".
+pub(crate) fn read_last_launch_at(path: &Path) -> Result<Option<LastLaunch>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
+            format!(
+                "the last-run record {} cannot be read: {error}",
+                path.display()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "the last-run record {} cannot be read: {error}",
+            path.display()
+        )),
+    }
+}
+
 /// Record the last wrapper run for an instance. Best effort: the page loses a line, the launch is
 /// not affected.
 pub fn write_last_launch(ctx: &Ctx, instance_id: &str, record: &LastLaunch) {
@@ -636,6 +662,50 @@ pub fn write_last_launch(ctx: &Ctx, instance_id: &str, record: &LastLaunch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record from before the prefix was kept reads as "the library's prefix", and one that kept
+    /// it reads back the same path. The strict reader tells "no record" from "a broken one".
+    #[test]
+    fn save_review_the_recorded_prefix_round_trips_and_a_broken_record_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::for_testing(tmp.path().join("agora"));
+        let prefix = tmp.path().join("compatdata/999/pfx");
+
+        assert!(read_last_launch_at(&tmp.path().join("nothing.json"))
+            .unwrap()
+            .is_none());
+
+        let older = crate::wrap_log::LastLaunch {
+            at: "2026-12-02T18:00:00Z".into(),
+            started_only: false,
+            mods_applied: true,
+            mechanism: "kernel overlayfs".into(),
+            note: None,
+            entry: "2026-12-02T18:00:00Z agora games wrap\n".into(),
+            steam_prefix: None,
+        };
+        write_last_launch(&ctx, "older-run", &older);
+        let path = last_launch_path(&ctx, "older-run").unwrap();
+        let read = read_last_launch_at(&path)
+            .unwrap()
+            .expect("the record is there");
+        assert_eq!(read.steam_prefix, None);
+
+        let with_prefix = LastLaunch {
+            steam_prefix: Some(prefix.clone()),
+            ..older
+        };
+        write_last_launch(&ctx, "custom-prefix", &with_prefix);
+        let path = last_launch_path(&ctx, "custom-prefix").unwrap();
+        assert_eq!(
+            read_last_launch_at(&path).unwrap().unwrap().steam_prefix,
+            Some(prefix)
+        );
+
+        std::fs::write(&path, b"{ not json").unwrap();
+        let error = read_last_launch_at(&path).unwrap_err();
+        assert!(error.contains("cannot be read"), "{error}");
+    }
 
     #[test]
     fn linux_tool_hardening_refuses_an_executable_outside_steam() {

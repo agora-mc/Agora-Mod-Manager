@@ -28,6 +28,7 @@ use crate::game_ini::{self, IniError, IniSource};
 use crate::game_instance::{self, GameInstanceManifest, InstanceError, SavesChoice};
 use crate::game_user_files::{
     paths_eq_case_insensitive, resolve_rel_case_insensitive, user_data_root,
+    user_data_root_in_prefix,
 };
 use crate::instance_runtime::InstanceGuard;
 
@@ -210,11 +211,14 @@ fn render_own_value(template: &str, instance_id: &str, scope: Option<&str>) -> S
 
 /// Resolve a user-data `GamePath` component by component. Returns the folder and the trusted root:
 /// links at or above that root are the user's system setup; links below it are refused.
-fn resolve(path: &GamePath) -> Result<(PathBuf, PathBuf), SavesError> {
+fn resolve(path: &GamePath, prefix: Option<&Path>) -> Result<(PathBuf, PathBuf), SavesError> {
     let (location, path) = validate_folder_path(path)?;
-    let root = user_data_root(location).ok_or_else(|| {
-        SavesError::Other(format!("could not find the {location:?} user-data folder"))
-    })?;
+    let root = match prefix {
+        Some(prefix) => user_data_root_in_prefix(prefix, location),
+        None => user_data_root(location).ok_or_else(|| {
+            SavesError::Other(format!("could not find the {location:?} user-data folder"))
+        })?,
+    };
     let mut folder = root.clone();
     for part in path.as_str().split('/').filter(|part| !part.is_empty()) {
         checked_metadata(&folder, &root)?;
@@ -222,6 +226,15 @@ fn resolve(path: &GamePath) -> Result<(PathBuf, PathBuf), SavesError> {
     }
     checked_metadata(&folder, &root)?;
     Ok((folder, root))
+}
+
+pub(crate) fn save_prefix(
+    ctx: &Ctx,
+    instance_id: &str,
+    store: &StoreId,
+) -> Result<Option<PathBuf>, SavesError> {
+    game_instance::proton_prefix_for_store_checked(ctx, instance_id, store)
+        .map_err(|error| SavesError::Other(error.to_string()))
 }
 
 /// The folder the game reads and writes for this instance, without surveying its contents.
@@ -237,13 +250,14 @@ pub fn in_use_folder(
         &store,
         instance_id,
         manifest.save_scope.as_deref(),
+        save_prefix(ctx, instance_id, &store)?,
     )?;
     Ok(folders.in_use(manifest.saves)?.path.clone())
 }
 
-/// The game's shared save folder for the rule.
+/// The shared save folder on the host, for an external profile with no Agora instance.
 pub fn shared_folder(rule: &SaveLocationRule) -> Result<PathBuf, SavesError> {
-    resolve(&rule.shared_dir).map(|(folder, _)| folder)
+    resolve(&rule.shared_dir, None).map(|(folder, _)| folder)
 }
 
 /// The instance's own save folder: `own_value` under the rule's `relative_to` folder.
@@ -257,8 +271,29 @@ pub fn own_folder_scoped(
     instance_id: &str,
     scope: Option<&str>,
 ) -> Result<PathBuf, SavesError> {
+    own_folder_in(rule, instance_id, scope, None)
+}
+
+/// A private save folder for an instance and optional loadout, using its effective store.
+pub fn own_folder_for_instance(
+    ctx: &Ctx,
+    instance_id: &str,
+    rule: &SaveLocationRule,
+    store: &StoreId,
+    scope: Option<&str>,
+) -> Result<PathBuf, SavesError> {
+    let prefix = save_prefix(ctx, instance_id, store)?;
+    own_folder_in(rule, instance_id, scope, prefix.as_deref())
+}
+
+fn own_folder_in(
+    rule: &SaveLocationRule,
+    instance_id: &str,
+    scope: Option<&str>,
+    prefix: Option<&Path>,
+) -> Result<PathBuf, SavesError> {
     validate_own_template(&rule.own_value, &rule.relative_to, &rule.shared_dir)?;
-    let (base, base_root) = resolve(&rule.relative_to)?;
+    let (base, base_root) = resolve(&rule.relative_to, prefix)?;
     let folder = base.join(relative_save_path(&own_value_scoped(
         rule,
         instance_id,
@@ -479,6 +514,7 @@ pub(crate) struct SaveFolders<'a> {
     pub own: Option<SaveArea>,
     recognition: Option<&'a SaveRecognition>,
     pub ini: Option<&'a SaveLocationRule>,
+    pub prefix: Option<PathBuf>,
 }
 
 impl SaveFolders<'_> {
@@ -510,6 +546,7 @@ pub(crate) fn save_folders<'a>(
     store: &StoreId,
     instance_id: &str,
     scope: Option<&str>,
+    prefix: Option<PathBuf>,
 ) -> Result<SaveFolders<'a>, SavesError> {
     let ini = rule_for(definition, store);
     let (shared, own, recognition) = match (ini, definition.save_paths.as_slice()) {
@@ -531,11 +568,11 @@ pub(crate) fn save_folders<'a>(
             ))
         }
     };
-    let (shared_path, shared_root) = resolve(shared)?;
+    let (shared_path, shared_root) = resolve(shared, prefix.as_deref())?;
     validate_recognition(recognition)?;
     let (own, private_root) = if let Some((template, base)) = own {
         validate_own_template(template, base, shared)?;
-        let (base, base_root) = resolve(base)?;
+        let (base, base_root) = resolve(base, prefix.as_deref())?;
         let private = base.join(private_prefix(template)?);
         if path_within(&shared_path, &private) {
             return Err(SavesError::Other(
@@ -567,6 +604,7 @@ pub(crate) fn save_folders<'a>(
         own,
         recognition,
         ini,
+        prefix,
     })
 }
 
@@ -693,6 +731,7 @@ pub fn status(
         &store,
         instance_id,
         manifest.save_scope.as_deref(),
+        save_prefix(ctx, instance_id, &store)?,
     )?;
     let (in_use, other) = folders.surveys(manifest.saves)?;
     let (setting_file, setting, setting_value, setting_source) = if let Some(rule) = folders.ini {
@@ -806,7 +845,13 @@ pub(crate) fn set_choice_locked(
 ) -> Result<SavesChange, SavesError> {
     let instance_id = guard.instance_id();
     let manifest = manifest_of(ctx, instance_id)?;
-    let folders = save_folders(definition, store, instance_id, scope)?;
+    let folders = save_folders(
+        definition,
+        store,
+        instance_id,
+        scope,
+        save_prefix(ctx, instance_id, store)?,
+    )?;
     let (mut in_use, other) = folders.surveys(choice)?;
     if choice == SavesChoice::Own && create_folder {
         fs::create_dir_all(&in_use.path).map_err(|source| SavesError::Write {
@@ -839,9 +884,10 @@ pub(crate) fn validate_previous_value(
     rule: &SaveLocationRule,
     shared: &SaveArea,
     previous: Option<&str>,
+    prefix: Option<&Path>,
 ) -> Result<(), SavesError> {
     if let Some(value) = previous.filter(|value| !value.is_empty()) {
-        let (base, base_root) = resolve(&rule.relative_to)?;
+        let (base, base_root) = resolve(&rule.relative_to, prefix)?;
         let path = base.join(relative_save_path(value)?);
         if shared.excludes(&path) {
             return Err(SavesError::Other(
@@ -930,8 +976,13 @@ fn edit_save_setting(
                         if now.as_deref() != Some(state.set_to.as_str()) {
                             return Ok((SettingChange::LeftAlone { now }, false));
                         }
-                        validate_previous_value(rule, &folders.shared, state.previous.as_deref())
-                            .map_err(|error| IniError::Other(error.to_string()))?;
+                        validate_previous_value(
+                            rule,
+                            &folders.shared,
+                            state.previous.as_deref(),
+                            folders.prefix.as_deref(),
+                        )
+                        .map_err(|error| IniError::Other(error.to_string()))?;
                         match &state.previous {
                             Some(value) => {
                                 let changed = doc.set(&state.section, &state.key, value)?;
@@ -964,6 +1015,35 @@ fn edit_save_setting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Windows game under Proton keeps its saves inside the prefix, not in the Linux home. The
+    /// swap resolves the prefix; a save folder that ignored it would report and restore the player's
+    /// `~/Documents` while the game writes into `pfx/drive_c/users/steamuser/Documents`.
+    #[test]
+    fn save_review_a_prefix_resolves_the_save_folder_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("compatdata/489830/pfx");
+        let path = GamePath::UserData {
+            location: agora_game_api::UserDataLocation::Documents,
+            path: agora_game_api::RelPath::new("My Games/Skyrim Special Edition/Saves").unwrap(),
+        };
+        let documents = prefix.join("drive_c/users/steamuser/Documents");
+        let expected = documents.join("My Games/Skyrim Special Edition/Saves");
+        std::fs::create_dir_all(&expected).unwrap();
+
+        let (folder, root) = resolve(&path, Some(&prefix)).unwrap();
+        assert_eq!(folder, expected);
+        assert_eq!(root, documents);
+
+        // No prefix is the host folder, unchanged: that is what Windows and GOG do.
+        let (folder, _) = resolve(&path, None).unwrap();
+        assert_eq!(
+            folder,
+            user_data_root(&agora_game_api::UserDataLocation::Documents)
+                .unwrap()
+                .join("My Games/Skyrim Special Edition/Saves")
+        );
+    }
 
     #[test]
     fn a_plain_id_is_its_own_folder_name() {

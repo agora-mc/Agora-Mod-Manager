@@ -1170,22 +1170,172 @@ fn ledger_session_running(ctx: &Ctx, instance_id: &str) -> Result<bool, String> 
         return Ok(false);
     }
     for session in &open {
-        if let Some(process) = &session.game_process {
-            match ctx.process_check(process) {
-                ProcessCheck::Alive => return Ok(true),
-                ProcessCheck::CantTell(why) => return Err(why),
-                ProcessCheck::Gone => continue,
-            }
-        }
-        if let (Some(pid), Some(started)) = (session.owner_pid, session.owner_start) {
-            if crate::session_ledger::Owner::is_alive(pid, started as u64) {
-                return Ok(true);
-            }
+        if ledger_entry_running(ctx, session)? {
+            return Ok(true);
         }
     }
     // A gone owner says nothing about the game. With a runtime record that cannot prove the game
     // gone, the session may still be running (a delegated launch keeps no process identity).
     Ok(game_has_record(&ctx.paths, instance_id) && !game_is_provably_gone(&ctx.paths, instance_id))
+}
+
+fn ledger_entry_running(
+    ctx: &Ctx,
+    session: &crate::session_ledger::OpenSession,
+) -> Result<bool, String> {
+    if let Some(process) = &session.game_process {
+        return match ctx.process_check(process) {
+            ProcessCheck::Alive => Ok(true),
+            ProcessCheck::Gone => Ok(false),
+            ProcessCheck::CantTell(why) => Err(why),
+        };
+    }
+    Ok(session
+        .owner_pid
+        .zip(session.owner_start)
+        .is_some_and(|(pid, started)| crate::session_ledger::Owner::is_alive(pid, started as u64)))
+}
+
+/// Every instance whose game may still be using its saves: a live user-files journal, an open
+/// ledger session, or a runtime lease that cannot be shown to be over. Journals and leases can
+/// precede a ledger entry, or remain when the entry could not be written.
+pub(crate) fn active_save_instances(ctx: &Ctx) -> Result<Vec<String>, String> {
+    use crate::session_ledger;
+    use std::collections::BTreeSet;
+
+    let journals =
+        crate::game_user_files::list_statuses(ctx, None).map_err(|error| error.to_string())?;
+    let mut instances: BTreeSet<String> = journals
+        .into_iter()
+        .filter(|(_, _, status)| status.running)
+        .map(|(_, _, status)| status.instance)
+        .collect();
+    let conn = ctx.db().map_err(|error| error.to_string())?;
+    for session in session_ledger::open_sessions(&conn).map_err(|error| error.to_string())? {
+        // A session whose records cannot be read may still be running: it is kept.
+        if !matches!(ledger_entry_running(ctx, &session), Ok(false)) {
+            instances.insert(session.instance_id);
+        }
+    }
+    let locks = match fs::read_dir(ctx.paths.locks_root()) {
+        Ok(locks) => locks,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(instances.into_iter().collect())
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in locks {
+        let name = entry.map_err(|error| error.to_string())?.file_name();
+        let Some(id) = name.to_str().and_then(|name| {
+            name.strip_prefix("instance-")?
+                .strip_suffix(".runtime.json")
+        }) else {
+            continue;
+        };
+        if !matches!(lease_answer(ctx, id), Liveness::Free) {
+            instances.insert(id.to_owned());
+        }
+    }
+    Ok(instances.into_iter().collect())
+}
+
+/// Another instance of `game` with a live session, other than `instance_id`: its id and name, or
+/// `None` when every other instance of that game is provably idle.
+///
+/// Instances of one game share its save folder and its per-user files (the swap journals are kept
+/// per game and store), so two copies running at once can overwrite each other's. A session whose
+/// liveness cannot be told counts as live: nothing proves the game is over.
+pub(crate) fn another_live_instance(
+    ctx: &Ctx,
+    instance_id: &str,
+    game: &agora_game_api::GameId,
+) -> Result<Option<(String, String)>, String> {
+    let instances = crate::game_instance::list(ctx).map_err(|error| error.to_string())?;
+    for other in instances {
+        if other.instance_id == instance_id || &other.game != game {
+            continue;
+        }
+        match liveness_answer(ctx, &other.instance_id) {
+            Liveness::Free => continue,
+            Liveness::Busy(_) => return Ok(Some((other.instance_id, other.name))),
+            Liveness::CantTell(error) => {
+                return Err(format!(
+                    "could not tell whether {game} is still running as {} ({error})",
+                    other.name
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The live session, other than `instance_id`, that saves into `folder`; `None` when every other
+/// live session of the same game is known to save elsewhere.
+///
+/// Instances of one game normally share one physical save folder, so another instance of that game
+/// writing there is enough to ruin a restore into it. Another game's instances keep their saves
+/// elsewhere and are ignored. A session of this game whose folder cannot be resolved may be using
+/// it, which is an error and never permission, and so is a session whose game cannot be read.
+pub(crate) fn session_using_folder(
+    ctx: &Ctx,
+    instance_id: &str,
+    game: &agora_game_api::GameId,
+    folder: &std::path::Path,
+) -> Result<Option<String>, String> {
+    for other in active_save_instances(ctx)? {
+        if other == instance_id {
+            continue;
+        }
+        match crate::game_instance::game_of(ctx, &other)? {
+            Some(other_game) if &other_game != game => continue,
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "could not tell which game '{other}' runs, so it cannot be ruled out as a \
+                     user of {}",
+                    folder.display()
+                ))
+            }
+        }
+        match save_folder_of(ctx, &other) {
+            Ok(Some(path)) => {
+                if crate::game_user_files::paths_eq_case_insensitive(&path, folder) {
+                    return Ok(Some(other));
+                }
+            }
+            Ok(None) => continue,
+            Err(error) => {
+                return Err(format!(
+                    "could not tell which save folder '{other}' uses ({error})"
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The save folder another instance's game uses now, by the same rule a restore resolves its own
+/// with. `None` when its game declares no save location for its store.
+fn save_folder_of(
+    ctx: &Ctx,
+    instance_id: &str,
+) -> Result<Option<PathBuf>, crate::game_saves::SavesError> {
+    use crate::game_saves::SavesError;
+
+    let Some(game) = crate::game_instance::game_of(ctx, instance_id).map_err(SavesError::Other)?
+    else {
+        return Err(SavesError::Other(format!(
+            "instance '{instance_id}' is not in the instance table"
+        )));
+    };
+    let definition = ctx
+        .games
+        .game(&game)
+        .ok_or_else(|| SavesError::Other(format!("Agora has no game definition for '{game}'")))?;
+    match crate::game_saves::in_use_folder(ctx, instance_id, definition) {
+        Err(SavesError::NoSaveLocation { .. }) => Ok(None),
+        resolved => resolved.map(Some),
+    }
 }
 
 /// Stop the game running an instance, from any process.

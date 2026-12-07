@@ -257,6 +257,85 @@ fn a_run_no_instance_chose_is_recorded_on_the_games_only_instance() {
     );
 }
 
+/// One live copy of a game at a time: a pending launch for a second instance of a game another
+/// instance is running is refused, named, and recorded in the wrap log; the player's answer in the
+/// pending launch lets it through. The refusal comes before the Steam and prefix work, so this runs
+/// on every platform.
+#[test]
+fn a_pending_launch_for_a_second_instance_of_a_running_game_is_refused() {
+    use agora_core::game_wrap::{PendingLaunch, PendingRoute};
+
+    let h = Harness::new();
+    h.make_instance("first");
+    h.make_instance("second");
+    let conn = agora_core::db::local_state_connection(&h.ctx.paths.local_state_db()).unwrap();
+    agora_core::session_ledger::begin(
+        &conn,
+        "first",
+        "2026-01-01T00:00:00Z",
+        &agora_core::session_ledger::LaunchManifest::default(),
+        agora_core::session_ledger::Owner::current(),
+    )
+    .unwrap();
+    let pending = |alongside: bool| PendingLaunch {
+        instance_id: "second".into(),
+        game: "skyrim-se".into(),
+        created_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        plain: false,
+        without_mods: false,
+        route: PendingRoute::Steam,
+        alongside,
+    };
+
+    agora_core::game_wrap::write_pending(&h.ctx, &pending(false)).unwrap();
+    let reply = h.run(&command_exiting(0));
+    let error = reply
+        .outcome
+        .expect_err("a second copy of one game must not start");
+    assert!(
+        matches!(
+            error,
+            agora_core::game_wrap::WrapError::Instance(
+                agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+            )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.code().map(|code| code.as_str()),
+        Some("ERR_INSTANCE_RUNNING"),
+        "the refusal keeps the launch's class"
+    );
+    assert!(
+        error.to_string().contains("first") && error.to_string().contains("--alongside"),
+        "{error}"
+    );
+    let log = h.log_text();
+    assert!(
+        log.contains(
+            "ERR_INSTANCE_RUNNING: The Elder Scrolls V: Skyrim Special Edition is already \
+                      running as first"
+        ),
+        "the wrap log carries the refusal:\n{log}"
+    );
+
+    agora_core::game_wrap::write_pending(&h.ctx, &pending(true)).unwrap();
+    let answered = h.run(&command_exiting(0));
+    assert!(
+        !matches!(
+            answered.outcome,
+            Err(agora_core::game_wrap::WrapError::Instance(
+                agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+            ))
+        ),
+        "--alongside must let the second copy through: {:?}",
+        answered.outcome
+    );
+}
+
 #[test]
 fn a_run_that_chose_an_instance_records_that_it_did_not_apply_the_mods() {
     let h = Harness::new();
@@ -273,6 +352,7 @@ fn a_run_that_chose_an_instance_records_that_it_did_not_apply_the_mods() {
             plain: false,
             without_mods: true,
             route: agora_core::game_wrap::PendingRoute::Steam,
+            alongside: false,
         },
     )
     .unwrap();
@@ -341,6 +421,7 @@ fn the_record_is_read_back_unchanged() {
         mechanism: "kernel overlayfs with userxattr".into(),
         note: None,
         entry: "2026-12-03T19:10:11Z agora games wrap\n  instance: 'skyrim-one'\n".into(),
+        steam_prefix: None,
     };
     wrap_log::write_last_launch(&h.ctx, "skyrim-one", &record);
     assert_eq!(

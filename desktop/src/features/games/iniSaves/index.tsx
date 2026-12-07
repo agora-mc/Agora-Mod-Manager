@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useConfirm } from '@/components/ui/confirm';
 import { useOptionalInstanceSession } from '../instances';
+import { isGamesError } from '../shared/types';
 import {
   describeFailure,
   getIni,
@@ -19,6 +20,7 @@ import {
   listModInis,
   resetModIni,
   restoreModIniMine,
+  SESSION_RUNNING_CODE,
   setModIniValue,
   setIniValue,
   setSaves,
@@ -32,6 +34,14 @@ import {
   type SaveFolderRow,
   type SavesChange,
 } from './api';
+
+/**
+ * The refusal the page may override: the game's own session is running, so the change could be
+ * overwritten when it saves or exits. Matched by its stable code, never the message.
+ */
+function isSessionRunning(error: unknown): boolean {
+  return isGamesError(error) && error.code === SESSION_RUNNING_CODE;
+}
 
 interface InstanceIniSavesTabProps {
   gameId: string;
@@ -181,6 +191,7 @@ function settingNotice(change: SavesChange): string {
 }
 
 function SavesSection({ instanceId }: { instanceId: string }) {
+  const { confirm } = useConfirm();
   const { state, refetch, setState } = useReadOnMount(getSaves, instanceId);
   const session = useOptionalInstanceSession();
   const gameName = session?.page.status === 'loaded' ? session.page.detail.gameName : null;
@@ -192,15 +203,31 @@ function SavesSection({ instanceId }: { instanceId: string }) {
     setBusy(true);
     setError(null);
     setNotice(null);
-    try {
-      const change = await setSaves(instanceId, choice);
+    const run = async (whileRunning: boolean) => {
+      const change = await setSaves(instanceId, choice, whileRunning);
       setState({ status: 'loaded', value: change.saves });
       const moved = change.previous === change.saves.choice
         ? `This instance already keeps ${SAVE_CHOICE_WORDS[choice].label.toLowerCase()}.`
         : `This instance now keeps ${SAVE_CHOICE_WORDS[choice].label.toLowerCase()}.`;
       setNotice([moved, settingNotice(change), 'Your saves were not moved, copied or deleted.'].filter(Boolean).join(' '));
+    };
+    try {
+      await run(false);
     } catch (failure: unknown) {
-      setError(describeFailure(failure));
+      // A running game is the one refusal the user may override, as everywhere else in the app.
+      if (isSessionRunning(failure) && await confirm({
+        title: 'The game is running',
+        body: 'The game is running. Change it anyway? The game may overwrite this when it saves or exits.',
+        confirmLabel: 'Change anyway',
+      })) {
+        try {
+          await run(true);
+        } catch (retryFailure: unknown) {
+          setError(describeFailure(retryFailure));
+        }
+      } else {
+        setError(describeFailure(failure));
+      }
     } finally {
       setBusy(false);
     }
@@ -350,17 +377,34 @@ function IniSection({ instanceId }: { instanceId: string }) {
     setBusy(true);
     setError(null);
     setNotice(null);
-    try {
-      const change = await setIniValue(instanceId, file, section, key, value);
+    const run = async (whileRunning: boolean) => {
+      const change = await setIniValue(instanceId, file, section, key, value, whileRunning);
       applyChange(change);
       if (value === null) {
         setNotice(change.changed ? `Removed ${key} from [${section}].` : `${key} was not set in [${section}]; nothing changed.`);
       } else {
         setNotice(change.changed ? `Saved ${key} in [${section}].` : `${key} in [${section}] already has that value.`);
       }
+    };
+    try {
+      await run(false);
       return true;
     } catch (failure: unknown) {
-      setError(describeFailure(failure));
+      // A running game is the one refusal the user may override, as everywhere else in the app.
+      if (isSessionRunning(failure) && await confirm({
+        title: 'The game is running',
+        body: 'The game is running. Change it anyway? The game may overwrite this when it saves or exits.',
+        confirmLabel: 'Change anyway',
+      })) {
+        try {
+          await run(true);
+          return true;
+        } catch (retryFailure: unknown) {
+          setError(describeFailure(retryFailure));
+        }
+      } else {
+        setError(describeFailure(failure));
+      }
       return false;
     } finally {
       setBusy(false);
@@ -644,8 +688,8 @@ function ModIniSection({ instanceId }: { instanceId: string }) {
     setError(null);
     setNotice(null);
     const movedGameCopy = activeRow.gameChanged;
-    try {
-      const updated = await setModIniValue(instanceId, activeRow.path, section, key, value);
+    const run = async (whileRunning: boolean) => {
+      const updated = await setModIniValue(instanceId, activeRow.path, section, key, value, whileRunning);
       setContents(updated);
       setState({
         status: 'loaded',
@@ -659,9 +703,26 @@ function ModIniSection({ instanceId }: { instanceId: string }) {
       } else {
         setNotice(`Saved ${key} in [${section}]. The mod's own file was not changed.${aside}`);
       }
+    };
+    try {
+      await run(false);
       return true;
     } catch (failure: unknown) {
-      setError(describeFailure(failure));
+      // A running game is the one refusal the user may override, as everywhere else in the app.
+      if (isSessionRunning(failure) && await confirm({
+        title: 'The game is running',
+        body: 'The game is running. Change it anyway? The game may overwrite this when it saves or exits.',
+        confirmLabel: 'Change anyway',
+      })) {
+        try {
+          await run(true);
+          return true;
+        } catch (retryFailure: unknown) {
+          setError(describeFailure(retryFailure));
+        }
+      } else {
+        setError(describeFailure(failure));
+      }
       return false;
     } finally {
       setBusy(false);

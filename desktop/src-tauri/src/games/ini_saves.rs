@@ -12,12 +12,46 @@ use agora_core::game_saves::{self, SaveFolder, SavesStatus, SettingChange};
 use agora_core::save_backup::{self, SaveBackup, SaveRestore};
 use serde::Serialize;
 
-use super::error::GamesError;
+use super::error::{GamesError, SAVES_FOLDER_IN_USE, SESSION_RUNNING};
 use super::plugins::{core_failed, game_definition, run_blocking};
 
 /// The request cannot be done as asked: a save choice that is neither `own` nor `shared`. It is
 /// not a core code, so it is named here rather than added to `error.rs`.
 const INVALID_REQUEST: &str = "invalid_request";
+
+/// The refusal a page may offer to override: the game's own session is running for this instance's
+/// game and store, so a change to its files can be overwritten when the game saves or exits.
+fn session_running(error: game_ini::IniError) -> GamesError {
+    match error {
+        error @ game_ini::IniError::SessionRunning { .. } => {
+            GamesError::new(SESSION_RUNNING, error.to_string())
+        }
+        other => core_failed(other),
+    }
+}
+
+/// [`session_running`] for the save choice, which reports the same refusal inside its own error.
+fn save_choice_failed(error: game_saves::SavesError) -> GamesError {
+    match &error {
+        game_saves::SavesError::Ini(game_ini::IniError::SessionRunning { .. }) => {
+            GamesError::new(SESSION_RUNNING, error.to_string())
+        }
+        _ => core_failed(error),
+    }
+}
+
+/// [`session_running`] for a mod's INI file, which reports the same refusal as a lock error carrying
+/// core's `ERR_INSTANCE_RUNNING`.
+fn mod_ini_failed(error: game_mod_ini::ModIniError) -> GamesError {
+    let running = matches!(
+        &error,
+        game_mod_ini::ModIniError::Lock(inner) if inner.code() == "ERR_INSTANCE_RUNNING"
+    );
+    if running {
+        return GamesError::new(SESSION_RUNNING, error.to_string());
+    }
+    core_failed(error)
+}
 
 // ---------------------------------------------------------------------------
 // INI files
@@ -136,7 +170,8 @@ pub async fn games_ini_get(
 }
 
 /// Set a key in one of the instance's INI files, or remove it when `value` is `None` (the CLI's
-/// `--unset`). Refused while the game is running. Returns the file as it is after the change.
+/// `--unset`). Refused while the game is running, unless `while_running` is the user's answer.
+/// Returns the file as it is after the change.
 #[tauri::command]
 pub async fn games_ini_set(
     app: tauri::AppHandle,
@@ -171,7 +206,7 @@ pub async fn games_ini_set(
                 while_running,
             ),
         }
-        .map_err(core_failed)?;
+        .map_err(session_running)?;
         let files = game_ini::list_files(&ctx, &instance_id, definition).map_err(core_failed)?;
         let read = game_ini::read(&ctx, &instance_id, definition, &file).map_err(core_failed)?;
         Ok(IniChange {
@@ -310,7 +345,7 @@ pub async fn games_mod_ini_set(
                 while_running,
             ),
         }
-        .map_err(core_failed)?;
+        .map_err(mod_ini_failed)?;
         let read = game_mod_ini::read_mod_ini(&ctx, &instance_id, &path).map_err(core_failed)?;
         Ok(mod_ini_contents(read))
     })
@@ -498,12 +533,20 @@ pub async fn games_saves_set(
     app: tauri::AppHandle,
     instance_id: String,
     choice: String,
+    while_running: Option<bool>,
 ) -> Result<SavesChange, GamesError> {
     let wanted = parse_choice(&choice)?;
+    let while_running = while_running.unwrap_or(false);
     run_blocking(app, "Changing the save choice", move |ctx| {
         game_definition!(&ctx, &instance_id, definition);
-        let change =
-            game_saves::set_choice(&ctx, &instance_id, definition, wanted).map_err(core_failed)?;
+        let change = game_saves::set_choice_while_running(
+            &ctx,
+            &instance_id,
+            definition,
+            wanted,
+            while_running,
+        )
+        .map_err(save_choice_failed)?;
         let status = game_saves::status(&ctx, &instance_id, definition).map_err(core_failed)?;
         Ok(SavesChange {
             previous: change.previous.as_str().to_string(),
@@ -605,16 +648,33 @@ pub async fn games_saves_backups(
 
 /// Put a save backup back. Never deletes: a current file of the same name is kept beside its
 /// backed-up copy, and saves made after the backup are left alone.
+///
+/// `while_running` is the user's explicit answer to a refusal: this instance's game, or another
+/// instance's that saves into the same folder, is running. Without it a live game refuses.
 #[tauri::command]
 pub async fn games_saves_restore(
     app: tauri::AppHandle,
     instance_id: String,
     backup_id: String,
+    while_running: Option<bool>,
 ) -> Result<SaveRestoreRow, GamesError> {
+    let while_running = while_running.unwrap_or(false);
     run_blocking(app, "Restoring the saves", move |ctx| {
         game_definition!(&ctx, &instance_id, definition);
-        let restore = save_backup::restore(&ctx, &instance_id, definition, &backup_id)
-            .map_err(core_failed)?;
+        let restore = match save_backup::restore_while_running(
+            &ctx,
+            &instance_id,
+            definition,
+            &backup_id,
+            while_running,
+        ) {
+            Ok(restore) => restore,
+            // The one refusal the page may override: it asks, then calls again with the answer.
+            Err(error @ save_backup::SaveBackupError::SaveFolderInUse { .. }) => {
+                return Err(GamesError::new(SAVES_FOLDER_IN_USE, error.to_string()))
+            }
+            Err(error) => return Err(core_failed(error)),
+        };
         Ok(save_restore_row(&restore))
     })
     .await
@@ -632,6 +692,7 @@ fn save_restore_row(restore: &SaveRestore) -> SaveRestoreRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::games::error::CORE_FAILED;
     use agora_core::game_ini::IniDocument;
 
     fn folder(exists: bool, saves: usize) -> SaveFolder {
@@ -649,6 +710,45 @@ mod tests {
     fn only_own_and_shared_are_save_choices() {
         assert_eq!(parse_choice("own").unwrap(), SavesChoice::Own);
         assert_eq!(parse_choice("shared").unwrap(), SavesChoice::Shared);
+    }
+
+    /// A page can only offer the retry if the running game's refusal is its own code, and only that
+    /// refusal: every other failure must stay a plain core failure.
+    #[test]
+    fn a_running_game_refusal_carries_the_code_the_page_overrides() {
+        let running = game_ini::IniError::SessionRunning {
+            game: "skyrim-se".into(),
+            store: "steam".into(),
+            instance: "playing".into(),
+        };
+        let error = session_running(running);
+        assert_eq!(error.code, SESSION_RUNNING);
+        assert!(error.message.contains("playing"), "{}", error.message);
+
+        let other = session_running(game_ini::IniError::Invalid("not a key".into()));
+        assert_eq!(other.code, CORE_FAILED);
+        assert_eq!(other.core_code, None);
+
+        let choice = save_choice_failed(game_saves::SavesError::Ini(
+            game_ini::IniError::SessionRunning {
+                game: "skyrim-se".into(),
+                store: "steam".into(),
+                instance: "playing".into(),
+            },
+        ));
+        assert_eq!(choice.code, SESSION_RUNNING);
+        let not_running = save_choice_failed(game_saves::SavesError::NotFound("gone".into()));
+        assert_eq!(not_running.code, CORE_FAILED);
+
+        let mod_ini = mod_ini_failed(game_mod_ini::ModIniError::Lock(
+            agora_core::error::LauncherError::Generic {
+                code: "ERR_INSTANCE_RUNNING".into(),
+                message: "The game is running in 'inst-1'".into(),
+            },
+        ));
+        assert_eq!(mod_ini.code, SESSION_RUNNING);
+        let mod_ini_other = mod_ini_failed(game_mod_ini::ModIniError::Other("nope".into()));
+        assert_eq!(mod_ini_other.code, CORE_FAILED);
     }
 
     #[test]

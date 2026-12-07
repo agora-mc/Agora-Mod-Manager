@@ -29,7 +29,6 @@
     "crates/agora-core/src/game_tools.rs": 5,
     "crates/agora-core/src/game_tools/linux.rs": 1,
     "crates/agora-core/src/game_user_tools.rs": 9,
-    "crates/agora-core/src/game_wrap.rs": 1,
     "crates/agora-core/src/helpers.rs": 2,
     "crates/agora-core/src/icon.rs": 2,
     "crates/agora-core/src/loadout/mod.rs": 1,

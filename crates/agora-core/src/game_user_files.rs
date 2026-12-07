@@ -3705,36 +3705,30 @@ pub fn list_statuses(
     filter_game: Option<&GameId>,
 ) -> Result<Vec<(GameId, StoreId, SessionStatus)>, UserFilesError> {
     let root = ctx.paths.user_files_root();
-    if !root.exists() {
-        return Ok(Vec::new());
-    }
-
     let mut results = Vec::new();
-    let entries = std::fs::read_dir(&root)?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(results),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if !std::fs::metadata(&path)?.is_dir() {
             continue;
         }
         let journal_path = path.join("journal.json");
-        if !may_exist(&journal_path) {
+        let Some(text) = read_journal(&journal_path)? else {
             continue;
-        }
-        // An unreadable journal is a session nobody can see the state of: report it rather
-        // than listing "no sessions", which would invite launching over it.
-        let text = std::fs::read_to_string(&journal_path).map_err(|e| {
-            UserFilesError::Other(format!(
-                "the user-files journal {} cannot be read: {e}",
-                journal_path.display()
-            ))
-        })?;
+        };
         let journal = parse_journal(&text, &journal_path)?;
         if let Some(filter) = filter_game {
             if &journal.game != filter {
                 continue;
             }
         }
-        let running = is_session_running_with(&journal, &*ctx.process_view());
+        let view = ctx.process_view();
+        let running = is_session_running_with(&journal, &*view)
+            || spawning_without_dead_process_with(&journal, &*view);
         results.push((
             journal.game,
             journal.store,

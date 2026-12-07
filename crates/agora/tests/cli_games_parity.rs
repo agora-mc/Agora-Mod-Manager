@@ -83,6 +83,26 @@ fn every_new_command_prints_its_help() {
     }
 }
 
+/// The launch is refused while another instance of the same game runs; `--alongside` is the
+/// user's answer, so the command must offer it where a player reads the flags.
+#[test]
+fn the_instance_launch_help_offers_alongside() {
+    let tmp = data_dir();
+    let output = agora(tmp.path(), &["games", "instance", "launch", "--help"]);
+    assert!(
+        output.status.success(),
+        "`agora games instance launch --help` exited {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--alongside"), "{help}");
+    assert!(
+        help.contains("already running") || help.contains("same game"),
+        "the flag says what it answers: {help}"
+    );
+}
+
 #[test]
 fn deleted_lists_nothing_for_an_empty_data_folder() {
     let tmp = data_dir();

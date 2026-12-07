@@ -168,10 +168,11 @@ pub(super) fn handoff(
     instance_id: &str,
     via_launcher: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> Result<Option<LaunchReply>, GamesError> {
     if via_launcher {
         let warning = game_wrap::launch_plugin_warning(ctx, instance_id).map_err(core_failed)?;
-        game_wrap::arm_launcher_launch(ctx, instance_id, LaunchPlatform::Native, false)
+        game_wrap::arm_launcher_launch(ctx, instance_id, LaunchPlatform::Native, false, alongside)
             .map_err(core_failed)?;
         return Ok(Some(handoff_launch_reply(
             format!(
@@ -188,6 +189,7 @@ pub(super) fn handoff(
         LaunchPlatform::Native,
         false,
         without_mods,
+        alongside,
     )
     .map_err(|error| {
         let reply = core_failed(&error);

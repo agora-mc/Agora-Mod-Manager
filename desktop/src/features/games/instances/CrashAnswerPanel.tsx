@@ -28,10 +28,12 @@ import {
 } from '@/components/CrashAnswerView';
 import {
   backupSaves,
+  SAVES_FOLDER_IN_USE_CODE,
   restoreSaves,
   saveBackupForSession,
   type SaveBackupRow,
 } from '../iniSaves/api';
+import { isGamesError } from '../shared/types';
 import {
   analyzeCrashFile,
   analyzeCrashText,
@@ -138,8 +140,8 @@ export function CrashAnswerOverview({
   const restoreSavesNow = async () => {
     if (openBackupId === null) return;
     setSaveNotice(null);
-    try {
-      const result = await restoreSaves(instanceId, openBackupId);
+    const run = async (whileRunning: boolean) => {
+      const result = await restoreSaves(instanceId, openBackupId, whileRunning);
       const files = result.restored === 1 ? '1 save file' : `${result.restored} save files`;
       const kept = result.keptCurrent.length;
       setSaveNotice(
@@ -149,7 +151,32 @@ export function CrashAnswerOverview({
               kept === 1 ? 'file' : 'files'
             } beside them as .before-restore.`,
       );
+    };
+    try {
+      await run(false);
     } catch (error) {
+      // A running game is the one refusal the user may override: it saves into the very folder
+      // being written. IPC delivers a serialized GamesError, so match its stable code, never the
+      // message.
+      if (
+        isGamesError(error)
+        && (error.code === SAVES_FOLDER_IN_USE_CODE || error.coreCode === 'ERR_INSTANCE_RUNNING')
+      ) {
+        const retry = await confirm({
+          title: 'A game is running — restore anyway?',
+          body: `${formatError(error)}\n\nRestoring under a running game can corrupt the saves it is writing.`,
+          confirmLabel: 'Restore anyway',
+          tone: 'danger',
+        });
+        if (retry) {
+          try {
+            await run(true);
+          } catch (retryError) {
+            setSaveNotice(`The saves were not restored. ${formatError(retryError)}`);
+          }
+        }
+        return;
+      }
       setSaveNotice(`The saves were not restored. ${formatError(error)}`);
     }
   };

@@ -62,6 +62,10 @@ pub struct PendingLaunch {
     pub without_mods: bool,
     #[serde(default)]
     pub route: PendingRoute,
+    /// The player answered "start this one anyway" while another instance of the game runs. The
+    /// wrapper makes the same decision as the launch, so it must hear the same answer.
+    #[serde(default)]
+    pub alongside: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +145,9 @@ impl WrapError {
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
             Self::SandboxedSteam(_) => Some(ErrorCode::SteamSandboxed),
+            Self::Instance(game_instance::InstanceError::AnotherInstanceRunning { .. }) => {
+                Some(ErrorCode::InstanceRunning)
+            }
             _ => None,
         }
     }
@@ -512,7 +519,8 @@ pub fn start_via_steam(
     instance_id: &str,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    start_steam_launch(ctx, instance_id, None, plain, false)
+    // A caller with no user to ask does not answer the "another copy is running" question.
+    start_steam_launch(ctx, instance_id, None, plain, false, false)
 }
 
 /// [`start_via_steam`] with an injected launcher, so a launch hand-off can be tested without a
@@ -524,7 +532,7 @@ pub fn start_via_steam_with(
     launcher: &dyn SteamLauncher,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    start_steam_launch(ctx, instance_id, Some(launcher), plain, false)
+    start_steam_launch(ctx, instance_id, Some(launcher), plain, false, false)
 }
 
 fn start_steam_launch(
@@ -533,6 +541,7 @@ fn start_steam_launch(
     launcher: Option<&dyn SteamLauncher>,
     plain: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
     let found = launcher.map_or_else(
@@ -592,7 +601,7 @@ fn start_steam_launch(
     }
     let record = launch_record(ctx, instance_id)?;
     let lock = pending_lock(ctx)?;
-    let mut pending = pending_launch(ctx, &record, plain, route);
+    let mut pending = pending_launch(ctx, &record, plain, route, alongside);
     pending.without_mods = without_mods;
     write_pending_locked(ctx, &pending)?;
     let started = launcher.start(&format!("steam://rungameid/{game_id}"));
@@ -629,6 +638,7 @@ pub fn arm_launcher_launch(
     instance_id: &str,
     platform: LaunchPlatform,
     plain: bool,
+    alongside: bool,
 ) -> Result<i64, WrapError> {
     if !platform.is_linux() {
         return Err(WrapError::LauncherPlatform);
@@ -643,7 +653,7 @@ pub fn arm_launcher_launch(
     }
     let record = launch_record(ctx, instance_id)?;
     let _lock = pending_lock(ctx)?;
-    let pending = pending_launch(ctx, &record, plain, PendingRoute::Launcher);
+    let pending = pending_launch(ctx, &record, plain, PendingRoute::Launcher, alongside);
     write_pending_locked(ctx, &pending)?;
     Ok(pending
         .created_unix_ms
@@ -678,6 +688,7 @@ fn pending_launch(
     record: &game_instance::GameInstanceRecord,
     plain: bool,
     route: PendingRoute,
+    alongside: bool,
 ) -> PendingLaunch {
     PendingLaunch {
         instance_id: record.instance_id.clone(),
@@ -686,6 +697,7 @@ fn pending_launch(
         plain,
         without_mods: false,
         route,
+        alongside,
     }
 }
 
@@ -698,19 +710,32 @@ fn launch_record(
 }
 
 /// The shared platform dispatch: the CLI and the desktop both call it so a Linux Steam install
-/// always goes through the wrapper, whichever surface started the launch.
+/// always goes through the wrapper, whichever surface started the launch. `alongside` is the
+/// player's answer to "another instance of this game is running"; it is recorded in the pending
+/// launch so the wrapper makes the same decision.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_launch(
     ctx: &Ctx,
     instance_id: &str,
     platform: LaunchPlatform,
     plain: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> Result<PlatformLaunch, WrapError> {
-    dispatch_launch_using(ctx, instance_id, platform, None, plain, without_mods)
+    dispatch_launch_using(
+        ctx,
+        instance_id,
+        platform,
+        None,
+        plain,
+        without_mods,
+        alongside,
+    )
 }
 
 /// [`dispatch_launch`] with an injected Steam launcher, for testing the hand-off both surfaces
 /// use.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_launch_with(
     ctx: &Ctx,
     instance_id: &str,
@@ -718,6 +743,7 @@ pub fn dispatch_launch_with(
     launcher: &dyn SteamLauncher,
     plain: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> Result<PlatformLaunch, WrapError> {
     dispatch_launch_using(
         ctx,
@@ -726,9 +752,11 @@ pub fn dispatch_launch_with(
         Some(launcher),
         plain,
         without_mods,
+        alongside,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_launch_using(
     ctx: &Ctx,
     instance_id: &str,
@@ -736,6 +764,7 @@ fn dispatch_launch_using(
     launcher: Option<&dyn SteamLauncher>,
     plain: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> Result<PlatformLaunch, WrapError> {
     if !platform.is_linux() {
         if without_mods {
@@ -743,7 +772,8 @@ fn dispatch_launch_using(
         }
         return Ok(PlatformLaunch::Ordinary);
     }
-    start_steam_launch(ctx, instance_id, launcher, plain, without_mods).map(PlatformLaunch::Steam)
+    start_steam_launch(ctx, instance_id, launcher, plain, without_mods, alongside)
+        .map(PlatformLaunch::Steam)
 }
 
 fn native_steam_launcher(
@@ -931,12 +961,14 @@ fn wrap_through(
     let args: Vec<String> = command.iter().skip(1).cloned().collect();
 
     let cwd = std::env::current_dir()?;
-    let (instance_id, plain, route) = match choose_instance(ctx, command, &cwd, report)? {
+    let (instance_id, plain, route, alongside) = match choose_instance(ctx, command, &cwd, report)?
+    {
         WrapperLaunch::Instance {
             instance_id,
             plain,
             route,
-        } => (instance_id, plain, route),
+            alongside,
+        } => (instance_id, plain, route, alongside),
         WrapperLaunch::PassThrough { reason, .. } => {
             return Ok(run_passthrough(&program, &args, None, reason, report));
         }
@@ -949,6 +981,20 @@ fn wrap_through(
         .game(&record.game)
         .ok_or_else(|| WrapError::Definition(record.game.as_str().to_string()))?
         .clone();
+
+    // One live copy of a game at a time. Instances of one game share its save folder and its
+    // per-user files, so this run would overwrite the running copy's (or read a half-written one).
+    // The refusal runs nothing, is printed, and lands in the wrap log; the prefix lock below stays
+    // as the second line of defence for the earlier check's blind spot (two runs at once).
+    if let Err(error) =
+        game_instance::check_no_other_instance_running(ctx, &instance_id, &definition, alongside)
+    {
+        report.say(format!(
+            "{}: {error}",
+            crate::error_code::ErrorCode::InstanceRunning.as_str()
+        ));
+        return Err(WrapError::Instance(error));
+    }
 
     // Share admission with tool runs and keep the lower layer stable through the whole session.
     let guard = crate::instance_runtime::InstanceGuard::for_mutation(ctx, &instance_id, "wrap")?;
@@ -970,7 +1016,7 @@ fn wrap_through(
 
     // A prefix that cannot be found is an error that stops the launch: "no prefix" would resolve
     // the Windows game's per-user files in the Linux home and bind the wrong files.
-    let compatdata = std::env::var_os("STEAM_COMPAT_DATA_PATH").filter(|path| !path.is_empty());
+    let compatdata = std::env::var_os("STEAM_COMPAT_DATA_PATH");
     let resolved = if route == PendingRoute::Steam && app_id.is_none() {
         let roots = steam::roots::active(&ctx.paths)?;
         steam::adapter::app_at(&roots, &install, None)
@@ -994,32 +1040,30 @@ fn wrap_through(
         .as_deref()
         .map(|prefix| lock_proton_prefix(ctx, prefix))
         .transpose()?;
+    // A custom compatdata in the launch options is the prefix Proton opens, not the library's.
+    // Record which one this run used: the save folder and the per-user file sources core resolves
+    // for the instance follow it (`recorded_steam_prefix`).
+    if route == PendingRoute::Steam && compatdata.is_some() {
+        report.prefix = prefix.clone();
+    }
     let tool_runner = if route == PendingRoute::Steam {
-        let steam_prefix = match compatdata.as_deref().map(Path::new) {
-            Some(path) if path.is_absolute() => Some(path.join("pfx")),
-            Some(_) => None,
-            None => prefix.clone(),
-        };
-        steam_prefix
-            .as_deref()
-            .zip(prefix_app)
-            .and_then(|(prefix, app)| {
-                let game = command.iter().map(Path::new).find(|path| {
-                    path.parent() == Some(install.as_path())
-                        && path
-                            .to_str()
-                            .is_some_and(|arg| is_game_executable_arg(arg, &definition))
-                })?;
-                crate::wrap_log::ToolRunnerTemplate::from_steam(
-                    command,
-                    game,
-                    prefix,
-                    app,
-                    std::env::vars_os().filter_map(|(key, value)| {
-                        Some((key.to_str()?.to_owned(), value.to_str()?.to_owned()))
-                    }),
-                )
-            })
+        prefix.as_deref().zip(prefix_app).and_then(|(prefix, app)| {
+            let game = command.iter().map(Path::new).find(|path| {
+                path.parent() == Some(install.as_path())
+                    && path
+                        .to_str()
+                        .is_some_and(|arg| is_game_executable_arg(arg, &definition))
+            })?;
+            crate::wrap_log::ToolRunnerTemplate::from_steam(
+                command,
+                game,
+                prefix,
+                app,
+                std::env::vars_os().filter_map(|(key, value)| {
+                    Some((key.to_str()?.to_owned(), value.to_str()?.to_owned()))
+                }),
+            )
+        })
     } else {
         None
     };
@@ -1364,6 +1408,9 @@ enum WrapperLaunch {
         instance_id: String,
         plain: bool,
         route: PendingRoute,
+        /// The player's answer, when a pending launch carries one. The wrapper refuses a second
+        /// copy of a game the same way the launch does, so it must hear the same answer.
+        alongside: bool,
     },
     PassThrough {
         reason: &'static str,
@@ -1385,6 +1432,7 @@ impl From<PendingLaunch> for WrapperLaunch {
                 instance_id: pending.instance_id,
                 plain: pending.plain,
                 route: pending.route,
+                alongside: pending.alongside,
             }
         }
     }
@@ -1482,6 +1530,8 @@ fn choose_instance(
                 instance_id: id,
                 plain: false,
                 route: PendingRoute::Steam,
+                // Steam started the game with no pending launch, so nobody was asked.
+                alongside: false,
             });
         }
         report.instance_none(
@@ -1508,6 +1558,53 @@ fn pending_age_seconds(ctx: &Ctx, created_unix_ms: i64) -> i64 {
     (now_ms(ctx) - created_unix_ms).max(0) / 1000
 }
 
+/// A Wine prefix Agora may use: an absolute host path that is a folder now. One validator for the
+/// prefix this run opens and for the prefix a later run reads back from the record.
+fn checked_prefix(path: PathBuf) -> Result<PathBuf, String> {
+    if absolute_host_path(&path).is_some() && path.is_dir() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "'{}' is not an existing absolute Wine prefix folder",
+            path.display()
+        ))
+    }
+}
+
+/// The prefix the instance's last Steam-route wrap ran in, when Steam passed a custom
+/// `STEAM_COMPAT_DATA_PATH`.
+///
+/// Proton opens the prefix the variable names, not the library's `compatdata/<appid>`, so the
+/// game's saves and per-user files are in that one. `Ok(None)` means the last run used the
+/// library's prefix (or no run is recorded). A recorded prefix that cannot be used now is an
+/// error: guessing the library's would point Agora at another prefix's files.
+pub(crate) fn recorded_steam_prefix(
+    ctx: &Ctx,
+    instance_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let path = crate::wrap_log::last_launch_path(ctx, instance_id).map_err(|e| e.to_string())?;
+    recorded_steam_prefix_at(&path)
+}
+
+/// [`recorded_steam_prefix`] for the record's own path, so the decision is testable without a data
+/// root.
+pub(crate) fn recorded_steam_prefix_at(record: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(recorded) = crate::wrap_log::read_last_launch_at(record)? else {
+        return Ok(None);
+    };
+    let Some(prefix) = recorded.steam_prefix else {
+        return Ok(None);
+    };
+    checked_prefix(prefix.clone()).map(Some).map_err(|reason| {
+        format!(
+            "the last Steam launch of this instance ran in the prefix {} ({reason}), so the files \
+             it uses cannot be found. Launch the game from Steam again to record the prefix it \
+             uses now.",
+            prefix.display()
+        )
+    })
+}
+
 fn wrapper_prefix(
     route: &PendingRoute,
     install: &Path,
@@ -1515,19 +1612,17 @@ fn wrapper_prefix(
     compatdata: Option<&OsStr>,
     wine: Option<&OsStr>,
 ) -> Result<Option<PathBuf>, WrapError> {
-    fn checked(path: PathBuf) -> Result<PathBuf, String> {
-        if absolute_host_path(&path).is_some() && path.is_dir() {
-            Ok(path)
-        } else {
-            Err(format!(
-                "'{}' is not an existing absolute Wine prefix folder",
-                path.display()
-            ))
-        }
-    }
+    let checked = checked_prefix;
 
     let result = match route {
         PendingRoute::Steam => {
+            if let Some(compatdata) = compatdata {
+                return checked(Path::new(compatdata).join("pfx"))
+                    .map(Some)
+                    .map_err(|reason| {
+                        WrapError::Prefix(format!("STEAM_COMPAT_DATA_PATH: {reason}"))
+                    });
+            }
             let app =
                 steam_app.ok_or_else(|| WrapError::Prefix("missing Steam store app id".into()))?;
             return steam::proton_prefix_checked(install, app).map_err(WrapError::Prefix);
@@ -1928,6 +2023,123 @@ fn external_wrapper_prefix_uses_the_pending_route() {
     assert!(missing.contains("WINEPREFIX") && missing.contains("STEAM_COMPAT_DATA_PATH"));
 }
 
+#[cfg(test)]
+#[test]
+fn save_review_steam_wrapper_honors_custom_compatdata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("steamapps/common/Game");
+    let default = tmp.path().join("steamapps/compatdata/4242/pfx");
+    let custom = tmp.path().join("custom-compatdata/pfx");
+    for path in [&default, &custom] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let select = |compatdata: Option<&OsStr>| {
+        wrapper_prefix(
+            &PendingRoute::Steam,
+            &install,
+            Some("4242"),
+            compatdata,
+            None,
+        )
+    };
+    assert_eq!(
+        select(Some(custom.parent().unwrap().as_os_str())).unwrap(),
+        Some(custom)
+    );
+    assert_eq!(select(None).unwrap(), Some(default));
+    for invalid in [
+        OsStr::new(""),
+        OsStr::new("relative"),
+        tmp.path().join("missing").as_os_str(),
+    ] {
+        let error = select(Some(invalid)).unwrap_err();
+        assert!(
+            error.to_string().contains("STEAM_COMPAT_DATA_PATH"),
+            "{error}"
+        );
+    }
+}
+
+/// Both records a run writes carry the prefix it used, so a launch Steam stops mid-run still leaves
+/// the right one behind.
+#[test]
+fn save_review_a_run_records_the_prefix_it_opened_at_start_and_at_the_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+    crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+    let prefix = tmp.path().join("custom-compatdata/pfx");
+    std::fs::create_dir_all(&prefix).unwrap();
+
+    let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+    report.chosen_because("recorded", &PendingRoute::Steam, "a pending launch");
+    report.prefix = Some(prefix.clone());
+    report.started(&ctx);
+    assert_eq!(
+        crate::wrap_log::read_last_launch(&ctx, "recorded")
+            .expect("the started run is recorded")
+            .steam_prefix,
+        Some(prefix.clone()),
+        "a run Steam stops mid-way must still leave the prefix it opened"
+    );
+
+    report.finish(
+        &ctx,
+        &Ok(WrapOutcome::PassedThrough {
+            reason: UNPINNED_PASSTHROUGH.to_string(),
+            exit_code: Some(0),
+        }),
+    );
+    assert_eq!(
+        crate::wrap_log::read_last_launch(&ctx, "recorded")
+            .expect("the ended run is recorded")
+            .steam_prefix,
+        Some(prefix)
+    );
+}
+
+/// The prefix a run recorded is the one a later save backup or restore must use: a recorded prefix
+/// that no longer exists is an error naming it, never a quiet fall back to the library's.
+#[test]
+fn save_review_a_recorded_steam_prefix_is_used_and_a_vanished_one_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = tmp.path().join("last-wrap.json");
+    let custom = tmp.path().join("custom-compatdata/pfx");
+    std::fs::create_dir_all(&custom).unwrap();
+    let write = |prefix: Option<PathBuf>| {
+        let launch = crate::wrap_log::LastLaunch {
+            at: "2026-12-07T01:00:00Z".into(),
+            started_only: false,
+            mods_applied: true,
+            mechanism: "untouched".into(),
+            note: None,
+            entry: String::new(),
+            steam_prefix: prefix,
+        };
+        std::fs::write(&record, serde_json::to_vec(&launch).unwrap()).unwrap();
+    };
+
+    // No record at all: the library's prefix, as before.
+    assert_eq!(recorded_steam_prefix_at(&record).unwrap(), None);
+    // A run without a custom prefix: the library's, as before.
+    write(None);
+    assert_eq!(recorded_steam_prefix_at(&record).unwrap(), None);
+    // A run that used one: that prefix.
+    write(Some(custom.clone()));
+    assert_eq!(
+        recorded_steam_prefix_at(&record).unwrap(),
+        Some(custom.clone())
+    );
+
+    // The player removed it since: refuse and name it, never use the library's instead.
+    std::fs::remove_dir_all(tmp.path().join("custom-compatdata")).unwrap();
+    let error = recorded_steam_prefix_at(&record).unwrap_err();
+    assert!(error.contains(&custom.display().to_string()), "{error}");
+    assert!(
+        error.contains("Launch the game from Steam again"),
+        "{error}"
+    );
+}
+
 /// Put the player's per-user files back after a step-down, report a failure instead of
 /// discarding it, and record the session's end. Returns the failure, if any.
 #[allow(clippy::too_many_arguments)]
@@ -2147,6 +2359,9 @@ pub(crate) struct WrapReport {
     entry: crate::wrap_log::Entry,
     /// The instance this run was for, once one was chosen.
     instance: Option<String>,
+    /// The prefix the run opened when Steam passed a custom `STEAM_COMPAT_DATA_PATH`, recorded so
+    /// the save folder and the per-user file sources follow the prefix the game really ran in.
+    prefix: Option<PathBuf>,
     /// The game the command belonged to, when no instance was chosen.
     game: Option<GameId>,
 }
@@ -2173,6 +2388,7 @@ impl WrapReport {
             at,
             entry,
             instance: None,
+            prefix: None,
             game: None,
         }
     }
@@ -2257,6 +2473,7 @@ impl WrapReport {
                 None => Some(NO_PENDING_SINGLE_INSTANCE.to_string()),
             },
             entry,
+            steam_prefix: self.prefix,
         };
         if let Some(instance_id) = instance {
             crate::wrap_log::write_last_launch(ctx, &instance_id, &record);
@@ -2280,6 +2497,7 @@ impl WrapReport {
             mechanism: String::new(),
             note: None,
             entry: self.entry.text().to_string(),
+            steam_prefix: self.prefix.clone(),
         };
         crate::wrap_log::write_last_launch(ctx, instance_id, &record);
     }
@@ -2608,6 +2826,17 @@ mod tests {
         assert_eq!(result.reason, None);
     }
 
+    /// An older pending launch has no answer recorded, so the wrapper must read it as "nobody was
+    /// asked" rather than as the player agreeing to start beside a running copy.
+    #[test]
+    fn a_pending_launch_written_before_the_answer_reads_as_no_answer() {
+        let pending: PendingLaunch =
+            serde_json::from_str(r#"{"instance_id":"old","game":"a-game","created_unix_ms":0}"#)
+                .expect("an older pending launch still reads");
+        assert!(!pending.alongside);
+        assert_eq!(pending.route, PendingRoute::Steam);
+    }
+
     #[test]
     fn a_stale_pending_launch_is_not_taken() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2626,6 +2855,7 @@ mod tests {
                 plain: false,
                 without_mods: false,
                 route: PendingRoute::Steam,
+                alongside: false,
             },
         )
         .unwrap();
@@ -2649,6 +2879,7 @@ mod tests {
                 plain: false,
                 without_mods: false,
                 route: PendingRoute::Steam,
+                alongside: false,
             },
         )
         .unwrap();
@@ -2669,6 +2900,7 @@ mod tests {
                 plain: false,
                 without_mods: true,
                 route: PendingRoute::Steam,
+                alongside: false,
             },
         )
         .unwrap();
@@ -2818,6 +3050,7 @@ exit 0
                 mechanism: "kernel overlayfs with userxattr".into(),
                 note: None,
                 entry: "2026-12-02T18:00:00Z agora games wrap\n".into(),
+                steam_prefix: None,
             },
         );
         assert!(

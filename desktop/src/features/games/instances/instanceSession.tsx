@@ -54,6 +54,8 @@ export interface InstanceSession {
   canLaunchWithoutMods: boolean;
   /** The launch stopped on a folder inside the instance that points somewhere else. */
   canSkipRedirected: boolean;
+  /** Another instance of this game is running: the page offers "Start anyway". */
+  canStartAlongside: boolean;
   launchAnyway: boolean;
   setLaunchAnyway: (value: boolean) => void;
   /** Read the instance and run its checks again, keeping the last answer on screen meanwhile. */
@@ -104,6 +106,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
   const actionError = ownError ?? launchState.error;
   const canLaunchWithoutMods = ownError === null && launchState.canLaunchWithoutMods;
   const canSkipRedirected = ownError === null && launchState.canSkipRedirected;
+  const canStartAlongside = ownError === null && launchState.canStartAlongside;
   const [launchAnyway, setLaunchAnyway] = useState(false);
   // An answer that arrives after the user moved to another instance is remembered, not shown.
   const shownId = useRef(instanceId);
@@ -260,6 +263,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     actionError,
     canLaunchWithoutMods,
     canSkipRedirected,
+    canStartAlongside,
     launchAnyway,
     setLaunchAnyway,
     reload,
@@ -268,7 +272,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     launch,
     answerFallback,
     dismissReply,
-  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, canLaunchWithoutMods, canSkipRedirected, launchAnyway, reload, refreshDetail, changeDeployment, launch, answerFallback, dismissReply]);
+  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, canLaunchWithoutMods, canSkipRedirected, canStartAlongside, launchAnyway, reload, refreshDetail, changeDeployment, launch, answerFallback, dismissReply]);
 
   return <InstanceSessionContext.Provider value={session}>{children}</InstanceSessionContext.Provider>;
 }

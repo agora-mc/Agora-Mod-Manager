@@ -63,6 +63,7 @@ describe('INI commands', () => {
       section: 'General',
       key: 'sLanguage',
       value: null,
+      whileRunning: false,
     });
     await setIniValue('inst-1', 'Skyrim.ini', 'General', 'sLanguage', '');
     expect(invokeMock).toHaveBeenLastCalledWith('games_ini_set', expect.objectContaining({ value: '' }));
@@ -103,7 +104,25 @@ describe('saves commands', () => {
       saves: savesView,
     });
     await setSaves('inst-1', 'own');
-    expect(invokeMock).toHaveBeenCalledWith('games_saves_set', { instanceId: 'inst-1', choice: 'own' });
+    expect(invokeMock).toHaveBeenCalledWith('games_saves_set', {
+      instanceId: 'inst-1',
+      choice: 'own',
+      whileRunning: false,
+    });
+  });
+
+  it('passes the user\'s "change it anyway" answer through to the command', async () => {
+    invokeMock.mockResolvedValueOnce({
+      previous: 'shared',
+      setting: { action: 'set', value: 'Own' },
+      saves: savesView,
+    });
+    await setSaves('inst-1', 'own', true);
+    expect(invokeMock).toHaveBeenLastCalledWith('games_saves_set', {
+      instanceId: 'inst-1',
+      choice: 'own',
+      whileRunning: true,
+    });
   });
 
   it.each([
@@ -164,6 +183,18 @@ describe('saves commands', () => {
     expect(invokeMock).toHaveBeenLastCalledWith('games_saves_restore', {
       instanceId: 'inst-1',
       backupId: 'backup-1',
+      whileRunning: false,
+    });
+  });
+
+  it('passes the user\'s "restore anyway" answer through to the command', async () => {
+    const restored = { backupId: 'backup-1', folder: 'C:/Saves', restored: 1, keptCurrent: [] };
+    invokeMock.mockResolvedValueOnce(restored);
+    await expect(restoreSaves('inst-1', 'backup-1', true)).resolves.toEqual(restored);
+    expect(invokeMock).toHaveBeenLastCalledWith('games_saves_restore', {
+      instanceId: 'inst-1',
+      backupId: 'backup-1',
+      whileRunning: true,
     });
   });
 
@@ -220,6 +251,7 @@ describe('mod INI commands', () => {
       section: 'Display',
       key: 'fGamma',
       value: '2.2',
+      whileRunning: false,
     });
     invokeMock.mockResolvedValueOnce(contents);
     await setModIniValue('inst-1', modRow.path, 'Display', 'fGamma', null);

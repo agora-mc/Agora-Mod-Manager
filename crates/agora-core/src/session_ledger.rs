@@ -1288,14 +1288,33 @@ pub fn open_sessions_for_instance(
     conn: &Connection,
     instance_id: &str,
 ) -> anyhow::Result<Vec<OpenSession>> {
-    let mut stmt = conn.prepare(
-        "SELECT session_id, instance_id, started_at, owner_pid, owner_start, stop_requested, game_process_json
+    let sql = "SELECT session_id, instance_id, started_at, owner_pid, owner_start, stop_requested,
+                      game_process_json
            FROM launch_history
           WHERE instance_id = ?1 AND session_id IS NOT NULL AND ended_at IS NULL
-          ORDER BY started_at DESC, id DESC",
-    )?;
+          ORDER BY started_at DESC, id DESC";
+    read_open_sessions(conn, sql, [instance_id])
+}
+
+/// Every open session, newest first, across all instances: what a change to one instance's save
+/// folder has to consider, because instances of one game share it.
+pub(crate) fn open_sessions(conn: &Connection) -> anyhow::Result<Vec<OpenSession>> {
+    let sql = "SELECT session_id, instance_id, started_at, owner_pid, owner_start, stop_requested,
+                      game_process_json
+           FROM launch_history
+          WHERE session_id IS NOT NULL AND ended_at IS NULL
+          ORDER BY started_at DESC, id DESC";
+    read_open_sessions(conn, sql, [])
+}
+
+fn read_open_sessions(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> anyhow::Result<Vec<OpenSession>> {
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt
-        .query_map([instance_id], |row| {
+        .query_map(params, |row| {
             Ok(OpenSession {
                 session_id: row.get(0)?,
                 instance_id: row.get(1)?,

@@ -182,8 +182,10 @@ pub fn clone_instance(
     let mut save_state = None;
     let clone_save_folder = if needs_own_saves {
         let scope = source_manifest.save_scope.as_deref();
-        let folders = game_saves::save_folders(definition, &store, source_id, scope)?;
-        let clone_folders = game_saves::save_folders(definition, &store, &new_id, None)?;
+        let prefix = game_saves::save_prefix(ctx, source_id, &store)?;
+        let folders =
+            game_saves::save_folders(definition, &store, source_id, scope, prefix.clone())?;
+        let clone_folders = game_saves::save_folders(definition, &store, &new_id, None, prefix)?;
         let destination = &clone_folders.in_use(game_instance::SavesChoice::Own)?.path;
         if game_saves::checked_metadata(
             destination,
@@ -226,7 +228,12 @@ pub fn clone_instance(
                 )
                 .into());
             }
-            game_saves::validate_previous_value(rule, &folders.shared, state.previous.as_deref())?;
+            game_saves::validate_previous_value(
+                rule,
+                &folders.shared,
+                state.previous.as_deref(),
+                folders.prefix.as_deref(),
+            )?;
             save_state = Some(state);
         }
         Some(destination.clone())

@@ -9625,3 +9625,116 @@ fn instance_clear_launch_refuses_while_live_and_clears_stuck_launch() {
         agora_core::instance_runtime::GameActivity::Idle
     );
 }
+
+// ---------------------------------------------------------------------------
+// One live copy of a game at a time
+// ---------------------------------------------------------------------------
+
+/// Instances of one game share its save folder and its per-user files, so the CLI refuses to start a
+/// second one, names the running instance, and `--alongside` is the user's answer. The running copy
+/// is a session this process owns: the same answer a live launch gives, without starting a game.
+#[test]
+fn a_second_instance_of_one_game_is_refused_with_its_name_and_alongside_answers_it() {
+    let fixture = vfs_fixture();
+    let first = fixture.instance_id.clone();
+    let clone = run_fixture(
+        &fixture,
+        &["games", "instance", "clone", &first, "Second copy"],
+    );
+    assert!(
+        clone.status.success(),
+        "cloning the fixture instance must work: {}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+
+    let paths = agora_core::app_paths::AppPaths::from_root(fixture.data_dir.clone());
+    let conn = agora_core::db::local_state_connection(&paths.local_state_db()).unwrap();
+    let first_name: String = conn
+        .query_row(
+            "SELECT name FROM instances WHERE instance_id = ?1",
+            rusqlite::params![&first],
+            |row| row.get(0),
+        )
+        .expect("the fixture instance is recorded by name");
+    let second: String = conn
+        .query_row(
+            "SELECT instance_id FROM instances WHERE instance_id <> ?1
+             AND game = (SELECT game FROM instances WHERE instance_id = ?1)",
+            rusqlite::params![&first],
+            |row| row.get(0),
+        )
+        .expect("the clone is a second instance of the same game");
+    agora_core::session_ledger::begin(
+        &conn,
+        &first,
+        "2026-01-01T00:00:00Z",
+        &agora_core::session_ledger::LaunchManifest::default(),
+        agora_core::session_ledger::Owner::current(),
+    )
+    .unwrap();
+
+    let refused = run_fixture(&fixture, &["games", "instance", "launch", &second]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("ERR_INSTANCE_RUNNING"), "{stderr}");
+    assert!(
+        stderr.contains(&first_name),
+        "the refusal names the running instance: {stderr}"
+    );
+    assert!(
+        stderr.contains("--alongside"),
+        "it offers the override: {stderr}"
+    );
+
+    // The machine-readable answer names the same instance by ID.
+    let refused_json = run_agora(
+        &fixture.data_dir,
+        &["--json", "games", "instance", "launch", &second],
+    );
+    assert_eq!(refused_json.status.code(), Some(1));
+    let json_stderr = String::from_utf8_lossy(&refused_json.stderr);
+    let error: serde_json::Value = serde_json::from_str(
+        &json_stderr[json_stderr
+            .find('{')
+            .expect("the refusal carries a JSON object")..],
+    )
+    .expect("the refusal is one JSON object");
+    assert_eq!(error["code"], "ERR_INSTANCE_RUNNING");
+    assert_eq!(error["exitCode"], 1);
+    assert_eq!(error["instanceId"], first.as_str());
+
+    // The answer lets the launch through. On Windows the next step refuses (there is no
+    // agora_vfs.dll here), so nothing is spawned; on Linux the hand-off arms and starts nothing.
+    #[cfg(windows)]
+    let answered = run_vfs_fixture(
+        &fixture,
+        &["games", "instance", "launch", &second, "--alongside"],
+    );
+    #[cfg(not(windows))]
+    let answered = run_fixture(
+        &fixture,
+        &[
+            "games",
+            "instance",
+            "launch",
+            &second,
+            "--alongside",
+            "--via-launcher",
+        ],
+    );
+    let answered_stderr = String::from_utf8_lossy(&answered.stderr);
+    assert!(
+        !answered_stderr.contains("ERR_INSTANCE_RUNNING"),
+        "--alongside must start beside the running copy: {answered_stderr}"
+    );
+    #[cfg(windows)]
+    assert!(
+        answered_stderr.contains("the virtual file system could not start"),
+        "the answered launch must reach the next step: {answered_stderr}"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        answered.status.success(),
+        "the hand-off must arm: {answered_stderr}"
+    );
+}

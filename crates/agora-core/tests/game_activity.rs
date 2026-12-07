@@ -11,7 +11,7 @@ use agora_core::loadout::game::{self, GameLoadout, GameLoadoutIni};
 use agora_core::save_backup;
 use agora_core::session_ledger::{self, LaunchManifest, Owner};
 use agora_game_api::{
-    BaseReference, GameDefinition, GameId, GamePackage, InstallId, PackageDefinition,
+    BaseReference, GameDefinition, GameId, GamePackage, GamePath, InstallId, PackageDefinition,
     RuntimeIdentity, StoreId,
 };
 use tempfile::TempDir;
@@ -47,9 +47,22 @@ impl Harness {
     }
 
     fn make_instance(&self, id: &str) {
+        self.make_instance_of_game(id, &GameId::new("skyrim-se").unwrap());
+    }
+
+    /// One instance, of a named game: another game's saves live in their own folder, so a test can
+    /// tell "same game" from "same folder".
+    fn make_instance_of_game(&self, id: &str, game: &GameId) {
         let dir = self.ctx.paths.instance_dir(id).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        let game = GameId::new("skyrim-se").unwrap();
+        // The product this game is sold under, so the install id names a real store entry.
+        let product = self
+            .ctx
+            .games
+            .game(game)
+            .and_then(|definition| definition.stores.first())
+            .map(|store| store.product.clone())
+            .unwrap_or_else(|| "489830".into());
         let runtime = RuntimeIdentity {
             game: game.clone(),
             store: StoreId::steam(),
@@ -57,12 +70,12 @@ impl Harness {
             build: None,
         };
         let mut manifest = GameInstanceManifest::new(
-            game,
+            game.clone(),
             id,
             id,
             Some(runtime),
             BaseReference::Unpinned {
-                install: InstallId::new("steam:489830").unwrap(),
+                install: InstallId::new(format!("steam:{product}")).unwrap(),
                 reason: "test".into(),
             },
         );
@@ -78,7 +91,7 @@ impl Harness {
         conn.execute(
             "INSERT INTO instances (instance_id, game, name, created_at, last_launched_at)
              VALUES (?1, ?2, ?3, datetime('now'), NULL)",
-            rusqlite::params![id, "skyrim-se", id],
+            rusqlite::params![id, game.as_str(), id],
         )
         .unwrap();
         conn.execute(
@@ -95,6 +108,20 @@ impl Harness {
             .join("My Games")
             .join("Skyrim Special Edition")
             .join("Saves")
+    }
+
+    /// Give the instance its own save folder, as `games instance saves` would.
+    fn set_saves_choice(&self, id: &str, choice: SavesChoice) {
+        let path = self
+            .ctx
+            .paths
+            .instance_dir(id)
+            .unwrap()
+            .join("instance_manifest.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut manifest: GameInstanceManifest = serde_json::from_str(&text).unwrap();
+        manifest.saves = choice;
+        std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
     }
 
     /// Open a session the way a Linux view does: only the ledger row, no user-files journal. The
@@ -128,26 +155,55 @@ impl GamePackage for TestPackage {
 }
 
 fn registry(def: &GameDefinition) -> Arc<GameRegistry> {
+    registry_of(&[def.clone(), other_game()])
+}
+
+/// A second game, with its own save folder, so "a live session of another game" is a real case.
+fn other_game() -> GameDefinition {
+    let mut def = skyrim();
+    def.id = GameId::new("other-game").unwrap();
+    def.name = "Another Game".into();
+    def.stores = vec![agora_game_api::StoreIdentifier {
+        store: StoreId::steam(),
+        product: "999111".into(),
+        install_markers: Vec::new(),
+    }];
+    for rule in &mut def.save_location {
+        rule.shared_dir = GamePath::UserData {
+            location: agora_game_api::UserDataLocation::Documents,
+            path: agora_game_api::RelPath::new("My Games/Another Game/Saves").unwrap(),
+        };
+        rule.relative_to = GamePath::UserData {
+            location: agora_game_api::UserDataLocation::Documents,
+            path: agora_game_api::RelPath::new("My Games/Another Game").unwrap(),
+        };
+    }
+    def
+}
+
+fn registry_of(defs: &[GameDefinition]) -> Arc<GameRegistry> {
     let mut builder = GameRegistry::builder();
-    let package = PackageDefinition {
-        id: format!("test.{}", def.id),
-        version: semver::Version::new(0, 1, 0),
-        api_range: semver::VersionReq::parse(">=0.1, <0.2").unwrap(),
-        parents: vec![],
-        game_templates: Default::default(),
-        behaviours: None,
-        games: vec![def.clone()],
-        frameworks: vec![],
-        tools: vec![],
-    };
-    builder
-        .add(
-            PackageSource::Compiled {
-                crate_name: "test".into(),
-            },
-            Arc::new(TestPackage(package)),
-        )
-        .unwrap();
+    for def in defs {
+        let package = PackageDefinition {
+            id: format!("test.{}", def.id),
+            version: semver::Version::new(0, 1, 0),
+            api_range: semver::VersionReq::parse(">=0.1, <0.2").unwrap(),
+            parents: vec![],
+            game_templates: Default::default(),
+            behaviours: None,
+            games: vec![def.clone()],
+            frameworks: vec![],
+            tools: vec![],
+        };
+        builder
+            .add(
+                PackageSource::Compiled {
+                    crate_name: format!("test.{}", def.id),
+                },
+                Arc::new(TestPackage(package)),
+            )
+            .unwrap();
+    }
     Arc::new(builder.build())
 }
 
@@ -210,6 +266,7 @@ fn a_second_view_is_refused_by_the_first_ones_open_session() {
                 .as_millis() as i64,
             plain: false,
             without_mods: false,
+            alongside: false,
         },
     )
     .unwrap();
@@ -231,6 +288,138 @@ fn a_second_view_is_refused_by_the_first_ones_open_session() {
         error.to_string().contains("running"),
         "the refusal says the game is running: {error}"
     );
+}
+
+#[test]
+fn save_review_restore_refuses_another_live_instance_using_shared_saves() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+
+    let error = save_backup::restore(&h.ctx, "restoring", &def, &backup.id).unwrap_err();
+    assert!(error.to_string().contains("playing"), "{error}");
+    assert_eq!(std::fs::read(save).unwrap(), b"current");
+}
+
+/// The protection is about one physical folder, and only one game's instances share it: another
+/// game's live session is no reason to refuse.
+#[test]
+fn save_review_restore_ignores_a_live_session_of_another_game() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance_of_game("elsewhere", &GameId::new("other-game").unwrap());
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("elsewhere");
+
+    let restored = save_backup::restore(&h.ctx, "restoring", &def, &backup.id)
+        .expect("another game's session does not use this game's save folder");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
+}
+
+/// ... and a session of another game whose folder cannot even be read is still not this game's
+/// business: only one game's instances share one physical save folder.
+#[test]
+fn save_review_restore_ignores_an_unreadable_session_of_another_game() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance_of_game("elsewhere", &GameId::new("other-game").unwrap());
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("elsewhere");
+    std::fs::remove_file(
+        h.ctx
+            .paths
+            .instance_dir("elsewhere")
+            .unwrap()
+            .join("instance_manifest.json"),
+    )
+    .unwrap();
+
+    let restored = save_backup::restore(&h.ctx, "restoring", &def, &backup.id)
+        .expect("another game's unreadable folder cannot be this game's save folder");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
+}
+
+/// Only the folder matters: a live session that saves somewhere else does not hold this folder.
+#[test]
+fn save_review_restore_is_allowed_when_the_live_session_saves_elsewhere() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    h.set_saves_choice("playing", SavesChoice::Own);
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+
+    let restored = save_backup::restore(&h.ctx, "restoring", &def, &backup.id)
+        .expect("a session saving into its own folder does not hold the shared one");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
+}
+
+/// A live session whose save folder cannot be resolved may be using this one: refuse, name it, and
+/// say it could not tell.
+#[test]
+fn save_review_restore_refuses_when_the_live_sessions_folder_cannot_be_resolved() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+    std::fs::remove_file(
+        h.ctx
+            .paths
+            .instance_dir("playing")
+            .unwrap()
+            .join("instance_manifest.json"),
+    )
+    .unwrap();
+
+    let error = save_backup::restore(&h.ctx, "restoring", &def, &backup.id).unwrap_err();
+    assert!(error.to_string().contains("could not tell"), "{error}");
+    assert!(error.to_string().contains("playing"), "{error}");
+    assert_eq!(std::fs::read(save).unwrap(), b"current");
+}
+
+/// The protection has the override every other activity refusal has: the user can say yes.
+#[test]
+fn save_review_restore_while_another_instance_runs_is_allowed_when_the_user_says_so() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+
+    let restored = save_backup::restore_while_running(&h.ctx, "restoring", &def, &backup.id, true)
+        .expect("the user's explicit answer allows the restore");
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(save).unwrap(), b"backed up");
 }
 
 /// A journal that cannot be read is not "no session". A save restore must refuse and say it could
@@ -576,4 +765,133 @@ fn a_spawning_user_files_session_is_starting_not_idle() {
         MayMutate::CantTell { .. } => {}
         other => panic!("expected CantTell for a spawning session, got {other:?}"),
     }
+}
+
+/// One live copy of a game at a time: instances of one game share its save folder and its per-user
+/// files, so a second launch is refused and names the copy already running.
+struct RefusesToStart;
+
+impl agora_core::game_launch::Launcher for RefusesToStart {
+    fn locate_vfs_dll(&self) -> Result<std::path::PathBuf, String> {
+        Err("this test never starts a game".into())
+    }
+    fn launch(
+        &self,
+        _prepared: &agora_core::game_launch::PreparedLaunch,
+    ) -> Result<agora_core::game_launch::LaunchedGame, agora_core::game_launch::LaunchError> {
+        Err(agora_core::game_launch::LaunchError::ProcessCapture(
+            "the launch reached the spawn step".into(),
+        ))
+    }
+}
+
+fn launch_answering(
+    h: &Harness,
+    def: &GameDefinition,
+    instance_id: &str,
+    alongside: bool,
+) -> Result<(), agora_core::game_instance::InstanceError> {
+    agora_core::game_instance::launch_with_answer(
+        &h.ctx,
+        instance_id,
+        def,
+        agora_core::game_instance::LaunchOptions {
+            launch_anyway: true,
+            plain: true,
+            deployment: None,
+            on_vfs_failure: agora_core::game_instance::VfsFailure::FallBack,
+            before_launch: agora_core::game_instance::BeforeLaunchChoice::Skip,
+            redirects: Default::default(),
+        },
+        alongside,
+        &|| agora_core::game_discovery::discover_with_folders(&h.ctx.paths),
+        &RefusesToStart,
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn save_review_a_launch_is_refused_while_another_instance_of_the_game_runs() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("first");
+    h.make_instance("second");
+    h.open_view_session("first");
+
+    let error = launch_answering(&h, &def, "second", false)
+        .expect_err("a second copy of one game must not start");
+    assert!(
+        matches!(
+            error,
+            agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("The Elder Scrolls V: Skyrim Special Edition"),
+        "{message}"
+    );
+    assert!(
+        message.contains("first"),
+        "the refusal names the running instance: {message}"
+    );
+    assert!(
+        message.contains("--alongside"),
+        "it offers the override: {message}"
+    );
+}
+
+#[test]
+fn save_review_a_launch_is_not_refused_by_another_game() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("second");
+    h.make_instance_of_game("elsewhere", &GameId::new("other-game").unwrap());
+    h.open_view_session("elsewhere");
+
+    // Past the game-level question: the launch fails later, at the spawn step this test refuses.
+    let error = launch_answering(&h, &def, "second", false).expect_err("the fake launcher refuses");
+    assert!(
+        !matches!(
+            error,
+            agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+        ),
+        "another game's session is not a reason to refuse: {error:?}"
+    );
+}
+
+#[test]
+fn save_review_a_launch_is_refused_when_the_other_instances_liveness_cannot_be_told() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("first");
+    h.make_instance("second");
+    // A launch that recorded nothing to verify: it may still be running, so it counts as live.
+    agora_core::instance_runtime::publish_starting(&h.ctx.paths, "first").unwrap();
+
+    let error = launch_answering(&h, &def, "second", false)
+        .expect_err("a session that cannot be told apart must refuse");
+    let message = error.to_string();
+    assert!(message.contains("could not tell"), "{message}");
+    assert!(message.contains("first"), "{message}");
+}
+
+#[test]
+fn save_review_a_launch_alongside_starts_beside_the_running_instance() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("first");
+    h.make_instance("second");
+    h.open_view_session("first");
+
+    let error = launch_answering(&h, &def, "second", true)
+        .expect_err("this test's launcher never spawns a game");
+    assert!(
+        !matches!(
+            error,
+            agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+        ),
+        "the user's answer lets the launch past the guard: {error:?}"
+    );
 }

@@ -242,6 +242,11 @@ export function InstanceHero({ onShowChecks }: { onShowChecks: () => void }) {
                   </Button>
                 </div>
               )}
+              {session.canStartAlongside && (
+                <Button type="button" variant="outline" disabled={busy !== null || detail.running} onClick={() => void session.launch(undefined, { alongside: true })}>
+                  Start anyway
+                </Button>
+              )}
             </div>
           )}
           {busy === 'launch' && (
