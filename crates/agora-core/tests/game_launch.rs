@@ -233,7 +233,8 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
             &launcher,
             false,
             false,
-            false
+            false,
+            false,
         ),
         Err(WrapError::NotSteam(_))
     ));
@@ -315,23 +316,39 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
 
     // An explicit launcher choice arms the folder independently of Steam's ambiguous state.
     let expiry =
-        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, true, false).unwrap();
+        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, true, false, true)
+            .unwrap();
     assert_eq!(expiry, 120_000);
     let pending = game_wrap::take_pending(&ctx).unwrap();
     assert_eq!(pending.instance_id, folder);
     assert_eq!(pending.route, game_wrap::PendingRoute::Launcher);
     assert!(pending.plain);
-    game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false, false).unwrap();
+    assert!(pending.skip_redirected);
+    game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false, false, false)
+        .unwrap();
     clock.advance(game_wrap::PENDING_WINDOW + std::time::Duration::from_secs(1));
     assert!(game_wrap::take_pending(&ctx).is_none());
 
     let steam = create("steam", true);
-    let status = game_wrap::start_via_steam_with(&ctx, &steam, &launcher, true).unwrap();
+    let game_wrap::PlatformLaunch::Steam(status) = game_wrap::dispatch_launch_with(
+        &ctx,
+        &steam,
+        LaunchPlatform::Linux,
+        &launcher,
+        true,
+        false,
+        false,
+        true,
+    )
+    .unwrap() else {
+        panic!("expected a Steam hand-off")
+    };
     assert_eq!(status.app_id, "489830");
     assert_eq!(*launcher.urls.lock().unwrap(), ["steam://rungameid/489830"]);
     let pending = game_wrap::take_pending(&ctx).unwrap();
     assert_eq!(pending.instance_id, steam);
     assert!(pending.plain);
+    assert!(pending.skip_redirected);
 
     for (layout, package) in [
         ("snap/steam/123/.local/share/Steam", "Snap"),
@@ -354,6 +371,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
                 LaunchPlatform::Linux,
                 &sandbox,
                 plain,
+                false,
                 false,
                 false,
             )
@@ -382,7 +400,8 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         assert!(sandbox.urls.lock().unwrap().is_empty());
         assert!(game_wrap::take_pending(&ctx).is_none());
 
-        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false, false).unwrap();
+        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false, false, false)
+            .unwrap();
         assert_eq!(
             game_wrap::take_pending(&ctx).unwrap().route,
             game_wrap::PendingRoute::Launcher
@@ -396,6 +415,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
             &sandbox,
             false,
             true,
+            false,
             false,
         )
         .unwrap() else {
@@ -583,6 +603,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         LaunchPlatform::Linux,
         &launcher,
         false,
+        true,
         true,
         false,
     )

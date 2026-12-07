@@ -9,32 +9,43 @@
 
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { gamesErrorMessage, getLastWrap, type LastWrapInfo } from './api';
+import { getLastWrap, type LastWrapInfo, type WrapLaunchRetry } from './api';
 import { lastLaunchLine } from './lastLaunch';
 
-export function LastWrapLaunch({ instanceId }: { instanceId: string }) {
+export function LastWrapLaunch({ instanceId, awaitingWrapper = false, busy = false, onRetry }: {
+  instanceId: string;
+  awaitingWrapper?: boolean;
+  busy?: boolean;
+  onRetry?: (retry: WrapLaunchRetry) => void;
+}) {
   const [info, setInfo] = useState<LastWrapInfo | null>(null);
   const [open, setOpen] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
     setInfo(null);
     setOpen(false);
-    setError(null);
-    getLastWrap(instanceId)
-      .then((value) => {
-        if (live) setInfo(value);
-      })
-      .catch((failure: unknown) => {
-        if (live) setError(gamesErrorMessage(failure));
-      });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = Date.now() + 120_000;
+    const read = async () => {
+      try {
+        const value = await getLastWrap(instanceId);
+        if (!live) return;
+        setInfo(value);
+        if (awaitingWrapper && value.supported && Date.now() < deadline) {
+          timer = setTimeout(() => void read(), 1500);
+        }
+      } catch {
+        if (live) setInfo(null);
+      }
+    };
+    void read();
     return () => {
       live = false;
+      clearTimeout(timer);
     };
-  }, [instanceId]);
+  }, [instanceId, awaitingWrapper]);
 
-  if (error !== null) return null;
   if (info === null) return null;
   const line = lastLaunchLine(info);
   if (line === null) return null;
@@ -45,7 +56,14 @@ export function LastWrapLaunch({ instanceId }: { instanceId: string }) {
       className="space-y-2 rounded-xl border border-border bg-card p-5"
       data-testid="last-wrap"
     >
-      <p className="text-sm">{line}</p>
+      <p className="text-sm">{info.retry ? info.note : line}</p>
+      {info.retry && onRetry && (
+        <Button type="button" size="sm" disabled={busy} onClick={() => {
+          if (info.retry) onRetry(info.retry);
+        }}>
+          {info.retry.reason === 'redirectedFolder' ? 'Skip those files' : 'Start anyway'}
+        </Button>
+      )}
       <Button
         type="button"
         variant="outline"

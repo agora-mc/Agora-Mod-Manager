@@ -2195,8 +2195,7 @@ pub fn prepare_launch_with(
     if matches!(record.base, BaseReference::Pinned { .. }) {
         // A `view` load order is synced before the tools run, so a deploy tool sees the player's
         // list even on the first launch after a mod arrived.
-        crate::game_deploy::sync_view_orders(ctx, id, definition)
-            .map_err(|e| InstanceError::Other(e.to_string()))?;
+        crate::game_deploy::sync_view_orders(ctx, id, definition, options.redirects)?;
         answer_before_launch(ctx, id, definition, &options, launcher)?;
     }
     let mut prepared = match record.base {
@@ -2467,7 +2466,7 @@ fn prepare_deployed(
         rung.mode,
         options.redirects,
         |plan| {
-            let visible = crate::game_deploy::visible_paths_of(ctx, id, plan)?;
+            let visible = crate::game_deploy::visible_paths_of(ctx, id, plan, options.redirects)?;
             let mut runtime = crate::game_launch::runtime_findings(
                 definition,
                 &base_manifest.runtime.version,
@@ -2670,9 +2669,35 @@ pub fn spawn_prepared(
     options: LaunchOptions,
     launcher: &dyn Launcher,
 ) -> Result<(crate::game_launch::LaunchedGame, PreparedLaunch), InstanceError> {
-    match launcher.launch(&prepared) {
+    let spawn = |prepared: &PreparedLaunch| {
+        use crate::instance_runtime::{clear_failed_start, publish_running, publish_starting};
+
+        let lock = ctx
+            .lock_manager
+            .acquire(
+                crate::lock_manager::LockResource::Instance(id.to_string()),
+                "spawn-game",
+            )
+            .map_err(|error| InstanceError::Other(error.to_string()))?;
+        let generation = publish_starting(&ctx.paths, id)
+            .map_err(|error| InstanceError::Other(error.to_string()))?;
+        match launcher.launch(prepared) {
+            Ok(launched) => {
+                // If this update fails, the Starting lease still prevents unsafe operations.
+                let _ = publish_running(&ctx.paths, id, &generation, launched.identity.clone());
+                Ok(launched)
+            }
+            Err(error @ LaunchError::ProcessCapture(_)) => Err(error.into()),
+            Err(error) => {
+                clear_failed_start(&ctx.paths, id, &generation, &lock)
+                    .map_err(|cleanup| InstanceError::Other(format!("{error}; {cleanup}")))?;
+                Err(error.into())
+            }
+        }
+    };
+    match spawn(&prepared) {
         Ok(launched) => Ok((launched, prepared)),
-        Err(LaunchError::VfsUnavailable { reason }) => {
+        Err(InstanceError::LaunchError(LaunchError::VfsUnavailable { reason })) => {
             let next = step_down(id, &options, reason.clone())?;
             let record = get(ctx, id)?.ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
             let BaseReference::Pinned { id: base_id, .. } = record.base else {
@@ -2691,10 +2716,10 @@ pub fn spawn_prepared(
                     notice: Some(next.notice),
                 },
             )?;
-            let launched = launcher.launch(&fallback)?;
+            let launched = spawn(&fallback)?;
             Ok((launched, fallback))
         }
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -2749,9 +2774,8 @@ pub fn launch_with_discovery(
 
 /// Launch with explicit options, discovery and launcher.
 ///
-/// This is the path for a caller with no user to ask, and the one the tests drive: it does not put
-/// the "another instance of this game is running" question. Every surface with a user uses
-/// [`launch_with_answer`] and passes their answer.
+/// Callers with no user to ask refuse a launch alongside a running instance of the same game.
+/// Callers with the player's answer use [`launch_with_answer`].
 pub fn launch_with(
     ctx: &Ctx,
     id: &str,
@@ -2760,7 +2784,7 @@ pub fn launch_with(
     discover_fn: &dyn Fn() -> DiscoveryReport,
     launcher: &dyn Launcher,
 ) -> Result<LaunchedInstance, InstanceError> {
-    launch_with_answer(ctx, id, definition, options, true, discover_fn, launcher)
+    launch_with_answer(ctx, id, definition, options, false, discover_fn, launcher)
 }
 
 /// Refuse when another instance of `definition`'s game has a live session, unless `alongside` is
@@ -2857,6 +2881,9 @@ pub fn launch_with_answer(
     };
 
     // 3. Swap in user files
+    let _admission = crate::instance_runtime::lock_game_activity(ctx, &definition.id, "launch")
+        .map_err(|error| InstanceError::Other(error.to_string()))?;
+    check_no_other_instance_running(ctx, id, definition, alongside)?;
     let swapped = crate::game_user_files::swap_in(ctx, id, definition, &store, &running_from)?;
     let undo_user_files = || {
         let _ = crate::game_user_files::finish_starting_launch(

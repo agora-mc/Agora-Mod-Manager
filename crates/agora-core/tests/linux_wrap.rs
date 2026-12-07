@@ -329,12 +329,12 @@ impl Fixture {
     }
 
     fn pending(&self) {
-        self.pending_for(&self.instance_id, false);
+        self.pending_for(&self.instance_id, false, false);
     }
 
     /// A pending launch for one instance, with the player's answer about a running copy of the
     /// game.
-    fn pending_for(&self, instance_id: &str, alongside: bool) {
+    fn pending_for(&self, instance_id: &str, alongside: bool, skip_redirected: bool) {
         game_wrap::write_pending(
             &self.ctx,
             &game_wrap::PendingLaunch {
@@ -348,6 +348,7 @@ impl Fixture {
                 plain: false,
                 without_mods: false,
                 alongside,
+                skip_redirected,
             },
         )
         .unwrap();
@@ -454,7 +455,7 @@ fn the_wrapper_refuses_a_second_instance_of_a_running_game() {
     let host = QuickJsHost::new();
     let live = fixture.live(&[], &[], &host);
 
-    fixture.pending_for(&copy.instance_id, false);
+    fixture.pending_for(&copy.instance_id, false, false);
     let error = game_wrap::wrap(&fixture.ctx, &live, &["/bin/false".into()]).unwrap_err();
     assert!(
         matches!(
@@ -483,7 +484,7 @@ fn the_wrapper_refuses_a_second_instance_of_a_running_game() {
     );
 
     // The player's answer was recorded with the launch, so the wrapper honours it.
-    fixture.pending_for(&copy.instance_id, true);
+    fixture.pending_for(&copy.instance_id, true, false);
     let answered = game_wrap::wrap(&fixture.ctx, &live, &["/bin/false".into()]);
     assert!(
         !matches!(
@@ -535,6 +536,7 @@ fn the_shared_dispatch_hands_a_steam_instance_to_steam() {
         false,
         false,
         false,
+        false,
     )
     .expect("the fake Steam launcher succeeded");
     match dispatch {
@@ -582,6 +584,7 @@ fn the_shared_dispatch_fails_closed_when_steam_cannot_start() {
         &fixture.instance_id,
         game_wrap::LaunchPlatform::Linux,
         &BrokenSteam(fixture._tmp.path().to_path_buf()),
+        false,
         false,
         false,
         false,
@@ -663,6 +666,7 @@ fn external_wrapper_claims_a_pending_launch_and_uses_its_prefix() {
                 without_mods: false,
                 route: shortcut.clone(),
                 alongside: false,
+                skip_redirected: false,
             },
         )
         .unwrap();
@@ -683,6 +687,7 @@ fn external_wrapper_claims_a_pending_launch_and_uses_its_prefix() {
             &fixture.ctx,
             &fixture.instance_id,
             game_wrap::LaunchPlatform::Linux,
+            false,
             false,
             false,
         )
@@ -1294,6 +1299,69 @@ fn a_missing_instance_copy_is_seeded_from_the_players_file() {
         std::fs::read(&fixture.instance_config).unwrap(),
         b"game wrote"
     );
+}
+
+#[test]
+fn the_pending_skip_answer_reaches_the_view_and_its_step_down() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let outside = fixture._tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("mod.txt.wh"), b"outside marker").unwrap();
+    let upper = fixture
+        .ctx
+        .paths
+        .instance_dir(&fixture.instance_id)
+        .unwrap()
+        .join("writable");
+    std::fs::create_dir_all(&upper).unwrap();
+    std::os::unix::fs::symlink(&outside, upper.join(".agvfs-wh")).unwrap();
+    let ran = fixture._tmp.path().join("ran");
+    let command = fixture._tmp.path().join("fake-proton-skip.sh");
+    script(&command, &format!("printf ran > '{}'", ran.display()));
+    std::env::set_var("SteamAppId", "4242");
+    let host = QuickJsHost::new();
+    let live = fixture.live(&[], &[], &host);
+    let command = [command.display().to_string()];
+
+    fixture.pending();
+    assert!(matches!(
+        game_wrap::wrap(&fixture.ctx, &live, &command),
+        Err(WrapError::View(agora_core::linux_view::ViewError::Deploy(
+            agora_core::game_deploy::DeployError::RedirectedFolder { .. }
+        )))
+    ));
+    assert!(!ran.exists());
+    let last = agora_core::wrap_log::read_last_launch(&fixture.ctx, &fixture.instance_id).unwrap();
+    assert!(last.retry.unwrap().skip_redirected);
+
+    fixture.pending_for(&fixture.instance_id, false, true);
+    let previous_refusal = std::env::var_os(REFUSE_OVERLAY_ENV);
+    std::env::set_var(REFUSE_OVERLAY_ENV, "1");
+    let answer = game_wrap::wrap(&fixture.ctx, &live, &command);
+    if let Some(previous) = previous_refusal {
+        std::env::set_var(REFUSE_OVERLAY_ENV, previous);
+    } else {
+        std::env::remove_var(REFUSE_OVERLAY_ENV);
+    }
+    let answer = answer.unwrap();
+    assert!(matches!(
+        answer,
+        WrapOutcome::Ran {
+            stepped_down: Some(_),
+            exit_code: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(std::fs::read(ran).unwrap(), b"ran");
+    assert_eq!(
+        std::fs::read(outside.join("mod.txt.wh")).unwrap(),
+        b"outside marker"
+    );
+    let farm = agora_core::game_deploy::deployment_dir(&fixture.ctx, &fixture.instance_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(farm.join("mod.txt")).unwrap(), b"mod output");
 }
 
 #[test]

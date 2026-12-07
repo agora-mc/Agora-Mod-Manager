@@ -267,6 +267,7 @@ fn a_second_view_is_refused_by_the_first_ones_open_session() {
             plain: false,
             without_mods: false,
             alongside: false,
+            skip_redirected: false,
         },
     )
     .unwrap();
@@ -818,8 +819,16 @@ fn save_review_a_launch_is_refused_while_another_instance_of_the_game_runs() {
     h.make_instance("second");
     h.open_view_session("first");
 
-    let error = launch_answering(&h, &def, "second", false)
-        .expect_err("a second copy of one game must not start");
+    let error = agora_core::game_instance::launch_with(
+        &h.ctx,
+        "second",
+        &def,
+        Default::default(),
+        &|| agora_core::game_discovery::discover_with_folders(&h.ctx.paths),
+        &RefusesToStart,
+    )
+    .map(|_| ())
+    .expect_err("a second copy of one game must not start");
     assert!(
         matches!(
             error,
@@ -840,6 +849,28 @@ fn save_review_a_launch_is_refused_while_another_instance_of_the_game_runs() {
         message.contains("--alongside"),
         "it offers the override: {message}"
     );
+}
+
+#[test]
+fn a_missing_base_row_cannot_hide_a_live_launch_peer() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("first");
+    h.make_instance("second");
+    h.open_view_session("first");
+    h.ctx
+        .db()
+        .unwrap()
+        .execute(
+            "DELETE FROM game_instance_bases WHERE instance_id = 'first'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        agora_core::game_instance::check_no_other_instance_running(&h.ctx, "second", &def, false),
+        Err(agora_core::game_instance::InstanceError::AnotherInstanceRunning { instance_id, .. })
+            if instance_id == "first"
+    ));
 }
 
 #[test]

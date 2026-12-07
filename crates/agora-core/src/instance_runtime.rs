@@ -1250,23 +1250,32 @@ pub(crate) fn another_live_instance(
     instance_id: &str,
     game: &agora_game_api::GameId,
 ) -> Result<Option<(String, String)>, String> {
-    let instances = crate::game_instance::list(ctx).map_err(|error| error.to_string())?;
-    for other in instances {
-        if other.instance_id == instance_id || &other.game != game {
-            continue;
-        }
-        match liveness_answer(ctx, &other.instance_id) {
+    let conn = ctx.db().map_err(|error| error.to_string())?;
+    let peers = crate::db::game_instance_peers(&conn, game.as_str(), instance_id)
+        .map_err(|error| error.to_string())?;
+    for (id, name) in peers {
+        match liveness_answer(ctx, &id) {
             Liveness::Free => continue,
-            Liveness::Busy(_) => return Ok(Some((other.instance_id, other.name))),
+            Liveness::Busy(_) => return Ok(Some((id, name))),
             Liveness::CantTell(error) => {
                 return Err(format!(
-                    "could not tell whether {game} is still running as {} ({error})",
-                    other.name
+                    "could not tell whether {game} is still running as {name} ({error})"
                 ))
             }
         }
     }
     Ok(None)
+}
+
+/// Serialize same-game launch admission and shared-save restores across Agora processes.
+/// Take before an instance lock. Release once the launch is visible in the liveness records.
+pub fn lock_game_activity(
+    ctx: &Ctx,
+    game: &agora_game_api::GameId,
+    operation: &str,
+) -> LauncherResult<LockGuard> {
+    ctx.lock_manager
+        .acquire(LockResource::GameActivity(game.clone()), operation)
 }
 
 /// The live session, other than `instance_id`, that saves into `folder`; `None` when every other
@@ -1282,6 +1291,9 @@ pub(crate) fn session_using_folder(
     game: &agora_game_api::GameId,
     folder: &std::path::Path,
 ) -> Result<Option<String>, String> {
+    use crate::game_user_files::{paths_eq_exact, resolved_destination};
+
+    let folder = resolved_destination(folder, "save folder").map_err(|error| error.to_string())?;
     for other in active_save_instances(ctx)? {
         if other == instance_id {
             continue;
@@ -1299,7 +1311,9 @@ pub(crate) fn session_using_folder(
         }
         match save_folder_of(ctx, &other) {
             Ok(Some(path)) => {
-                if crate::game_user_files::paths_eq_case_insensitive(&path, folder) {
+                let path = resolved_destination(&path, "live save folder")
+                    .map_err(|error| error.to_string())?;
+                if paths_eq_exact(&path, &folder) {
                     return Ok(Some(other));
                 }
             }

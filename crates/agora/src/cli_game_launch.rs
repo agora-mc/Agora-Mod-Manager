@@ -131,6 +131,7 @@ pub(crate) fn run_instance_launch_command(
             LaunchPlatform::Native,
             plain,
             alongside,
+            skip_redirected,
         ) {
             Ok(expires_unix_ms) => {
                 if let Some(warning) = &warning {
@@ -157,9 +158,15 @@ pub(crate) fn run_instance_launch_command(
             Err(error) => std::process::exit(report_handoff_error(&error, json)?),
         }
     }
-    if let Some(code) =
-        cli_platform_launch(ctx, &instance_id, json, plain, without_mods, alongside)?
-    {
+    if let Some(code) = cli_platform_launch(
+        ctx,
+        &instance_id,
+        json,
+        plain,
+        without_mods,
+        alongside,
+        skip_redirected,
+    )? {
         std::process::exit(code);
     }
     let on_vfs_failure = if fall_back {
@@ -449,6 +456,7 @@ pub(crate) fn run_instance_launch_command(
                                     h.whiteouts_added.len()
                                 );
                             }
+                            crate::cli_game_instances::print_skipped_redirected(h);
                         }
                     }
                 }
@@ -509,6 +517,9 @@ pub(crate) fn run_instance_launch_command(
             }
         };
 
+        let admission =
+            agora_core::instance_runtime::lock_game_activity(ctx, &game_def.id, "launch")?;
+        refuse_another_instance_running(ctx, &instance_id, alongside, json)?;
         let swapped = match agora_core::game_user_files::swap_in(
             ctx,
             &instance_id,
@@ -549,6 +560,33 @@ pub(crate) fn run_instance_launch_command(
             &agora_core::game_launch::SystemLauncher,
         ) {
             Ok(l) => l,
+            Err(
+                e @ agora_core::game_instance::InstanceError::LaunchError(
+                    agora_core::game_launch::LaunchError::ProcessCapture(_),
+                ),
+            ) => {
+                if let Err(error) = agora_core::game_user_files::keep_unverified_launch(
+                    ctx,
+                    &game_def.id,
+                    &store,
+                    &swapped.launch_id,
+                ) {
+                    eprintln!("{error}");
+                }
+                let message = format!("{e}. Once the game has closed, run `agora instance clear-launch {instance_id}`.");
+                if json {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error", "code": "ERR_INSTANCE_LAUNCH_INDETERMINATE",
+                            "error": message, "exitCode": 1,
+                        })
+                    );
+                } else {
+                    eprintln!("{message}");
+                }
+                std::process::exit(1);
+            }
             Err(e) => {
                 // Nothing was spawned. This launch swapped the files in and may
                 // give up its own start; another caller's restore would refuse.
@@ -572,6 +610,7 @@ pub(crate) fn run_instance_launch_command(
                 } = &e
                 {
                     let next = *next;
+                    drop(admission);
                     launch_options.deployment =
                         Some(offer_vfs_fallback(&e, &instance_id, next, json)?);
                     retried_from = Some(next);
@@ -622,6 +661,7 @@ pub(crate) fn run_instance_launch_command(
             &store,
             Some(&launched.identity),
         );
+        drop(admission);
         if let Err(error) = agora_core::game_snapshot::record_launch_point(
             ctx,
             &instance_id,
@@ -1269,8 +1309,8 @@ fn report_handoff_error(
     Ok(exit_code)
 }
 
-/// On Linux, the shared dispatch hands a Steam store game or shortcut to Steam. `alongside` travels
-/// in the pending launch, so the wrapper makes the same decision about a running copy of the game.
+/// On Linux, the shared dispatch hands a Steam store game or shortcut to Steam with the player's
+/// answers to launch refusals.
 fn cli_platform_launch(
     ctx: &agora_core::ctx::Ctx,
     instance_id: &str,
@@ -1278,6 +1318,7 @@ fn cli_platform_launch(
     plain: bool,
     without_mods: bool,
     alongside: bool,
+    skip_redirected: bool,
 ) -> anyhow::Result<Option<i32>> {
     use agora_core::game_wrap::{dispatch_launch, LaunchPlatform};
     let status = match cli_dispatch_outcome(dispatch_launch(
@@ -1287,6 +1328,7 @@ fn cli_platform_launch(
         plain,
         without_mods,
         alongside,
+        skip_redirected,
     )) {
         Ok(Some(status)) => status,
         Ok(None) => return Ok(None),

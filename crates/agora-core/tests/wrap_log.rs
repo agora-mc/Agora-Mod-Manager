@@ -288,6 +288,7 @@ fn a_pending_launch_for_a_second_instance_of_a_running_game_is_refused() {
         without_mods: false,
         route: PendingRoute::Steam,
         alongside,
+        skip_redirected: false,
     };
 
     agora_core::game_wrap::write_pending(&h.ctx, &pending(false)).unwrap();
@@ -353,6 +354,7 @@ fn a_run_that_chose_an_instance_records_that_it_did_not_apply_the_mods() {
             without_mods: true,
             route: agora_core::game_wrap::PendingRoute::Steam,
             alongside: false,
+            skip_redirected: false,
         },
     )
     .unwrap();
@@ -422,6 +424,7 @@ fn the_record_is_read_back_unchanged() {
         note: None,
         entry: "2026-12-03T19:10:11Z agora games wrap\n  instance: 'skyrim-one'\n".into(),
         steam_prefix: None,
+        retry: None,
     };
     wrap_log::write_last_launch(&h.ctx, "skyrim-one", &record);
     assert_eq!(

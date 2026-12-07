@@ -415,6 +415,7 @@ fn empty_input_is_an_error_never_a_clean_result() {
     let ctx = CoreContext::for_testing(tmp.path().join("app_data"));
     let missing = tmp.path().join("missing-target");
     let request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: "no-such-instance".into(),
         target: missing.clone(),
         command: CommandSpec {
@@ -468,6 +469,7 @@ fn the_forked_child_allocates_nothing_before_it_execs() {
     let target = fixture._tmp.path().join("target");
     std::fs::create_dir_all(&target).unwrap();
     let request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target,
         command: fixture.command("exit 0\n"),
@@ -518,6 +520,7 @@ fn merged_view_and_write_isolation() {
     let target = fixture._tmp.path().join("target");
     std::fs::create_dir_all(&target).unwrap();
     let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target: target.clone(),
         command: fixture.command(concat!(
@@ -620,6 +623,7 @@ fn a_delete_inside_the_view_stays_deleted_in_a_links_deploy() {
     std::fs::create_dir_all(&target).unwrap();
 
     let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target: target.clone(),
         command: fixture.command(
@@ -692,6 +696,7 @@ fn fuse_overlay_runs_when_the_kernel_refuses() {
     let lower_before = read(&lower.join("mod_file.txt"));
 
     let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target: target.clone(),
         command: fixture.command(concat!(
@@ -780,6 +785,7 @@ fn a_symlinked_work_folder_is_removed_as_a_link_and_is_per_session() {
     let target = fixture._tmp.path().join("target");
     std::fs::create_dir_all(&target).unwrap();
     let request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target,
         command: fixture.command("exit 0\n"),
@@ -809,6 +815,7 @@ fn a_symlinked_per_user_file_is_refused_before_any_mount() {
     let linked = fixture._tmp.path().join("linked.txt");
     std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
     let request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target,
         command: fixture.command("exit 0\n"),
@@ -835,6 +842,7 @@ fn a_program_that_does_not_exist_is_a_launch_failure_not_a_run() {
     std::fs::create_dir_all(&target).unwrap();
     let missing = fixture._tmp.path().join("no-such-program");
     let request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target,
         command: CommandSpec {
@@ -895,6 +903,7 @@ fn fuse_daemon_does_not_outlive_the_view() {
     let target = fixture._tmp.path().join("target");
     std::fs::create_dir_all(&target).unwrap();
     let request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target,
         command: fixture.command("exit 0\n"),
@@ -972,6 +981,7 @@ fn fuse_finds_its_mount_when_the_game_folder_has_a_space() {
     std::fs::create_dir_all(&target).unwrap();
 
     let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target: target.clone(),
         command: fixture.command("cat \"$TARGET/shared.txt\" > \"$OUT/read\"\n"),
@@ -1002,6 +1012,7 @@ fn target_is_unchanged_outside_the_namespace() {
     write(&target.join("outside.txt"), b"outside");
 
     let request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target: target.clone(),
         command: fixture.command(concat!(
@@ -1071,6 +1082,7 @@ fn the_view_maps_its_root_to_the_player_so_read_only_content_stays_writable() {
     let target_display = target.display().to_string();
 
     let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target,
         command: fixture.command(concat!(
@@ -1114,6 +1126,7 @@ fn per_user_file_is_the_instance_copy_and_the_real_file_stays() {
     write(&instance_user, b"instance per-user");
 
     let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target: target.clone(),
         command: fixture.command(concat!(
@@ -1156,6 +1169,7 @@ fn a_refused_overlay_reports_the_step_down_and_runs_nothing() {
     let target = fixture._tmp.path().join("target");
     write(&target.join("outside.txt"), b"outside");
     let mut request = ViewRequest {
+        redirects: agora_core::game_deploy::RedirectedFolders::Refuse,
         instance_id: fixture.instance_id.clone(),
         target: target.clone(),
         command: fixture.command("printf ran > \"$OUT/ran\"\n"),

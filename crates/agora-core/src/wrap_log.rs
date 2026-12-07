@@ -267,13 +267,30 @@ pub struct LastLaunch {
     pub note: Option<String>,
     /// The run's log entry, so "Show details" still works after the log rotates.
     pub entry: String,
-    /// The Wine prefix this run used, when Steam passed a custom `STEAM_COMPAT_DATA_PATH` in the
-    /// launch options. Proton opens the prefix the variable names, not the library's
-    /// `compatdata/<appid>`, so the game's saves and per-user files live in that one; the save
-    /// folder resolution follows this value. Absent (`None`) for a run that used the library's
-    /// prefix, and in records written before this was kept.
+    /// The prefix selected for the last Steam session. Save and per-user file resolution follow
+    /// it, including when Steam passed a custom `STEAM_COMPAT_DATA_PATH`. Older records without
+    /// this field still resolve the library's prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_prefix: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<LaunchRetry>,
+}
+
+/// The explicit answer the desktop can offer after a wrapper refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchRetry {
+    pub reason: LaunchRetryReason,
+    pub via_launcher: bool,
+    pub alongside: bool,
+    pub skip_redirected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchRetryReason {
+    RedirectedFolder,
+    AnotherInstanceRunning,
 }
 
 /// The file's name inside an instance's `logs/` folder.
@@ -641,22 +658,23 @@ pub(crate) fn read_last_launch_at(path: &Path) -> Result<Option<LastLaunch>, Str
 /// Record the last wrapper run for an instance. Best effort: the page loses a line, the launch is
 /// not affected.
 pub fn write_last_launch(ctx: &Ctx, instance_id: &str, record: &LastLaunch) {
-    let Ok(path) = last_launch_path(ctx, instance_id) else {
-        return;
-    };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let Ok(bytes) = serde_json::to_vec_pretty(record) else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(parent);
-    // Written beside and renamed into place: a page reading it never sees half a record.
-    let temporary = parent.join(format!("{LAST_LAUNCH_FILE}.{}.tmp", std::process::id()));
-    if std::fs::write(&temporary, bytes).is_ok() {
-        let _ = std::fs::rename(&temporary, &path);
-    }
-    let _ = std::fs::remove_file(&temporary);
+    let _ = write_last_launch_checked(ctx, instance_id, record);
+}
+
+pub(crate) fn write_last_launch_checked(
+    ctx: &Ctx,
+    instance_id: &str,
+    record: &LastLaunch,
+) -> Result<(), String> {
+    let path = last_launch_path(ctx, instance_id).map_err(|error| error.to_string())?;
+    let parent = path.parent().expect("last launch is in the logs directory");
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), record)
+        .map_err(|error| error.to_string())?;
+    temporary.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -683,6 +701,7 @@ mod tests {
             note: None,
             entry: "2026-12-02T18:00:00Z agora games wrap\n".into(),
             steam_prefix: None,
+            retry: None,
         };
         write_last_launch(&ctx, "older-run", &older);
         let path = last_launch_path(&ctx, "older-run").unwrap();

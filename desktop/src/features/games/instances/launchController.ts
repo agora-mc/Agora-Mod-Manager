@@ -36,6 +36,7 @@ export interface GameLaunchState {
    * offer "Start anyway" (the launch's `alongside` answer) beside the sentence it shows.
    */
   canStartAlongside: boolean;
+  retryOptions?: LaunchOptions;
   /** The before-launch tool Agora is running now, when exactly one is running. */
   runningTool: string | null;
   /** How many before-launch tools the launch is running, so the page can avoid naming one. */
@@ -120,7 +121,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
     runningTools: options.runningTools ?? 0,
   });
   try {
-    let reply = await launchGameInstance(instanceId, {
+    const request = {
       launchAnyway: options.launchAnyway ?? false,
       deployment: options.deployment,
       beforeLaunch: options.beforeLaunch,
@@ -129,7 +130,8 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
       ...(options.viaLauncher ? { viaLauncher: true } : {}),
       ...(options.withoutMods ? { withoutMods: true } : {}),
       ...(options.alongside ? { alongside: true } : {}),
-    });
+    };
+    let reply = await launchGameInstance(instanceId, request);
     // Run-mode tools run by themselves, visibly. Ask-mode tools stay for the page's dialog.
     if (
       reply.status === 'before_launch_needed'
@@ -150,8 +152,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
           runningTools: runs.length,
         });
         reply = await launchGameInstance(instanceId, {
-          launchAnyway: options.launchAnyway ?? false,
-          deployment: options.deployment,
+          ...request,
           beforeLaunch: answers,
         });
       }
@@ -166,6 +167,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
       canLaunchWithoutMods: sandboxRefusal,
       canSkipRedirected: gamesErrorCode(failure) === 'redirected_folder',
       canStartAlongside: anotherInstance,
+      retryOptions: options,
       error: gamesErrorCode(failure) === 'instance_running'
         ? 'The game is already running from this instance.'
         : sandboxRefusal || anotherInstance

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::crash_live::LivePacks;
 use crate::ctx::Ctx;
 use crate::error_code::ErrorCode;
-use crate::game_deploy::DeployMode;
+use crate::game_deploy::{DeployError, DeployMode, RedirectedFolders};
 use crate::game_discovery::steam::{
     self,
     roots::{SandboxedSteam, SteamClient},
@@ -39,6 +39,7 @@ use crate::game_instance;
 use crate::game_launch::{AppliedAlternative, LaunchRoots, ResolvedLaunch};
 use crate::linux_view::{self, CommandSpec, PerUserMount, ViewOutcome, ViewRequest};
 use crate::lock_manager::LockResource;
+use crate::wrap_log::{LaunchRetry, LaunchRetryReason};
 
 /// How long a `games instance launch` record is trusted. Steam starts the wrapper within seconds;
 /// two minutes leaves room for the store's own start-up without letting yesterday's launch claim
@@ -66,6 +67,9 @@ pub struct PendingLaunch {
     /// wrapper makes the same decision as the launch, so it must hear the same answer.
     #[serde(default)]
     pub alongside: bool,
+    /// The player chose to leave files below redirected folders alone.
+    #[serde(default)]
+    pub skip_redirected: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +137,8 @@ pub enum WrapError {
     Command(String),
     #[error("the instance's default could not be saved: {0}")]
     Settings(String),
+    #[error("the wrapper launch record could not be updated: {0}")]
+    LaunchRecord(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -520,7 +526,7 @@ pub fn start_via_steam(
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
     // A caller with no user to ask does not answer the "another copy is running" question.
-    start_steam_launch(ctx, instance_id, None, plain, false, false)
+    start_steam_launch(ctx, instance_id, None, plain, false, false, false)
 }
 
 /// [`start_via_steam`] with an injected launcher, so a launch hand-off can be tested without a
@@ -532,7 +538,7 @@ pub fn start_via_steam_with(
     launcher: &dyn SteamLauncher,
     plain: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
-    start_steam_launch(ctx, instance_id, Some(launcher), plain, false, false)
+    start_steam_launch(ctx, instance_id, Some(launcher), plain, false, false, false)
 }
 
 fn start_steam_launch(
@@ -542,6 +548,7 @@ fn start_steam_launch(
     plain: bool,
     without_mods: bool,
     alongside: bool,
+    skip_redirected: bool,
 ) -> Result<steam::SteamLaunchStatus, WrapError> {
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
     let found = launcher.map_or_else(
@@ -596,12 +603,13 @@ fn start_steam_launch(
         }
     };
     let mut status = target.status(client.as_ref().map_err(String::as_str));
+    check_handoff_peer(ctx, instance_id, &manifest.game, alongside)?;
     if !without_mods {
         status.plugin_warning = plugin_warning(ctx, &manifest)?;
     }
     let record = launch_record(ctx, instance_id)?;
     let lock = pending_lock(ctx)?;
-    let mut pending = pending_launch(ctx, &record, plain, route, alongside);
+    let mut pending = pending_launch(ctx, &record, plain, route, alongside, skip_redirected);
     pending.without_mods = without_mods;
     write_pending_locked(ctx, &pending)?;
     let started = launcher.start(&format!("steam://rungameid/{game_id}"));
@@ -639,11 +647,13 @@ pub fn arm_launcher_launch(
     platform: LaunchPlatform,
     plain: bool,
     alongside: bool,
+    skip_redirected: bool,
 ) -> Result<i64, WrapError> {
     if !platform.is_linux() {
         return Err(WrapError::LauncherPlatform);
     }
     let manifest = game_instance::get_manifest(ctx, instance_id)?;
+    check_handoff_peer(ctx, instance_id, &manifest.game, alongside)?;
     let (install, _) = instance_install(ctx, &manifest)?;
     if !install_executables(ctx, &manifest.game, &install)?
         .iter()
@@ -653,7 +663,14 @@ pub fn arm_launcher_launch(
     }
     let record = launch_record(ctx, instance_id)?;
     let _lock = pending_lock(ctx)?;
-    let pending = pending_launch(ctx, &record, plain, PendingRoute::Launcher, alongside);
+    let pending = pending_launch(
+        ctx,
+        &record,
+        plain,
+        PendingRoute::Launcher,
+        alongside,
+        skip_redirected,
+    );
     write_pending_locked(ctx, &pending)?;
     Ok(pending
         .created_unix_ms
@@ -665,6 +682,24 @@ pub const LAUNCHER_NEXT_STEP: &str =
 
 pub const LAUNCHER_UNTESTED: &str =
     "Launching through an external Wine or Proton launcher on Linux has not been tested on real hardware yet.";
+
+fn check_handoff_peer(
+    ctx: &Ctx,
+    instance_id: &str,
+    game: &GameId,
+    alongside: bool,
+) -> Result<(), WrapError> {
+    let definition = ctx
+        .games
+        .game(game)
+        .ok_or_else(|| WrapError::Definition(game.to_string()))?;
+    Ok(game_instance::check_no_other_instance_running(
+        ctx,
+        instance_id,
+        definition,
+        alongside,
+    )?)
+}
 
 /// A warning the hand-off can show before the other process runs the plugin sync.
 pub fn launch_plugin_warning(ctx: &Ctx, instance_id: &str) -> Result<Option<String>, WrapError> {
@@ -689,6 +724,7 @@ fn pending_launch(
     plain: bool,
     route: PendingRoute,
     alongside: bool,
+    skip_redirected: bool,
 ) -> PendingLaunch {
     PendingLaunch {
         instance_id: record.instance_id.clone(),
@@ -698,6 +734,7 @@ fn pending_launch(
         without_mods: false,
         route,
         alongside,
+        skip_redirected,
     }
 }
 
@@ -721,6 +758,7 @@ pub fn dispatch_launch(
     plain: bool,
     without_mods: bool,
     alongside: bool,
+    skip_redirected: bool,
 ) -> Result<PlatformLaunch, WrapError> {
     dispatch_launch_using(
         ctx,
@@ -730,6 +768,7 @@ pub fn dispatch_launch(
         plain,
         without_mods,
         alongside,
+        skip_redirected,
     )
 }
 
@@ -744,6 +783,7 @@ pub fn dispatch_launch_with(
     plain: bool,
     without_mods: bool,
     alongside: bool,
+    skip_redirected: bool,
 ) -> Result<PlatformLaunch, WrapError> {
     dispatch_launch_using(
         ctx,
@@ -753,6 +793,7 @@ pub fn dispatch_launch_with(
         plain,
         without_mods,
         alongside,
+        skip_redirected,
     )
 }
 
@@ -765,6 +806,7 @@ fn dispatch_launch_using(
     plain: bool,
     without_mods: bool,
     alongside: bool,
+    skip_redirected: bool,
 ) -> Result<PlatformLaunch, WrapError> {
     if !platform.is_linux() {
         if without_mods {
@@ -772,8 +814,16 @@ fn dispatch_launch_using(
         }
         return Ok(PlatformLaunch::Ordinary);
     }
-    start_steam_launch(ctx, instance_id, launcher, plain, without_mods, alongside)
-        .map(PlatformLaunch::Steam)
+    start_steam_launch(
+        ctx,
+        instance_id,
+        launcher,
+        plain,
+        without_mods,
+        alongside,
+        skip_redirected,
+    )
+    .map(PlatformLaunch::Steam)
 }
 
 fn native_steam_launcher(
@@ -961,18 +1011,20 @@ fn wrap_through(
     let args: Vec<String> = command.iter().skip(1).cloned().collect();
 
     let cwd = std::env::current_dir()?;
-    let (instance_id, plain, route, alongside) = match choose_instance(ctx, command, &cwd, report)?
-    {
-        WrapperLaunch::Instance {
-            instance_id,
-            plain,
-            route,
-            alongside,
-        } => (instance_id, plain, route, alongside),
-        WrapperLaunch::PassThrough { reason, .. } => {
-            return Ok(run_passthrough(&program, &args, None, reason, report));
-        }
-    };
+    let (instance_id, plain, route, alongside, redirects) =
+        match choose_instance(ctx, command, &cwd, report)? {
+            WrapperLaunch::Instance {
+                instance_id,
+                plain,
+                route,
+                alongside,
+                redirects,
+            } => (instance_id, plain, route, alongside, redirects),
+            WrapperLaunch::PassThrough { reason, .. } => {
+                return Ok(run_passthrough(&program, &args, None, reason, report));
+            }
+        };
+    report.answers = Some((route.clone(), alongside, redirects));
 
     let record = game_instance::get(ctx, &instance_id)?
         .ok_or_else(|| game_instance::InstanceError::NotFound(instance_id.clone()))?;
@@ -984,8 +1036,8 @@ fn wrap_through(
 
     // One live copy of a game at a time. Instances of one game share its save folder and its
     // per-user files, so this run would overwrite the running copy's (or read a half-written one).
-    // The refusal runs nothing, is printed, and lands in the wrap log; the prefix lock below stays
-    // as the second line of defence for the earlier check's blind spot (two runs at once).
+    // Keep admission locked until the wrapper's session is visible to another launch or restore.
+    let admission = crate::instance_runtime::lock_game_activity(ctx, &definition.id, "wrap")?;
     if let Err(error) =
         game_instance::check_no_other_instance_running(ctx, &instance_id, &definition, alongside)
     {
@@ -1043,7 +1095,7 @@ fn wrap_through(
     // A custom compatdata in the launch options is the prefix Proton opens, not the library's.
     // Record which one this run used: the save folder and the per-user file sources core resolves
     // for the instance follow it (`recorded_steam_prefix`).
-    if route == PendingRoute::Steam && compatdata.is_some() {
+    if route == PendingRoute::Steam {
         report.prefix = prefix.clone();
     }
     let tool_runner = if route == PendingRoute::Steam {
@@ -1148,6 +1200,7 @@ fn wrap_through(
     };
     let request = ViewRequest {
         instance_id: instance_id.clone(),
+        redirects,
         target: install.clone(),
         command: CommandSpec {
             program: program.clone(),
@@ -1161,15 +1214,21 @@ fn wrap_through(
         per_user_files: mounts,
     };
 
+    // Make the actual Steam prefix visible to a later save operation before publishing the session.
+    report.started(ctx)?;
     let session_id =
         crate::session_ledger::record_launch(ctx, &instance_id, &definition, &store, None);
+    // With no ledger row, retain admission for the run so another copy cannot miss this session.
+    let _admission = if session_id.is_some() {
+        drop(admission);
+        None
+    } else {
+        Some(admission)
+    };
     let session = WrapSession {
         id: session_id.as_deref(),
         prefix: prefix.as_deref(),
     };
-    // Record the start before anything runs: if Steam stops this wrapper, the instance must not go
-    // on showing an older run's outcome as if it were this launch's.
-    report.started(ctx);
     let started = std::time::Instant::now();
     // The view's own account of the deploy (its plugin warnings) goes through the run's log, so it
     // is where the player can read it rather than on a standard error Steam throws away.
@@ -1251,6 +1310,13 @@ fn wrap_through(
         Err(crate::linux_view::ViewError::Deploy(
             crate::game_deploy::DeployError::UnpinnedInstance(_),
         )) => {
+            let outcome = run_passthrough(
+                &program,
+                &args,
+                request.command.environment.as_deref(),
+                UNPINNED_PASSTHROUGH,
+                report,
+            );
             finish_session(
                 ctx,
                 live,
@@ -1261,13 +1327,7 @@ fn wrap_through(
                 None,
                 started.elapsed(),
             );
-            Ok(run_passthrough(
-                &program,
-                &args,
-                request.command.environment.as_deref(),
-                UNPINNED_PASSTHROUGH,
-                report,
-            ))
+            Ok(outcome)
         }
         Err(error) => {
             finish_session(
@@ -1411,6 +1471,7 @@ enum WrapperLaunch {
         /// The player's answer, when a pending launch carries one. The wrapper refuses a second
         /// copy of a game the same way the launch does, so it must hear the same answer.
         alongside: bool,
+        redirects: crate::game_deploy::RedirectedFolders,
     },
     PassThrough {
         reason: &'static str,
@@ -1433,6 +1494,11 @@ impl From<PendingLaunch> for WrapperLaunch {
                 plain: pending.plain,
                 route: pending.route,
                 alongside: pending.alongside,
+                redirects: if pending.skip_redirected {
+                    crate::game_deploy::RedirectedFolders::Skip
+                } else {
+                    crate::game_deploy::RedirectedFolders::Refuse
+                },
             }
         }
     }
@@ -1532,6 +1598,7 @@ fn choose_instance(
                 route: PendingRoute::Steam,
                 // Steam started the game with no pending launch, so nobody was asked.
                 alongside: false,
+                redirects: crate::game_deploy::RedirectedFolders::Refuse,
             });
         }
         report.instance_none(
@@ -1848,7 +1915,30 @@ fn run_step_down(
 
     // The wrapper opened its own session before deploying; `wrap` already refused while
     // another session was live, and the instance lock is still taken here.
-    let outcome = crate::game_deploy::deploy_locked(ctx, guard, definition, mode)?;
+    let outcome = crate::game_deploy::deploy_checked_locked::<WrapError>(
+        ctx,
+        guard,
+        definition,
+        mode,
+        request.redirects,
+        |_| Ok(()),
+    );
+    let (outcome, _) = match outcome? {
+        Ok(deployed) => deployed,
+        Err(error) => {
+            finish_session(
+                ctx,
+                live,
+                definition,
+                session,
+                program,
+                0,
+                None,
+                started.elapsed(),
+            );
+            return Err(error.into());
+        }
+    };
     report_plugin_warnings(&outcome, Some(report));
     let farm = crate::game_deploy::deployment_dir(ctx, instance_id)?.ok_or_else(|| {
         crate::game_deploy::DeployError::Other(format!(
@@ -2073,7 +2163,7 @@ fn save_review_a_run_records_the_prefix_it_opened_at_start_and_at_the_end() {
     let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
     report.chosen_because("recorded", &PendingRoute::Steam, "a pending launch");
     report.prefix = Some(prefix.clone());
-    report.started(&ctx);
+    report.started(&ctx).unwrap();
     assert_eq!(
         crate::wrap_log::read_last_launch(&ctx, "recorded")
             .expect("the started run is recorded")
@@ -2093,6 +2183,32 @@ fn save_review_a_run_records_the_prefix_it_opened_at_start_and_at_the_end() {
         crate::wrap_log::read_last_launch(&ctx, "recorded")
             .expect("the ended run is recorded")
             .steam_prefix,
+        Some(prefix.clone())
+    );
+
+    let mut retry = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+    retry.chosen_because("recorded", &PendingRoute::Steam, "a pending launch");
+    retry.prefix = Some(tmp.path().join("other-compatdata/pfx"));
+    retry.started(&ctx).unwrap();
+    retry.finish(
+        &ctx,
+        &Err(WrapError::Command("the game could not start".into())),
+    );
+    assert_eq!(
+        crate::wrap_log::read_last_launch(&ctx, "recorded")
+            .unwrap()
+            .steam_prefix,
+        Some(prefix.clone()),
+    );
+
+    let path = crate::wrap_log::last_launch_path(&ctx, "recorded").unwrap();
+    std::fs::write(path, b"damaged record").unwrap();
+    let mut repair = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+    repair.chosen_because("recorded", &PendingRoute::Steam, "a pending launch");
+    repair.prefix = Some(prefix.clone());
+    repair.started(&ctx).unwrap();
+    assert_eq!(
+        recorded_steam_prefix(&ctx, "recorded").unwrap(),
         Some(prefix)
     );
 }
@@ -2114,6 +2230,7 @@ fn save_review_a_recorded_steam_prefix_is_used_and_a_vanished_one_is_refused() {
             note: None,
             entry: String::new(),
             steam_prefix: prefix,
+            retry: None,
         };
         std::fs::write(&record, serde_json::to_vec(&launch).unwrap()).unwrap();
     };
@@ -2286,7 +2403,7 @@ pub(crate) fn report_plugin_warnings(
     }
 }
 
-/// One deploy's plugin warnings, said through `narrate`.
+/// One deploy's plugin warnings and skipped paths, said through `narrate`.
 ///
 /// The wrapper hands the view a sink for this ([`crate::linux_view::Narration`]), so a warning the
 /// mounted view hit is in the run's log entry exactly as it is on the step-down path, instead of
@@ -2298,6 +2415,15 @@ pub(crate) fn narrate_plugin_warnings(
     if let Some(sync) = outcome.plugins() {
         for warning in &sync.warnings {
             narrate(&format!("Warning: {warning}"));
+        }
+    }
+    if let crate::game_deploy::DeployOutcome::Built {
+        harvest: Some(harvest),
+        ..
+    } = outcome
+    {
+        for path in &harvest.skipped_redirected {
+            narrate(&format!("Skipped '{path}' under a redirected folder."));
         }
     }
 }
@@ -2359,9 +2485,10 @@ pub(crate) struct WrapReport {
     entry: crate::wrap_log::Entry,
     /// The instance this run was for, once one was chosen.
     instance: Option<String>,
-    /// The prefix the run opened when Steam passed a custom `STEAM_COMPAT_DATA_PATH`, recorded so
-    /// the save folder and the per-user file sources follow the prefix the game really ran in.
+    /// The prefix selected for this Steam launch, and the last one to restore if setup fails.
     prefix: Option<PathBuf>,
+    previous_prefix: Option<Option<PathBuf>>,
+    answers: Option<(PendingRoute, bool, RedirectedFolders)>,
     /// The game the command belonged to, when no instance was chosen.
     game: Option<GameId>,
 }
@@ -2389,6 +2516,8 @@ impl WrapReport {
             entry,
             instance: None,
             prefix: None,
+            previous_prefix: None,
+            answers: None,
             game: None,
         }
     }
@@ -2463,6 +2592,45 @@ impl WrapReport {
             Some(instance_id) => Some(instance_id.clone()),
             None => self.only_instance_of_game(ctx),
         };
+        let retry = self
+            .answers
+            .as_ref()
+            .and_then(|(route, alongside, redirects)| {
+                let (reason, alongside, skip_redirected) = match outcome {
+                    Err(WrapError::Instance(
+                        game_instance::InstanceError::AnotherInstanceRunning { .. },
+                    )) => (
+                        LaunchRetryReason::AnotherInstanceRunning,
+                        true,
+                        *redirects == RedirectedFolders::Skip,
+                    ),
+                    Err(
+                        WrapError::Deploy(DeployError::RedirectedFolder { .. })
+                        | WrapError::View(linux_view::ViewError::Deploy(
+                            DeployError::RedirectedFolder { .. },
+                        )),
+                    ) if *redirects == RedirectedFolders::Refuse => {
+                        (LaunchRetryReason::RedirectedFolder, *alongside, true)
+                    }
+                    _ => return None,
+                };
+                Some(LaunchRetry {
+                    reason,
+                    via_launcher: *route == PendingRoute::Launcher,
+                    alongside,
+                    skip_redirected,
+                })
+            });
+        let Some(instance_id) = instance else {
+            return;
+        };
+        let steam_prefix = match (outcome, self.previous_prefix) {
+            (Err(_), Some(previous)) if self.prefix.is_some() => Ok(previous),
+            _ => Self::read_prefix(ctx, &instance_id),
+        };
+        let Ok(steam_prefix) = steam_prefix else {
+            return;
+        };
         let record = crate::wrap_log::LastLaunch {
             at: self.at,
             started_only: false,
@@ -2473,11 +2641,10 @@ impl WrapReport {
                 None => Some(NO_PENDING_SINGLE_INSTANCE.to_string()),
             },
             entry,
-            steam_prefix: self.prefix,
+            steam_prefix,
+            retry,
         };
-        if let Some(instance_id) = instance {
-            crate::wrap_log::write_last_launch(ctx, &instance_id, &record);
-        }
+        crate::wrap_log::write_last_launch(ctx, &instance_id, &record);
     }
 
     /// Record that this run has started for its instance, before anything about its end is known.
@@ -2485,9 +2652,15 @@ impl WrapReport {
     /// The wrapper writes this when it opens the session, so a launch Steam stops (or one that dies)
     /// leaves "started, no end recorded" rather than an older run's line, which would claim the game
     /// had the mods when this launch may not have. `finish` replaces it with the outcome.
-    fn started(&self, ctx: &Ctx) {
+    fn started(&mut self, ctx: &Ctx) -> Result<(), WrapError> {
         let Some(instance_id) = &self.instance else {
-            return;
+            return Ok(());
+        };
+        let previous = match Self::read_prefix(ctx, instance_id) {
+            Ok(previous) => Some(previous),
+            // A Steam launch with a verified prefix can repair an unreadable older record.
+            Err(_) if self.prefix.is_some() => None,
+            Err(error) => return Err(error),
         };
         let record = crate::wrap_log::LastLaunch {
             at: self.at.clone(),
@@ -2497,9 +2670,21 @@ impl WrapReport {
             mechanism: String::new(),
             note: None,
             entry: self.entry.text().to_string(),
-            steam_prefix: self.prefix.clone(),
+            steam_prefix: self.prefix.clone().or_else(|| previous.clone().flatten()),
+            retry: None,
         };
-        crate::wrap_log::write_last_launch(ctx, instance_id, &record);
+        crate::wrap_log::write_last_launch_checked(ctx, instance_id, &record)
+            .map_err(WrapError::LaunchRecord)?;
+        self.previous_prefix = previous;
+        Ok(())
+    }
+
+    fn read_prefix(ctx: &Ctx, instance_id: &str) -> Result<Option<PathBuf>, WrapError> {
+        let path = crate::wrap_log::last_launch_path(ctx, instance_id)
+            .map_err(|error| WrapError::LaunchRecord(error.to_string()))?;
+        crate::wrap_log::read_last_launch_at(&path)
+            .map(|record| record.and_then(|record| record.steam_prefix))
+            .map_err(WrapError::LaunchRecord)
     }
 
     /// The game's only instance, when a run chose none: the outcome can only have been for that
@@ -2834,7 +3019,33 @@ mod tests {
             serde_json::from_str(r#"{"instance_id":"old","game":"a-game","created_unix_ms":0}"#)
                 .expect("an older pending launch still reads");
         assert!(!pending.alongside);
+        assert!(!pending.skip_redirected);
         assert_eq!(pending.route, PendingRoute::Steam);
+        assert!(matches!(
+            WrapperLaunch::from(pending),
+            WrapperLaunch::Instance {
+                redirects: crate::game_deploy::RedirectedFolders::Refuse,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_pending_skip_answer_reaches_the_wrapper() {
+        let pending: PendingLaunch = serde_json::from_str(
+            r#"{"instance_id":"play","game":"a-game","created_unix_ms":0,"route":{"kind":"launcher"},"skip_redirected":true}"#,
+        ).unwrap();
+        let pending =
+            serde_json::from_slice::<PendingLaunch>(&serde_json::to_vec(&pending).unwrap())
+                .unwrap();
+        assert!(matches!(
+            WrapperLaunch::from(pending),
+            WrapperLaunch::Instance {
+                route: PendingRoute::Launcher,
+                redirects: crate::game_deploy::RedirectedFolders::Skip,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2856,6 +3067,7 @@ mod tests {
                 without_mods: false,
                 route: PendingRoute::Steam,
                 alongside: false,
+                skip_redirected: false,
             },
         )
         .unwrap();
@@ -2880,6 +3092,7 @@ mod tests {
                 without_mods: false,
                 route: PendingRoute::Steam,
                 alongside: false,
+                skip_redirected: false,
             },
         )
         .unwrap();
@@ -2901,6 +3114,7 @@ mod tests {
                 without_mods: true,
                 route: PendingRoute::Steam,
                 alongside: false,
+                skip_redirected: false,
             },
         )
         .unwrap();
@@ -3051,6 +3265,7 @@ exit 0
                 note: None,
                 entry: "2026-12-02T18:00:00Z agora games wrap\n".into(),
                 steam_prefix: None,
+                retry: None,
             },
         );
         assert!(
@@ -3065,7 +3280,7 @@ exit 0
             &PendingRoute::Steam,
             "a pending launch from 1s ago",
         );
-        report.started(&ctx);
+        report.started(&ctx).unwrap();
 
         let started = crate::wrap_log::read_last_launch(&ctx, "yesterday")
             .expect("the started run is recorded");

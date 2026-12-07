@@ -162,13 +162,39 @@ pub fn registry_connection(db_path: &std::path::Path) -> anyhow::Result<Connecti
     Ok(conn)
 }
 
-/// The database's own bytes, as the connection has them open.
-///
-/// A caller that decided about a hash of a file needs to know that the connection it is holding
-/// holds those bytes: SQLite answers here with the database it actually opened, so a file replaced
-/// between the hash and the open shows up as a different database.
-pub fn database_image(conn: &Connection) -> anyhow::Result<Vec<u8>> {
-    Ok(conn.serialize(rusqlite::DatabaseName::Main)?.to_vec())
+/// Open the verified bytes directly in SQLite, without reopening the mutable catalog cache.
+pub(crate) fn registry_connection_from_bytes(bytes: &[u8]) -> anyhow::Result<Connection> {
+    use rusqlite::{ffi, serialize::OwnedData, DatabaseName};
+    use std::ptr::NonNull;
+
+    let mut conn = Connection::open_in_memory()?;
+    let size = i64::try_from(bytes.len())?;
+    anyhow::ensure!(size > 0, "the catalog database is empty");
+    // SQLite owns and frees the buffer passed to deserialize. Allocate it with SQLite's
+    // allocator and initialize its full length before transferring ownership.
+    let data = unsafe {
+        let ptr = NonNull::new(ffi::sqlite3_malloc64(size as u64).cast::<u8>())
+            .ok_or_else(|| anyhow::anyhow!("could not allocate the catalog database"))?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len());
+        OwnedData::from_raw_nonnull(ptr, bytes.len())
+    };
+    conn.deserialize(DatabaseName::Main, data, true)?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
+/// The peer identities needed for a launch decision, even if a base row is missing.
+pub(crate) fn game_instance_peers(
+    conn: &Connection,
+    game: &str,
+    instance_id: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT instance_id, name FROM instances WHERE game = ?1 AND instance_id <> ?2")?;
+    let rows = stmt.query_map(rusqlite::params![game, instance_id], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    rows.collect()
 }
 
 /// Open the local state database read-only, changing nothing (MASTER_SPEC §32.11).

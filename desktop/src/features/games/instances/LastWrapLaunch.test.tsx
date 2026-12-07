@@ -49,6 +49,20 @@ beforeEach(() => {
 });
 
 describe('LastWrapLaunch', () => {
+  it('retries a redirected wrapper launch through the same launcher with the answers intact', async () => {
+    const retry = {
+      reason: 'redirectedFolder' as const,
+      viaLauncher: true,
+      alongside: true,
+      skipRedirected: true,
+    };
+    mocked.mockResolvedValue({ ...withoutMods(), note: 'Refusing a redirected folder.', retry });
+    const onRetry = vi.fn();
+    render(<LastWrapLaunch instanceId="skyrim-se-1" onRetry={onRetry} />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Skip those files' }));
+    expect(onRetry).toHaveBeenCalledWith(retry);
+  });
+
   it('says the last launch ran with the mods, and shows the entry when asked', async () => {
     mocked.mockResolvedValue(mounted());
     render(<LastWrapLaunch instanceId="skyrim-se-1" />);

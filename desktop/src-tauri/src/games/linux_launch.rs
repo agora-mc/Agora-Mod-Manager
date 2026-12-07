@@ -72,6 +72,8 @@ pub struct LastWrap {
     pub note: Option<String>,
     /// The run's log entry, for "Show details".
     pub entry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<agora_core::wrap_log::LaunchRetry>,
 }
 
 impl LastWrap {
@@ -85,6 +87,7 @@ impl LastWrap {
             mechanism: String::new(),
             note: None,
             entry: None,
+            retry: None,
         }
     }
 
@@ -111,6 +114,7 @@ pub(super) fn last_wrap(ctx: &Ctx, instance_id: &str) -> LastWrap {
             mechanism: record.mechanism,
             note: record.note,
             entry: Some(record.entry),
+            retry: record.retry,
         },
         // A record that cannot be read is "the wrapper has not run this instance", not a guess.
         None => LastWrap::nothing_recorded(),
@@ -166,14 +170,21 @@ pub(super) fn steam_launch_info(
 pub(super) fn handoff(
     ctx: &Ctx,
     instance_id: &str,
-    via_launcher: bool,
-    without_mods: bool,
-    alongside: bool,
+    request: &super::instances::InstanceLaunchRequest,
 ) -> Result<Option<LaunchReply>, GamesError> {
-    if via_launcher {
+    let alongside = request.alongside.unwrap_or(false);
+    let skip_redirected = request.skip_redirected.unwrap_or(false);
+    if request.via_launcher.unwrap_or(false) {
         let warning = game_wrap::launch_plugin_warning(ctx, instance_id).map_err(core_failed)?;
-        game_wrap::arm_launcher_launch(ctx, instance_id, LaunchPlatform::Native, false, alongside)
-            .map_err(core_failed)?;
+        game_wrap::arm_launcher_launch(
+            ctx,
+            instance_id,
+            LaunchPlatform::Native,
+            false,
+            alongside,
+            skip_redirected,
+        )
+        .map_err(handoff_error)?;
         return Ok(Some(handoff_launch_reply(
             format!(
                 "{} {}",
@@ -188,18 +199,25 @@ pub(super) fn handoff(
         instance_id,
         LaunchPlatform::Native,
         false,
-        without_mods,
+        request.without_mods.unwrap_or(false),
         alongside,
+        skip_redirected,
     )
-    .map_err(|error| {
-        let reply = core_failed(&error);
-        match error.code() {
-            Some(code) => reply.with_core_code(code.as_str()),
-            None => reply,
-        }
-    })? {
+    .map_err(handoff_error)?
+    {
         PlatformLaunch::Steam(status) => Ok(Some(steam_launch_reply(&status))),
         PlatformLaunch::Ordinary => Ok(None),
+    }
+}
+
+fn handoff_error(error: game_wrap::WrapError) -> GamesError {
+    if let game_wrap::WrapError::Instance(error) = error {
+        return super::instances::map_error(error);
+    }
+    let reply = core_failed(&error);
+    match error.code() {
+        Some(code) => reply.with_core_code(code.as_str()),
+        None => reply,
     }
 }
 

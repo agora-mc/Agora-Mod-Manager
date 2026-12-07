@@ -65,7 +65,13 @@ export function InstanceOverviewTab({ instanceId, onNavigatePage }: InstanceOver
     <div className="@container">
       <div className="mb-6 space-y-3">
         <SteamLaunchPanel instanceId={instanceId} />
-        <LastWrapLaunch instanceId={instanceId} />
+        <LastWrapLaunch
+          instanceId={instanceId}
+          awaitingWrapper={session.reply?.status === 'launched' && session.reply.pid === null}
+          busy={busy !== null}
+          onRetry={({ viaLauncher, alongside, skipRedirected }) =>
+            void session.launch(undefined, { viaLauncher, alongside, skipRedirected })}
+        />
       </div>
       <div className="mb-6">
         <CrashAnswerOverview
