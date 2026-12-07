@@ -204,6 +204,12 @@ jobs:
   # The ignored VFS tests start their own helper processes and inject agora_vfs.dll into them.
   # They need no administrator rights (checked on a non-elevated Windows 11 machine) and never
   # start a real game: the executables are copies of cmd.exe and Agora's own probe fixtures.
+  #
+  # Leave TEMP alone. The runner's %TEMP% is an 8.3 name (C:\Users\RUNNER~1\AppData\Local\Temp),
+  # which is the case a developer's machine does not have: the name queries must answer the long
+  # spelling Windows gives the real file, not the one the view was opened through (the alias and
+  # matrix tests compare every answer with the real file). Pointing TEMP at a long path here would
+  # hide that regression.
   vfs-injection:
     runs-on: windows-latest
     steps:
@@ -214,6 +220,11 @@ jobs:
           workspaces: . -> target
       - name: Add the 32-bit Windows target
         run: rustup target add i686-pc-windows-msvc
+      # Records which spelling of the temp folder this run used: a line with an 8.3 name beside it
+      # (RUNNER~1  runneradmin) is the case the name-query tests are here for.
+      - name: The temp the alias tests run in
+        shell: cmd
+        run: dir /x /ad "%USERPROFILE%\.." | findstr /i "runner"
       - name: Build the VFS and its test fixtures
         run: |
           cargo build -p agora-vfs -p agora-vfs-early-import

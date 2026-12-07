@@ -30,6 +30,12 @@ struct Output {
     alias_lower: Parity,
     mount_lower: Parity,
     alias_upper: Parity,
+    /// The alias's file opened through the 8.3 spelling of the folder, and through its long spelling:
+    /// the configuration holds one of the two, so one of these is the spelling it does not.
+    alias_opened_short: Option<Parity>,
+    alias_opened_long: Option<Parity>,
+    /// The mount's file opened through the 8.3 spelling of the mount.
+    mount_opened_short: Option<Parity>,
 }
 
 fn check(checks: &mut Vec<Check>, name: &str, ok: bool, detail: impl Into<String>) {
@@ -83,10 +89,23 @@ fn handle_parity(path: &Path) -> Parity {
     p
 }
 
+/// Everything the probe answers about one path: the handle's name queries, and the same questions
+/// asked by name (the kernel opens the file for each of those).
+fn path_parity(path: &Path) -> Parity {
+    let mut p = handle_parity(path);
+    p.by_name = unsafe { names::by_name(&path.display().to_string()) };
+    p
+}
+
+/// The name answers of the file `folder\Data\mod.esp`, opened through `folder` spelled `form`.
+fn file_parity(form: &str) -> Parity {
+    path_parity(Path::new(&format!("{form}\\Data\\mod.esp")))
+}
+
 /// Write the name answers of a real file, asked of this process's own bitness and unhooked, to `out`
 /// as a `Parity`: the reference the test compares the probe's answers with, for a 32-bit probe.
 pub fn parity_of(file: &Path, out: &Path) -> i32 {
-    let parity = handle_parity(file);
+    let parity = path_parity(file);
     match fs::write(out, serde_json::to_vec(&parity).unwrap()) {
         Ok(()) => 0,
         Err(_) => 2,
@@ -142,8 +161,8 @@ pub fn run(install: &Path, mount: &Path, upper: &Path, out: &Path, forms: &[Form
     o.listing_mount = mount_list;
 
     // Name queries on the lower's file, through the alias and through the mount.
-    o.alias_lower = handle_parity(&install_data.join("mod.esp"));
-    o.mount_lower = handle_parity(&mount_data.join("mod.esp"));
+    o.alias_lower = path_parity(&install_data.join("mod.esp"));
+    o.mount_lower = path_parity(&mount_data.join("mod.esp"));
 
     // Every path form of the alias and the mount opens the same file.
     for form in forms {
@@ -200,7 +219,19 @@ pub fn run(install: &Path, mount: &Path, upper: &Path, out: &Path, forms: &[Form
     // The lower and the install are checked by the test on the real files: through the view the
     // mount now shows the upper's copy, which is the point of copy-up.
     // The same queries once the handle resolves to the upper layer.
-    o.alias_upper = handle_parity(&install_data.join("mod.esp"));
+    o.alias_upper = path_parity(&install_data.join("mod.esp"));
+
+    // The same file opened through the other spelling of the folder: the configuration holds one of
+    // the 8.3 and long forms, and Windows reports the name the handle was opened with, so both must
+    // answer as the real file does when it is opened that way.
+    let install_long = names::long_form(&install.display().to_string());
+    let install_short = install_long.as_deref().and_then(names::short_form);
+    o.alias_opened_long = install_long.as_deref().map(file_parity);
+    o.alias_opened_short = install_short.as_deref().map(file_parity);
+    let mount_short = names::long_form(&mount.display().to_string())
+        .as_deref()
+        .and_then(names::short_form);
+    o.mount_opened_short = mount_short.as_deref().map(file_parity);
 
     // A new file lands in the upper layer, not the install.
     let created = fs::write(install_data.join("new.txt"), b"NEW");
