@@ -91,7 +91,10 @@ static JAVA_RUNTIME_MUTEXES: LazyLock<
 
 /// Get or create a per-major download mutex.
 fn java_runtime_mutex(major: u32) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    let mut map = JAVA_RUNTIME_MUTEXES.lock().unwrap();
+    // A panic elsewhere must not turn this registry into a second panic.
+    let mut map = JAVA_RUNTIME_MUTEXES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     map.entry(major)
         .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
         .clone()
@@ -111,7 +114,9 @@ fn register_java_runtime_cancel(
     operation_id: &str,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut map = JAVA_RUNTIME_CANCELLATIONS.lock().unwrap();
+    let mut map = JAVA_RUNTIME_CANCELLATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     map.insert(operation_id.to_string(), flag.clone());
     (operation_id.to_string(), flag)
 }
@@ -134,7 +139,12 @@ impl CancelGuard {
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        let mut map = JAVA_RUNTIME_CANCELLATIONS.lock().unwrap();
+        // A panic while the map was held poisons it. Unwrapping here would
+        // panic inside `Drop` — an abort if this drop already runs during an
+        // unwind — and leak the entry for good.
+        let mut map = JAVA_RUNTIME_CANCELLATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         map.remove(&self.operation_id);
     }
 }
@@ -142,7 +152,9 @@ impl Drop for CancelGuard {
 /// Cancel a Java runtime provisioning operation by operation ID.
 #[tauri::command]
 pub async fn cancel_java_runtime(operation_id: String) -> LauncherResult<()> {
-    let map = JAVA_RUNTIME_CANCELLATIONS.lock().unwrap();
+    let map = JAVA_RUNTIME_CANCELLATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(flag) = map.get(&operation_id) {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -432,4 +444,41 @@ pub async fn recommend_instance_memory(
     let ctx = crate::core_context(&app)?;
     agora_game_minecraft::instance_service::InstanceService::new(ctx)
         .memory_recommendation(&instance_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic while the cancellation map is held must not turn the guard's
+    /// `Drop` into a second panic: that is an abort, not a failed command.
+    #[test]
+    fn dropping_the_cancel_guard_survives_a_poisoned_map() {
+        let (operation_id, _flag) = register_java_runtime_cancel("poisoned-cancel-test");
+        let guard = CancelGuard::new(&operation_id);
+
+        // Leave the map poisoned, as a panic inside another command would.
+        let poisoned = std::thread::spawn(|| {
+            let _held = JAVA_RUNTIME_CANCELLATIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            panic!("leave the cancellation map poisoned");
+        })
+        .join();
+        assert!(poisoned.is_err(), "the helper thread should have panicked");
+        assert!(
+            JAVA_RUNTIME_CANCELLATIONS.lock().is_err(),
+            "the map should be poisoned"
+        );
+
+        drop(guard);
+
+        let map = JAVA_RUNTIME_CANCELLATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !map.contains_key(&operation_id),
+            "the guard must still remove its entry"
+        );
+    }
 }
