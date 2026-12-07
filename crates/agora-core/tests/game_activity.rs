@@ -233,6 +233,23 @@ fn a_second_view_is_refused_by_the_first_ones_open_session() {
     );
 }
 
+#[test]
+fn save_review_restore_refuses_another_live_instance_using_shared_saves() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("restoring");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"backed up");
+    let backup = save_backup::backup(&h.ctx, "restoring", &def).unwrap();
+    put(&save, b"current");
+    h.open_view_session("playing");
+
+    let error = save_backup::restore(&h.ctx, "restoring", &def, &backup.id).unwrap_err();
+    assert!(error.to_string().contains("playing"), "{error}");
+    assert_eq!(std::fs::read(save).unwrap(), b"current");
+}
+
 /// A journal that cannot be read is not "no session". A save restore must refuse and say it could
 /// not tell, leaving the current save in place.
 #[test]

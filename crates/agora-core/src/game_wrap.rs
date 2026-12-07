@@ -970,7 +970,7 @@ fn wrap_through(
 
     // A prefix that cannot be found is an error that stops the launch: "no prefix" would resolve
     // the Windows game's per-user files in the Linux home and bind the wrong files.
-    let compatdata = std::env::var_os("STEAM_COMPAT_DATA_PATH").filter(|path| !path.is_empty());
+    let compatdata = std::env::var_os("STEAM_COMPAT_DATA_PATH");
     let resolved = if route == PendingRoute::Steam && app_id.is_none() {
         let roots = steam::roots::active(&ctx.paths)?;
         steam::adapter::app_at(&roots, &install, None)
@@ -995,12 +995,7 @@ fn wrap_through(
         .map(|prefix| lock_proton_prefix(ctx, prefix))
         .transpose()?;
     let tool_runner = if route == PendingRoute::Steam {
-        let steam_prefix = match compatdata.as_deref().map(Path::new) {
-            Some(path) if path.is_absolute() => Some(path.join("pfx")),
-            Some(_) => None,
-            None => prefix.clone(),
-        };
-        steam_prefix
+        prefix
             .as_deref()
             .zip(prefix_app)
             .and_then(|(prefix, app)| {
@@ -1528,6 +1523,13 @@ fn wrapper_prefix(
 
     let result = match route {
         PendingRoute::Steam => {
+            if let Some(compatdata) = compatdata {
+                return checked(Path::new(compatdata).join("pfx"))
+                    .map(Some)
+                    .map_err(|reason| {
+                        WrapError::Prefix(format!("STEAM_COMPAT_DATA_PATH: {reason}"))
+                    });
+            }
             let app =
                 steam_app.ok_or_else(|| WrapError::Prefix("missing Steam store app id".into()))?;
             return steam::proton_prefix_checked(install, app).map_err(WrapError::Prefix);
@@ -1926,6 +1928,34 @@ fn external_wrapper_prefix_uses_the_pending_route() {
         .unwrap_err()
         .to_string();
     assert!(missing.contains("WINEPREFIX") && missing.contains("STEAM_COMPAT_DATA_PATH"));
+}
+
+#[cfg(test)]
+#[test]
+fn save_review_steam_wrapper_honors_custom_compatdata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("steamapps/common/Game");
+    let default = tmp.path().join("steamapps/compatdata/4242/pfx");
+    let custom = tmp.path().join("custom-compatdata/pfx");
+    for path in [&default, &custom] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let select = |compatdata: Option<&OsStr>| {
+        wrapper_prefix(&PendingRoute::Steam, &install, Some("4242"), compatdata, None)
+    };
+    assert_eq!(
+        select(Some(custom.parent().unwrap().as_os_str())).unwrap(),
+        Some(custom)
+    );
+    assert_eq!(select(None).unwrap(), Some(default));
+    for invalid in [
+        OsStr::new(""),
+        OsStr::new("relative"),
+        tmp.path().join("missing").as_os_str(),
+    ] {
+        let error = select(Some(invalid)).unwrap_err();
+        assert!(error.to_string().contains("STEAM_COMPAT_DATA_PATH"), "{error}");
+    }
 }
 
 /// Put the player's per-user files back after a step-down, report a failure instead of

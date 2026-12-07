@@ -362,6 +362,7 @@ pub fn backup_while_running(
         &store,
         instance_id,
         manifest.save_scope.as_deref(),
+        game_saves::save_prefix(ctx, instance_id, &store)?,
     )?;
     let area = folders.in_use(manifest.saves)?;
     let folder = &area.path;
@@ -641,6 +642,7 @@ pub fn restore(
         &store,
         instance_id,
         manifest.save_scope.as_deref(),
+        game_saves::save_prefix(ctx, instance_id, &store)?,
     )?;
     let recorded = Path::new(&stored.source);
     let area = std::iter::once(&folders.shared).chain(folders.own.as_ref())

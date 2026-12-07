@@ -202,6 +202,9 @@ pub struct LaunchManifest {
     /// attributed to that setup. Empty in manifests recorded before this was kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_layers: Vec<crate::crash_engine::attribution::LayerView>,
+    /// The folder selected at launch, which can depend on the wrapper's environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_folder: Option<Result<std::path::PathBuf, String>>,
 }
 
 /// One key an instance's INI file sets, with the file and section that hold it.
@@ -1281,6 +1284,7 @@ pub struct OpenSession {
     pub owner_start: Option<i64>,
     pub stop_requested: bool,
     pub game_process: Option<crate::process_identity::ProcessIdentity>,
+    pub(crate) manifest_hash: Option<String>,
 }
 
 /// This instance's open sessions, newest first.
@@ -1288,14 +1292,31 @@ pub fn open_sessions_for_instance(
     conn: &Connection,
     instance_id: &str,
 ) -> anyhow::Result<Vec<OpenSession>> {
-    let mut stmt = conn.prepare(
-        "SELECT session_id, instance_id, started_at, owner_pid, owner_start, stop_requested, game_process_json
+    let sql = "SELECT session_id, instance_id, started_at, owner_pid, owner_start, stop_requested,
+                      game_process_json, manifest_hash
            FROM launch_history
           WHERE instance_id = ?1 AND session_id IS NOT NULL AND ended_at IS NULL
-          ORDER BY started_at DESC, id DESC",
-    )?;
+          ORDER BY started_at DESC, id DESC";
+    read_open_sessions(conn, sql, [instance_id])
+}
+
+pub(crate) fn open_sessions(conn: &Connection) -> anyhow::Result<Vec<OpenSession>> {
+    let sql = "SELECT session_id, instance_id, started_at, owner_pid, owner_start, stop_requested,
+                      game_process_json, manifest_hash
+           FROM launch_history
+          WHERE session_id IS NOT NULL AND ended_at IS NULL
+          ORDER BY started_at DESC, id DESC";
+    read_open_sessions(conn, sql, [])
+}
+
+fn read_open_sessions(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> anyhow::Result<Vec<OpenSession>> {
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt
-        .query_map([instance_id], |row| {
+        .query_map(params, |row| {
             Ok(OpenSession {
                 session_id: row.get(0)?,
                 instance_id: row.get(1)?,
@@ -1304,6 +1325,7 @@ pub fn open_sessions_for_instance(
                 owner_start: row.get(4)?,
                 stop_requested: row.get::<_, i64>(5)? != 0,
                 game_process: read_game_process(row, 6)?,
+                manifest_hash: row.get(7)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -1621,13 +1643,25 @@ pub fn record_launch(
     store: &StoreId,
     process: Option<&crate::process_identity::ProcessIdentity>,
 ) -> Option<String> {
+    record_launch_with_save_folder(ctx, instance_id, definition, store, process, None)
+}
+
+pub(crate) fn record_launch_with_save_folder(
+    ctx: &Ctx,
+    instance_id: &str,
+    definition: &GameDefinition,
+    store: &StoreId,
+    process: Option<&crate::process_identity::ProcessIdentity>,
+    save_folder: Option<Result<std::path::PathBuf, String>>,
+) -> Option<String> {
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let conn = ctx.db().ok()?;
         let now = chrono::DateTime::<chrono::Utc>::from(ctx.clock.now()).to_rfc3339();
         let _ = close_orphans(&conn, &now, &Owner::is_alive, &|instance_id| {
             user_files_session_running(ctx, instance_id)
         });
-        let manifest = build_manifest(ctx, instance_id, definition, store);
+        let mut manifest = build_manifest(ctx, instance_id, definition, store);
+        manifest.save_folder = save_folder;
         begin_with_process(
             &conn,
             instance_id,
@@ -2021,6 +2055,7 @@ mod tests {
             settings: Vec::new(),
             unreadable: vec![],
             owner_layers: Vec::new(),
+            save_folder: None,
         }
     }
 

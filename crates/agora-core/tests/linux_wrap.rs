@@ -362,6 +362,39 @@ impl Fixture {
 }
 
 #[test]
+fn save_review_steam_saves_use_the_prefix_and_refuse_a_broken_prefix() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let mut def = test_definition();
+    def.save_paths.push(
+        GamePath::UserData {
+            location: UserDataLocation::Documents,
+            path: RelPath::new("Saved Games/Wrap Test/Saves").unwrap(),
+        }
+        .into(),
+    );
+    let saves = fixture.real_config.parent().unwrap().join("Saves");
+    std::fs::create_dir(&saves).unwrap();
+    let save = saves.join("run.sav");
+    std::fs::write(&save, b"original save").unwrap();
+
+    use agora_core::{game_saves, save_backup};
+    let ctx = &fixture.ctx;
+    let id = &fixture.instance_id;
+    assert_eq!(save_backup::save_folder(ctx, id, &def).unwrap(), saves);
+    assert_eq!(game_saves::status(ctx, id, &def).unwrap().in_use.path, saves);
+    let backup = save_backup::backup(ctx, id, &def).unwrap();
+    assert_eq!(backup.source, saves);
+    std::fs::write(&save, b"changed").unwrap();
+    save_backup::restore(ctx, id, &def, &backup.id).unwrap();
+    assert_eq!(std::fs::read(save).unwrap(), b"original save");
+
+    std::fs::rename(&fixture.prefix, fixture.prefix.with_file_name("moved-pfx")).unwrap();
+    let error = save_backup::save_folder(ctx, id, &def).unwrap_err();
+    assert!(error.to_string().contains("Proton prefix"), "{error}");
+}
+
+#[test]
 fn the_wrapper_uses_the_steam_prefix_for_a_pinned_direct_base() {
     let _serial = serial();
     let fixture = Fixture::with_source(true);

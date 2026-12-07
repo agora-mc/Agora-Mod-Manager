@@ -1170,22 +1170,103 @@ fn ledger_session_running(ctx: &Ctx, instance_id: &str) -> Result<bool, String> 
         return Ok(false);
     }
     for session in &open {
-        if let Some(process) = &session.game_process {
-            match ctx.process_check(process) {
-                ProcessCheck::Alive => return Ok(true),
-                ProcessCheck::CantTell(why) => return Err(why),
-                ProcessCheck::Gone => continue,
-            }
-        }
-        if let (Some(pid), Some(started)) = (session.owner_pid, session.owner_start) {
-            if crate::session_ledger::Owner::is_alive(pid, started as u64) {
-                return Ok(true);
-            }
+        if ledger_entry_running(ctx, session)? {
+            return Ok(true);
         }
     }
     // A gone owner says nothing about the game. With a runtime record that cannot prove the game
     // gone, the session may still be running (a delegated launch keeps no process identity).
     Ok(game_has_record(&ctx.paths, instance_id) && !game_is_provably_gone(&ctx.paths, instance_id))
+}
+
+fn ledger_entry_running(
+    ctx: &Ctx,
+    session: &crate::session_ledger::OpenSession,
+) -> Result<bool, String> {
+    if let Some(process) = &session.game_process {
+        return match ctx.process_check(process) {
+            ProcessCheck::Alive => Ok(true),
+            ProcessCheck::Gone => Ok(false),
+            ProcessCheck::CantTell(why) => Err(why),
+        };
+    }
+    Ok(session
+        .owner_pid
+        .zip(session.owner_start)
+        .is_some_and(|(pid, started)| crate::session_ledger::Owner::is_alive(pid, started as u64)))
+}
+
+pub(crate) struct SaveSession {
+    pub instance_id: String,
+    pub store: Option<agora_game_api::StoreId>,
+    pub folder: Option<Result<PathBuf, String>>,
+}
+
+/// Enumerate all sessions with evidence that they may still use a save folder. Journals and
+/// leases can precede a ledger entry, or remain when a ledger entry could not be written.
+pub(crate) fn active_save_sessions(ctx: &Ctx) -> Result<Vec<SaveSession>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use crate::session_ledger;
+
+    let journals = crate::game_user_files::list_statuses(ctx, None)
+        .map_err(|error| error.to_string())?;
+    let mut live_journals: BTreeMap<_, _> = journals
+        .into_iter()
+        .filter(|(_, _, status)| status.running)
+        .map(|(_, store, status)| (status.instance, store))
+        .collect();
+    let conn = ctx.db().map_err(|error| error.to_string())?;
+    let open = session_ledger::open_sessions(&conn).map_err(|error| error.to_string())?;
+    let mut sessions = Vec::new();
+    let mut seen = BTreeSet::new();
+    for session in open {
+        if matches!(ledger_entry_running(ctx, &session), Ok(false)) {
+            continue;
+        }
+        let id = session.instance_id;
+        let folder = session.manifest_hash.as_deref().and_then(|hash| {
+            match session_ledger::read_manifest(&conn, &id, hash) {
+                Ok(Some(manifest)) => manifest.save_folder,
+                Ok(None) => Some(Err("the launch manifest is missing".into())),
+                Err(error) => Some(Err(error.to_string())),
+            }
+        });
+        seen.insert(id.clone());
+        sessions.push(SaveSession {
+            store: live_journals.remove(&id),
+            instance_id: id,
+            folder,
+        });
+    }
+    for (id, store) in live_journals {
+        seen.insert(id.clone());
+        sessions.push(SaveSession {
+            instance_id: id,
+            store: Some(store),
+            folder: None,
+        });
+    }
+    let locks = match fs::read_dir(ctx.paths.locks_root()) {
+        Ok(locks) => locks,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in locks {
+        let name = entry.map_err(|error| error.to_string())?.file_name();
+        let Some(id) = name.to_str().and_then(|name| {
+            name.strip_prefix("instance-")?.strip_suffix(".runtime.json")
+        }) else {
+            continue;
+        };
+        if !seen.contains(id) && !matches!(lease_answer(ctx, id), Liveness::Free) {
+            sessions.push(SaveSession {
+                instance_id: id.to_owned(),
+                store: None,
+                folder: None,
+            });
+        }
+    }
+    Ok(sessions)
 }
 
 /// Stop the game running an instance, from any process.
