@@ -122,6 +122,31 @@ it('retries a sandboxed Steam launch only after the player chooses to launch wit
   expect(launchGameInstance).toHaveBeenLastCalledWith('grounded-1', expect.objectContaining({ withoutMods: true }));
 });
 
+it('starts beside a running instance only after the player chooses to', async () => {
+  vi.mocked(getGameInstance).mockImplementation(async (id) => detail(id));
+  vi.mocked(launchGameInstance)
+    .mockRejectedValueOnce({
+      code: 'another_instance_running',
+      message: "The Elder Scrolls V: Skyrim Special Edition is already running as Main. Two copies of The Elder Scrolls V: Skyrim Special Edition share its saves and settings, so one may overwrite the other's.",
+    })
+    .mockResolvedValueOnce({
+      status: 'launched', pid: null, deployment: null, notice: null,
+      findings: [], reason: null, next: null, beforeLaunch: [], beforeLaunchFailure: null,
+    });
+  render(<InstanceOverviewTab gameId="skyrim-se" instanceId="grounded-1" />);
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Launch Grounded' }));
+  const retry = await screen.findByRole('button', { name: 'Start anyway' });
+  expect(retry.closest('[role="alert"]')).toHaveTextContent('share its saves and settings');
+  expect(launchGameInstance).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(retry);
+  await vi.waitFor(() => expect(launchGameInstance).toHaveBeenLastCalledWith(
+    'grounded-1',
+    expect.objectContaining({ alongside: true }),
+  ));
+});
+
 describe('Launch anyway', () => {
   it('does not carry a tick from one instance over to the next', async () => {
     vi.mocked(getGameInstance).mockImplementation(async (id) => detail(id));

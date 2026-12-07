@@ -168,10 +168,8 @@ pub(super) fn handoff(
     instance_id: &str,
     via_launcher: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> Result<Option<LaunchReply>, GamesError> {
-    // The desktop has not asked the player yet, so the hand-off never answers for them: a second
-    // copy of a running game is refused.
-    let alongside = false;
     if via_launcher {
         let warning = game_wrap::launch_plugin_warning(ctx, instance_id).map_err(core_failed)?;
         game_wrap::arm_launcher_launch(ctx, instance_id, LaunchPlatform::Native, false, alongside)

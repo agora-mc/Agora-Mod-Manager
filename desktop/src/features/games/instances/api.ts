@@ -569,6 +569,11 @@ export async function launchGameInstance(
     viaLauncher?: boolean;
     /** Ask Steam to start this run without Agora's mods or loader. */
     withoutMods?: boolean;
+    /**
+     * The player's answer to "another instance of this game is running". Leaving it out asks: the
+     * launch is refused while another instance of the same game is live.
+     */
+    alongside?: boolean;
   },
 ): Promise<LaunchReply> {
   const reply: unknown = await invoke<unknown>('games_instance_launch', {

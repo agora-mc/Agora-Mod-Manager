@@ -29,6 +29,11 @@ export interface GameLaunchState {
   /** The last launch failed outright, in a sentence. */
   error: string | null;
   canLaunchWithoutMods: boolean;
+  /**
+   * The launch was refused because another instance of the same game is running, so the page can
+   * offer "Start anyway" (the launch's `alongside` answer) beside the sentence it shows.
+   */
+  canStartAlongside: boolean;
   /** The before-launch tool Agora is running now, when exactly one is running. */
   runningTool: string | null;
   /** How many before-launch tools the launch is running, so the page can avoid naming one. */
@@ -46,13 +51,15 @@ export interface LaunchOptions {
   skipBeforeLaunch?: boolean;
   viaLauncher?: boolean;
   withoutMods?: boolean;
+  /** Start even though another instance of the same game is running. Only "Start anyway" sends it. */
+  alongside?: boolean;
   /** The tool whose run the progress line names, when exactly one is running. */
   runningTool?: string;
   /** How many before-launch tools are running. */
   runningTools?: number;
 }
 
-const IDLE: GameLaunchState = Object.freeze({ busy: false, startedAt: null, reply: null, error: null, canLaunchWithoutMods: false, runningTool: null, runningTools: 0 });
+const IDLE: GameLaunchState = Object.freeze({ busy: false, startedAt: null, reply: null, error: null, canLaunchWithoutMods: false, canStartAlongside: false, runningTool: null, runningTools: 0 });
 
 const states = new Map<string, GameLaunchState>();
 const listeners = new Set<() => void>();
@@ -116,6 +123,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
       skipBeforeLaunch: options.skipBeforeLaunch,
       ...(options.viaLauncher ? { viaLauncher: true } : {}),
       ...(options.withoutMods ? { withoutMods: true } : {}),
+      ...(options.alongside ? { alongside: true } : {}),
     });
     // Run-mode tools run by themselves, visibly. Ask-mode tools stay for the page's dialog.
     if (
@@ -147,12 +155,16 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
     return reply;
   } catch (failure) {
     const sandboxRefusal = isGamesError(failure) && failure.coreCode === 'ERR_STEAM_SANDBOXED';
+    const anotherInstance = gamesErrorCode(failure) === 'another_instance_running';
     update(instanceId, {
       ...IDLE,
       canLaunchWithoutMods: sandboxRefusal,
+      canStartAlongside: anotherInstance,
       error: gamesErrorCode(failure) === 'instance_running'
         ? 'The game is already running from this instance.'
-        : sandboxRefusal ? failure.message : `The game did not start. ${gamesErrorMessage(failure)}`,
+        : sandboxRefusal || anotherInstance
+          ? gamesErrorMessage(failure)
+          : `The game did not start. ${gamesErrorMessage(failure)}`,
     });
     return null;
   }

@@ -29,7 +29,10 @@ use agora_game_api::{
 use serde::Serialize;
 use tauri::Emitter;
 
-use super::error::{GamesError, CORE_FAILED, TASK_FAILED};
+use super::error::{
+    another_instance_running, game_missing, not_found, running_error, GamesError, CORE_FAILED,
+    TASK_FAILED,
+};
 
 use super::linux_launch;
 pub use super::linux_launch::{LastWrap, SteamLaunchInfo};
@@ -479,6 +482,8 @@ pub struct InstanceLaunchRequest {
     before_launch: Option<std::collections::BTreeMap<String, String>>,
     via_launcher: Option<bool>,
     without_mods: Option<bool>,
+    /// The player's answer to "another instance of this game is running". Leaving it out asks.
+    alongside: Option<bool>,
 }
 
 #[tauri::command]
@@ -530,6 +535,7 @@ pub async fn games_instance_launch(
             },
             options.via_launcher.unwrap_or(false),
             options.without_mods.unwrap_or(false),
+            options.alongside.unwrap_or(false),
         )
     })
     .await
@@ -948,6 +954,7 @@ fn launch_instance(
     options: LaunchOptions,
     via_launcher: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> Result<LaunchReply, GamesError> {
     let ctx = crate::core_context(app)?;
     let record = load_record(&ctx, instance_id)?;
@@ -955,7 +962,9 @@ fn launch_instance(
     if is_running(&ctx, &record, &manifest)? {
         return Err(running_error(instance_id));
     }
-    if let Some(reply) = linux_launch::handoff(&ctx, instance_id, via_launcher, without_mods)? {
+    if let Some(reply) =
+        linux_launch::handoff(&ctx, instance_id, via_launcher, without_mods, alongside)?
+    {
         return Ok(reply);
     }
     let definition = ctx
@@ -963,11 +972,12 @@ fn launch_instance(
         .game(&record.game)
         .ok_or_else(|| game_missing(record.game.as_str()))?;
 
-    let launched = match game_instance::launch_with(
+    let launched = match game_instance::launch_with_answer(
         &ctx,
         instance_id,
         definition,
         options,
+        alongside,
         &|| agora_core::game_discovery::discover_with_folders(&ctx.paths),
         &agora_core::game_launch::SystemLauncher,
     ) {
@@ -1627,6 +1637,11 @@ pub fn map_error(error: InstanceError) -> GamesError {
             format!("An instance called '{id}' already exists."),
         ),
         InstanceError::Trash { code, message } => GamesError::new(code, message),
+        InstanceError::AnotherInstanceRunning {
+            game,
+            instance,
+            instance_id,
+        } => another_instance_running(game, instance, instance_id),
         InstanceError::Deploy(agora_core::game_deploy::DeployError::UnreadableBaseManifest(
             detail,
         )) => GamesError::new(
@@ -1654,27 +1669,6 @@ pub fn map_error(error: InstanceError) -> GamesError {
 
 pub(super) fn core_failed(error: impl std::fmt::Display) -> GamesError {
     GamesError::new(CORE_FAILED, error.to_string())
-}
-
-fn not_found(instance_id: &str) -> GamesError {
-    GamesError::new(
-        INSTANCE_NOT_FOUND,
-        format!("No instance called '{instance_id}' was found. It may have been deleted."),
-    )
-}
-
-fn running_error(instance_id: &str) -> GamesError {
-    GamesError::new(
-        INSTANCE_RUNNING,
-        format!("'{instance_id}' is running. Close the game first, then try again."),
-    )
-}
-
-fn game_missing(game_id: &str) -> GamesError {
-    GamesError::new(
-        CORE_FAILED,
-        format!("Agora has no game definition for '{game_id}', so this instance cannot be used."),
-    )
 }
 
 #[cfg(test)]
