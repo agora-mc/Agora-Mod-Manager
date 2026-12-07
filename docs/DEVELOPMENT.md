@@ -190,9 +190,10 @@ cargo test -p agora-cli
 cargo check -p agora-desktop
 ```
 
-On Windows, also build and lint the VFS crates. The ignored matrix and real-injection tests
-run in the `vfs-injection` CI job; they need no administrator rights and start only Agora's
-test fixtures, never a real game:
+On Windows, also build and lint the VFS crates. Every ignored VFS test (the write matrix,
+early import, alias and bitness) and the real-injection tests run in the `vfs-injection` CI
+job; they need no administrator rights and start only Agora's test fixtures, never a real
+game:
 
 ```bash
 cargo clippy -p agora-vfs -p agora-vfs-inject --all-targets -- -D warnings
