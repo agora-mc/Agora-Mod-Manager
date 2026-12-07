@@ -1239,6 +1239,36 @@ pub(crate) fn active_save_instances(ctx: &Ctx) -> Result<Vec<String>, String> {
     Ok(instances.into_iter().collect())
 }
 
+/// Another instance of `game` with a live session, other than `instance_id`: its id and name, or
+/// `None` when every other instance of that game is provably idle.
+///
+/// Instances of one game share its save folder and its per-user files (the swap journals are kept
+/// per game and store), so two copies running at once can overwrite each other's. A session whose
+/// liveness cannot be told counts as live: nothing proves the game is over.
+pub(crate) fn another_live_instance(
+    ctx: &Ctx,
+    instance_id: &str,
+    game: &agora_game_api::GameId,
+) -> Result<Option<(String, String)>, String> {
+    let instances = crate::game_instance::list(ctx).map_err(|error| error.to_string())?;
+    for other in instances {
+        if other.instance_id == instance_id || &other.game != game {
+            continue;
+        }
+        match liveness_answer(ctx, &other.instance_id) {
+            Liveness::Free => continue,
+            Liveness::Busy(_) => return Ok(Some((other.instance_id, other.name))),
+            Liveness::CantTell(error) => {
+                return Err(format!(
+                    "could not tell whether {game} is still running as {} ({error})",
+                    other.name
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The live session, other than `instance_id`, that saves into `folder`; `None` when every other
 /// live session of the same game is known to save elsewhere.
 ///

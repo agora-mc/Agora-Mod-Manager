@@ -183,6 +183,13 @@ pub enum InstanceError {
     NotFound(String),
     #[error("instance '{0}' is running; close the game first")]
     Running(String),
+    /// Another instance of the same game is live. Instances of one game share its save folder and
+    /// its per-user files, so two copies running at once can overwrite each other's.
+    #[error(
+        "{game} is already running as {instance}. Close it first, or start this one anyway with \
+         --alongside."
+    )]
+    AnotherInstanceRunning { game: String, instance: String },
     #[error("nothing is running for instance '{0}'")]
     NothingRunning(String),
     /// The session's process was not one Agora started, so it is never killed.
@@ -2722,6 +2729,10 @@ pub fn launch_with_discovery(
 }
 
 /// Launch with explicit options, discovery and launcher.
+///
+/// This is the path for a caller with no user to ask, and the one the tests drive: it does not put
+/// the "another instance of this game is running" question. Every surface with a user uses
+/// [`launch_with_answer`] and passes their answer.
 pub fn launch_with(
     ctx: &Ctx,
     id: &str,
@@ -2730,8 +2741,50 @@ pub fn launch_with(
     discover_fn: &dyn Fn() -> DiscoveryReport,
     launcher: &dyn Launcher,
 ) -> Result<LaunchedInstance, InstanceError> {
+    launch_with_answer(ctx, id, definition, options, true, discover_fn, launcher)
+}
+
+/// Refuse when another instance of `definition`'s game has a live session, unless `alongside` is
+/// the user's explicit answer.
+///
+/// Instances of one game share its save folder and its per-user files, so two copies at once can
+/// overwrite the other's. Every launch route asks this before it starts anything: Agora's own
+/// launch, the Steam hand-off, and the wrapper when it picks an instance. A session whose liveness
+/// cannot be told refuses too, since nothing proves it is over.
+pub fn check_no_other_instance_running(
+    ctx: &Ctx,
+    id: &str,
+    definition: &GameDefinition,
+    alongside: bool,
+) -> Result<(), InstanceError> {
+    if alongside {
+        return Ok(());
+    }
+    match crate::instance_runtime::another_live_instance(ctx, id, &definition.id)
+        .map_err(InstanceError::Other)?
+    {
+        Some((_, name)) => Err(InstanceError::AnotherInstanceRunning {
+            game: definition.name.clone(),
+            instance: name,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// [`launch_with`] with the user's answer to "another instance of this game is running".
+#[allow(clippy::too_many_arguments)]
+pub fn launch_with_answer(
+    ctx: &Ctx,
+    id: &str,
+    definition: &GameDefinition,
+    options: LaunchOptions,
+    alongside: bool,
+    discover_fn: &dyn Fn() -> DiscoveryReport,
+    launcher: &dyn Launcher,
+) -> Result<LaunchedInstance, InstanceError> {
     admit(ctx)?;
     let record = get(ctx, id)?.ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
+    check_no_other_instance_running(ctx, id, definition, alongside)?;
 
     // An interrupted tool swap is put back before the launch deploys or swaps anything (MASTER_SPEC §26.9).
     crate::game_tool_swap::recover_game(ctx, definition)

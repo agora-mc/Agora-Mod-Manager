@@ -755,3 +755,131 @@ fn a_spawning_user_files_session_is_starting_not_idle() {
         other => panic!("expected CantTell for a spawning session, got {other:?}"),
     }
 }
+
+/// One live copy of a game at a time: instances of one game share its save folder and its per-user
+/// files, so a second launch is refused and names the copy already running.
+struct RefusesToStart;
+
+impl agora_core::game_launch::Launcher for RefusesToStart {
+    fn locate_vfs_dll(&self) -> Result<std::path::PathBuf, String> {
+        Err("this test never starts a game".into())
+    }
+    fn launch(
+        &self,
+        _prepared: &agora_core::game_launch::PreparedLaunch,
+    ) -> Result<agora_core::game_launch::LaunchedGame, agora_core::game_launch::LaunchError> {
+        Err(agora_core::game_launch::LaunchError::ProcessCapture(
+            "the launch reached the spawn step".into(),
+        ))
+    }
+}
+
+fn launch_answering(
+    h: &Harness,
+    def: &GameDefinition,
+    instance_id: &str,
+    alongside: bool,
+) -> Result<(), agora_core::game_instance::InstanceError> {
+    agora_core::game_instance::launch_with_answer(
+        &h.ctx,
+        instance_id,
+        def,
+        agora_core::game_instance::LaunchOptions {
+            launch_anyway: true,
+            plain: true,
+            deployment: None,
+            on_vfs_failure: agora_core::game_instance::VfsFailure::FallBack,
+            before_launch: agora_core::game_instance::BeforeLaunchChoice::Skip,
+        },
+        alongside,
+        &|| agora_core::game_discovery::discover_with_folders(&h.ctx.paths),
+        &RefusesToStart,
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn save_review_a_launch_is_refused_while_another_instance_of_the_game_runs() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("first");
+    h.make_instance("second");
+    h.open_view_session("first");
+
+    let error = launch_answering(&h, &def, "second", false)
+        .expect_err("a second copy of one game must not start");
+    assert!(
+        matches!(
+            error,
+            agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("The Elder Scrolls V: Skyrim Special Edition"),
+        "{message}"
+    );
+    assert!(
+        message.contains("first"),
+        "the refusal names the running instance: {message}"
+    );
+    assert!(
+        message.contains("--alongside"),
+        "it offers the override: {message}"
+    );
+}
+
+#[test]
+fn save_review_a_launch_is_not_refused_by_another_game() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("second");
+    h.make_instance_of_game("elsewhere", &GameId::new("other-game").unwrap());
+    h.open_view_session("elsewhere");
+
+    // Past the game-level question: the launch fails later, at the spawn step this test refuses.
+    let error = launch_answering(&h, &def, "second", false).expect_err("the fake launcher refuses");
+    assert!(
+        !matches!(
+            error,
+            agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+        ),
+        "another game's session is not a reason to refuse: {error:?}"
+    );
+}
+
+#[test]
+fn save_review_a_launch_is_refused_when_the_other_instances_liveness_cannot_be_told() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("first");
+    h.make_instance("second");
+    // A launch that recorded nothing to verify: it may still be running, so it counts as live.
+    agora_core::instance_runtime::publish_starting(&h.ctx.paths, "first").unwrap();
+
+    let error = launch_answering(&h, &def, "second", false)
+        .expect_err("a session that cannot be told apart must refuse");
+    let message = error.to_string();
+    assert!(message.contains("could not tell"), "{message}");
+    assert!(message.contains("first"), "{message}");
+}
+
+#[test]
+fn save_review_a_launch_alongside_starts_beside_the_running_instance() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("first");
+    h.make_instance("second");
+    h.open_view_session("first");
+
+    let error = launch_answering(&h, &def, "second", true)
+        .expect_err("this test's launcher never spawns a game");
+    assert!(
+        !matches!(
+            error,
+            agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+        ),
+        "the user's answer lets the launch past the guard: {error:?}"
+    );
+}
