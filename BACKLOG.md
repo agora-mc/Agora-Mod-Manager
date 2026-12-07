@@ -631,6 +631,26 @@ game adapters. These are a separate initiative and block none of the above. The
 plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike in
 `scripts/spikes/game-support/`.
 
+## From the PR #20 reviews (2026-12-07)
+
+- [ ] **Enforce the lock order at runtime.** The live order is `GameActivity` -> `Instance` ->
+  `ProtonPrefix`, with `GameUserFiles` as a leaf (verified acyclic by Gemini Neon). `lock_manager.rs`
+  already refuses out-of-order `InstanceLocations` locks (`refuse_lock_while_holding_locations`); add the
+  same check for these so a future change cannot introduce an AB-BA deadlock.
+- [ ] **CLI handlers return an exit code instead of calling `std::process::exit`.** 113 calls skip `Drop`.
+  Audited: none leaks a swap, staging folder or lock today (the only live guard is the `GameActivity` lock,
+  which the OS releases), so this is future-proofing.
+- [ ] **Wasm engine per data root.** `ENGINE` is a process-wide `OnceLock` whose cache directory is the
+  first data root seen; a second data root in one process writes compiled modules into the first one's cache.
+- [ ] **Do less in the VFS DLL's `DllMain`.** It reads files, parses JSON and installs detours under the
+  loader lock; watch for hangs with overlays (Steam overlay, Discord, RivaTuner, ENB/ReShade) in beta testing,
+  and consider deferring the work to the first hooked call.
+- [ ] **Generate the Tauri TypeScript bindings** (`tauri-specta` or `ts-rs`) instead of hand-written decoders
+  for 360+ commands; the shared-fixture tests catch drift per command but not across all of them.
+- [ ] **Split the largest core files** (`game_deploy.rs`, `db.rs`, `snapshot.rs`, `game_import/vortex.rs`,
+  `game_load_order.rs`, `game_user_files.rs`) along their seams.
+- [ ] **Type-check the Creation Engine plugin's JavaScript** (`tsc --allowJs --checkJs`) or author it in TS.
+
 ## Linux tool builds (MASTER_SPEC §26)
 
 - [ ] **Generic overlay capture.** Diff the merged view before and after a run and turn changed
