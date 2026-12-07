@@ -16,6 +16,10 @@ pub const NO_INSTALL: &str = "no_install";
 /// Both a game file and the instance copy changed: the only conflict an explicit restore may
 /// override. The frontend branches on this code, never on the message.
 pub const USER_FILES_CONFLICT: &str = "user_files_conflict";
+/// A save restore was refused because a game is running that saves into the folder the backup
+/// belongs in: this instance's own, or another instance of the same game. The page asks, then
+/// calls again with `whileRunning`. The frontend branches on this code, never on the message.
+pub const SAVES_FOLDER_IN_USE: &str = "saves_folder_in_use";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

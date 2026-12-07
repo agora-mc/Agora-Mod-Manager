@@ -63,6 +63,11 @@ pub enum SaveBackupCmd {
         instance_id: String,
         /// Backup ID, from `save-backup list`.
         backup_id: String,
+        /// Restore even though a game is running that saves into this folder: this instance's own,
+        /// or another instance of the same game, which shares the folder. The game may overwrite
+        /// or corrupt what is put back.
+        #[arg(long)]
+        allow_while_running: bool,
     },
 }
 
@@ -643,10 +648,17 @@ pub fn save_backup_command(ctx: &Ctx, json: bool, action: SaveBackupCmd) -> anyh
         SaveBackupCmd::Restore {
             instance_id,
             backup_id,
+            allow_while_running,
         } => {
             let definition = instance_game(ctx, json, &instance_id);
-            let restored = save_backup::restore(ctx, &instance_id, definition, &backup_id)
-                .unwrap_or_else(|e| ini_fail(json, e.to_string()));
+            let restored = save_backup::restore_while_running(
+                ctx,
+                &instance_id,
+                definition,
+                &backup_id,
+                allow_while_running,
+            )
+            .unwrap_or_else(|e| ini_fail(json, e.to_string()));
             if json {
                 print_json(&restored)?;
             } else {

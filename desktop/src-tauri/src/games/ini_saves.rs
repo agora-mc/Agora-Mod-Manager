@@ -12,7 +12,7 @@ use agora_core::game_saves::{self, SaveFolder, SavesStatus, SettingChange};
 use agora_core::save_backup::{self, SaveBackup, SaveRestore};
 use serde::Serialize;
 
-use super::error::GamesError;
+use super::error::{GamesError, SAVES_FOLDER_IN_USE};
 use super::plugins::{core_failed, game_definition, run_blocking};
 
 /// The request cannot be done as asked: a save choice that is neither `own` nor `shared`. It is
@@ -605,16 +605,33 @@ pub async fn games_saves_backups(
 
 /// Put a save backup back. Never deletes: a current file of the same name is kept beside its
 /// backed-up copy, and saves made after the backup are left alone.
+///
+/// `while_running` is the user's explicit answer to a refusal: this instance's game, or another
+/// instance's that saves into the same folder, is running. Without it a live game refuses.
 #[tauri::command]
 pub async fn games_saves_restore(
     app: tauri::AppHandle,
     instance_id: String,
     backup_id: String,
+    while_running: Option<bool>,
 ) -> Result<SaveRestoreRow, GamesError> {
+    let while_running = while_running.unwrap_or(false);
     run_blocking(app, "Restoring the saves", move |ctx| {
         game_definition!(&ctx, &instance_id, definition);
-        let restore = save_backup::restore(&ctx, &instance_id, definition, &backup_id)
-            .map_err(core_failed)?;
+        let restore = match save_backup::restore_while_running(
+            &ctx,
+            &instance_id,
+            definition,
+            &backup_id,
+            while_running,
+        ) {
+            Ok(restore) => restore,
+            // The one refusal the page may override: it asks, then calls again with the answer.
+            Err(error @ save_backup::SaveBackupError::SaveFolderInUse { .. }) => {
+                return Err(GamesError::new(SAVES_FOLDER_IN_USE, error.to_string()))
+            }
+            Err(error) => return Err(core_failed(error)),
+        };
         Ok(save_restore_row(&restore))
     })
     .await

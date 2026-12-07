@@ -310,9 +310,23 @@ export async function listSaveBackups(instanceId: string): Promise<SaveBackupRow
   return reply;
 }
 
-/** Put a save backup back. Never deletes: current files are kept as `.before-restore`. */
-export async function restoreSaves(instanceId: string, backupId: string): Promise<SaveRestoreRow> {
-  const reply = await invoke<unknown>('games_saves_restore', { instanceId, backupId });
+/** `games_saves_restore` rejects with this code while a game saves into the backup's folder. */
+export const SAVES_FOLDER_IN_USE_CODE = 'saves_folder_in_use';
+
+/**
+ * Put a save backup back. Never deletes: current files are kept as `.before-restore`.
+ * `whileRunning` is the user's explicit answer to a running game, which the page asks about first.
+ */
+export async function restoreSaves(
+  instanceId: string,
+  backupId: string,
+  whileRunning = false,
+): Promise<SaveRestoreRow> {
+  const reply = await invoke<unknown>('games_saves_restore', {
+    instanceId,
+    backupId,
+    whileRunning,
+  });
   return checkedReply('games_saves_restore', reply, isSaveRestoreRow);
 }
 

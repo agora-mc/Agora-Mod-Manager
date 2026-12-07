@@ -21,6 +21,14 @@ const mocks = vi.hoisted(() => ({
   backupSaves: vi.fn(),
   restoreSaves: vi.fn(),
   saveBackupForSession: vi.fn(),
+  confirm: vi.fn(),
+}));
+
+// The panel asks before it does anything a running game makes unsafe. These tests answer "no"
+// unless a test says otherwise, as the real dialog's absent provider does.
+vi.mock('@/components/ui/confirm', () => ({
+  useConfirm: () => ({ confirm: mocks.confirm, prompt: vi.fn() }),
+  ConfirmProvider: ({ children }: { children: unknown }) => children,
 }));
 
 vi.mock('./crashAnswerApi', () => ({
@@ -37,6 +45,7 @@ vi.mock('../iniSaves/api', () => ({
   backupSaves: mocks.backupSaves,
   restoreSaves: mocks.restoreSaves,
   saveBackupForSession: mocks.saveBackupForSession,
+  SAVES_FOLDER_IN_USE_CODE: 'saves_folder_in_use',
 }));
 
 vi.mock('@/lib/tauri', () => ({
@@ -115,6 +124,7 @@ function detail(sessionId: string): CrashAnswerDetail {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.confirm.mockResolvedValue(false);
   mocks.getSetting.mockResolvedValue(null);
   mocks.setSetting.mockResolvedValue(undefined);
   mocks.getCrashAnswer.mockImplementation(async (sessionId: string) => detail(sessionId));
@@ -257,7 +267,7 @@ describe('backing up saves before a test', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Restore saves' }));
-    await waitFor(() => expect(mocks.restoreSaves).toHaveBeenCalledWith('inst', 'backup-1'));
+    await waitFor(() => expect(mocks.restoreSaves).toHaveBeenCalledWith('inst', 'backup-1', false));
     expect(await screen.findByText('Agora put 3 save files back.')).toBeInTheDocument();
   });
 
@@ -285,5 +295,29 @@ describe('backing up saves before a test', () => {
       'Agora backed up your saves before this test.',
     );
     expect(screen.getByRole('button', { name: 'Restore saves' })).toBeInTheDocument();
+  });
+
+  it('asks before restoring under a running game, then restores with the answer', async () => {
+    mocks.listCrashAnswers.mockResolvedValue(list());
+    mocks.saveBackupForSession.mockResolvedValue('backup-1');
+    mocks.restoreSaves
+      .mockRejectedValueOnce({
+        code: 'saves_folder_in_use',
+        message: "'playing' is running and its game saves into C:/Saves.",
+      })
+      .mockResolvedValueOnce({ backupId: 'backup-1', folder: 'C:/Saves', restored: 3, keptCurrent: [] });
+    render(<CrashAnswerOverview instanceId="inst" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'See what happened' }));
+
+    mocks.confirm.mockResolvedValueOnce(true);
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore saves' }));
+
+    await waitFor(() =>
+      expect(mocks.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ confirmLabel: 'Restore anyway', tone: 'danger' }),
+      ),
+    );
+    await waitFor(() => expect(mocks.restoreSaves).toHaveBeenLastCalledWith('inst', 'backup-1', true));
+    expect(await screen.findByText('Agora put 3 save files back.')).toBeInTheDocument();
   });
 });
