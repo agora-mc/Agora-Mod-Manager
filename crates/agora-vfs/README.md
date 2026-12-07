@@ -73,10 +73,15 @@ When injected into a process:
 9. **Reverse names.** A handle reports the folder it was opened through (the mount, or an alias) plus its
    relative path, whichever layer it really holds. The hooks are `NtQueryInformationFile` (classes 9,
    48 and the name part of 18) and `NtQueryObject` (class 1), so `GetFinalPathNameByHandleW` (every flag
-   in use), `GetFileInformationByHandleEx(FileNameInfo)` and the NT name queries agree. Untracked
-   handles pass through. The short-buffer answers were measured on Windows 11 (NTFS) against unhooked
-   calls on a real file, for every buffer length from 0 to 260, and are matched (see
-   `tests/alias.rs`).
+   in use), `GetFileInformationByHandleEx(FileNameInfo)` and the NT name queries agree. Each class is
+   answered the way Windows answers it for the real file: `FileNormalizedNameInformation` (48, and with
+   it the normalized `GetFinalPathNameByHandleW` flags) names every component in its long form, so a
+   handle opened through an 8.3 name — a CI runner's `%TEMP%` is one — is not reported with that
+   spelling; `FileNameInformation` (9 and the name inside 18) and `ObjectNameInformation` (1) keep the
+   folder as configured, which is what Windows answered for the handle opened with that spelling in
+   the test. Untracked handles pass through. The short-buffer answers were measured on Windows 11
+   (NTFS) against unhooked calls on a real file, for every buffer length from 0 to 260, and are matched
+   (see `tests/alias.rs`).
 10. **Start paths.** A process start (`CreateProcessInternalW`) translates the application name, the first
     token of the command line and the current directory from a name under the view to the real path the
     view resolves them to (for the folder itself, the mount folder). The kernel opens the image itself,

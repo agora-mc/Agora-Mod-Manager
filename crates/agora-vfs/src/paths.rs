@@ -125,6 +125,58 @@ pub fn view_path(via: Via, rel: &str, cfg: &RuntimeConfig) -> Option<String> {
     })
 }
 
+/// The name a handle opened through `via` at `rel` reports for the normalized name classes
+/// (`FileNormalizedNameInformation`, which `GetFinalPathNameByHandle` also asks for): the folder as
+/// Windows names it, then every component below it in its long form. Windows normalizes this answer,
+/// so a file opened through an 8.3 name — a runner's `TEMP` is one — is reported the way the
+/// filesystem spells it, not the way the caller opened it. `None` when the long form cannot be
+/// worked out, which leaves the caller with the name it already has.
+#[cfg(windows)]
+pub fn normalized_view_path(
+    via: Via,
+    rel: &str,
+    lower: bool,
+    cfg: &RuntimeConfig,
+) -> Option<String> {
+    let folder = long_form(&cfg.prefix(via).original)?;
+    let b = folder.as_bytes();
+    if b.len() < 2 || b[1] != b':' {
+        return None;
+    }
+    let tail = &folder[2..];
+    let rel = normalize_rel(rel)?;
+    let long_rel = if rel.is_empty() {
+        String::new()
+    } else {
+        long_view_rel(&rel, lower, cfg)?
+    };
+    Some(match (tail.is_empty(), rel.is_empty()) {
+        (true, true) => "\\".to_string(),
+        (false, true) => tail.to_string(),
+        (true, false) => format!("\\{long_rel}"),
+        (false, false) => format!("{tail}\\{long_rel}"),
+    })
+}
+
+/// `rel` spelled the way the layer that holds it does: the long form of the file the handle really
+/// holds, less the components of the layer it sits in. A long name changes a component's spelling,
+/// never how many components there are, so the file's own components are the last ones.
+#[cfg(windows)]
+fn long_view_rel(rel: &str, lower: bool, cfg: &RuntimeConfig) -> Option<String> {
+    let backing = if lower {
+        in_any_lower(rel, &cfg.lowers)?
+    } else {
+        cfg.upper.join(rel)
+    };
+    let long = long_form(backing.to_str()?)?;
+    let count = rel.split('\\').count();
+    let parts: Vec<&str> = long.split('\\').collect();
+    if parts.len() <= count {
+        return None;
+    }
+    Some(parts[parts.len() - count..].join("\\"))
+}
+
 /// The name a handle opened through `via` at `rel` reports with its device, what
 /// `ObjectNameInformation` returns: `\Device\HarddiskVolumeN\Games\Skyrim\Data\mod.esp`.
 pub fn device_path(via: Via, rel: &str, cfg: &RuntimeConfig) -> Option<String> {
@@ -497,6 +549,34 @@ unsafe fn dos_device(drive: &str) -> Option<String> {
     first.starts_with(r"\Device\").then_some(first)
 }
 
+/// How many long forms are remembered. A run asks about a few hundred files; past that the map stops
+/// growing, so a process that names very many files does not grow it without bound.
+#[cfg(windows)]
+const LONG_FORM_CACHE_MAX: usize = 4096;
+
+#[cfg(windows)]
+static LONG_FORMS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn long_forms() -> &'static Mutex<HashMap<String, Option<String>>> {
+    LONG_FORMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The long form of `path` from [`long_path`], remembered: the name queries ask about the same
+/// folders and files again and again, and a name query must not walk a path each time.
+#[cfg(windows)]
+fn long_form(path: &str) -> Option<String> {
+    if let Some(cached) = lock_recover(long_forms()).get(path) {
+        return cached.clone();
+    }
+    let long = unsafe { long_path(path) };
+    let mut cache = lock_recover(long_forms());
+    if cache.len() < LONG_FORM_CACHE_MAX {
+        cache.insert(path.to_string(), long.clone());
+    }
+    long
+}
+
 /// The long form of a path, from GetLongPathNameW. `None` when it has none (or does not exist).
 #[cfg(windows)]
 unsafe fn long_path(path: &str) -> Option<String> {
@@ -668,6 +748,67 @@ mod tests {
         assert_eq!(
             view_path(Via::Alias(0), "x", &cfg).as_deref(),
             Some(r"\S\x")
+        );
+    }
+
+    /// Windows normalizes `FileNormalizedNameInformation`, and with it what
+    /// `GetFinalPathNameByHandle` answers for its normalized flags: every component is named in its
+    /// long form, whichever spelling the caller opened. `FileNameInformation` (and the name inside
+    /// `FileAllInformation`) keeps the spelling it was opened with. A runner's `TEMP` is an 8.3 name,
+    /// so the two answers differ there, and the VFS must answer each the way the real file does.
+    #[test]
+    fn the_normalized_name_of_a_short_folder_is_its_long_name() {
+        let root = tempfile::Builder::new()
+            .prefix("agora-vfs-normalized-a-long-folder-name-")
+            .tempdir()
+            .unwrap();
+        let upper = root.path().join("upper");
+        let lower = root.path().join("lower");
+        for dir in [upper.join("Data"), lower.join("Data")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(upper.join("Data").join("mod.esp"), b"UPPER").unwrap();
+        std::fs::write(lower.join("Data").join("mod.esp"), b"LOWER").unwrap();
+        let long = root.path().to_string_lossy().to_string();
+        let short = unsafe { short_path(&long) }.expect("this path has a form");
+        if agora_game_api::fold_path_case(&short) == agora_game_api::fold_path_case(&long) {
+            eprintln!("skipped: this volume has no 8.3 form for {long}");
+            return;
+        }
+        let json = serde_json::json!({
+            "version": 1,
+            "mount": short,
+            "upper": upper,
+            "lowers": [lower],
+            "dll": "C:\\d.dll",
+        });
+        let cfg = VfsConfig::from_json_str(&json.to_string()).unwrap();
+        // The folder as the caller opened it, which is what FileNameInformation reports.
+        assert_eq!(
+            view_path(Via::Mount, r"Data\mod.esp", &cfg).as_deref(),
+            Some(format!(r"{}\Data\mod.esp", &short[2..]).as_str())
+        );
+        // The normalized classes: the folder and the file as the filesystem spells them.
+        let want = format!(r"{}\Data\mod.esp", &long[2..]);
+        assert_eq!(
+            normalized_view_path(Via::Mount, r"Data\mod.esp", false, &cfg).as_deref(),
+            Some(want.as_str()),
+            "the upper file's normalized name"
+        );
+        assert_eq!(
+            normalized_view_path(Via::Mount, r"Data\mod.esp", true, &cfg).as_deref(),
+            Some(want.as_str()),
+            "the lower file's normalized name"
+        );
+        // The folder itself has no file below it to name.
+        assert_eq!(
+            normalized_view_path(Via::Mount, "", false, &cfg).as_deref(),
+            Some(&long[2..])
+        );
+        // A name the view cannot spell is not guessed at: the caller keeps the name it has.
+        assert_eq!(
+            normalized_view_path(Via::Mount, r"..\Data\mod.esp", false, &cfg),
+            None
         );
     }
 

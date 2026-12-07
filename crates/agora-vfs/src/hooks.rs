@@ -1302,9 +1302,16 @@ unsafe fn set_iosb(iosb: *mut c_void, status: NTSTATUS, information: usize) {
     }
 }
 
-/// The name of a tracked handle, as FileNameInformation reports it (volume-relative), in UTF-16.
+/// The name of a tracked handle, as FileNameInformation reports it (volume-relative), in UTF-16:
+/// the spelling the caller opened it with.
 fn view_name_utf16(t: &Tracked, c: &RuntimeConfig) -> Option<Vec<u16>> {
     view_path(t.via, &t.rel, c).map(|p| p.encode_utf16().collect())
+}
+
+/// The name of a tracked handle as the normalized classes report it (volume-relative), in UTF-16:
+/// Windows names every component in its long form there, whichever spelling the caller opened.
+fn normalized_name_utf16(t: &Tracked, c: &RuntimeConfig) -> Option<Vec<u16>> {
+    normalized_view_path(t.via, &t.rel, t.lower, c).map(|p| p.encode_utf16().collect())
 }
 
 /// The reverse name of a handle with its device, as ObjectNameInformation reports it, and the byte
@@ -1317,7 +1324,12 @@ fn object_name_utf16(t: &Tracked, c: &RuntimeConfig) -> Option<(Vec<u16>, usize)
 
 /// NtQueryInformationFile for a tracked handle: its name reports the folder it was opened through
 /// (FileNameInformation, FileNormalizedNameInformation and the name part of FileAllInformation).
-/// Untracked handles and other classes pass through unchanged.
+/// Windows names those three differently: FileNormalizedNameInformation, and so
+/// `GetFinalPathNameByHandle`'s normalized flags, gives every component in its long form, while
+/// FileNameInformation (and the name inside FileAllInformation) keeps the spelling it was opened
+/// with. A handle opened through an 8.3 name — a runner's `TEMP` is one — must not answer that one
+/// spelling where the real file answers the other. Untracked handles and other classes pass through
+/// unchanged.
 unsafe extern "system" fn nt_query_information_file(
     handle: HANDLE,
     iosb: *mut c_void,
@@ -1340,7 +1352,12 @@ unsafe extern "system" fn nt_query_information_file(
             return original();
         };
         let c = cfg();
-        let Some(name) = guarded(|| view_name_utf16(&t, c)).flatten() else {
+        let name = if class == FILE_NORMALIZED_NAME_INFORMATION {
+            guarded(|| normalized_name_utf16(&t, c)).flatten()
+        } else {
+            guarded(|| view_name_utf16(&t, c)).flatten()
+        };
+        let Some(name) = name else {
             return original();
         };
         if class == FILE_ALL_INFORMATION {
