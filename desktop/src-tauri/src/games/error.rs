@@ -20,6 +20,10 @@ pub const USER_FILES_CONFLICT: &str = "user_files_conflict";
 /// belongs in: this instance's own, or another instance of the same game. The page asks, then
 /// calls again with `whileRunning`. The frontend branches on this code, never on the message.
 pub const SAVES_FOLDER_IN_USE: &str = "saves_folder_in_use";
+/// The game's own session is running, so an edit to its files could be overwritten when the game
+/// saves or exits. The page asks, then calls again with `whileRunning`. The frontend branches on
+/// this code, never on the message.
+pub const SESSION_RUNNING: &str = "session_running";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

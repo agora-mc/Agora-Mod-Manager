@@ -255,7 +255,8 @@ export async function getIni(instanceId: string, file: string | null = null): Pr
 
 /**
  * Set a key in one of the instance's INI files. A `null` value removes the key, so the game uses
- * its own default for it.
+ * its own default for it. `whileRunning` is the user's explicit answer to a running game, which
+ * the page asks about first.
  */
 export async function setIniValue(
   instanceId: string,
@@ -263,8 +264,16 @@ export async function setIniValue(
   section: string,
   key: string,
   value: string | null,
+  whileRunning = false,
 ): Promise<IniChange> {
-  const reply = await invoke<unknown>('games_ini_set', { instanceId, file, section, key, value });
+  const reply = await invoke<unknown>('games_ini_set', {
+    instanceId,
+    file,
+    section,
+    key,
+    value,
+    whileRunning,
+  });
   return checkedReply('games_ini_set', reply, isIniChange);
 }
 
@@ -274,9 +283,16 @@ export async function getSaves(instanceId: string): Promise<SavesView> {
   return checkedReply('games_saves_get', reply, isSavesView);
 }
 
-/** Make the instance's save choice `own` or `shared`. Never moves, copies or deletes a save. */
-export async function setSaves(instanceId: string, choice: SaveChoice): Promise<SavesChange> {
-  const reply = await invoke<unknown>('games_saves_set', { instanceId, choice });
+/**
+ * Make the instance's save choice `own` or `shared`. Never moves, copies or deletes a save.
+ * `whileRunning` is the user's explicit answer to a running game, which the page asks about first.
+ */
+export async function setSaves(
+  instanceId: string,
+  choice: SaveChoice,
+  whileRunning = false,
+): Promise<SavesChange> {
+  const reply = await invoke<unknown>('games_saves_set', { instanceId, choice, whileRunning });
   return checkedReply('games_saves_set', reply, isSavesChange);
 }
 
@@ -312,6 +328,12 @@ export async function listSaveBackups(instanceId: string): Promise<SaveBackupRow
 
 /** `games_saves_restore` rejects with this code while a game saves into the backup's folder. */
 export const SAVES_FOLDER_IN_USE_CODE = 'saves_folder_in_use';
+
+/**
+ * `games_ini_set` and `games_saves_set` reject with this code while the game's own session is
+ * running: a change could be overwritten when the game saves or exits.
+ */
+export const SESSION_RUNNING_CODE = 'session_running';
 
 /**
  * Put a save backup back. Never deletes: current files are kept as `.before-restore`.

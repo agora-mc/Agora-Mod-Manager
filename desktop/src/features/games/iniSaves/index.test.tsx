@@ -216,3 +216,99 @@ describe('the mod INI section', () => {
     expect(screen.queryByText("None of this instance's enabled mods ships an INI file.")).toBeNull();
   });
 });
+
+describe('changing files while the game runs', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    replies = {
+      games_saves_get: () => SAVES,
+      games_ini_get: () => ({
+        files: [{ instancePath: 'Skyrim.ini', copyExists: true, gameFile: 'C:/Skyrim.ini', gameFileExists: true }],
+        contents: { instancePath: 'Skyrim.ini', source: 'copy', entries: [{ section: 'Display', key: 'fGamma', value: '1.0' }] },
+      }),
+      games_mod_inis_list: () => [],
+    };
+    route();
+  });
+
+  it('asks before saving an INI key under a running game, then saves with the answer', async () => {
+    replies.games_ini_set = (args) => {
+      if (args.whileRunning === true) {
+        return {
+          changed: true,
+          view: {
+            files: [{ instancePath: 'Skyrim.ini', copyExists: true, gameFile: 'C:/Skyrim.ini', gameFileExists: true }],
+            contents: { instancePath: 'Skyrim.ini', source: 'copy', entries: [{ section: 'Display', key: 'fGamma', value: '2.2' }] },
+          },
+        };
+      }
+      return Promise.reject({
+        code: 'session_running',
+        message: 'The Elder Scrolls V is running as instance inst-1; close it before changing an instance\u2019s INI files',
+      });
+    };
+    mountTab();
+    const value = await screen.findByRole('textbox', { name: 'Value of fGamma in [Display]' });
+    fireEvent.change(value, { target: { value: '2.2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText('The game is running')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Change anyway' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenLastCalledWith(
+        'games_ini_set',
+        expect.objectContaining({ instanceId: 'inst-1', file: 'Skyrim.ini', key: 'fGamma', value: '2.2', whileRunning: true }),
+      ),
+    );
+    expect(await screen.findByRole('status')).toHaveTextContent('Saved fGamma in [Display].');
+  });
+
+  it('asks before changing the save choice under a running game, then changes it with the answer', async () => {
+    replies.games_saves_set = (args) => {
+      if (args.whileRunning === true) {
+        return {
+          previous: 'shared',
+          setting: { action: 'set', value: 'Saves\\Agora\\inst-1\\' },
+          saves: { ...SAVES, choice: 'own' },
+        };
+      }
+      return Promise.reject({
+        code: 'session_running',
+        message: 'The Elder Scrolls V is running as instance inst-1; close it before changing an instance\u2019s INI files',
+      });
+    };
+    mountTab();
+    fireEvent.click(await screen.findByRole('button', { name: 'Use own saves' }));
+
+    expect(await screen.findByText('The game is running')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Change anyway' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenLastCalledWith(
+        'games_saves_set',
+        expect.objectContaining({ instanceId: 'inst-1', choice: 'own', whileRunning: true }),
+      ),
+    );
+    expect(await screen.findByRole('status')).toHaveTextContent('This instance now keeps own saves.');
+  });
+
+  it('leaves the change alone when the user says no', async () => {
+    replies.games_saves_set = () =>
+      Promise.reject({ code: 'session_running', message: 'The Elder Scrolls V is running as instance inst-1' });
+    mountTab();
+    fireEvent.click(await screen.findByRole('button', { name: 'Use own saves' }));
+
+    expect(await screen.findByText('The game is running')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenLastCalledWith('games_saves_set', {
+        instanceId: 'inst-1',
+        choice: 'own',
+        whileRunning: false,
+      }),
+    );
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+});

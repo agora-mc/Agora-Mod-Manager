@@ -63,6 +63,7 @@ describe('INI commands', () => {
       section: 'General',
       key: 'sLanguage',
       value: null,
+      whileRunning: false,
     });
     await setIniValue('inst-1', 'Skyrim.ini', 'General', 'sLanguage', '');
     expect(invokeMock).toHaveBeenLastCalledWith('games_ini_set', expect.objectContaining({ value: '' }));
@@ -103,7 +104,25 @@ describe('saves commands', () => {
       saves: savesView,
     });
     await setSaves('inst-1', 'own');
-    expect(invokeMock).toHaveBeenCalledWith('games_saves_set', { instanceId: 'inst-1', choice: 'own' });
+    expect(invokeMock).toHaveBeenCalledWith('games_saves_set', {
+      instanceId: 'inst-1',
+      choice: 'own',
+      whileRunning: false,
+    });
+  });
+
+  it('passes the user\'s "change it anyway" answer through to the command', async () => {
+    invokeMock.mockResolvedValueOnce({
+      previous: 'shared',
+      setting: { action: 'set', value: 'Own' },
+      saves: savesView,
+    });
+    await setSaves('inst-1', 'own', true);
+    expect(invokeMock).toHaveBeenLastCalledWith('games_saves_set', {
+      instanceId: 'inst-1',
+      choice: 'own',
+      whileRunning: true,
+    });
   });
 
   it.each([
