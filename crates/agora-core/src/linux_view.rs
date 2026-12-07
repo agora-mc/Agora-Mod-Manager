@@ -356,6 +356,9 @@ mod linux_impl {
                     guard,
                     definition,
                     DeployMode::Virtual,
+                    // The wrapper has no answer to carry yet: refuse a redirected folder (the safe
+                    // default) until the pending launch records the player's skip answer.
+                    crate::game_deploy::RedirectedFolders::Refuse,
                     |_| Ok(()),
                 )??
                 .0
@@ -366,6 +369,7 @@ mod linux_impl {
                 definition,
                 DeployMode::Virtual,
                 true,
+                crate::game_deploy::RedirectedFolders::Refuse,
             )?,
         };
         crate::game_wrap::narrate_plugin_warnings(&outcome, narrate);

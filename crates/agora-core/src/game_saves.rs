@@ -1035,14 +1035,18 @@ mod tests {
         assert_eq!(folder, expected);
         assert_eq!(root, documents);
 
-        // No prefix is the host folder, unchanged: that is what Windows and GOG do.
-        let (folder, _) = resolve(&path, None).unwrap();
-        assert_eq!(
-            folder,
-            user_data_root(&agora_game_api::UserDataLocation::Documents)
-                .unwrap()
-                .join("My Games/Skyrim Special Edition/Saves")
-        );
+        // No prefix is the host folder, unchanged: that is what Windows and GOG do. A host with no
+        // Documents folder (root in a container) has nothing to resolve, and says so.
+        match user_data_root(&agora_game_api::UserDataLocation::Documents) {
+            Some(documents) => {
+                let (folder, _) = resolve(&path, None).unwrap();
+                assert_eq!(
+                    folder,
+                    documents.join("My Games/Skyrim Special Edition/Saves")
+                );
+            }
+            None => assert!(resolve(&path, None).is_err()),
+        }
     }
 
     #[test]

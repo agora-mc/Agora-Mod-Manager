@@ -534,6 +534,7 @@ fn the_shared_dispatch_hands_a_steam_instance_to_steam() {
         &fake,
         false,
         false,
+        false,
     )
     .expect("the fake Steam launcher succeeded");
     match dispatch {
@@ -581,6 +582,7 @@ fn the_shared_dispatch_fails_closed_when_steam_cannot_start() {
         &fixture.instance_id,
         game_wrap::LaunchPlatform::Linux,
         &BrokenSteam(fixture._tmp.path().to_path_buf()),
+        false,
         false,
         false,
     )
@@ -660,6 +662,7 @@ fn external_wrapper_claims_a_pending_launch_and_uses_its_prefix() {
                 plain: false,
                 without_mods: false,
                 route: shortcut.clone(),
+                alongside: false,
             },
         )
         .unwrap();
