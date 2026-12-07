@@ -87,6 +87,7 @@ pub(crate) struct InstanceLaunchArgs {
     pub(crate) instance_id: String,
     pub(crate) wait: bool,
     pub(crate) launch_anyway: bool,
+    pub(crate) alongside: bool,
     pub(crate) deployment: Option<String>,
     pub(crate) plain: bool,
     pub(crate) fall_back: bool,
@@ -104,6 +105,7 @@ pub(crate) fn run_instance_launch_command(
         instance_id,
         wait,
         launch_anyway,
+        alongside,
         deployment,
         plain,
         fall_back,
@@ -111,6 +113,10 @@ pub(crate) fn run_instance_launch_command(
         via_launcher,
         without_mods,
     } = args;
+    // One live copy of a game at a time: instances of one game share its saves and its per-user
+    // files. `--alongside` is the user's answer; part 3 records it in the pending launch so the
+    // wrapper honours the same answer for the hand-off routes below.
+    refuse_another_instance_running(ctx, &instance_id, alongside, json)?;
     if via_launcher {
         use agora_core::game_wrap::{self, LaunchPlatform};
         let warning = match game_wrap::launch_plugin_warning(ctx, &instance_id) {
@@ -1171,6 +1177,60 @@ fn cli_dispatch_outcome(
         Ok(PlatformLaunch::Ordinary) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Refuse a launch while another instance of the same game is live, unless `alongside` is the
+/// user's answer. The refusal is core's `ERR_INSTANCE_RUNNING` class: a game is using the instance,
+/// exit 1, the same class as the other "a game is running" refusals.
+fn refuse_another_instance_running(
+    ctx: &agora_core::ctx::Ctx,
+    instance_id: &str,
+    alongside: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    if alongside {
+        return Ok(());
+    }
+    let record = match agora_core::game_instance::get(ctx, instance_id)? {
+        Some(record) => record,
+        // The launch's own "instance not found" answer comes from the path below.
+        None => return Ok(()),
+    };
+    let Some(definition) = ctx.games.game(&record.game) else {
+        return Ok(());
+    };
+    if let Err(error) = agora_core::game_instance::check_no_other_instance_running(
+        ctx,
+        instance_id,
+        definition,
+        alongside,
+    ) {
+        let code = agora_core::error_code::ErrorCode::InstanceRunning.as_str();
+        let exit_code = agora_core::error_code::ErrorCode::InstanceRunning.exit_code();
+        let running = match &error {
+            agora_core::game_instance::InstanceError::AnotherInstanceRunning {
+                instance_id,
+                ..
+            } => Some(instance_id.as_str()),
+            _ => None,
+        };
+        if json {
+            let mut out = serde_json::json!({
+                "status": "error",
+                "error": error.to_string(),
+                "code": code,
+                "exitCode": exit_code,
+            });
+            if let Some(running) = running {
+                out["instanceId"] = serde_json::json!(running);
+            }
+            eprintln!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            eprintln!("{code}: {error}");
+        }
+        std::process::exit(exit_code);
+    }
+    Ok(())
 }
 
 fn report_handoff_error(

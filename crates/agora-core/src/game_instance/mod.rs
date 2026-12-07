@@ -189,7 +189,12 @@ pub enum InstanceError {
         "{game} is already running as {instance}. Close it first, or start this one anyway with \
          --alongside."
     )]
-    AnotherInstanceRunning { game: String, instance: String },
+    AnotherInstanceRunning {
+        game: String,
+        instance: String,
+        /// The running instance's ID, for the machine-readable answer. The message names it.
+        instance_id: String,
+    },
     #[error("nothing is running for instance '{0}'")]
     NothingRunning(String),
     /// The session's process was not one Agora started, so it is never killed.
@@ -2763,9 +2768,10 @@ pub fn check_no_other_instance_running(
     match crate::instance_runtime::another_live_instance(ctx, id, &definition.id)
         .map_err(InstanceError::Other)?
     {
-        Some((_, name)) => Err(InstanceError::AnotherInstanceRunning {
+        Some((instance_id, name)) => Err(InstanceError::AnotherInstanceRunning {
             game: definition.name.clone(),
             instance: name,
+            instance_id,
         }),
         None => Ok(()),
     }

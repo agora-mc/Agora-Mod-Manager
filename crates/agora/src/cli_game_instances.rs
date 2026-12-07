@@ -52,6 +52,10 @@ pub(crate) enum GameInstanceCmd {
         /// Launch even if the base fails verification.
         #[arg(long)]
         launch_anyway: bool,
+        /// Start even though another instance of the same game is running. Two copies share the
+        /// game's saves and settings, so one may overwrite the other's.
+        #[arg(long)]
+        alongside: bool,
         /// Run this launch from one deployment: virtual, links, copies, or auto (the
         /// instance's own choice). A mode you name never falls back to another.
         #[arg(long)]
@@ -480,6 +484,7 @@ pub(crate) fn run_game_instance_command(
             instance_id,
             wait,
             launch_anyway,
+            alongside,
             deployment,
             plain,
             fall_back,
@@ -492,6 +497,7 @@ pub(crate) fn run_game_instance_command(
                 instance_id,
                 wait,
                 launch_anyway,
+                alongside,
                 deployment,
                 plain,
                 fall_back,
