@@ -123,7 +123,13 @@ pub(crate) fn run_instance_launch_command(
             Ok(warning) => warning,
             Err(error) => std::process::exit(report_handoff_error(&error, json)?),
         };
-        match game_wrap::arm_launcher_launch(ctx, &instance_id, LaunchPlatform::Native, plain) {
+        match game_wrap::arm_launcher_launch(
+            ctx,
+            &instance_id,
+            LaunchPlatform::Native,
+            plain,
+            alongside,
+        ) {
             Ok(expires_unix_ms) => {
                 if let Some(warning) = &warning {
                     eprintln!("Warning: {warning}");
@@ -149,7 +155,9 @@ pub(crate) fn run_instance_launch_command(
             Err(error) => std::process::exit(report_handoff_error(&error, json)?),
         }
     }
-    if let Some(code) = cli_platform_launch(ctx, &instance_id, json, plain, without_mods)? {
+    if let Some(code) =
+        cli_platform_launch(ctx, &instance_id, json, plain, without_mods, alongside)?
+    {
         std::process::exit(code);
     }
     let on_vfs_failure = if fall_back {
@@ -1257,13 +1265,15 @@ fn report_handoff_error(
     Ok(exit_code)
 }
 
-/// On Linux, the shared dispatch hands a Steam store game or shortcut to Steam.
+/// On Linux, the shared dispatch hands a Steam store game or shortcut to Steam. `alongside` travels
+/// in the pending launch, so the wrapper makes the same decision about a running copy of the game.
 fn cli_platform_launch(
     ctx: &agora_core::ctx::Ctx,
     instance_id: &str,
     json: bool,
     plain: bool,
     without_mods: bool,
+    alongside: bool,
 ) -> anyhow::Result<Option<i32>> {
     use agora_core::game_wrap::{dispatch_launch, LaunchPlatform};
     let status = match cli_dispatch_outcome(dispatch_launch(
@@ -1272,6 +1282,7 @@ fn cli_platform_launch(
         LaunchPlatform::Native,
         plain,
         without_mods,
+        alongside,
     )) {
         Ok(Some(status)) => status,
         Ok(None) => return Ok(None),

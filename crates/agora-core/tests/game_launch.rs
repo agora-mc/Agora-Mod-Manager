@@ -232,6 +232,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
             LaunchPlatform::Linux,
             &launcher,
             false,
+            false,
             false
         ),
         Err(WrapError::NotSteam(_))
@@ -314,13 +315,13 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
 
     // An explicit launcher choice arms the folder independently of Steam's ambiguous state.
     let expiry =
-        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, true).unwrap();
+        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, true, false).unwrap();
     assert_eq!(expiry, 120_000);
     let pending = game_wrap::take_pending(&ctx).unwrap();
     assert_eq!(pending.instance_id, folder);
     assert_eq!(pending.route, game_wrap::PendingRoute::Launcher);
     assert!(pending.plain);
-    game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false).unwrap();
+    game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false, false).unwrap();
     clock.advance(game_wrap::PENDING_WINDOW + std::time::Duration::from_secs(1));
     assert!(game_wrap::take_pending(&ctx).is_none());
 
@@ -354,6 +355,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
                 &sandbox,
                 plain,
                 false,
+                false,
             )
             .unwrap_err();
             assert_eq!(error.code().unwrap().as_str(), "ERR_STEAM_SANDBOXED");
@@ -380,7 +382,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
         assert!(sandbox.urls.lock().unwrap().is_empty());
         assert!(game_wrap::take_pending(&ctx).is_none());
 
-        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false).unwrap();
+        game_wrap::arm_launcher_launch(&ctx, &folder, LaunchPlatform::Linux, false, false).unwrap();
         assert_eq!(
             game_wrap::take_pending(&ctx).unwrap().route,
             game_wrap::PendingRoute::Launcher
@@ -394,6 +396,7 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
             &sandbox,
             false,
             true,
+            false,
         )
         .unwrap() else {
             panic!("expected a Steam hand-off")
@@ -574,8 +577,16 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
     assert!(error.to_string().contains("could not verify"));
     assert!(launcher.urls.lock().unwrap().is_empty());
     assert!(game_wrap::take_pending(&ctx).is_none());
-    game_wrap::dispatch_launch_with(&ctx, &steam, LaunchPlatform::Linux, &launcher, false, true)
-        .unwrap();
+    game_wrap::dispatch_launch_with(
+        &ctx,
+        &steam,
+        LaunchPlatform::Linux,
+        &launcher,
+        false,
+        true,
+        false,
+    )
+    .unwrap();
     assert_eq!(*launcher.urls.lock().unwrap(), ["steam://rungameid/489830"]);
 }
 

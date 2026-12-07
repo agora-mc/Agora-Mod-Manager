@@ -329,11 +329,17 @@ impl Fixture {
     }
 
     fn pending(&self) {
+        self.pending_for(&self.instance_id, false);
+    }
+
+    /// A pending launch for one instance, with the player's answer about a running copy of the
+    /// game.
+    fn pending_for(&self, instance_id: &str, alongside: bool) {
         game_wrap::write_pending(
             &self.ctx,
             &game_wrap::PendingLaunch {
                 route: game_wrap::PendingRoute::Steam,
-                instance_id: self.instance_id.clone(),
+                instance_id: instance_id.to_string(),
                 game: game_id().as_str().to_string(),
                 created_unix_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -341,6 +347,7 @@ impl Fixture {
                     .as_millis() as i64,
                 plain: false,
                 without_mods: false,
+                alongside,
             },
         )
         .unwrap();
@@ -411,6 +418,81 @@ fn the_wrapper_uses_the_steam_prefix_for_a_pinned_direct_base() {
         matches!(error, WrapError::Prefix(ref reason)
         if reason.contains("compatdata/4242/pfx") && reason.contains("missing")),
         "{error}"
+    );
+}
+
+/// One live copy of a game at a time: the wrapper refuses to play a second instance of a game that
+/// another instance is running, prints the refusal and records it in the wrap log. A pending launch
+/// that carries the player's `--alongside` answer lets it through.
+#[test]
+fn the_wrapper_refuses_a_second_instance_of_a_running_game() {
+    let _serial = serial();
+    let fixture = Fixture::new();
+    let definition = test_definition();
+    let copy = agora_core::game_instance::clone_instance(
+        &fixture.ctx,
+        &fixture.instance_id,
+        "Wrap Test Two",
+        &definition,
+        agora_core::game_instance::CloneOptions { copy_saves: false },
+    )
+    .expect("clone the instance");
+
+    // The first copy's game is running: a session this process owns gives the same answer a live
+    // launch does, without starting a game.
+    let conn = agora_core::db::local_state_connection(&fixture.ctx.paths.local_state_db()).unwrap();
+    agora_core::session_ledger::begin(
+        &conn,
+        &fixture.instance_id,
+        "2026-01-01T00:00:00Z",
+        &agora_core::session_ledger::LaunchManifest::default(),
+        agora_core::session_ledger::Owner::current(),
+    )
+    .unwrap();
+
+    std::env::set_var("SteamAppId", "4242");
+    let host = QuickJsHost::new();
+    let live = fixture.live(&[], &[], &host);
+
+    fixture.pending_for(&copy.instance_id, false);
+    let error = game_wrap::wrap(&fixture.ctx, &live, &["/bin/false".into()]).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WrapError::Instance(
+                agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+            )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.code().map(|code| code.as_str()),
+        Some("ERR_INSTANCE_RUNNING"),
+        "the refusal keeps the launch's class"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("Wrap Test") && message.contains("--alongside"),
+        "the refusal names the running instance and its override: {message}"
+    );
+    let logged = agora_core::wrap_log::entries(&fixture.ctx.paths.wrap_log_path(), 1);
+    let text = &logged.last().expect("the refusal is in the wrap log").text;
+    assert!(
+        text.contains("already running as Wrap Test"),
+        "the wrap log carries the refusal: {text}"
+    );
+
+    // The player's answer was recorded with the launch, so the wrapper honours it.
+    fixture.pending_for(&copy.instance_id, true);
+    let answered = game_wrap::wrap(&fixture.ctx, &live, &["/bin/false".into()]);
+    assert!(
+        !matches!(
+            answered,
+            Err(WrapError::Instance(
+                agora_core::game_instance::InstanceError::AnotherInstanceRunning { .. }
+            ))
+        ),
+        "--alongside must let the wrapper play the second copy: {answered:?}"
     );
 }
 
@@ -598,6 +680,7 @@ fn external_wrapper_claims_a_pending_launch_and_uses_its_prefix() {
             &fixture.ctx,
             &fixture.instance_id,
             game_wrap::LaunchPlatform::Linux,
+            false,
             false,
         )
         .unwrap();
