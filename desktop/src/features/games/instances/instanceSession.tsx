@@ -52,6 +52,8 @@ export interface InstanceSession {
   reply: LaunchReply | null;
   actionError: string | null;
   canLaunchWithoutMods: boolean;
+  /** The launch stopped on a folder inside the instance that points somewhere else. */
+  canSkipRedirected: boolean;
   launchAnyway: boolean;
   setLaunchAnyway: (value: boolean) => void;
   /** Read the instance and run its checks again, keeping the last answer on screen meanwhile. */
@@ -101,6 +103,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
   const runningTools = launchState.runningTools;
   const actionError = ownError ?? launchState.error;
   const canLaunchWithoutMods = ownError === null && launchState.canLaunchWithoutMods;
+  const canSkipRedirected = ownError === null && launchState.canSkipRedirected;
   const [launchAnyway, setLaunchAnyway] = useState(false);
   // An answer that arrives after the user moved to another instance is remembered, not shown.
   const shownId = useRef(instanceId);
@@ -256,6 +259,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     reply,
     actionError,
     canLaunchWithoutMods,
+    canSkipRedirected,
     launchAnyway,
     setLaunchAnyway,
     reload,
@@ -264,7 +268,7 @@ export function InstanceSessionProvider({ instanceId, children }: { instanceId: 
     launch,
     answerFallback,
     dismissReply,
-  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, canLaunchWithoutMods, launchAnyway, reload, refreshDetail, changeDeployment, launch, answerFallback, dismissReply]);
+  }), [instanceId, page, busy, launchStartedAt, runningTool, runningTools, reply, actionError, canLaunchWithoutMods, canSkipRedirected, launchAnyway, reload, refreshDetail, changeDeployment, launch, answerFallback, dismissReply]);
 
   return <InstanceSessionContext.Provider value={session}>{children}</InstanceSessionContext.Provider>;
 }

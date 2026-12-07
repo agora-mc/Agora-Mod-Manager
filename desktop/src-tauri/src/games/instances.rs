@@ -476,6 +476,7 @@ pub struct InstanceLaunchRequest {
     launch_anyway: bool,
     deployment: Option<String>,
     skip_before_launch: Option<bool>,
+    skip_redirected: Option<bool>,
     before_launch: Option<std::collections::BTreeMap<String, String>>,
     via_launcher: Option<bool>,
     without_mods: Option<bool>,
@@ -526,6 +527,7 @@ pub async fn games_instance_launch(
                 launch_anyway: options.launch_anyway,
                 deployment,
                 before_launch,
+                redirects: super::parity::redirects(options.skip_redirected.unwrap_or(false)),
                 ..Default::default()
             },
             options.via_launcher.unwrap_or(false),
@@ -1627,12 +1629,7 @@ pub fn map_error(error: InstanceError) -> GamesError {
             format!("An instance called '{id}' already exists."),
         ),
         InstanceError::Trash { code, message } => GamesError::new(code, message),
-        InstanceError::Deploy(agora_core::game_deploy::DeployError::UnreadableBaseManifest(
-            detail,
-        )) => GamesError::new(
-            INSTANCE_BASE_UNREADABLE,
-            format!("Agora cannot read this instance's base record: {detail}"),
-        ),
+        InstanceError::Deploy(error) => super::content::deploy_error(error),
         InstanceError::MinecraftInstance(id) => GamesError::new(
             MINECRAFT_INSTANCE,
             format!("'{id}' is a Minecraft instance. Manage it under My Instances."),

@@ -225,6 +225,50 @@ fn swap_one_file(h: &TestHarness, def: &GameDefinition, instance: &str, ctx: &Co
     record_process(ctx, &def.id, &StoreId::steam(), dead_process()).unwrap();
 }
 
+#[test]
+fn swap_backs_up_a_user_file_that_appears_after_the_absence_check() {
+    let h = TestHarness::new();
+    let def = all_stores_definition();
+    let ctx = h.ctx.clone().with_games(skyrim_registry(&def));
+    let store = StoreId::steam();
+    let real = h.plugins();
+    put(
+        &h.instance_dir("instance-a").join("user/Plugins.txt"),
+        "Instance copy\n",
+    );
+    let journal_path = journal_path(&ctx);
+    let journal_writes = Arc::new(AtomicUsize::new(0));
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    ctx.test_seams.set_write_fault_hook(Some(Arc::new({
+        let real = real.clone();
+        let arrivals = arrivals.clone();
+        move |path| {
+            // The second write records the absent-file intent, just before publish.
+            if path == journal_path && journal_writes.fetch_add(1, Ordering::SeqCst) == 1 {
+                assert!(!real.exists());
+                put(&real, "Cloud copy\n");
+                arrivals.fetch_add(1, Ordering::SeqCst);
+            }
+            false
+        }
+    })));
+    swap_in(&ctx, "instance-a", &def, &store, &h.running_from).unwrap();
+    ctx.test_seams.clear_write_fault_hook();
+    assert_eq!(arrivals.load(Ordering::SeqCst), 1);
+    assert_eq!(read(&real), "Instance copy\n");
+    let journal = journal_value(&ctx);
+    let file = &journal["files"][0];
+    assert_eq!(file["existed"], true);
+    assert_eq!(file["created"], false);
+    assert_eq!(
+        read(Path::new(file["backup_path"].as_str().unwrap())),
+        "Cloud copy\n"
+    );
+    record_process(&ctx, &def.id, &store, dead_process()).unwrap();
+    restore(&ctx, &def, &store).unwrap();
+    assert_eq!(read(&real), "Cloud copy\n");
+}
+
 fn journal_path(ctx: &CoreContext) -> PathBuf {
     ctx.paths.user_files_journal_path("skyrim-se", "steam")
 }

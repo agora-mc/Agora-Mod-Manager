@@ -82,11 +82,15 @@ pub struct DeployedInstance {
 
 /// Deploy the instance's game folder now, without launching (`agora games instance deploy`).
 /// `mode` is automatic, virtual, links or copies; automatic uses the mode a launch would.
+/// `skip_redirected` is the person's answer to a folder inside the instance that points somewhere
+/// else: leave those files alone and name them, rather than refusing (the CLI's
+/// `--skip-redirected`).
 #[tauri::command]
 pub async fn games_instance_deploy(
     app: tauri::AppHandle,
     instance_id: String,
     mode: Option<String>,
+    skip_redirected: Option<bool>,
 ) -> Result<DeployedInstance, GamesError> {
     blocking(move || {
         let ctx = crate::core_context(&app)?;
@@ -105,8 +109,15 @@ pub async fn games_instance_deploy(
         .map_err(core_error)?;
         agora_core::instance_runtime::ensure_game_not_running(&ctx, &instance_id, "redeploying it")
             .map_err(core_error)?;
-        let outcome =
-            game_deploy::deploy(&ctx, &instance_id, &definition, mode).map_err(core_error)?;
+        let outcome = game_deploy::deploy_while_running(
+            &ctx,
+            &instance_id,
+            &definition,
+            mode,
+            false,
+            redirects(skip_redirected.unwrap_or(false)),
+        )
+        .map_err(super::content::deploy_error)?;
         Ok(DeployedInstance {
             mode: mode.to_string(),
             outcome,
@@ -116,17 +127,34 @@ pub async fn games_instance_deploy(
 }
 
 /// Take the deployed game folder down, keeping what the game wrote (`agora games instance
-/// undeploy`).
+/// undeploy`). `skip_redirected` answers a folder that points somewhere else the way
+/// `--skip-redirected` does: those files are left alone and named.
 #[tauri::command]
 pub async fn games_instance_undeploy(
     app: tauri::AppHandle,
     instance_id: String,
+    skip_redirected: Option<bool>,
 ) -> Result<game_deploy::HarvestReport, GamesError> {
     blocking(move || {
         let ctx = crate::core_context(&app)?;
-        game_deploy::undeploy(&ctx, &instance_id).map_err(core_error)
+        game_deploy::undeploy_while_running(
+            &ctx,
+            &instance_id,
+            false,
+            redirects(skip_redirected.unwrap_or(false)),
+        )
+        .map_err(super::content::deploy_error)
     })
     .await
+}
+
+/// The person's answer to a folder inside the instance that points somewhere else.
+pub(super) fn redirects(skip_redirected: bool) -> game_deploy::RedirectedFolders {
+    if skip_redirected {
+        game_deploy::RedirectedFolders::Skip
+    } else {
+        game_deploy::RedirectedFolders::Refuse
+    }
 }
 
 /// Deploy one content item from the instance's own copies of its files, or go back to shared

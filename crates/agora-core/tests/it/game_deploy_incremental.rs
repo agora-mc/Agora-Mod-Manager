@@ -571,6 +571,14 @@ fn a_game_edit_and_a_game_deletion_in_the_farm_survive_an_update_in_place() {
 
     // In each farm the game edits a copied file, deletes a linked one, and replaces another linked
     // one with a file of its own. Then the plan changes.
+    let record = read_record(&deployment_folder(&f, &f.x));
+    let replaced = record
+        .files
+        .iter()
+        .find(|file| file.path.as_str() == "Data/a/two.txt")
+        .unwrap();
+    assert_eq!(replaced.placement, Placement::Link);
+    let store_file = agora_core::game_deploy::source_path(&f.ctx, &replaced.source);
     both(&f, |ctx, id| {
         let game = deployment_dir(ctx, id).unwrap().unwrap();
         std::fs::write(game.join("writeable_base.txt"), b"edited by the game").unwrap();
@@ -594,8 +602,15 @@ fn a_game_edit_and_a_game_deletion_in_the_farm_survive_an_update_in_place() {
         b"edited by the game"
     );
     assert!(!game_dir(&f, &f.x).join("Data/a/one.txt").exists());
-    // A linked file the game replaced is put back as the content it links to, as a rebuild does.
-    assert_eq!(farm_bytes(&f, &f.x, "Data/a/two.txt"), b"a2");
+    assert_eq!(
+        farm_bytes(&f, &f.x, "Data/a/two.txt"),
+        b"replaced by the game"
+    );
+    assert_eq!(
+        std::fs::read(writable.join("Data/a/two.txt")).unwrap(),
+        b"replaced by the game"
+    );
+    assert_eq!(std::fs::read(store_file).unwrap(), b"a2");
 }
 
 #[test]

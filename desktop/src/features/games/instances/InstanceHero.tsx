@@ -27,6 +27,7 @@ import {
   type ReadinessView,
 } from '@/components/instance-kit';
 import { gamesErrorMessage, openGameInstanceFolder, type DeploymentMode, type InstanceCheck, type LaunchReply } from './api';
+import { REDIRECTED_SENTENCE } from './DeploymentActions';
 import { checkHeadline, deploymentLabel, elapsedText, fallbackTradeoffs } from './instanceText';
 import { createdOn, playedWhen } from './instanceDates';
 import { gameKitCapabilities, GameInstanceTile, InstanceChips } from './instanceIdentity';
@@ -227,6 +228,19 @@ export function InstanceHero({ onShowChecks }: { onShowChecks: () => void }) {
                 <Button type="button" variant="outline" disabled={busy !== null || detail.running} onClick={() => void session.launch(undefined, { withoutMods: true })}>
                   Launch without mods
                 </Button>
+              )}
+              {session.canSkipRedirected && (
+                <div className="space-y-1" data-testid="skip-redirected">
+                  <p>{REDIRECTED_SENTENCE}</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy !== null || detail.running}
+                    onClick={() => void session.launch(undefined, { skipRedirected: true })}
+                  >
+                    Skip those files
+                  </Button>
+                </div>
               )}
             </div>
           )}

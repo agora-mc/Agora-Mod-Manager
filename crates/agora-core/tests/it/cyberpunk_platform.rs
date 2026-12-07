@@ -269,6 +269,7 @@ fn prepare(h: &Harness, instance: &str) -> Result<PreparedLaunch, game_instance:
             deployment: None,
             on_vfs_failure: VfsFailure::FallBack,
             before_launch: BeforeLaunchChoice::Run,
+            redirects: Default::default(),
         },
         &DiscoveryReport::default,
         &StagingLauncher,

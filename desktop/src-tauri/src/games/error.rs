@@ -16,6 +16,10 @@ pub const NO_INSTALL: &str = "no_install";
 /// Both a game file and the instance copy changed: the only conflict an explicit restore may
 /// override. The frontend branches on this code, never on the message.
 pub const USER_FILES_CONFLICT: &str = "user_files_conflict";
+/// A deploy, undeploy or launch stopped because a folder inside the instance or its deployed farm
+/// points somewhere else. The page offers the answer that leaves those files alone (the core's
+/// `RedirectedFolders::Skip`); `details.path` and `details.link` name the folder.
+pub const REDIRECTED_FOLDER: &str = "redirected_folder";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
