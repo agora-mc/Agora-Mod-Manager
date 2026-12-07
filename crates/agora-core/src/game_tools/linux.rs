@@ -18,6 +18,7 @@ pub(super) fn run(
     declared: &LaunchRecipe,
     cancel: &CancellationToken,
     scope_item: Option<&str>,
+    scale: ToolScale,
 ) -> Result<RunOutcome, ToolError> {
     let instance_id = guard.instance_id();
     let build = tool.linux_build.as_ref().ok_or_else(|| {
@@ -52,6 +53,11 @@ pub(super) fn run(
     }
     let _prefix_lock = crate::game_wrap::lock_proton_prefix(ctx, &prefix)
         .map_err(|error| ToolError::Other(error.to_string()))?;
+    dpi::recover_prefix(ctx, instance_id, &prefix, None).map_err(|message| {
+        dpi::log(ctx, &message);
+        ToolError::Other(message)
+    })?;
+    let percent = scale.resolve(ctx)?;
     let z_drive = prefix.join("dosdevices/z:");
     let z_root = std::fs::canonicalize(&z_drive).map_err(|error| {
         ToolError::Invalid(format!(
@@ -145,7 +151,7 @@ pub(super) fn run(
         std::fs::copy(&mount.instance_copy, &copy)?;
         mount.instance_copy = copy;
     }
-    let environment = tool_environment(std::env::vars_os(), &runner, &staging);
+    let environment = tool_environment(std::env::vars_os(), &runner, Some(&staging));
     let request = ViewRequest {
         redirects: crate::game_deploy::RedirectedFolders::Refuse,
         instance_id: instance_id.into(),
@@ -158,23 +164,36 @@ pub(super) fn run(
         },
         per_user_files: mounts,
     };
-    let viewed = linux_view::run_tool_view(ctx, &request, &farm, &writable, &upper, &work)
-        .map_err(|error| ToolError::Other(error.to_string()))?;
-    let ran = match viewed {
-        ViewOutcome::Ran(ran) => ran,
-        ViewOutcome::SteppedDown(step) => return Err(ToolError::Other(step.reason)),
+    let (result, dpi_warning) = dpi::with_scale(
+        &dpi::journal_path(ctx, instance_id).map_err(ToolError::Other)?,
+        &prefix,
+        percent,
+        dpi::runner(&runner, install),
+        || {
+            linux_view::run_tool_view(ctx, &request, &farm, &writable, &upper, &work)
+                .map_err(|error| ToolError::Other(error.to_string()))
+                .and_then(|viewed| match viewed {
+                    ViewOutcome::Ran(ran) => Ok(ran),
+                    ViewOutcome::SteppedDown(step) => Err(ToolError::Other(step.reason)),
+                })
+        },
+        |message| dpi::log(ctx, message),
+    )?;
+    let report_error = |error: ToolError| match &dpi_warning {
+        Some(warning) => ToolError::Other(format!("{error}\n{warning}")),
+        None => error,
     };
     let exit = TreeExit {
-        code: ran.status.code(),
+        code: result.status.code(),
         cancelled: cancel.is_cancelled(),
         output: game_launch::CapturedOutput::default(),
     };
     // The output directory itself can be replaced by the process. Only admit regular files in
     // the original location, even on a failed build kept for diagnostics.
-    check_output_tree(&staging)?;
+    check_output_tree(&staging).map_err(report_error)?;
     let run = new_run_id();
     let dir = tool_dir(&instance_dir, tool.id.as_str());
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&dir).map_err(|error| report_error(error.into()))?;
     let settled = settle_run(
         ctx,
         instance_id,
@@ -186,8 +205,9 @@ pub(super) fn run(
         &run,
         &exit,
         mod_output,
-    )?;
-    Ok(outcome(
+    )
+    .map_err(report_error)?;
+    let mut outcome = outcome(
         &tool.id,
         tool,
         run,
@@ -195,16 +215,18 @@ pub(super) fn run(
         settled,
         CaptureMethod::LinuxView,
         None,
-    ))
+    );
+    outcome.dpi_warning = dpi_warning;
+    Ok(outcome)
 }
 
 /// The PATH a Linux tool build runs with: the standard system directories only.
 const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-fn tool_environment(
+pub(super) fn tool_environment(
     session: impl IntoIterator<Item = (OsString, OsString)>,
     runner: &wrap_log::ToolRunnerTemplate,
-    staging: &Path,
+    staging: Option<&Path>,
 ) -> Vec<(OsString, OsString)> {
     const SESSION_VARIABLES: &[&str] = &[
         "HOME",
@@ -244,10 +266,12 @@ fn tool_environment(
     );
     // Pressure-vessel needs to see the dedicated output even when Agora's data folder is outside
     // the normal home-directory mounts.
-    environment.insert(
-        "PRESSURE_VESSEL_FILESYSTEMS_RW".into(),
-        staging.as_os_str().into(),
-    );
+    if let Some(staging) = staging {
+        environment.insert(
+            "PRESSURE_VESSEL_FILESYSTEMS_RW".into(),
+            staging.as_os_str().into(),
+        );
+    }
     environment.into_iter().collect()
 }
 
@@ -425,7 +449,7 @@ mod tests {
             ]
             .map(|(key, value)| (key.into(), value.into())),
             &runner,
-            Path::new("/output"),
+            Some(Path::new("/output")),
         )
         .into_iter()
         .collect();

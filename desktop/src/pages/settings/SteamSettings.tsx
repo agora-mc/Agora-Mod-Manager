@@ -1,7 +1,58 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useId, useState } from 'react';
 import { Button } from '../../components/ui/button';
-import { formatError, pickDirectory } from '../../lib/tauri';
+import { formatError, getSetting, pickDirectory, setSetting } from '../../lib/tauri';
+
+const toolScaleKey = 'linux_windows_tool_scale';
+const toolScales = ['auto', '100', '125', '150', '175', '200'];
+
+function WindowsToolScale() {
+  const [scale, setScale] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getSetting(toolScaleKey).then((value) => {
+      if (!active) return;
+      if (typeof value !== 'string' || !toolScales.includes(value)) {
+        throw new Error('Agora could not read the Windows tool scale.');
+      }
+      setScale(value);
+    }).catch((error: unknown) => { if (active) setError(formatError(error)); });
+    return () => { active = false; };
+  }, []);
+
+  async function save(value: string) {
+    setSaving(true);
+    setError(null);
+    try {
+      await setSetting(toolScaleKey, value);
+      setScale(value);
+    } catch (error) {
+      setError(formatError(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="space-y-1">
+      <label className="flex flex-wrap items-center justify-between gap-2 text-sm">
+        Windows tool scale on Linux
+        <select className="rounded-md border border-border bg-background px-2 py-1"
+          value={scale ?? ''} disabled={scale === null || saving}
+          onChange={(event) => void save(event.target.value)}>
+          {scale === null && <option value="">{error ? 'Unavailable' : 'Loading…'}</option>}
+          {toolScales.map((value) => (
+            <option key={value} value={value}>{value === 'auto' ? 'Auto (follow the screen)' : `${value}%`}</option>
+          ))}
+        </select>
+      </label>
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    </div>
+  );
+}
 
 interface SteamRoot {
   path: string;
@@ -92,6 +143,7 @@ export function SteamSettings({ onChange }: { onChange?: () => void }) {
       <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void change()}>
         Connect Steam…
       </Button>
+      {navigator.platform.startsWith('Linux') && <WindowsToolScale />}
     </section>
   );
 }

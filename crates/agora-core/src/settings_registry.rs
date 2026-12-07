@@ -193,6 +193,12 @@ const REGISTRY: &[SettingDef] = &[
     bool_setting!("ambience.clear-background", false, false),
     bool_setting!("more_games_dismissed", false, false),
     enum_setting(
+        crate::game_tools::LINUX_TOOL_SCALE_SETTING,
+        &["auto", "100", "125", "150", "175", "200"],
+        "auto",
+        "auto",
+    ),
+    enum_setting(
         "launch_mode",
         &["direct", "delegation"],
         "delegation",

@@ -1119,6 +1119,13 @@ fn wrap_through(
     } else {
         None
     };
+    if let Some(prefix) = prefix.as_deref() {
+        if let Err(message) =
+            crate::game_tools::dpi::recover_prefix(ctx, &instance_id, prefix, tool_runner.as_ref())
+        {
+            report.say(message);
+        }
+    }
     let mounts = per_user_mounts(ctx, &instance_id, &definition, &store, prefix.as_deref())?;
     if route != PendingRoute::Steam && program.is_relative() {
         let local = cwd.join(&program);
@@ -1351,7 +1358,13 @@ fn save_tool_runner(
     runner: Option<&crate::wrap_log::ToolRunnerTemplate>,
     report: &mut WrapReport,
 ) {
-    if let Err(error) = crate::wrap_log::write_tool_runner(ctx, instance_id, runner) {
+    let saved = crate::game_tools::dpi::has_journal(ctx, instance_id).and_then(|pending| {
+        if pending {
+            return Ok(());
+        }
+        crate::wrap_log::write_tool_runner(ctx, instance_id, runner)
+    });
+    if let Err(error) = saved {
         report.say(format!(
             "Could not update this game's Proton command for tools: {error}"
         ));

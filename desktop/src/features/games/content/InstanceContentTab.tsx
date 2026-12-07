@@ -481,7 +481,8 @@ export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: Instan
       if (tool.inputs.length > 0) await saveGameToolInputs(instanceId, tool.toolId, values);
       const result = await runGameTool(instanceId, tool.toolId, 'auto', { itemId: item.itemId });
       if (result.status === 'finished') {
-        setNotice(`Ran ${tool.name} on ${item.name}.`);
+        const warning = result.outcome.dpiWarning;
+        setNotice(`Ran ${tool.name} on ${item.name}.${warning ? ` ${warning}` : ''}`);
         setToolTarget(null);
       } else if (result.status === 'vfsRefused') {
         setToolError(`${tool.name} could not start the usual way. Open the Tools tab and run it there, where Agora can offer another way.`);

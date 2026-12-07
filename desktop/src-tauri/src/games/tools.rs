@@ -156,6 +156,8 @@ pub struct RunReport {
     pub run: String,
     pub capture: CaptureMethod,
     pub capture_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi_warning: Option<String>,
     pub promoted: bool,
     pub current: Option<String>,
     pub previous: Option<String>,
@@ -542,6 +544,7 @@ fn run_report(outcome: &RunOutcome) -> RunReport {
         run: outcome.run.clone(),
         capture: outcome.capture,
         capture_reason: outcome.capture_reason.clone(),
+        dpi_warning: outcome.dpi_warning.clone(),
         promoted: outcome.promoted,
         current: outcome.current.clone(),
         previous: outcome.previous.clone(),
@@ -695,11 +698,13 @@ pub async fn games_tools_run(
     confirm_swap: bool,
     item_id: Option<String>,
     while_running: Option<bool>,
+    scale: Option<u16>,
 ) -> Result<RunResult, GamesError> {
     let tool = tool_id_of(&tool_id)?;
     let capture = parse_capture(&capture)?;
     require_named_refusal(refusal.as_deref())?;
     let while_running = while_running.unwrap_or(false);
+    let scale = scale.map_or(game_tools::ToolScale::Auto, game_tools::ToolScale::Screen);
     with_ctx(app, move |ctx| {
         let game = definition_of(&ctx, &instance_id)?;
         let cancel = CancellationToken::new();
@@ -715,6 +720,7 @@ pub async fn games_tools_run(
                 &SystemLauncher,
                 &cancel,
                 while_running,
+                scale,
             ),
             (None, Some(reason)) => game_tools::run_after_vfs_refusal_while_running(
                 &ctx,
@@ -738,6 +744,7 @@ pub async fn games_tools_run(
                 &SystemLauncher,
                 &cancel,
                 while_running,
+                scale,
             ),
         };
         run_reply(result)
@@ -1111,6 +1118,7 @@ mod tests {
             run: "0000000000001-abcd1234".into(),
             capture: CaptureMethod::Vfs,
             capture_reason: None,
+            dpi_warning: None,
             promoted,
             current: Some("2".into()),
             previous: Some("1".into()),

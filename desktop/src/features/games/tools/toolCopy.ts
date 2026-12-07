@@ -154,6 +154,9 @@ export function runHeadline(outcome: RunReport, runOnly = false): string {
 /** The lines under a finished run's headline: why it was discarded, where it was kept, what else it did. */
 export function runDetailLines(outcome: RunReport): string[] {
   const lines: string[] = [];
+  if (outcome.dpiWarning) {
+    lines.push(outcome.dpiWarning);
+  }
   if (!outcome.promoted && outcome.failure) {
     lines.push(`Why: ${outcome.failure}`);
   }

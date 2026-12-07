@@ -46,7 +46,11 @@ use crate::game_user_tools::UserTool;
 use crate::install_watch::{InstallChanges, InstallWatch};
 use crate::instance_runtime::{BusyCause, InstanceGuard, MayMutate};
 
+pub(crate) mod dpi;
 mod linux;
+
+pub const LINUX_TOOL_SCALE_SETTING: &str = "linux_windows_tool_scale";
+pub use dpi::ToolScale;
 
 /// Failed runs kept in `failed-<run>` folders, the newest first (MASTER_SPEC §26.9).
 pub const FAILED_RUNS_KEPT: usize = 3;
@@ -335,6 +339,9 @@ pub struct RunOutcome {
     /// Why the run was captured from links: the virtual file system's failure, or a request for
     /// links. `None` for a run captured under the virtual file system.
     pub capture_reason: Option<String>,
+    /// A temporary Wine DPI setting that could not be restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_warning: Option<String>,
     pub promoted: bool,
     /// The generation the output is now: the new one when promoted, else the one that was in effect.
     pub current: Option<String>,
@@ -2687,6 +2694,7 @@ pub fn run(
         launcher,
         cancel,
         false,
+        ToolScale::Auto,
     )
 }
 
@@ -2702,6 +2710,7 @@ pub fn run_while_running(
     launcher: &dyn Launcher,
     cancel: &CancellationToken,
     allow_while_running: bool,
+    scale: ToolScale,
 ) -> Result<RunOutcome, ToolError> {
     let guard = guard_for(ctx, instance_id, "tool-run", allow_while_running)?;
     run_locked(
@@ -2713,6 +2722,7 @@ pub fn run_while_running(
         swap_costs_acknowledged,
         launcher,
         cancel,
+        scale,
     )
 }
 
@@ -2727,6 +2737,7 @@ pub fn run_locked(
     swap_costs_acknowledged: bool,
     launcher: &dyn Launcher,
     cancel: &CancellationToken,
+    scale: ToolScale,
 ) -> Result<RunOutcome, ToolError> {
     let instance_id = guard.instance_id();
     let tool = as_installed(
@@ -2751,6 +2762,7 @@ pub fn run_locked(
         false,
         None,
         false,
+        scale,
     )
 }
 
@@ -2780,6 +2792,7 @@ pub fn run_for_item(
         launcher,
         cancel,
         false,
+        ToolScale::Auto,
     )
 }
 
@@ -2796,6 +2809,7 @@ pub fn run_for_item_while_running(
     launcher: &dyn Launcher,
     cancel: &CancellationToken,
     allow_while_running: bool,
+    scale: ToolScale,
 ) -> Result<RunOutcome, ToolError> {
     let guard = guard_for(ctx, instance_id, "tool-run", allow_while_running)?;
     run_for_item_locked(
@@ -2808,6 +2822,7 @@ pub fn run_for_item_while_running(
         swap_costs_acknowledged,
         launcher,
         cancel,
+        scale,
     )
 }
 
@@ -2823,6 +2838,7 @@ pub fn run_for_item_locked(
     swap_costs_acknowledged: bool,
     launcher: &dyn Launcher,
     cancel: &CancellationToken,
+    scale: ToolScale,
 ) -> Result<RunOutcome, ToolError> {
     let instance_id = guard.instance_id();
     let tool = as_installed(
@@ -2861,6 +2877,7 @@ pub fn run_for_item_locked(
         false,
         Some(item_id),
         false,
+        scale,
     )
 }
 
@@ -3002,6 +3019,7 @@ pub fn run_after_vfs_refusal_locked(
             false,
             None,
             false,
+            ToolScale::Auto,
         ),
         CaptureMode::Vfs | CaptureMode::Auto => Err(ToolError::Other(
             "only link capture or the full-copy swap can follow a refused virtual file system run"
@@ -3278,6 +3296,7 @@ fn run_user_inner(
                     move_aside,
                     None,
                     false,
+                    ToolScale::Auto,
                 );
             }
         }
@@ -3304,6 +3323,7 @@ fn run_user_inner(
         move_aside,
         None,
         true,
+        ToolScale::Auto,
     )
 }
 
@@ -3332,7 +3352,9 @@ fn run_inner(
     move_aside: bool,
     scope_item: Option<&str>,
     player_authored: bool,
+    scale: ToolScale,
 ) -> Result<RunOutcome, ToolError> {
+    scale.validate()?;
     let linux_view = capture.uses_linux_view(cfg!(target_os = "linux"))?;
     if capture == CaptureMode::Swap && !swap_costs_acknowledged {
         return Err(ToolError::SwapNotConfirmed);
@@ -3454,7 +3476,7 @@ fn run_inner(
             ));
         }
         return linux::run(
-            ctx, guard, definition, tool, &base, &declared, cancel, scope_item,
+            ctx, guard, definition, tool, &base, &declared, cancel, scope_item, scale,
         );
     }
 
@@ -4566,6 +4588,7 @@ fn outcome(
         run,
         capture,
         capture_reason,
+        dpi_warning: None,
         promoted: settled.promoted,
         current: settled.current,
         previous: settled.previous,

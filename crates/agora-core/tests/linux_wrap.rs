@@ -959,9 +959,33 @@ test "$1" = waitforexitandrun
 shift
 case "$1" in
   */Game.bin) exit 0 ;;
+  *\\reg.exe)
+    dpi="$STEAM_COMPAT_DATA_PATH/pfx/fake-dpi"
+    trace="$STEAM_COMPAT_CLIENT_INSTALL_PATH/dpi-trace"
+    case "$2" in
+      query)
+        printf 'query\n' >> "$trace"
+        printf '\n%s\n' "$3"
+        if test -f "$dpi"; then printf '    LogPixels    REG_DWORD    %s\n' "$(cat "$dpi")"; fi
+        ;;
+      add)
+        printf 'add %s\n' "$9" >> "$trace"
+        printf '%s' "$9" > "$dpi"
+        ;;
+      delete)
+        printf 'delete\n' >> "$trace"
+        rm -f "$dpi"
+        ;;
+      *) exit 5 ;;
+    esac
+    exit 0
+    ;;
 esac
 root=${STEAM_COMPAT_INSTALL_PATH:?}
 evidence=${STEAM_COMPAT_CLIENT_INSTALL_PATH:?}/evidence
+if test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/dpi-trace"; then
+  printf 'tool\n' >> "$STEAM_COMPAT_CLIENT_INSTALL_PATH/dpi-trace"
+fi
 printf '%s\n' "$@" > "$evidence"
 printf '%s\n' "$SteamAppId" "$SteamGameId" "$STEAM_COMPAT_DATA_PATH" >> "$evidence"
 userfile="$STEAM_COMPAT_DATA_PATH/pfx/drive_c/users/steamuser/Documents/Saved Games/Wrap Test/config.txt"
@@ -1040,6 +1064,64 @@ if test -f "${STEAM_COMPAT_CLIENT_INSTALL_PATH}/fail"; then exit 7; fi
         }
         proton
     })
+}
+
+#[test]
+fn linux_tool_recovers_a_crashed_dpi_override_before_the_next_tool() {
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    if record_proton(&fixture, true).is_none() {
+        return;
+    }
+    let item = add_content_folder(
+        &fixture.ctx,
+        "Pandora",
+        &[(
+            "Data/Pandora Behaviour Engine+/Pandora Behaviour Engine+.exe",
+            b"fake tool",
+        )],
+    );
+    add_content(&fixture.ctx, &fixture.instance_id, &item, None, None).unwrap();
+
+    let journal = agora_core::wrap_log::last_launch_path(&fixture.ctx, &fixture.instance_id)
+        .unwrap()
+        .with_file_name("tool-dpi.json");
+    let dpi = fixture.prefix.join("fake-dpi");
+    let crash = || {
+        std::fs::write(&dpi, "144").unwrap();
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({
+                "prefix": fixture.prefix.canonicalize().unwrap(),
+                "original": { "Dword": 120 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let trace = fixture._tmp.path().join("Steam/dpi-trace");
+    crash();
+    let built = build_tool(&fixture, "pandora").unwrap();
+    assert!(built.promoted, "{built:?}");
+    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "add 120\ntool\n");
+    assert_eq!(std::fs::read_to_string(&dpi).unwrap(), "120");
+    assert!(!journal.exists());
+
+    crash();
+    let report = agora_core::startup_recovery::run_at_startup(&fixture.ctx);
+    assert!(
+        report
+            .actions
+            .iter()
+            .any(|line| line.contains("Restored Windows tool DPI")),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "add 120\ntool\nadd 120\n"
+    );
+    assert_eq!(std::fs::read_to_string(dpi).unwrap(), "120");
+    assert!(!journal.exists());
 }
 
 #[test]
