@@ -17,7 +17,7 @@
     "crates/agora-core/src/recovery.rs": 0,
     "crates/agora-core/src/recovery_report.rs": 0,
     "crates/agora-core/src/registry_bundle.rs": 7,
-    "crates/agora-core/src/registry_sync.rs": 43,
+    "crates/agora-core/src/registry_sync.rs": 38,
     "crates/agora-core/src/session_ledger.rs": 25,
     "crates/agora-core/src/snapshot.rs": 32,
     "crates/agora-core/src/startup_recovery.rs": 0,
