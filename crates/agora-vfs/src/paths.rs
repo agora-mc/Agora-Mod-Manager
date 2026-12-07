@@ -769,7 +769,13 @@ mod tests {
         }
         std::fs::write(upper.join("Data").join("mod.esp"), b"UPPER").unwrap();
         std::fs::write(lower.join("Data").join("mod.esp"), b"LOWER").unwrap();
-        let long = root.path().to_string_lossy().to_string();
+        let long = match unsafe { long_path(&root.path().to_string_lossy()) } {
+            Some(long) => long,
+            None => {
+                eprintln!("skipped: this volume gave no long form for the temp folder");
+                return;
+            }
+        };
         let short = unsafe { short_path(&long) }.expect("this path has a form");
         if agora_game_api::fold_path_case(&short) == agora_game_api::fold_path_case(&long) {
             eprintln!("skipped: this volume has no 8.3 form for {long}");
