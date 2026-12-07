@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use wasmtime::{
@@ -61,7 +61,9 @@ const EPOCH_TICK_MILLIS: u64 = 20;
 const MAX_CONCURRENT_COMPILES: usize = 2;
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
-static TICKER: OnceLock<()> = OnceLock::new();
+/// Whether the epoch ticker thread is running. A failed spawn leaves this
+/// false, so the next module call tries again.
+static TICKER_STARTED: Mutex<bool> = Mutex::new(false);
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 static COMPILE_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -418,7 +420,7 @@ async fn execute<S: StdinStream + 'static>(
     text_only: bool,
 ) -> Result<WasmRunResult, WasmError> {
     let engine = engine(data_root);
-    start_ticker(&engine);
+    start_ticker(&engine)?;
     let deadline = tokio::time::Instant::now() + remaining;
 
     // Wait for a compile slot inside the same deadline as the run. A call that
@@ -683,18 +685,46 @@ fn engine(data_root: &Path) -> Engine {
         .clone()
 }
 
+/// Make sure the epoch ticker is running, or say why it is not: a module run
+/// without it never reaches its deadline.
+fn start_ticker(engine: &Engine) -> Result<(), WasmError> {
+    let engine = engine.clone();
+    start_ticker_once(&TICKER_STARTED, move || spawn_ticker(&engine))
+}
+
+/// The bookkeeping behind [`start_ticker`], with the spawn injected so a test
+/// can see what a failure does. Only a successful spawn is recorded, so a
+/// failure here does not leave every later module without a deadline; the next
+/// call tries again.
+fn start_ticker_once(
+    started: &Mutex<bool>,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), WasmError> {
+    let mut started = started.lock().unwrap_or_else(|e| e.into_inner());
+    if *started {
+        return Ok(());
+    }
+    spawn().map_err(|e| {
+        WasmError::new(
+            "internal",
+            format!("the module deadline clock could not start: {e}"),
+        )
+    })?;
+    *started = true;
+    Ok(())
+}
+
 /// Epoch interruption needs something to advance the clock. One thread for the
 /// process is enough; it costs a sleep and an atomic add per tick.
-fn start_ticker(engine: &Engine) {
-    TICKER.get_or_init(|| {
-        let engine = engine.clone();
-        let _ = std::thread::Builder::new()
-            .name("agora-wasm-epoch".into())
-            .spawn(move || loop {
-                std::thread::sleep(EPOCH_TICK);
-                engine.increment_epoch();
-            });
-    });
+fn spawn_ticker(engine: &Engine) -> std::io::Result<()> {
+    let engine = engine.clone();
+    std::thread::Builder::new()
+        .name("agora-wasm-epoch".into())
+        .spawn(move || loop {
+            std::thread::sleep(EPOCH_TICK);
+            engine.increment_epoch();
+        })
+        .map(|_| ())
 }
 
 fn limits(raw: Option<RawLimits>) -> Result<(u64, Duration, StageLimits), WasmError> {
@@ -938,6 +968,32 @@ mod tests {
         assert!(!is_safe_relative("/x"));
         assert!(!is_safe_relative("a//b"));
         assert!(is_safe_relative("a/b.txt"));
+    }
+
+    /// A ticker thread that could not be spawned once must not be remembered as
+    /// started: that would silently leave every later module without a
+    /// deadline, with nothing left to fail on.
+    #[test]
+    fn a_ticker_that_could_not_start_is_not_recorded_as_started() {
+        let started = Mutex::new(false);
+        let error = start_ticker_once(&started, || Err(std::io::Error::other("no threads left")))
+            .expect_err("a ticker that never started must be reported");
+        assert_eq!(error.code, "internal", "{}", error.message);
+        assert!(
+            !*started.lock().unwrap_or_else(|e| e.into_inner()),
+            "a failed spawn must not mark the ticker started"
+        );
+
+        // The next module call tries again, and a running ticker is not
+        // started a second time.
+        let spawns = std::cell::Cell::new(0);
+        let spawn = || {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        };
+        start_ticker_once(&started, spawn).expect("the retry starts the ticker");
+        start_ticker_once(&started, spawn).expect("an already started ticker is fine");
+        assert_eq!(spawns.get(), 1, "the ticker must not be spawned twice");
     }
 
     /// A stdin that is open and never ready, like a pipe a writer holds.
