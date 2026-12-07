@@ -9732,9 +9732,15 @@ fn a_second_instance_of_one_game_is_refused_with_its_name_and_alongside_answers_
         answered_stderr.contains("the virtual file system could not start"),
         "the answered launch must reach the next step: {answered_stderr}"
     );
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     assert!(
         answered.status.success(),
         "the hand-off must arm: {answered_stderr}"
+    );
+    // macOS has no external-launcher route: the answered launch gets past the guard and stops at that.
+    #[cfg(target_os = "macos")]
+    assert!(
+        answered_stderr.contains("available on Linux"),
+        "the answered launch must reach the next step: {answered_stderr}"
     );
 }

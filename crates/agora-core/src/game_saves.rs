@@ -237,6 +237,21 @@ pub(crate) fn save_prefix(
         .map_err(|error| SavesError::Other(error.to_string()))
 }
 
+/// [`save_prefix`] only when the game declares a save location for this store. A game with none has
+/// nothing to resolve inside a prefix, and must answer "no save location" rather than fail on a
+/// prefix lookup it never needed.
+pub(crate) fn save_prefix_if_declared(
+    ctx: &Ctx,
+    instance_id: &str,
+    definition: &GameDefinition,
+    store: &StoreId,
+) -> Result<Option<PathBuf>, SavesError> {
+    if rule_for(definition, store).is_none() && definition.save_paths.is_empty() {
+        return Ok(None);
+    }
+    save_prefix(ctx, instance_id, store)
+}
+
 /// The folder the game reads and writes for this instance, without surveying its contents.
 pub fn in_use_folder(
     ctx: &Ctx,
@@ -250,7 +265,7 @@ pub fn in_use_folder(
         &store,
         instance_id,
         manifest.save_scope.as_deref(),
-        save_prefix(ctx, instance_id, &store)?,
+        save_prefix_if_declared(ctx, instance_id, definition, &store)?,
     )?;
     Ok(folders.in_use(manifest.saves)?.path.clone())
 }
@@ -731,7 +746,7 @@ pub fn status(
         &store,
         instance_id,
         manifest.save_scope.as_deref(),
-        save_prefix(ctx, instance_id, &store)?,
+        save_prefix_if_declared(ctx, instance_id, definition, &store)?,
     )?;
     let (in_use, other) = folders.surveys(manifest.saves)?;
     let (setting_file, setting, setting_value, setting_source) = if let Some(rule) = folders.ini {
@@ -850,7 +865,7 @@ pub(crate) fn set_choice_locked(
         store,
         instance_id,
         scope,
-        save_prefix(ctx, instance_id, store)?,
+        save_prefix_if_declared(ctx, instance_id, definition, store)?,
     )?;
     let (mut in_use, other) = folders.surveys(choice)?;
     if choice == SavesChoice::Own && create_folder {
