@@ -377,8 +377,16 @@ export async function setModIniValue(
   section: string,
   key: string,
   value: string | null,
+  whileRunning = false,
 ): Promise<IniContents> {
-  const reply = await invoke<unknown>('games_mod_ini_set', { instanceId, path, section, key, value });
+  const reply = await invoke<unknown>('games_mod_ini_set', {
+    instanceId,
+    path,
+    section,
+    key,
+    value,
+    whileRunning,
+  });
   return checkedReply('games_mod_ini_set', reply, isIniContents);
 }
 

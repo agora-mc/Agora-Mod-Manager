@@ -100,6 +100,7 @@ describe('the mod INI section', () => {
         section: 'Display',
         key: 'fGamma',
         value: '2.2',
+        whileRunning: false,
       }),
     );
     expect(await screen.findByRole('status')).toHaveTextContent("The mod's own file was not changed.");
@@ -293,8 +294,37 @@ describe('changing files while the game runs', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('This instance now keeps own saves.');
   });
 
-  it('leaves the change alone when the user says no', async () => {
-    replies.games_saves_set = () =>
+  it('asks before saving a mod INI key under a running game, then saves with the answer', async () => {
+    replies.games_mod_inis_list = () => [MOD_INI];
+    replies.games_mod_ini_get = () => CONTENTS;
+    replies.games_mod_ini_set = (args) => {
+      if (args.whileRunning === true) {
+        return { ...CONTENTS, source: 'override', entries: [{ section: 'Display', key: 'fGamma', value: '2.2' }] };
+      }
+      return Promise.reject({
+        code: 'session_running',
+        message: 'The Elder Scrolls V is running as instance inst-1; close it before changing an instance\u2019s INI files',
+      });
+    };
+    mountTab();
+    const panel = await screen.findByTestId('mod-ini-panel');
+    const value = await within(panel).findByRole('textbox', { name: 'Value of fGamma in [Display]' });
+    fireEvent.change(value, { target: { value: '2.2' } });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText('The game is running')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Change anyway' }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenLastCalledWith(
+        'games_mod_ini_set',
+        expect.objectContaining({ path: MOD_INI.path, key: 'fGamma', value: '2.2', whileRunning: true }),
+      ),
+    );
+    expect(await screen.findByRole('status')).toHaveTextContent("The mod's own file was not changed.");
+  });
+
+  it('leaves the change alone when the user says no', async () => {    replies.games_saves_set = () =>
       Promise.reject({ code: 'session_running', message: 'The Elder Scrolls V is running as instance inst-1' });
     mountTab();
     fireEvent.click(await screen.findByRole('button', { name: 'Use own saves' }));

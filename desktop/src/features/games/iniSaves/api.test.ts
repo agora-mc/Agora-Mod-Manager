@@ -251,6 +251,7 @@ describe('mod INI commands', () => {
       section: 'Display',
       key: 'fGamma',
       value: '2.2',
+      whileRunning: false,
     });
     invokeMock.mockResolvedValueOnce(contents);
     await setModIniValue('inst-1', modRow.path, 'Display', 'fGamma', null);

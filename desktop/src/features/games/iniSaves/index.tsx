@@ -688,8 +688,8 @@ function ModIniSection({ instanceId }: { instanceId: string }) {
     setError(null);
     setNotice(null);
     const movedGameCopy = activeRow.gameChanged;
-    try {
-      const updated = await setModIniValue(instanceId, activeRow.path, section, key, value);
+    const run = async (whileRunning: boolean) => {
+      const updated = await setModIniValue(instanceId, activeRow.path, section, key, value, whileRunning);
       setContents(updated);
       setState({
         status: 'loaded',
@@ -703,9 +703,26 @@ function ModIniSection({ instanceId }: { instanceId: string }) {
       } else {
         setNotice(`Saved ${key} in [${section}]. The mod's own file was not changed.${aside}`);
       }
+    };
+    try {
+      await run(false);
       return true;
     } catch (failure: unknown) {
-      setError(describeFailure(failure));
+      // A running game is the one refusal the user may override, as everywhere else in the app.
+      if (isSessionRunning(failure) && await confirm({
+        title: 'The game is running',
+        body: 'The game is running. Change it anyway? The game may overwrite this when it saves or exits.',
+        confirmLabel: 'Change anyway',
+      })) {
+        try {
+          await run(true);
+          return true;
+        } catch (retryFailure: unknown) {
+          setError(describeFailure(retryFailure));
+        }
+      } else {
+        setError(describeFailure(failure));
+      }
       return false;
     } finally {
       setBusy(false);

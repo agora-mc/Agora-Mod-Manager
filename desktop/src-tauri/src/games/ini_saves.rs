@@ -40,6 +40,19 @@ fn save_choice_failed(error: game_saves::SavesError) -> GamesError {
     }
 }
 
+/// [`session_running`] for a mod's INI file, which reports the same refusal as a lock error carrying
+/// core's `ERR_INSTANCE_RUNNING`.
+fn mod_ini_failed(error: game_mod_ini::ModIniError) -> GamesError {
+    let running = matches!(
+        &error,
+        game_mod_ini::ModIniError::Lock(inner) if inner.code() == "ERR_INSTANCE_RUNNING"
+    );
+    if running {
+        return GamesError::new(SESSION_RUNNING, error.to_string());
+    }
+    core_failed(error)
+}
+
 // ---------------------------------------------------------------------------
 // INI files
 // ---------------------------------------------------------------------------
@@ -332,7 +345,7 @@ pub async fn games_mod_ini_set(
                 while_running,
             ),
         }
-        .map_err(core_failed)?;
+        .map_err(mod_ini_failed)?;
         let read = game_mod_ini::read_mod_ini(&ctx, &instance_id, &path).map_err(core_failed)?;
         Ok(mod_ini_contents(read))
     })
@@ -726,6 +739,16 @@ mod tests {
         assert_eq!(choice.code, SESSION_RUNNING);
         let not_running = save_choice_failed(game_saves::SavesError::NotFound("gone".into()));
         assert_eq!(not_running.code, CORE_FAILED);
+
+        let mod_ini = mod_ini_failed(game_mod_ini::ModIniError::Lock(
+            agora_core::error::LauncherError::Generic {
+                code: "ERR_INSTANCE_RUNNING".into(),
+                message: "The game is running in 'inst-1'".into(),
+            },
+        ));
+        assert_eq!(mod_ini.code, SESSION_RUNNING);
+        let mod_ini_other = mod_ini_failed(game_mod_ini::ModIniError::Other("nope".into()));
+        assert_eq!(mod_ini_other.code, CORE_FAILED);
     }
 
     #[test]
