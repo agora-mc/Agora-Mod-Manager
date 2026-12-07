@@ -1262,7 +1262,7 @@ fn direct_plugin_store_warns_when_another_marker_cannot_be_read() {
     let hits = h
         .ctx
         .test_seams
-        .deny_store_marker_probe(h.install_dir.join("Galaxy64.dll"));
+        .deny_path_probe(h.install_dir.join("Galaxy64.dll"));
     let store = agora_core::game_plugins::instance_store(&h.ctx, &inst.instance_id).unwrap();
     assert!(
         hits.load(Ordering::Relaxed) > 0,

@@ -1639,87 +1639,30 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
     }
 }
 
-/// A hash of the readable database, keyed by the file identity it was computed
-/// from. The registry connection is opened `SQLITE_OPEN_READ_ONLY`, so the only
-/// writer is `ensure_database` itself (install/recovery) and the debug seed.
-/// Re-hashing a multi-megabyte catalog on every open is what this avoids.
+/// Make the readable `registry.db` match the signed header and return the exact bytes that were
+/// checked, so the caller opens the database those bytes hold rather than whatever the file
+/// contains a moment later.
 ///
-/// Process-global so every opener shares it. Move it into `Ctx` with the planned
-/// `Ctx` cleanup (MASTER_SPEC section 32.9 when that section lands).
-#[derive(Debug, Clone)]
-struct DatabaseHashMemo {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    sha256: String,
-}
-
-fn database_hash_memo() -> &'static Mutex<HashMap<PathBuf, DatabaseHashMemo>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, DatabaseHashMemo>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn remember_database_hash(path: &Path, sha256: &str) {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return;
-    };
-    if let Ok(mut memo) = database_hash_memo().lock() {
-        memo.insert(
-            path.to_path_buf(),
-            DatabaseHashMemo {
-                len: metadata.len(),
-                modified: metadata.modified().ok(),
-                sha256: sha256.to_ascii_lowercase(),
-            },
-        );
-    }
-}
-
-fn database_hash_memoized(path: &Path) -> std::io::Result<String> {
-    let metadata = std::fs::metadata(path)?;
-    if let Ok(memo) = database_hash_memo().lock() {
-        if let Some(entry) = memo.get(path) {
-            if entry.len == metadata.len() && entry.modified == metadata.modified().ok() {
-                return Ok(entry.sha256.clone());
-            }
-        }
-    }
-    let hash = sha256_file(path)?;
-    remember_database_hash(path, &hash);
-    Ok(hash)
-}
-
-fn sha256_file(path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-/// Make the readable `registry.db` match the signed header, extracting it from
-/// the bundle if it is missing or does not hash to the signed value.
+/// The database is hashed from the bytes this call returns. There is deliberately no cache keyed on
+/// the file's length and modification time: a different file with both unchanged would inherit the
+/// hash of the one it replaced, the signature check would pronounce it verified, and SQLite would
+/// then open it.
 fn ensure_database(
     app_data_dir: &Path,
     bundle_path: &Path,
     header: &CatalogHeader,
     payload: Option<&[u8]>,
     trust: &TrustSnapshot,
-) -> LauncherResult<()> {
+) -> LauncherResult<Vec<u8>> {
     let db_path =
         paths::registry_db_path(app_data_dir).map_err(|_| LauncherError::RegistryMissing)?;
-    if db_path.exists() {
-        if let Ok(hash) = database_hash_memoized(&db_path) {
-            if hash == header.db_sha256.to_ascii_lowercase() {
-                return Ok(());
-            }
-        }
+    let signed = header.db_sha256.to_ascii_lowercase();
+    match std::fs::read(&db_path) {
+        Ok(bytes) if hex::encode(Sha256::digest(&bytes)) == signed => return Ok(bytes),
+        // Anything else — a different database, a truncated one, or one this process may not read
+        // — is not the bytes the header names. An unreadable database is not an absent one, but it
+        // is not the signed one either: the extraction below writes it or fails and says why.
+        Ok(_) | Err(_) => {}
     }
     let owned_payload;
     let payload = match payload {
@@ -1744,8 +1687,7 @@ fn ensure_database(
         code: "ERR_REGISTRY_WRITE".into(),
         message: format!("Could not write the readable catalog: {error}."),
     })?;
-    remember_database_hash(&db_path, &header.db_sha256);
-    Ok(())
+    Ok(payload.to_vec())
 }
 
 /// Verify candidate bundle bytes and install them only when they are current,
@@ -2165,7 +2107,7 @@ fn verify_bundle_file(
 ) -> CachedRegistryIntegrity {
     match load_header(bundle_path, trust) {
         Ok(header) => match ensure_database(app_data_dir, bundle_path, &header, None, trust) {
-            Ok(()) => match below_floor(&header, app_data_dir, trust) {
+            Ok(_database) => match below_floor(&header, app_data_dir, trust) {
                 Ok(true) => CachedRegistryIntegrity::Stale(floor_stale_message()),
                 Ok(false) => {
                     if header.is_expired_at(Utc::now()) {
@@ -2442,13 +2384,18 @@ fn cached_catalog_summary_with_trust(
         // Readiness is not "a header verified": the readable database must be
         // present and be the bytes the header signed. A crash between the
         // bundle rename and extraction, or a swapped registry.db, must show as
-        // not ready rather than a catalog the desktop thinks it can use.
+        // not ready rather than a catalog the desktop thinks it can use. The
+        // bytes are hashed here, not a length and a timestamp: a replacement
+        // that keeps both would otherwise inherit the hash of the file it
+        // replaced.
         let db_path = paths::registry_db_path(app_data_dir).ok()?;
-        if !db_path.exists() {
-            return None;
-        }
-        let digest = database_hash_memoized(&db_path).ok()?;
-        if !digest.eq_ignore_ascii_case(&header.db_sha256) {
+        let bytes = match std::fs::read(&db_path) {
+            Ok(bytes) => bytes,
+            // A database that cannot be read is not the signed one, and not a
+            // catalog to report ready either.
+            Err(_) => return None,
+        };
+        if hex::encode(Sha256::digest(&bytes)) != header.db_sha256.to_ascii_lowercase() {
             return None;
         }
         return Some(CachedCatalogSummary {
@@ -2983,13 +2930,28 @@ fn open_bundle_once(
             message: floor_stale_message(),
         });
     }
-    ensure_database(app_data_dir, bundle_path, &header, None, trust)?;
+    // The bytes that were hash-checked are the ones opened, and the connection is asked to prove
+    // it: SQLite answers with the database it actually opened, so a file replaced between the hash
+    // and the open (by a download manager, a sync tool, another Agora) cannot be read as verified.
+    let database = ensure_database(app_data_dir, bundle_path, &header, None, trust)?;
     let db_path =
         paths::registry_db_path(app_data_dir).map_err(|_| LauncherError::RegistryMissing)?;
     let conn = db::registry_connection(&db_path).map_err(|error| LauncherError::Generic {
         code: "ERR_REGISTRY_UNREADABLE".into(),
         message: format!("The verified catalog could not be opened: {error}"),
     })?;
+    let opened = db::database_image(&conn).map_err(|error| LauncherError::Generic {
+        code: "ERR_REGISTRY_UNREADABLE".into(),
+        message: format!("The verified catalog could not be read back: {error}"),
+    })?;
+    if opened != database {
+        return Err(LauncherError::Generic {
+            code: "ERR_REGISTRY_UNREADABLE".into(),
+            message: "The readable catalog changed while it was being opened. Run `agora registry \
+                      sync` to write it again from the signed bundle; it was not used."
+                .into(),
+        });
+    }
     Ok(VerifiedRegistry {
         conn: Some(conn),
         freshness: RegistryFreshness::from_header(&header),
@@ -6114,6 +6076,81 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A readable database replaced by different bytes that keep its length and its modification
+    /// time is still not the database the signed header names. The open hashes the bytes it will
+    /// use, so it cannot inherit a hash taken from the file this one replaced, and it opens the
+    /// bytes it hashed rather than the file.
+    #[test]
+    fn a_replaced_database_with_the_same_length_and_time_is_not_opened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = test_key(65);
+        let payload = sample_db();
+        let header = fresh_header(&key, &payload);
+        write_bundle(dir.path(), "registry.bundle", &key, &header, &payload);
+
+        // The first open verifies the payload and extracts it.
+        drop(open_verified_registry_with_key(dir.path(), &test_public(&key)).unwrap());
+        replace_database_with_a_forgery(dir.path(), &header);
+
+        let registry = open_verified_registry_with_key(dir.path(), &test_public(&key)).unwrap();
+        let built_at: String = registry
+            .connection()
+            .query_row(
+                "SELECT value_json FROM system_config WHERE key = 'built_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            built_at.contains("2026-11-16T12:00:00"),
+            "the replaced database was opened: {built_at}"
+        );
+        assert_eq!(
+            fs::read(paths::registry_db_path(dir.path()).unwrap()).unwrap(),
+            payload,
+            "the readable database is the signed bytes again"
+        );
+    }
+
+    /// The same replacement must not be reported as a catalog ready to use either: the readiness
+    /// check is a trust decision about the readable database, not about its file identity.
+    #[test]
+    fn a_replaced_database_with_the_same_length_and_time_is_not_reported_ready() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = test_key(66);
+        let trust = RegistryTrust::with_key(test_public(&key));
+        let payload = sample_db();
+        let header = fresh_header(&key, &payload);
+        write_bundle(dir.path(), "registry.bundle", &key, &header, &payload);
+        drop(open_verified_registry_with_key(dir.path(), &test_public(&key)).unwrap());
+
+        replace_database_with_a_forgery(dir.path(), &header);
+
+        let snapshot = TrustSnapshot::load(dir.path(), &trust).unwrap();
+        assert!(
+            cached_catalog_summary_with_trust(dir.path(), &snapshot).is_none(),
+            "a database that is not the signed bytes was reported ready"
+        );
+    }
+
+    /// Overwrite the readable database with a different catalog of the same length, then give it
+    /// back its old modification time: the file identity a hash cache would key on is unchanged.
+    fn replace_database_with_a_forgery(app_data_dir: &Path, header: &CatalogHeader) {
+        let db_path = paths::registry_db_path(app_data_dir).unwrap();
+        let before = fs::metadata(&db_path).unwrap();
+        let forged = sample_db_with_built_at("2026-11-16T13:00:00+00:00");
+        assert_eq!(
+            forged.len() as u64,
+            header.db_len,
+            "the forgery must keep the length the hash cache keys on"
+        );
+        fs::write(&db_path, &forged).unwrap();
+        let file = fs::File::options().write(true).open(&db_path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        assert_eq!(fs::metadata(&db_path).unwrap().len(), before.len());
     }
 
     /// A new key introduced by a certificate signed by an old trusted key is

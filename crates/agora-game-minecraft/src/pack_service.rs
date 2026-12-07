@@ -217,7 +217,7 @@ impl PackService {
         accept_changed: bool,
         allow_unverified: bool,
     ) -> LauncherResult<ReviewedPackPlan> {
-        if let Some(item) = crate::providers::install::catalog_provider_pack_entry(&self.ctx, id) {
+        if let Some(item) = crate::providers::install::catalog_provider_pack_entry(&self.ctx, id)? {
             if let CatalogSelection::Release(release) = &selection {
                 return Err(error(format!(
                     "'{}' is pinned to one version by the curators, so it has no release '{release}' to choose.",

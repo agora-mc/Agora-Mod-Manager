@@ -53,7 +53,7 @@ struct Seams {
     write_fault_hits: AtomicUsize,
     plan_calls: AtomicUsize,
     #[cfg(debug_assertions)]
-    store_marker_denial: Mutex<Option<(PathBuf, Arc<AtomicUsize>)>>,
+    path_denial: Mutex<Option<(PathBuf, Arc<AtomicUsize>)>>,
     update_fault: Mutex<Option<usize>>,
     update_fault_armed: AtomicBool,
     update_stops: AtomicUsize,
@@ -85,6 +85,13 @@ struct Seams {
     process_view_hits: AtomicUsize,
     /// The grace period an object collection gives a newly written object.
     object_grace: Mutex<Option<std::time::Duration>>,
+    /// Between a manual catalog install reading and checking the player's chosen file and the
+    /// content store reading the archive: the window in which a download manager, a browser or a
+    /// sync tool replaces the file.
+    #[cfg(debug_assertions)]
+    catalog_file_checked: Mutex<Option<CatalogFileCheckedHook>>,
+    #[cfg(debug_assertions)]
+    catalog_file_checked_hits: AtomicUsize,
     /// Ubuntu's AppArmor restriction on unprivileged user namespaces, when a test stands in for it.
     apparmor_userns_restriction: Mutex<Option<bool>>,
     apparmor_userns_restriction_hits: AtomicUsize,
@@ -103,16 +110,21 @@ struct Seams {
 }
 
 impl TestSeams {
+    /// Make [`probe_path`](Self::probe_path) report "could not tell" for one path, so every
+    /// reader that must not turn an error into "nothing there" (MASTER_SPEC §32.13) can be tested
+    /// against a permission denial or a sharing violation. The returned counter says whether the
+    /// production code asked about that path at all.
     #[cfg(debug_assertions)]
-    pub fn deny_store_marker_probe(&self, path: PathBuf) -> Arc<AtomicUsize> {
+    pub fn deny_path_probe(&self, path: PathBuf) -> Arc<AtomicUsize> {
         let hits = Arc::new(AtomicUsize::new(0));
-        *slot(&self.0.store_marker_denial) = Some((path, hits.clone()));
+        *slot(&self.0.path_denial) = Some((path, hits.clone()));
         hits
     }
 
-    pub(crate) fn probe_store_marker(&self, path: &Path) -> agora_game_api::probe::Probe {
+    /// What the operating system says is at `path`, without an error becoming "nothing there".
+    pub(crate) fn probe_path(&self, path: &Path) -> agora_game_api::probe::Probe {
         #[cfg(debug_assertions)]
-        if let Some((denied, hits)) = slot(&self.0.store_marker_denial).as_ref() {
+        if let Some((denied, hits)) = slot(&self.0.path_denial).as_ref() {
             if crate::game_user_files::paths_eq_exact(path, denied) {
                 hits.fetch_add(1, Ordering::Relaxed);
                 return agora_game_api::probe::Probe::CantTell(
@@ -152,6 +164,41 @@ impl TestSeams {
 }
 
 type ObjectCollectionHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(debug_assertions)]
+type CatalogFileCheckedHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(debug_assertions)]
+impl TestSeams {
+    /// Stand in for the moment after a manual catalog install has read and checked the player's
+    /// chosen file, before anything imports it: a test replaces or rewrites the file there.
+    pub fn set_catalog_file_checked(&self, hook: CatalogFileCheckedHook) {
+        *slot(&self.0.catalog_file_checked) = Some(hook);
+    }
+
+    /// How many times the hook above was reached.
+    pub fn catalog_file_checked_hits(&self) -> usize {
+        self.0.catalog_file_checked_hits.load(Ordering::Relaxed)
+    }
+}
+
+impl TestSeams {
+    /// Say the player's chosen file has been read and checked, before the import reads anything.
+    pub(crate) fn catalog_file_checked(&self, file: &Path) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = slot(&self.0.catalog_file_checked).clone();
+            if let Some(hook) = hook {
+                self.0
+                    .catalog_file_checked_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                hook(file);
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = file;
+    }
+}
 
 #[cfg(test)]
 type SnapshotMigrationUnlinkHook = Arc<dyn Fn(&Path) + Send + Sync>;

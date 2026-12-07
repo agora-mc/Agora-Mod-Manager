@@ -3280,6 +3280,71 @@ async fn a_curator_pin_is_checked_and_a_different_pin_stops_the_install() {
     assert!(hash.basis.contains("curator's pin"), "{}", hash.basis);
 }
 
+/// The player's file is read and checked once; the import reads a copy of those very bytes. A
+/// download manager, a browser or a sync tool that replaces the file between the curator's check
+/// and the content store's read cannot get unchecked bytes stored.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_chosen_file_replaced_after_the_check_is_not_what_is_imported() {
+    let f = fixture(None, false);
+    let instance = f.instance("manual-replaced");
+    let (_dir, file) = chosen_file("Manual-1.0-1700000000.zip");
+    let bytes = std::fs::read(&file).unwrap();
+    let pin = SourcePin {
+        tag: String::new(),
+        asset: "Manual-1.0-1700000000.zip".into(),
+        sha256: sha256_hex(&bytes),
+    };
+
+    // What something else leaves behind under the same name while the install is under way.
+    let replacement = zip_bytes(&[("Replaced.esp", b"never checked")]);
+    f.ctx
+        .test_seams
+        .set_catalog_file_checked(Arc::new(move |checked: &std::path::Path| {
+            std::fs::write(checked, &replacement).unwrap();
+        }));
+
+    let report = run_file(
+        &f,
+        &manual_entry("Manual-*-*.zip", vec![pin]),
+        &instance.instance_id,
+        &file,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        f.ctx.test_seams.catalog_file_checked_hits() > 0,
+        "the window between the check and the import must have been reached"
+    );
+
+    let InstallState::Placed {
+        content_item_id, ..
+    } = &report.state
+    else {
+        panic!("expected a placed install, got {:?}", report.state);
+    };
+    let item = f
+        .content_items()
+        .into_iter()
+        .find(|item| &item.item_id == content_item_id)
+        .expect("the stored item");
+    let stored: Vec<String> = item
+        .files
+        .iter()
+        .map(|file| file.path.as_str().to_string())
+        .collect();
+    assert!(
+        stored.iter().any(|path| path.contains("CrashLogger.esp")),
+        "the checked file's own files were stored: {stored:?}"
+    );
+    assert!(
+        !stored.iter().any(|path| path.contains("Replaced")),
+        "the replacement was imported: {stored:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_manual_link_dry_run_names_the_page_without_touching_anything() {
     let f = fixture(None, false);

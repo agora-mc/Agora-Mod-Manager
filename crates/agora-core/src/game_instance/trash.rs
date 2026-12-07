@@ -691,12 +691,15 @@ fn tidy_entry(root: &Path, entry_id: &str) {
 /// * a restore cut off after the move leaves the folder in place and no row; it is finished;
 /// * a restore cut off before the move is called off.
 ///
-/// Returns what it did, for the startup recovery report; `None` when there was nothing to do.
+/// Returns what it did, for the startup recovery report; `None` when there was nothing to do. What
+/// it could not judge — an instance folder the operating system would not describe — goes into
+/// `warnings`, and the entry is left exactly as it is.
 fn recover_entry(
     ctx: &Ctx,
     conn: &Connection,
     root: &Path,
     stored: &StoredEntry,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<String>, InstanceError> {
     let entry_id = &stored.entry.entry_id;
     let dir = entry_dir(root, entry_id)?;
@@ -758,19 +761,33 @@ fn recover_entry(
         return Ok(None);
     }
 
-    if is_plain_dir(&source)
-        && row_exists(conn, &stored.entry.instance_id)?
-        && std::fs::symlink_metadata(instances_root.join(&stored.entry.instance_id)).is_err()
-    {
-        conn.execute(
-            "DELETE FROM instances WHERE instance_id = ?1",
-            [&stored.entry.instance_id],
-        )?;
-        return Ok(Some(format!(
-            "Dropped the row of instance {} whose folder a crashed delete had already moved to \
-             Recently deleted; the entry stays restorable.",
-            stored.entry.instance_id
-        )));
+    if is_plain_dir(&source) && row_exists(conn, &stored.entry.instance_id)? {
+        // Only "not found" is evidence that a crashed delete moved this folder. A permission
+        // denial, a sharing violation or any other error says nothing about it, and the id may
+        // have been reused by a live instance whose row this would delete (MASTER_SPEC §32.13).
+        match ctx
+            .test_seams
+            .probe_path(&instances_root.join(&stored.entry.instance_id))
+        {
+            agora_game_api::probe::Probe::Absent => {
+                conn.execute(
+                    "DELETE FROM instances WHERE instance_id = ?1",
+                    [&stored.entry.instance_id],
+                )?;
+                return Ok(Some(format!(
+                    "Dropped the row of instance {} whose folder a crashed delete had already \
+                     moved to Recently deleted; the entry stays restorable.",
+                    stored.entry.instance_id
+                )));
+            }
+            agora_game_api::probe::Probe::Present(_) => {}
+            agora_game_api::probe::Probe::CantTell(error) => warnings.push(format!(
+                "Recently deleted entry {entry_id} for instance {} was left alone: whether its \
+                 instance folder is still there could not be checked ({error}), so its row and \
+                 the entry were kept.",
+                stored.entry.instance_id
+            )),
+        }
     }
     Ok(None)
 }
@@ -815,7 +832,7 @@ pub fn recover_interrupted_reporting(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
                 continue;
             }
         };
-        match recover_entry(ctx, &conn, &root, &stored) {
+        match recover_entry(ctx, &conn, &root, &stored, &mut warnings) {
             Ok(Some(action)) => actions.push(action),
             Ok(None) => {}
             Err(error) => warnings.push(format!(
@@ -864,8 +881,9 @@ pub fn restore(
     let conn = ctx.db().map_err(|e| InstanceError::Other(e.to_string()))?;
     let instances_root = ctx.paths.instances_root();
 
-    // A cut-off delete left a row behind with no folder; it is not a real holder of the id.
-    recover_entry(ctx, &conn, &root, &stored)?;
+    // A cut-off delete left a row behind with no folder; it is not a real holder of the id. A row
+    // this cannot judge is kept, and the id it occupies is then refused below as taken.
+    recover_entry(ctx, &conn, &root, &stored, &mut Vec::new())?;
     let stored = read_entry(&root, entry_id)?;
     let source = entry_dir(&root, entry_id)?.join(INSTANCE_SUBDIR);
 

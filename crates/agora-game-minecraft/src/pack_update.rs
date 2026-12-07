@@ -2565,6 +2565,7 @@ pub(crate) mod tests {
         backup,
         db::{init_local_state_db, run_migrations, InstancePackFile},
         lkg,
+        registry_bundle::{self, CatalogHeader, RegistryTrust},
     };
     use rusqlite::Connection;
     use std::io::Write;

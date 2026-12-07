@@ -533,7 +533,7 @@ pub async fn install_catalog_pack(
     allow_unverified: bool,
 ) -> LauncherResult<crate::import::ImportResult> {
     let item = RegistryService::new(ctx.clone())
-        .get_item_by_id(item_id)?
+        .get_item_for_install(item_id)?
         .ok_or_else(|| LauncherError::Generic {
             code: "ERR_ITEM_NOT_FOUND".into(),
             message: format!("Registry item '{item_id}' not found."),
@@ -551,14 +551,17 @@ pub async fn install_catalog_pack(
     .await
 }
 
-/// The catalog entry `id` when its source is `provider_pack`; `None` for any other entry, or when
-/// the catalog cannot be read (the caller then treats `id` as a curated recipe).
-pub(crate) fn catalog_provider_pack_entry(ctx: &Ctx, id: &str) -> Option<RegistryItem> {
-    RegistryService::new(ctx.clone())
-        .get_item_by_id(id)
-        .ok()
-        .flatten()
-        .filter(|item| item.download_strategy == "provider_pack")
+/// The catalog entry `id` when its source is `provider_pack`; `None` for any other entry. The
+/// lookup is the one an install makes — verified, and inside the catalog's signed expiry — because
+/// what it returns can download software; a catalog that cannot be read or has expired is an
+/// error, never "not a provider pack".
+pub(crate) fn catalog_provider_pack_entry(
+    ctx: &Ctx,
+    id: &str,
+) -> LauncherResult<Option<RegistryItem>> {
+    Ok(RegistryService::new(ctx.clone())
+        .get_item_for_install(id)?
+        .filter(|item| item.download_strategy == "provider_pack"))
 }
 
 /// A catalog `provider_pack` entry, resolved at the version the curators pinned and checked the
