@@ -7,7 +7,7 @@ use crate::hooks::{plan_open, Plan};
 use crate::nt::*;
 use crate::paths::{
     add_system_forms, add_whiteout, normalize_rel, rel_of_handle, resolve, upper_for_write,
-    whited_out, whiteout_lower, Resolved, Via,
+    whited_out, whiteout_lower, Located, Resolved, Via,
 };
 use std::path::{Path, PathBuf};
 
@@ -83,8 +83,11 @@ fn a_plain_write_to_a_lower_file_is_copied_up_and_leaves_the_lower_alone() {
     std::fs::write(game.join("Data").join("a.esp"), b"LOWER").unwrap();
     let c = config(&game, &root.join("upper"), &[&game]);
     let plan = plan_open(
-        r"Data\a.esp".to_string(),
-        Via::Mount,
+        Located {
+            rel: r"Data\a.esp".to_string(),
+            via: Via::Mount,
+            form: game.display().to_string(),
+        },
         FILE_WRITE_DATA,
         FILE_OPEN,
         0,
@@ -122,8 +125,11 @@ fn bug_dotdot_in_rel_copies_a_file_outside_the_upper_layer() {
 
     let c = config(&lower, &upper, &[&lower]);
     let _ = plan_open(
-        r"..\..\x\f".to_string(),
-        Via::Mount,
+        Located {
+            rel: r"..\..\x\f".to_string(),
+            via: Via::Mount,
+            form: lower.display().to_string(),
+        },
         FILE_WRITE_DATA,
         FILE_OPEN,
         0,
@@ -150,8 +156,11 @@ fn bug_creating_a_stream_on_a_lower_file_shadows_the_file_with_an_empty_one() {
     let c = config(&game, &root.join("upper"), &[&game]);
 
     let plan = plan_open(
-        r"Data\a.esp:Zone.Identifier".to_string(),
-        Via::Mount,
+        Located {
+            rel: r"Data\a.esp:Zone.Identifier".to_string(),
+            via: Via::Mount,
+            form: game.display().to_string(),
+        },
         FILE_WRITE_DATA,
         FILE_OPEN_IF,
         0,
@@ -210,8 +219,11 @@ fn bug_the_mount_folder_handle_keeps_delete_and_write_rights() {
     std::fs::create_dir_all(&game).unwrap();
     let c = config(&game, &root.join("upper"), &[&game]);
     let plan = plan_open(
-        String::new(),
-        Via::Mount,
+        Located {
+            rel: String::new(),
+            via: Via::Mount,
+            form: game.display().to_string(),
+        },
         DELETE_ACCESS | FILE_WRITE_ATTRIBUTES,
         FILE_OPEN,
         FILE_DIRECTORY_FILE,

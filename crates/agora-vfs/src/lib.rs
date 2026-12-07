@@ -59,6 +59,10 @@ pub struct Tracked {
     /// The folder the handle was opened through: the mount, or an alias. Its reverse names start
     /// with that folder, whichever layer the handle really holds.
     pub via: Via,
+    /// That folder as the caller spelled it (see `Located::form`): Windows reports the name a handle
+    /// was opened with, so an 8.3 open is answered in 8.3 for `FileNameInformation` and
+    /// `ObjectNameInformation` (the normalized classes are long either way).
+    pub form: String,
     pub lower: bool,
     pub delete_on_close: bool,
     pub dir: bool,

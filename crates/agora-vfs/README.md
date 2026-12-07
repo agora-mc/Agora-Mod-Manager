@@ -75,13 +75,15 @@ When injected into a process:
    48 and the name part of 18) and `NtQueryObject` (class 1), so `GetFinalPathNameByHandleW` (every flag
    in use), `GetFileInformationByHandleEx(FileNameInfo)` and the NT name queries agree. Each class is
    answered the way Windows answers it for the real file: `FileNormalizedNameInformation` (48, and with
-   it the normalized `GetFinalPathNameByHandleW` flags) names every component in its long form, so a
-   handle opened through an 8.3 name — a CI runner's `%TEMP%` is one — is not reported with that
-   spelling; `FileNameInformation` (9 and the name inside 18) and `ObjectNameInformation` (1) keep the
-   folder as configured, which is what Windows answered for the handle opened with that spelling in
-   the test. Untracked handles pass through. The short-buffer answers were measured on Windows 11
-   (NTFS) against unhooked calls on a real file, for every buffer length from 0 to 260, and are matched
-   (see `tests/alias.rs`).
+   it the normalized `GetFinalPathNameByHandleW` flags) names every component in its long form;
+   `FileNameInformation` (9 and the name inside 18) and `ObjectNameInformation` (1) keep the spelling
+   the handle was **opened** with, so a file opened through an 8.3 form is not answered with the long
+   one, and the other way round (`paths.rs` carries the matched form from `locate()` into `Tracked`).
+   The alias test opens the same file through the long and the 8.3 spelling of both the alias and the
+   mount and compares each with the real file opened the same way. `NtQueryInformationByName` refuses
+   the name classes outright (`STATUS_INVALID_PARAMETER`), which the test pins. Untracked handles pass
+   through. The short-buffer answers were measured on Windows 11 (NTFS) against unhooked calls on a
+   real file, for every buffer length from 0 to 260, and are matched (see `tests/alias.rs`).
 10. **Start paths.** A process start (`CreateProcessInternalW`) translates the application name, the first
     token of the command line and the current directory from a name under the view to the real path the
     view resolves them to (for the folder itself, the mount folder). The kernel opens the image itself,

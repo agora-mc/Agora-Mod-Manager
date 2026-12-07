@@ -51,6 +51,10 @@ struct Output {
     alias_lower: Parity,
     mount_lower: Parity,
     alias_upper: Parity,
+    /// The same file opened through the other spellings of its folder (see the probe).
+    alias_opened_short: Option<Parity>,
+    alias_opened_long: Option<Parity>,
+    mount_opened_short: Option<Parity>,
 }
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -185,8 +189,9 @@ fn reference(bits: Bits, probe: &Path, path: &Path) -> Parity {
 /// The unhooked answers for a real file in this process.
 fn reference_here(path: &Path) -> Parity {
     let h = open_for_reference(path);
-    let p = unsafe { names::parity(h) };
+    let mut p = unsafe { names::parity(h) };
     unsafe { CloseHandle(h) };
+    p.by_name = unsafe { names::by_name(&path.display().to_string()) };
     p
 }
 
@@ -248,6 +253,14 @@ fn alias_scenario_shows_the_mount_and_leaves_the_install_unchanged(bits: Bits) {
     let before_install = walk(&install);
     let before_mount = walk(&mount);
     let before_base = walk(&base);
+
+    // The spellings the probe opens the view through, beside the one the configuration holds (the
+    // test's own, which the DLL adds as a form at start-up). Windows reports the name a handle was
+    // opened with, so each must answer as the real file does when it is opened the same way.
+    let install_long = names::long_form(&install.display().to_string());
+    let install_short = install_long.as_deref().and_then(names::short_form);
+    let mount_long = names::long_form(&mount.display().to_string());
+    let mount_short = mount_long.as_deref().and_then(names::short_form);
 
     let config = json!({
         "version": 2,
@@ -341,6 +354,40 @@ fn alias_scenario_shows_the_mount_and_leaves_the_install_unchanged(bits: Bits) {
     assert_parity("alias, after copy-up", &out.alias_upper, &real_install);
     assert_parity("mount, the lower's file", &out.mount_lower, &real_mount);
 
+    // The same file opened through the spelling the configuration does not hold. The mount is
+    // configured long and opened in 8.3, the alias the other way round, so both directions are
+    // compared in one run whatever the temp folder is spelled: Windows reports the name the handle
+    // was opened with (`FileNameInformation`, `ObjectNameInformation`), and the long one for the
+    // normalized classes either way.
+    for (label, parity, opened) in [
+        (
+            "alias, opened in 8.3",
+            &out.alias_opened_short,
+            install_short.as_deref(),
+        ),
+        (
+            "alias, opened long",
+            &out.alias_opened_long,
+            install_long.as_deref(),
+        ),
+        (
+            "mount, opened in 8.3",
+            &out.mount_opened_short,
+            mount_short.as_deref(),
+        ),
+    ] {
+        let Some(opened) = opened else {
+            println!("{label}: this volume gives no such spelling; not compared");
+            continue;
+        };
+        let Some(parity) = parity else {
+            panic!("{label}: the probe opened nothing, but the test can ({opened})");
+        };
+        let path = PathBuf::from(format!("{opened}\\Data\\mod.esp"));
+        println!("{label}: compared with the real file opened as {opened}");
+        assert_parity(label, parity, &reference(bits, &probe, &path));
+    }
+
     // The evidence: what both sides answered, for the report.
     println!("GetFinalPathNameByHandleW through the alias, after copy-up:");
     for g in &out.alias_upper.gfpn {
@@ -400,6 +447,16 @@ fn alias_scenario_shows_the_mount_and_leaves_the_install_unchanged(bits: Bits) {
     let _ = fs::remove_dir_all(&sb);
 }
 
+/// The index of the first byte that differs, in the hex strings [`Query::bytes`] holds: enough to say
+/// where in the buffer the two answers part.
+fn first_difference(got: &str, want: &str) -> usize {
+    got.as_bytes()
+        .chunks(2)
+        .zip(want.as_bytes().chunks(2))
+        .position(|(a, b)| a != b)
+        .unwrap_or(got.len().min(want.len()) / 2)
+}
+
 /// Every answer the probe gave must equal the real file's. All differences are printed, so a
 /// failure shows the whole pattern, not only its first case.
 fn assert_parity(label: &str, probe: &Parity, real: &Parity) {
@@ -426,6 +483,23 @@ fn assert_parity(label: &str, probe: &Parity, real: &Parity) {
         ));
     }
     for (got, want) in probe.queries.iter().zip(&real.queries) {
+        if got != want {
+            differences.push(format!(
+                "{label}: {} len {}\n  probe {got:?}\n  real  {want:?}\n  first byte {:#x} differs",
+                want.kind,
+                want.len,
+                first_difference(&got.bytes, &want.bytes)
+            ));
+        }
+    }
+    if probe.by_name.len() != real.by_name.len() {
+        differences.push(format!(
+            "{label}: {} by-name queries, not {}",
+            probe.by_name.len(),
+            real.by_name.len()
+        ));
+    }
+    for (got, want) in probe.by_name.iter().zip(&real.by_name) {
         if got != want {
             differences.push(format!(
                 "{label}: {} len {}\n  probe {got:?}\n  real  {want:?}",

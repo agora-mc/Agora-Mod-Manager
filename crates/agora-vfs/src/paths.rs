@@ -29,6 +29,10 @@ pub enum Via {
 pub struct Located {
     pub rel: String,
     pub via: Via,
+    /// The folder's name as the caller spelled it, for example `C:\Users\RUNNER~1\...\install` when
+    /// the open came through an 8.3 form. The names a handle reports keep this spelling, as Windows
+    /// keeps the one it was opened with.
+    pub form: String,
 }
 
 /// One folder the view is shown at (the mount, or an alias).
@@ -100,6 +104,8 @@ pub fn locate(nt_name: &str, cfg: &RuntimeConfig) -> Option<Located> {
                     Located {
                         rel,
                         via: prefix.via,
+                        // The caller's own spelling of the folder, not the configuration's.
+                        form: name[..form.len()].to_string(),
                     },
                 ));
             }
@@ -113,16 +119,56 @@ pub fn rel_of(nt_name: &str, cfg: &RuntimeConfig) -> Option<String> {
     locate(nt_name, cfg).map(|l| l.rel)
 }
 
-/// The name a handle opened through `via` at `rel` reports, relative to its volume: what
-/// `FileNameInformation` returns, for example `\Games\Skyrim\Data\mod.esp`.
-pub fn view_path(via: Via, rel: &str, cfg: &RuntimeConfig) -> Option<String> {
-    let tail = cfg.prefix(via).tail()?;
+/// The volume-relative part of a prefix form: `\Games\Skyrim` for `D:\Games\Skyrim`, and for the
+/// `Volume{GUID}`, `\Device\HarddiskVolumeN` and `GLOBALROOT\Device\HarddiskVolumeN` forms of the
+/// same folder. `None` for a folder whose volume cannot be named (`Prefix::tail`).
+fn form_tail<'a>(form: &'a str, prefix: &Prefix) -> Option<&'a str> {
+    /// The rest of `form` after `head`, comparing the head case-insensitively.
+    fn after<'a>(form: &'a str, head: &str) -> Option<&'a str> {
+        if form.len() < head.len() || !form.is_char_boundary(head.len()) {
+            return None;
+        }
+        let (found, rest) = form.split_at(head.len());
+        (agora_game_api::fold_path_case(found) == agora_game_api::fold_path_case(head))
+            .then_some(rest)
+    }
+    let b = form.as_bytes();
+    if b.len() >= 2 && b[1] == b':' {
+        return Some(&form[2..]);
+    }
+    let below = |rest: &'a str| (rest.is_empty() || rest.starts_with('\\')).then_some(rest);
+    if let Some(device) = prefix.device.as_deref() {
+        if let Some(tail) = after(form, device).and_then(below) {
+            return Some(tail);
+        }
+        if let Some(tail) = after(form, &format!("GLOBALROOT{device}")).and_then(below) {
+            return Some(tail);
+        }
+    }
+    // `Volume{GUID}\Games\Skyrim`: the volume GUID form.
+    after(form, "Volume{")
+        .and_then(|rest| rest.find('}').map(|end| &rest[end + 1..]))
+        .and_then(below)
+}
+
+/// The name a handle opened through `form` at `rel` reports, relative to its volume: what
+/// `FileNameInformation` returns, for example `\Games\Skyrim\Data\mod.esp`. `form` is the prefix as
+/// the caller spelled it, so the answer keeps that spelling — Windows reports the name the handle
+/// was opened with, 8.3 components and all.
+pub fn opened_view_path(via: Via, form: &str, rel: &str, cfg: &RuntimeConfig) -> Option<String> {
+    let tail = form_tail(form, cfg.prefix(via))?;
     Some(match (tail.is_empty(), rel.is_empty()) {
         (true, true) => "\\".to_string(),
         (false, true) => tail.to_string(),
         (true, false) => format!("\\{rel}"),
         (false, false) => format!("{tail}\\{rel}"),
     })
+}
+
+/// The name a handle opened through the folder as configured reports, relative to its volume: what
+/// `FileNameInformation` returns when the caller spelled the folder the way the configuration does.
+pub fn view_path(via: Via, rel: &str, cfg: &RuntimeConfig) -> Option<String> {
+    opened_view_path(via, &cfg.prefix(via).original.clone(), rel, cfg)
 }
 
 /// The name a handle opened through `via` at `rel` reports for the normalized name classes
@@ -178,12 +224,13 @@ fn long_view_rel(rel: &str, lower: bool, cfg: &RuntimeConfig) -> Option<String> 
 }
 
 /// The name a handle opened through `via` at `rel` reports with its device, what
-/// `ObjectNameInformation` returns: `\Device\HarddiskVolumeN\Games\Skyrim\Data\mod.esp`.
-pub fn device_path(via: Via, rel: &str, cfg: &RuntimeConfig) -> Option<String> {
-    let device = cfg.prefix(via).device.as_ref()?;
-    let view = view_path(via, rel, cfg)?;
+/// `ObjectNameInformation` returns: `\Device\HarddiskVolumeN\Games\Skyrim\Data\mod.esp`, in the
+/// spelling the caller opened it with.
+pub fn device_path(via: Via, form: &str, rel: &str, cfg: &RuntimeConfig) -> Option<String> {
+    let device = cfg.prefix(via).device.clone()?;
+    let view = opened_view_path(via, form, rel, cfg)?;
     Some(if view == "\\" {
-        device.clone()
+        device
     } else {
         format!("{device}{view}")
     })
@@ -393,6 +440,7 @@ pub unsafe fn rel_of_handle(
         return Ok(Some(Located {
             rel: t.rel.clone(),
             via: t.via,
+            form: t.form.clone(),
         }));
     }
     if let Some(cached) = lock_recover(roots()).get(&(handle as usize)) {
@@ -467,7 +515,12 @@ pub unsafe fn locate_relative(
         (true, false) => name.to_string(),
         (false, false) => format!("{}\\{name}", root.rel),
     };
-    Ok(Some(Located { rel, via: root.via }))
+    // A name relative to a folder keeps the spelling the folder was opened with.
+    Ok(Some(Located {
+        rel,
+        via: root.via,
+        form: root.form,
+    }))
 }
 
 /// Work out the NT names of the mount and of each alias that the DLL recognises: every form that
@@ -646,47 +699,78 @@ mod tests {
     fn an_alias_resolves_to_the_same_rel_as_the_mount_in_every_form() {
         let cfg = config();
         let alias = Via::Alias(0);
+        // Every form, and the spelling of the folder each name reports: the caller's own.
         let forms = [
-            r"\??\E:\Steam\Skyrim Special Edition\Data\mod.esp",
-            r"\??\Volume{2222}\Steam\Skyrim Special Edition\Data\mod.esp",
-            r"\Device\HarddiskVolume4\Steam\Skyrim Special Edition\Data\mod.esp",
-            r"\??\GLOBALROOT\Device\HarddiskVolume4\Steam\Skyrim Special Edition\Data\mod.esp",
-            r"\??\E:\STEAM~1\SKYRIM~1\Data\mod.esp",
+            (
+                r"\??\E:\Steam\Skyrim Special Edition\Data\mod.esp",
+                r"E:\Steam\Skyrim Special Edition",
+            ),
+            (
+                r"\??\Volume{2222}\Steam\Skyrim Special Edition\Data\mod.esp",
+                r"Volume{2222}\Steam\Skyrim Special Edition",
+            ),
+            (
+                r"\Device\HarddiskVolume4\Steam\Skyrim Special Edition\Data\mod.esp",
+                r"\Device\HarddiskVolume4\Steam\Skyrim Special Edition",
+            ),
+            (
+                r"\??\GLOBALROOT\Device\HarddiskVolume4\Steam\Skyrim Special Edition\Data\mod.esp",
+                r"GLOBALROOT\Device\HarddiskVolume4\Steam\Skyrim Special Edition",
+            ),
+            (
+                r"\??\E:\STEAM~1\SKYRIM~1\Data\mod.esp",
+                r"E:\STEAM~1\SKYRIM~1",
+            ),
         ];
-        for form in forms {
+        for (name, form) in forms {
             assert_eq!(
-                locate(form, &cfg),
+                locate(name, &cfg),
                 Some(Located {
                     rel: r"Data\mod.esp".to_string(),
-                    via: alias
+                    via: alias,
+                    form: form.to_string(),
                 }),
-                "{form}"
+                "{name}"
             );
         }
-        // Matching ignores case; the rel keeps the spelling the caller used.
+        // Matching ignores case; the rel and the form keep the spelling the caller used.
         assert_eq!(
             locate(r"e:\steam\skyrim special edition\data\MOD.esp", &cfg),
             Some(Located {
                 rel: r"data\MOD.esp".to_string(),
-                via: alias
+                via: alias,
+                form: r"e:\steam\skyrim special edition".to_string(),
             })
         );
         // Every form of the mount gives the mount.
         let mount_forms = [
-            r"\??\D:\Games\Skyrim\Data\mod.esp",
-            r"\??\Volume{1111}\Games\Skyrim\Data\mod.esp",
-            r"\Device\HarddiskVolume3\Games\Skyrim\Data\mod.esp",
-            r"\??\GLOBALROOT\Device\HarddiskVolume3\Games\Skyrim\Data\mod.esp",
-            r"\??\D:\GAMES~1\SKYRIM~1\Data\mod.esp",
+            (r"\??\D:\Games\Skyrim\Data\mod.esp", r"D:\Games\Skyrim"),
+            (
+                r"\??\Volume{1111}\Games\Skyrim\Data\mod.esp",
+                r"Volume{1111}\Games\Skyrim",
+            ),
+            (
+                r"\Device\HarddiskVolume3\Games\Skyrim\Data\mod.esp",
+                r"\Device\HarddiskVolume3\Games\Skyrim",
+            ),
+            (
+                r"\??\GLOBALROOT\Device\HarddiskVolume3\Games\Skyrim\Data\mod.esp",
+                r"GLOBALROOT\Device\HarddiskVolume3\Games\Skyrim",
+            ),
+            (
+                r"\??\D:\GAMES~1\SKYRIM~1\Data\mod.esp",
+                r"D:\GAMES~1\SKYRIM~1",
+            ),
         ];
-        for form in mount_forms {
+        for (name, form) in mount_forms {
             assert_eq!(
-                locate(form, &cfg),
+                locate(name, &cfg),
                 Some(Located {
                     rel: r"Data\mod.esp".to_string(),
-                    via: Via::Mount
+                    via: Via::Mount,
+                    form: form.to_string(),
                 }),
-                "{form}"
+                "{name}"
             );
         }
     }
@@ -710,7 +794,8 @@ mod tests {
             locate(r"\??\E:\Steam\Skyrim Special Edition", &cfg),
             Some(Located {
                 rel: String::new(),
-                via: Via::Alias(0)
+                via: Via::Alias(0),
+                form: r"E:\Steam\Skyrim Special Edition".to_string(),
             })
         );
     }
@@ -718,17 +803,39 @@ mod tests {
     #[test]
     fn view_and_device_names_start_with_the_folder_the_handle_came_through() {
         let cfg = config();
+        let alias = cfg.prefix(Via::Alias(0)).original.clone();
         assert_eq!(
-            view_path(Via::Alias(0), r"Data\mod.esp", &cfg).as_deref(),
+            opened_view_path(Via::Alias(0), &alias, r"Data\mod.esp", &cfg).as_deref(),
             Some(r"\Steam\Skyrim Special Edition\Data\mod.esp")
         );
         assert_eq!(
-            device_path(Via::Alias(0), r"Data\mod.esp", &cfg).as_deref(),
+            device_path(Via::Alias(0), &alias, r"Data\mod.esp", &cfg).as_deref(),
             Some(r"\Device\HarddiskVolume4\Steam\Skyrim Special Edition\Data\mod.esp")
         );
         assert_eq!(
             view_path(Via::Mount, "", &cfg).as_deref(),
             Some(r"\Games\Skyrim")
+        );
+        // The names keep the spelling the caller opened with, 8.3 components and all, whichever
+        // form of the folder the name used.
+        assert_eq!(
+            opened_view_path(Via::Alias(0), r"E:\STEAM~1\SKYRIM~1", r"Data\mod.esp", &cfg)
+                .as_deref(),
+            Some(r"\STEAM~1\SKYRIM~1\Data\mod.esp")
+        );
+        assert_eq!(
+            device_path(
+                Via::Alias(0),
+                r"\Device\HarddiskVolume4\STEAM~1\SKYRIM~1",
+                r"Data\mod.esp",
+                &cfg
+            )
+            .as_deref(),
+            Some(r"\Device\HarddiskVolume4\STEAM~1\SKYRIM~1\Data\mod.esp")
+        );
+        assert_eq!(
+            opened_view_path(Via::Alias(0), r"Volume{2222}\STEAM~1\SKYRIM~1", "", &cfg).as_deref(),
+            Some(r"\STEAM~1\SKYRIM~1")
         );
         // A drive root has no tail: its view is the volume root.
         let mut root = config();
@@ -744,7 +851,7 @@ mod tests {
                 "aliases": ["E:\\S"]}"#,
         )
         .unwrap();
-        assert_eq!(device_path(Via::Mount, "", &cfg), None);
+        assert_eq!(device_path(Via::Mount, "D:\\G", "", &cfg), None);
         assert_eq!(
             view_path(Via::Alias(0), "x", &cfg).as_deref(),
             Some(r"\S\x")
