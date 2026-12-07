@@ -28,7 +28,6 @@
   "crates/agora-core/src/plugins/events.rs::CURRENT_ORIGIN": {"category": "guard", "why": "the plugin whose event is being dispatched, for permission checks; it is per thread because a plugin callback may not cross threads"},
   "crates/agora-core/src/process_job.rs::registry::REGISTRY": {"category": "cache", "why": "the running-jobs registry of the process; a job is started by one adapter and read by another"},
   "crates/agora-core/src/registry_sync.rs::header_cache::CACHE": {"category": "cache", "why": "a header cache for registry downloads, keyed by file path"},
-  "crates/agora-core/src/registry_sync.rs::database_hash_memo::CACHE": {"category": "cache", "why": "a database-hash memo for registry downloads, keyed by file path"},
   "crates/agora-core/src/registry_sync.rs::next_temp_path::COUNTER": {"category": "counter", "why": "one temp-path sequence for registry downloads in the process"},
   "crates/agora-core/src/save_backup.rs::NEXT_SEQUENCE": {"category": "counter", "why": "one backup sequence number so two backups written together get different names"},
   "crates/agora-core/src/settings_registry.rs::report_once::REPORTED": {"category": "cache", "why": "the set of settings problems already reported, so one bad value is not reported on every read"},

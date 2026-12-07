@@ -162,6 +162,15 @@ pub fn registry_connection(db_path: &std::path::Path) -> anyhow::Result<Connecti
     Ok(conn)
 }
 
+/// The database's own bytes, as the connection has them open.
+///
+/// A caller that decided about a hash of a file needs to know that the connection it is holding
+/// holds those bytes: SQLite answers here with the database it actually opened, so a file replaced
+/// between the hash and the open shows up as a different database.
+pub fn database_image(conn: &Connection) -> anyhow::Result<Vec<u8>> {
+    Ok(conn.serialize(rusqlite::DatabaseName::Main)?.to_vec())
+}
+
 /// Open the local state database read-only, changing nothing (MASTER_SPEC §32.11).
 ///
 /// `agora doctor` reads journals out of the database before core initialises, and a report may not
