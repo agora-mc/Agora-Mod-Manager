@@ -10,7 +10,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Library } from 'lucide-react';
+import { Check, Library } from 'lucide-react';
 import { badgeVariants } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -722,10 +722,10 @@ export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: Instan
                       ? item.description
                       : null;
                     return (
-                      // The row is a container, not one clickable box: the checkbox and the
-                      // "View in library" button are controls of their own, so a click lands on
-                      // the one it was aimed at. `presentation` keeps the row's own div out of the
-                      // accessibility tree, leaving the option where the listbox expects it.
+                      // The "View in library" button is a control of its own, so a click lands on
+                      // the one it was aimed at and never chooses the row. `presentation` keeps
+                      // the row's own div out of the accessibility tree, leaving the option where
+                      // the listbox expects it.
                       <div
                         key={item.itemId}
                         role="presentation"
@@ -736,19 +736,6 @@ export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: Instan
                           !added && !picked && (cursor ? 'bg-accent/60' : 'hover:bg-accent'),
                         )}
                       >
-                        {/* The app's checkbox (`features/library/LibraryItemCard.tsx`): a native
-                            input, so it fills from `checked` and its tick follows the theme's
-                            accent in light and dark alike. The row's own button is the keyboard
-                            control (Space toggles it), so this repeats no stop in the tab order. */}
-                        <input
-                          type="checkbox"
-                          checked={picked}
-                          disabled={added}
-                          onChange={() => toggleChoice(item.itemId)}
-                          aria-label={`Select ${item.name}`}
-                          tabIndex={-1}
-                          className="mt-1 shrink-0"
-                        />
                         <button
                           type="button"
                           role="option"
@@ -758,25 +745,43 @@ export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: Instan
                           onClick={() => {
                             if (!added) toggleChoice(item.itemId);
                           }}
-                          className="min-w-0 flex-1 text-left text-sm wrap-anywhere"
+                          className="flex min-w-0 flex-1 items-start gap-2 text-left text-sm wrap-anywhere"
                         >
-                          <span className="flex flex-wrap items-center gap-2">
-                            <span className="block" data-testid="library-choice-name">{item.name}</span>
-                            {added && (
-                              // A span with the badge's look: a div is not allowed inside the option's button.
-                              <span className={cn(badgeVariants({ variant: 'outline' }), 'font-normal text-muted-foreground')}>
-                                Already added
+                          {/* The row's own box, drawn rather than a form control: the listbox
+                              says what is chosen (`aria-selected`) and the box shows it. It is
+                              inside the option, so a click on it is a click on the row. Its tick
+                              takes the box's own foreground — `--primary-foreground` against
+                              `--primary` — never the row's `text-accent-foreground`, which in the
+                              light theme is a shade away from the fill and would hide it. */}
+                          <span
+                            aria-hidden="true"
+                            data-testid="library-choice-box"
+                            className={cn(
+                              'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border',
+                              picked ? 'border-primary bg-primary text-primary-foreground' : 'border-input',
+                            )}
+                          >
+                            {picked && <Check className="h-3 w-3" />}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-2">
+                              <span className="block" data-testid="library-choice-name">{item.name}</span>
+                              {added && (
+                                // A span with the badge's look: a div is not allowed inside the option's button.
+                                <span className={cn(badgeVariants({ variant: 'outline' }), 'font-normal text-muted-foreground')}>
+                                  Already added
+                                </span>
+                              )}
+                            </span>
+                            {description !== null && (
+                              <span
+                                className="mt-0.5 block truncate text-xs text-muted-foreground"
+                                title={description}
+                              >
+                                {description}
                               </span>
                             )}
                           </span>
-                          {description !== null && (
-                            <span
-                              className="mt-0.5 block truncate text-xs text-muted-foreground"
-                              title={description}
-                            >
-                              {description}
-                            </span>
-                          )}
                         </button>
                         {/* Beside the option, never inside it: opening the card is not choosing
                             the row, so a click here must not toggle the choice. Shown only when
