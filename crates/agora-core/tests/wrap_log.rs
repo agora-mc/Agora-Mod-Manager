@@ -341,6 +341,7 @@ fn the_record_is_read_back_unchanged() {
         mechanism: "kernel overlayfs with userxattr".into(),
         note: None,
         entry: "2026-12-03T19:10:11Z agora games wrap\n  instance: 'skyrim-one'\n".into(),
+        steam_prefix: None,
     };
     wrap_log::write_last_launch(&h.ctx, "skyrim-one", &record);
     assert_eq!(

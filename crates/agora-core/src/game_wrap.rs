@@ -994,6 +994,12 @@ fn wrap_through(
         .as_deref()
         .map(|prefix| lock_proton_prefix(ctx, prefix))
         .transpose()?;
+    // A custom compatdata in the launch options is the prefix Proton opens, not the library's.
+    // Record which one this run used: the save folder and the per-user file sources core resolves
+    // for the instance follow it (`recorded_steam_prefix`).
+    if route == PendingRoute::Steam && compatdata.is_some() {
+        report.prefix = prefix.clone();
+    }
     let tool_runner = if route == PendingRoute::Steam {
         prefix.as_deref().zip(prefix_app).and_then(|(prefix, app)| {
             let game = command.iter().map(Path::new).find(|path| {
@@ -1500,6 +1506,53 @@ fn pending_age_seconds(ctx: &Ctx, created_unix_ms: i64) -> i64 {
     (now_ms(ctx) - created_unix_ms).max(0) / 1000
 }
 
+/// A Wine prefix Agora may use: an absolute host path that is a folder now. One validator for the
+/// prefix this run opens and for the prefix a later run reads back from the record.
+fn checked_prefix(path: PathBuf) -> Result<PathBuf, String> {
+    if absolute_host_path(&path).is_some() && path.is_dir() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "'{}' is not an existing absolute Wine prefix folder",
+            path.display()
+        ))
+    }
+}
+
+/// The prefix the instance's last Steam-route wrap ran in, when Steam passed a custom
+/// `STEAM_COMPAT_DATA_PATH`.
+///
+/// Proton opens the prefix the variable names, not the library's `compatdata/<appid>`, so the
+/// game's saves and per-user files are in that one. `Ok(None)` means the last run used the
+/// library's prefix (or no run is recorded). A recorded prefix that cannot be used now is an
+/// error: guessing the library's would point Agora at another prefix's files.
+pub(crate) fn recorded_steam_prefix(
+    ctx: &Ctx,
+    instance_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let path = crate::wrap_log::last_launch_path(ctx, instance_id).map_err(|e| e.to_string())?;
+    recorded_steam_prefix_at(&path)
+}
+
+/// [`recorded_steam_prefix`] for the record's own path, so the decision is testable without a data
+/// root.
+pub(crate) fn recorded_steam_prefix_at(record: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(recorded) = crate::wrap_log::read_last_launch_at(record)? else {
+        return Ok(None);
+    };
+    let Some(prefix) = recorded.steam_prefix else {
+        return Ok(None);
+    };
+    checked_prefix(prefix.clone()).map(Some).map_err(|reason| {
+        format!(
+            "the last Steam launch of this instance ran in the prefix {} ({reason}), so the files \
+             it uses cannot be found. Launch the game from Steam again to record the prefix it \
+             uses now.",
+            prefix.display()
+        )
+    })
+}
+
 fn wrapper_prefix(
     route: &PendingRoute,
     install: &Path,
@@ -1507,16 +1560,7 @@ fn wrapper_prefix(
     compatdata: Option<&OsStr>,
     wine: Option<&OsStr>,
 ) -> Result<Option<PathBuf>, WrapError> {
-    fn checked(path: PathBuf) -> Result<PathBuf, String> {
-        if absolute_host_path(&path).is_some() && path.is_dir() {
-            Ok(path)
-        } else {
-            Err(format!(
-                "'{}' is not an existing absolute Wine prefix folder",
-                path.display()
-            ))
-        }
-    }
+    let checked = checked_prefix;
 
     let result = match route {
         PendingRoute::Steam => {
@@ -1964,6 +2008,86 @@ fn save_review_steam_wrapper_honors_custom_compatdata() {
     }
 }
 
+/// Both records a run writes carry the prefix it used, so a launch Steam stops mid-run still leaves
+/// the right one behind.
+#[test]
+fn save_review_a_run_records_the_prefix_it_opened_at_start_and_at_the_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = crate::ctx::CoreContext::for_testing(tmp.path().join("data"));
+    crate::db::init_local_state_db(&ctx.paths.local_state_db()).unwrap();
+    let prefix = tmp.path().join("custom-compatdata/pfx");
+    std::fs::create_dir_all(&prefix).unwrap();
+
+    let mut report = WrapReport::start(&ctx, &["SkyrimSE.exe".to_string()]);
+    report.chosen_because("recorded", &PendingRoute::Steam, "a pending launch");
+    report.prefix = Some(prefix.clone());
+    report.started(&ctx);
+    assert_eq!(
+        crate::wrap_log::read_last_launch(&ctx, "recorded")
+            .expect("the started run is recorded")
+            .steam_prefix,
+        Some(prefix.clone()),
+        "a run Steam stops mid-way must still leave the prefix it opened"
+    );
+
+    report.finish(
+        &ctx,
+        &Ok(WrapOutcome::PassedThrough {
+            reason: UNPINNED_PASSTHROUGH.to_string(),
+            exit_code: Some(0),
+        }),
+    );
+    assert_eq!(
+        crate::wrap_log::read_last_launch(&ctx, "recorded")
+            .expect("the ended run is recorded")
+            .steam_prefix,
+        Some(prefix)
+    );
+}
+
+/// The prefix a run recorded is the one a later save backup or restore must use: a recorded prefix
+/// that no longer exists is an error naming it, never a quiet fall back to the library's.
+#[test]
+fn save_review_a_recorded_steam_prefix_is_used_and_a_vanished_one_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = tmp.path().join("last-wrap.json");
+    let custom = tmp.path().join("custom-compatdata/pfx");
+    std::fs::create_dir_all(&custom).unwrap();
+    let write = |prefix: Option<PathBuf>| {
+        let launch = crate::wrap_log::LastLaunch {
+            at: "2026-12-07T01:00:00Z".into(),
+            started_only: false,
+            mods_applied: true,
+            mechanism: "untouched".into(),
+            note: None,
+            entry: String::new(),
+            steam_prefix: prefix,
+        };
+        std::fs::write(&record, serde_json::to_vec(&launch).unwrap()).unwrap();
+    };
+
+    // No record at all: the library's prefix, as before.
+    assert_eq!(recorded_steam_prefix_at(&record).unwrap(), None);
+    // A run without a custom prefix: the library's, as before.
+    write(None);
+    assert_eq!(recorded_steam_prefix_at(&record).unwrap(), None);
+    // A run that used one: that prefix.
+    write(Some(custom.clone()));
+    assert_eq!(
+        recorded_steam_prefix_at(&record).unwrap(),
+        Some(custom.clone())
+    );
+
+    // The player removed it since: refuse and name it, never use the library's instead.
+    std::fs::remove_dir_all(tmp.path().join("custom-compatdata")).unwrap();
+    let error = recorded_steam_prefix_at(&record).unwrap_err();
+    assert!(error.contains(&custom.display().to_string()), "{error}");
+    assert!(
+        error.contains("Launch the game from Steam again"),
+        "{error}"
+    );
+}
+
 /// Put the player's per-user files back after a step-down, report a failure instead of
 /// discarding it, and record the session's end. Returns the failure, if any.
 #[allow(clippy::too_many_arguments)]
@@ -2183,6 +2307,9 @@ pub(crate) struct WrapReport {
     entry: crate::wrap_log::Entry,
     /// The instance this run was for, once one was chosen.
     instance: Option<String>,
+    /// The prefix the run opened when Steam passed a custom `STEAM_COMPAT_DATA_PATH`, recorded so
+    /// the save folder and the per-user file sources follow the prefix the game really ran in.
+    prefix: Option<PathBuf>,
     /// The game the command belonged to, when no instance was chosen.
     game: Option<GameId>,
 }
@@ -2209,6 +2336,7 @@ impl WrapReport {
             at,
             entry,
             instance: None,
+            prefix: None,
             game: None,
         }
     }
@@ -2293,6 +2421,7 @@ impl WrapReport {
                 None => Some(NO_PENDING_SINGLE_INSTANCE.to_string()),
             },
             entry,
+            steam_prefix: self.prefix,
         };
         if let Some(instance_id) = instance {
             crate::wrap_log::write_last_launch(ctx, &instance_id, &record);
@@ -2316,6 +2445,7 @@ impl WrapReport {
             mechanism: String::new(),
             note: None,
             entry: self.entry.text().to_string(),
+            steam_prefix: self.prefix.clone(),
         };
         crate::wrap_log::write_last_launch(ctx, instance_id, &record);
     }
@@ -2854,6 +2984,7 @@ exit 0
                 mechanism: "kernel overlayfs with userxattr".into(),
                 note: None,
                 entry: "2026-12-02T18:00:00Z agora games wrap\n".into(),
+                steam_prefix: None,
             },
         );
         assert!(

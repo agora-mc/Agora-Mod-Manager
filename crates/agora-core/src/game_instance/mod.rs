@@ -1154,6 +1154,14 @@ fn proton_prefix_with_store(
     if !cfg!(target_os = "linux") || session_store.is_some_and(|store| *store != StoreId::steam()) {
         return Ok(None);
     }
+    // A Steam launch that ran in a prefix the player set in the launch options: that is where the
+    // game's files are, and the wrapper locked and mounted the same one. A recorded prefix that
+    // can no longer be used is an error, never a fall back to the library's other prefix.
+    if let Some(prefix) =
+        crate::game_wrap::recorded_steam_prefix(ctx, id).map_err(InstanceError::Other)?
+    {
+        return Ok(Some(prefix));
+    }
     let manifest = match get_manifest(ctx, id) {
         Ok(manifest) => manifest,
         // No instance record is not a Proton-prefix failure; callers that need the instance
