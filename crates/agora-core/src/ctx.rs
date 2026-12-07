@@ -752,6 +752,16 @@ impl CoreContext {
         self
     }
 
+    /// Replace the registry trust set: the keys a catalog bundle must be signed by.
+    ///
+    /// Test support: a test signs a catalog of its own and hands the context the key that
+    /// vouches for it. Production contexts are built with [`Self::initialize`], which trusts only
+    /// the key compiled into the app.
+    pub fn with_registry_trust(mut self, trust: crate::registry_bundle::RegistryTrust) -> Self {
+        self.registry_trust = trust;
+        self
+    }
+
     /// Replace the progress sink (e.g., to wire in a Tauri event emitter).
     pub fn with_progress_sink(mut self, sink: Arc<dyn ProgressSink>) -> Self {
         self.progress_sink = sink;

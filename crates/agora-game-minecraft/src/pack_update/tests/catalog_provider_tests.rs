@@ -233,3 +233,103 @@ async fn a_provider_pack_follows_the_settings_switch_and_has_no_releases() {
     );
     assert_eq!(code(&off), "ERR_SOURCE_DISABLED", "{off:?}");
 }
+
+/// The fixture above, with a context that trusts one key and a cached catalog signed by it. The
+/// catalog carries the `provider_pack` entry pinned to the plan the source serves now, built
+/// thirty days ago, and expiring `expires_in_days` from now (negative: already expired).
+fn signed_catalog_fixture(expires_in_days: i64) -> (TempDir, Ctx, PathBuf) {
+    let (root, seeded, dir) = fixture();
+    drop(seeded);
+    let key = ed25519_dalek::SigningKey::from_bytes(&[97; 32]);
+    let ctx = crate::testing_context(root.path().to_path_buf()).with_registry_trust(
+        agora_core::registry_bundle::RegistryTrust::with_key(hex::encode(
+            key.verifying_key().to_bytes(),
+        )),
+    );
+    catalog_with_provider_pack(&ctx, &install::plan_digest(&served_plan()));
+    write_signed_bundle(&ctx, &key, expires_in_days);
+    (root, ctx, dir)
+}
+
+/// Sign the catalog the fixture wrote and leave the bundle where the app looks for it, so the open
+/// path sees a signed catalog with a signed expiry rather than an unsigned test fixture.
+fn write_signed_bundle(ctx: &Ctx, key: &ed25519_dalek::SigningKey, expires_in_days: i64) {
+    use agora_core::registry_bundle::{self, CatalogHeader};
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+
+    let payload = fs::read(ctx.paths.registry_db()).unwrap();
+    let now = chrono::Utc::now();
+    let stamp = |days: i64| (now + chrono::Duration::days(days)).to_rfc3339();
+    let header = CatalogHeader {
+        format: registry_bundle::BUNDLE_FORMAT,
+        key_id: registry_bundle::key_id_for_public_key(&hex::encode(
+            key.verifying_key().to_bytes(),
+        )),
+        schema_version: 10,
+        tag: "registry-fixture".into(),
+        built_at: stamp(-30),
+        issued_at: stamp(-30),
+        expires_at: stamp(expires_in_days),
+        db_len: payload.len() as u64,
+        db_sha256: hex::encode(Sha256::digest(&payload)),
+        certificates: Vec::new(),
+        revocations: Vec::new(),
+    };
+    let header_bytes = registry_bundle::header_bytes(&header);
+    let signature = key
+        .sign(&registry_bundle::header_signing_bytes(&header_bytes))
+        .to_bytes();
+    let bundle = registry_bundle::encode_bundle(&header_bytes, &signature, &payload);
+    let path = agora_core::paths::registry_bundle_path(ctx.paths.root()).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bundle).unwrap();
+}
+
+/// Creating an instance from a `provider_pack` entry downloads what the catalog names, so the
+/// catalog must still be inside its signed expiry. A cached catalog that expired is readable —
+/// browsing still works — but it cannot authorize an install.
+#[tokio::test]
+async fn an_expired_catalog_cannot_authorize_creating_an_instance_from_a_provider_pack() {
+    let (_root, ctx, _dir) = signed_catalog_fixture(-1);
+
+    let error = refused(
+        install::install_catalog_pack(&ctx, &registry(), "cozy", false, None, false).await,
+        "the catalog expired",
+    );
+    assert_eq!(code(&error), "ERR_REGISTRY_STALE", "{error:?}");
+    assert!(error.to_string().contains("expired"), "{error}");
+}
+
+/// Merging a `provider_pack` entry into an instance (`pack add --catalog`) downloads the same
+/// software, so it takes the same expiry check.
+#[tokio::test]
+async fn an_expired_catalog_cannot_authorize_merging_a_provider_pack() {
+    let (_root, ctx, _dir) = signed_catalog_fixture(-1);
+
+    let error = refused(
+        PackService::new(ctx.clone())
+            .plan_catalog_add(
+                "inst",
+                &registry(),
+                "cozy",
+                CatalogSelection::Latest,
+                false,
+                false,
+            )
+            .await,
+        "the catalog expired",
+    );
+    assert_eq!(code(&error), "ERR_REGISTRY_STALE", "{error:?}");
+}
+
+/// The negative control for both: the same catalog, one day from now, still authorizes the install
+/// and the install goes on to fetch the files.
+#[tokio::test]
+async fn a_catalog_inside_its_expiry_still_authorizes_a_provider_pack_install() {
+    let (_root, ctx, _dir) = signed_catalog_fixture(1);
+
+    reached_the_download(
+        install::install_catalog_pack(&ctx, &registry(), "cozy", false, None, false).await,
+    );
+}

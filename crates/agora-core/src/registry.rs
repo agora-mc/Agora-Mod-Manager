@@ -313,6 +313,26 @@ impl RegistryService {
         get_item_by_id(&conn, item_id)
     }
 
+    /// One catalog entry an install is about to act on.
+    ///
+    /// A `provider_pack` entry names a source, a project and a pinned plan the source is asked
+    /// for, so the database that carries it is verified *and* still inside its signed expiry in
+    /// this call rather than trusted from startup. An expired catalog stays readable for browsing;
+    /// it cannot authorize an install or an update.
+    pub fn get_item_for_install(&self, item_id: &str) -> LauncherResult<Option<RegistryItem>> {
+        // A debug-only dev registry is an explicit developer choice and is not signed.
+        #[cfg(debug_assertions)]
+        if self.development_registry_active() {
+            return get_item_by_id(&self.connection()?, item_id);
+        }
+        let registry = crate::registry_sync::open_verified_registry_with_trust(
+            self.ctx.paths.root(),
+            &self.ctx.registry_trust,
+        )?;
+        registry.require_fresh()?;
+        get_item_by_id(registry.connection(), item_id)
+    }
+
     /// Fetch registry items in one read session (the free function does the read).
     pub fn get_items_by_ids(
         &self,
