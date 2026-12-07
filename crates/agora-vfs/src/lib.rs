@@ -146,8 +146,10 @@ pub unsafe extern "system" fn DllMain(
         let (json, handoff) = match bootstrap::receive() {
             Ok(Some(child)) => (child.json, Some((child.prefixes, child.ready))),
             Ok(None) => {
+                // No handoff and no configuration: this process was not set up to run under the
+                // VFS at all. Nothing can be enforced, so it is not left running unprotected.
                 let Some(path) = std::env::var_os("AGORA_VFS_CONFIG") else {
-                    return 1;
+                    end_unprotected("no configuration reached this process");
                 };
                 match std::fs::read_to_string(path) {
                     Ok(json) => (json, None),

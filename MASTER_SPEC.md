@@ -4803,8 +4803,12 @@ ordinal 1, which is how Detours names it.
   (`game_launch::processes_ended_since`), names each program and why, and offers to start the game
   again from linked files.
 - A child process the game starts is injected the same way, so SKSE's loader's `SkyrimSE.exe` is
-  covered. A child started with its own environment block has no configuration to find and runs
-  unhooked, as before.
+  covered. The parent writes the child's configuration into a mapping named for the child's process
+  id before resuming it, so a child started with its own environment block — no inherited
+  `AGORA_VFS_CONFIG` — still runs under the VFS, and it acknowledges its hooks through an event the
+  parent waits on. A process that loads the DLL with neither that mapping nor `AGORA_VFS_CONFIG` was
+  not set up to run under the VFS at all, so it is ended (`0xA6F50001`) with that reason instead of
+  being left to run unhooked.
 - If the import table cannot be rewritten (a protected or unusual executable, a path the loader
   cannot read as an ANSI import name and that has no 8.3 name) the remote thread is the fallback, and
   the VFS log says which was used. `AGORA_VFS_INJECTION=remote-thread` forces the fallback.
