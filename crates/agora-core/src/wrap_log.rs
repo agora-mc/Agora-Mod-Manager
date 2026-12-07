@@ -302,11 +302,14 @@ const STEAM_DIRECTORY_LISTS: &[&str] = &[
     "STEAM_COMPAT_LIBRARY_PATHS",
     "STEAM_COMPAT_MOUNTS",
 ];
-const STEAM_RUNNER_ENV: &[&str] = &[
-    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
-    "STEAM_COMPAT_CONFIG",
-    "STEAM_COMPAT_FLAGS",
-];
+/// The single-path variables a tool run replays.
+///
+/// `STEAM_COMPAT_CONFIG` and `STEAM_COMPAT_FLAGS` are deliberately absent. They are Steam's own
+/// container configuration for the game's session: free-form strings that steer how the runtime sets
+/// its container up. A tool run builds its own container — its own `PATH`, its own writable output —
+/// inside the game's prefix, and no tool recipe asks for the game's container options. So they are
+/// neither recorded nor replayed, and a record that still carries them does not get them back.
+const STEAM_RUNNER_ENV: &[&str] = &["STEAM_COMPAT_CLIENT_INSTALL_PATH"];
 
 /// A Steam compatibility command without Steam's process trackers or the game's own arguments.
 #[derive(Debug, Serialize, Deserialize)]
@@ -380,7 +383,7 @@ impl ToolRunnerTemplate {
         }
         let locations = SteamRunnerLocations::discover(ctx)?;
         let canonical_proton = check_runner_path(Path::new(proton), false)?;
-        if !locations.is_proton_install(&canonical_proton) {
+        if !locations.is_proton_install(&canonical_proton, install) {
             return Err(outside_steam(proton, game));
         }
         if proton_index != 0 {
@@ -401,21 +404,57 @@ impl ToolRunnerTemplate {
             }
             PathRelation::CantTell(reason) => return Err(reason),
         }
-        self.directory("STEAM_COMPAT_CLIENT_INSTALL_PATH")?;
-        for key in STEAM_DIRECTORY_LISTS {
-            if let Some(paths) = self.environment.get_mut(*key) {
-                let canonical = std::env::split_paths(paths.as_str())
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .map(|path| check_runner_path(&path, true))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let joined =
-                    std::env::join_paths(canonical).map_err(|error| format!("{key}: {error}"))?;
-                *paths = runner_path_text(Path::new(&joined))?.to_owned();
-            }
+        // The client install path is the Steam tree the runtime and Proton both read; a record that
+        // names any other folder is not one Steam wrote, and replaying it would hand a stranger's
+        // tree to the runtime.
+        let client_recorded = self
+            .environment
+            .get("STEAM_COMPAT_CLIENT_INSTALL_PATH")
+            .cloned();
+        let client = self.directory("STEAM_COMPAT_CLIENT_INSTALL_PATH")?;
+        if !locations.is_client_root(&client) {
+            let value = client_recorded.unwrap_or_else(|| client.display().to_string());
+            return Err(outside_steam_value(
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                &value,
+                game,
+            ));
         }
         let prefix =
             check_runner_path(&self.directory("STEAM_COMPAT_DATA_PATH")?.join("pfx"), true)?;
         check_runner_path(&prefix.join("drive_c"), true)?;
+        // Every entry of a recorded path list must be somewhere Steam keeps its own: a tool path in
+        // a Steam library or a custom-tools folder, a mount under the game, its prefix or a Steam
+        // root. A list entry anywhere else would tell the runtime to expose a folder no Steam launch
+        // would have exposed.
+        for key in STEAM_DIRECTORY_LISTS {
+            let Some(recorded) = self.environment.get(*key).cloned() else {
+                continue;
+            };
+            let mut canonical = Vec::new();
+            for entry in
+                std::env::split_paths(&recorded).filter(|path| !path.as_os_str().is_empty())
+            {
+                let path = check_runner_path(&entry, true)?;
+                let allowed = match *key {
+                    "STEAM_COMPAT_TOOL_PATHS" => locations.is_tool_root(&path),
+                    "STEAM_COMPAT_MOUNTS" => locations.is_mount_root(&path, install, &prefix),
+                    // Steam's library list is only ever the libraries Agora already reads; see the
+                    // report for why it is not held to them here.
+                    _ => true,
+                };
+                if !allowed {
+                    return Err(outside_steam_value(key, &entry.display().to_string(), game));
+                }
+                canonical.push(path);
+            }
+            let joined =
+                std::env::join_paths(canonical).map_err(|error| format!("{key}: {error}"))?;
+            self.environment.insert(
+                (*key).to_owned(),
+                runner_path_text(Path::new(&joined))?.to_owned(),
+            );
+        }
         Ok(prefix)
     }
 
@@ -448,6 +487,10 @@ impl ToolRunnerTemplate {
 }
 
 struct SteamRunnerLocations {
+    /// The Steam clients `roots::active` reports and Agora is connected to, canonicalized.
+    clients: Vec<PathBuf>,
+    /// The libraries those clients list, canonicalized.
+    libraries: Vec<PathBuf>,
     common: Vec<PathBuf>,
     custom: Vec<PathBuf>,
 }
@@ -455,27 +498,58 @@ struct SteamRunnerLocations {
 impl SteamRunnerLocations {
     fn discover(ctx: &Ctx) -> Result<Self, String> {
         use crate::game_discovery::steam::{adapter, roots};
-        let clients = roots::active(&ctx.paths).map_err(|error| error.to_string())?;
-        let libraries = clients
-            .iter()
-            .flat_map(|client| adapter::read_library_folders(client).1);
+        let clients =
+            resolved_roots(roots::active(&ctx.paths).map_err(|error| error.to_string())?)?;
+        let libraries = resolved_roots(
+            clients
+                .iter()
+                .flat_map(|client| adapter::read_library_folders(client).1),
+        )?;
         let homes = dirs::home_dir()
             .into_iter()
             .flat_map(|home| [home.join(".steam/root"), home.join(".local/share/Steam")]);
+        let custom = resolved_roots(clients.iter().cloned().chain(homes))?;
         Ok(Self {
-            common: steam_subdirectories(libraries, "steamapps/common")?,
-            custom: steam_subdirectories(
-                clients.iter().cloned().chain(homes),
-                "compatibilitytools.d",
-            )?,
+            common: libraries
+                .iter()
+                .map(|library| library.join("steamapps/common"))
+                .collect(),
+            custom: custom
+                .iter()
+                .map(|root| root.join("compatibilitytools.d"))
+                .collect(),
+            clients,
+            libraries,
         })
     }
 
-    fn is_proton_install(&self, path: &Path) -> bool {
+    /// The Proton script of a compatibility tool, at exactly `<root>/<tool_dir>/proton`.
+    ///
+    /// Under `steamapps/common` the folder is one of Valve's own builds, named `Proton 9.0`,
+    /// `Proton - Experimental` and so on. Under `compatibilitytools.d` it is a custom build, which
+    /// declares itself with `compatibilitytool.vdf` (Valve's custom-Proton layout) or, in newer
+    /// builds, `toolmanifest.vdf`. A file merely *called* `proton` deeper in a library — inside the
+    /// game's own folder, or a mod's — is not a compatibility tool, and running it as one would run
+    /// whatever is there with the player's Steam environment.
+    fn is_proton_install(&self, path: &Path, install: &Path) -> bool {
+        if path == install || is_inside(path, install) {
+            return false;
+        }
+        if path.file_name().and_then(|name| name.to_str()) != Some("proton") {
+            return false;
+        }
+        let Some(tool) = path.parent() else {
+            return false;
+        };
         self.common
             .iter()
-            .chain(&self.custom)
-            .any(|root| is_inside(path, root))
+            .any(|root| tool_dir(path, root).is_some_and(|name| name.starts_with("Proton")))
+            || self.custom.iter().any(|root| {
+                tool_dir(path, root).is_some_and(|_| {
+                    tool.join("compatibilitytool.vdf").is_file()
+                        || tool.join("toolmanifest.vdf").is_file()
+                })
+            })
     }
 
     fn is_runtime_install(&self, path: &Path) -> bool {
@@ -491,18 +565,53 @@ impl SteamRunnerLocations {
                     .is_some_and(|name| name.starts_with("SteamLinuxRuntime"))
         })
     }
+
+    /// Whether `path` is one of the Steam clients themselves: the only `client install path` a
+    /// recorded launch can name, because the runtime and Proton both take orders from that tree.
+    fn is_client_root(&self, path: &Path) -> bool {
+        self.clients.iter().any(|client| client == path)
+    }
+
+    /// Whether `path` is where a compatibility tool is installed: inside a library's
+    /// `steamapps/common` or a `compatibilitytools.d`.
+    fn is_tool_root(&self, path: &Path) -> bool {
+        self.common
+            .iter()
+            .chain(&self.custom)
+            .any(|root| path == root || is_inside(path, root))
+    }
+
+    /// Whether a tool run may expose `path` inside its container: the game it builds for, that
+    /// game's prefix, and the Steam roots that belong to the player's own Steam.
+    fn is_mount_root(&self, path: &Path, install: &Path, prefix: &Path) -> bool {
+        self.clients
+            .iter()
+            .chain(&self.libraries)
+            .chain(&self.custom)
+            .any(|root| path == root || is_inside(path, root))
+            || path == install
+            || is_inside(path, install)
+            || path == prefix
+            || is_inside(path, prefix)
+    }
 }
 
-fn steam_subdirectories(
-    roots: impl IntoIterator<Item = PathBuf>,
-    directory: &str,
-) -> Result<Vec<PathBuf>, String> {
+/// The folder directly under `root` when `path` is exactly `<root>/<folder>/proton`.
+fn tool_dir<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
+    let depth = root.iter().count();
+    if !is_inside(path, root) || path.iter().count() != depth + 2 {
+        return None;
+    }
+    path.iter().nth(depth).and_then(|name| name.to_str())
+}
+
+fn resolved_roots(roots: impl IntoIterator<Item = PathBuf>) -> Result<Vec<PathBuf>, String> {
     let mut folders = Vec::new();
     for root in roots {
         match root.canonicalize() {
             // Canonicalize the library or client root, keeping the trusted subdirectory
             // boundary even if a link inside it points elsewhere.
-            Ok(root) => folders.push(root.join(directory)),
+            Ok(root) => folders.push(root),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(format!(
@@ -517,6 +626,12 @@ fn steam_subdirectories(
 
 fn outside_steam(path: &str, game: &str) -> String {
     format!("The recorded Proton command is not inside a Steam install ({path}). Start {game} from Steam once more with Agora's launch options.")
+}
+
+/// A recorded environment value that is not where Steam keeps its own: it names itself, and the way
+/// out is the one the player already knows.
+fn outside_steam_value(variable: &str, value: &str, game: &str) -> String {
+    format!("Steam's recorded {variable} names '{value}', which is not inside a Steam install. Start {game} from Steam once more with Agora's launch options.")
 }
 
 fn runner_path_text(path: &Path) -> Result<&str, String> {
@@ -761,6 +876,13 @@ mod tests {
             std::fs::write(path, b"inside Steam").unwrap();
         }
         std::fs::create_dir_all(steam.join("config")).unwrap();
+        // A custom tool declares itself; a folder with only a `proton` script is not one Steam
+        // offers (see `a_custom_tool_must_declare_itself`).
+        std::fs::write(
+            custom.parent().unwrap().join("compatibilitytool.vdf"),
+            b"\"compatibilitytools\"",
+        )
+        .unwrap();
         std::fs::write(
             steam.join("steamapps/libraryfolders.vdf"),
             format!(
@@ -808,6 +930,350 @@ mod tests {
         assert_eq!(
             template.validate(&ctx, &game, "Test Game").unwrap_err(),
             outside_steam(&wrong_runtime.display().to_string(), "Test Game"),
+        );
+    }
+
+    /// An invented Steam install: one client, one extra library, a Proton build and a Steam Linux
+    /// Runtime in that library, a custom tool under the client, and a game with a prefix. The client
+    /// is connected to the context, so `SteamRunnerLocations::discover` sees it.
+    struct SteamTree {
+        tmp: tempfile::TempDir,
+        ctx: crate::ctx::CoreContext,
+        client: PathBuf,
+        /// The Proton script of the library's own build.
+        proton: PathBuf,
+        game: PathBuf,
+        prefix: PathBuf,
+        custom: PathBuf,
+    }
+
+    impl SteamTree {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let client = tmp.path().join("Steam");
+            let library = tmp.path().join("Library");
+            let game = library.join("steamapps/common/Game");
+            let prefix = library.join("steamapps/compatdata/42/pfx");
+            let proton = library.join("steamapps/common/Proton 9.0/proton");
+            let runtime = library.join("steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point");
+            let custom = client.join("compatibilitytools.d/GE-Proton");
+            for file in [&proton, &runtime, &custom.join("proton")] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"#!/bin/sh\n").unwrap();
+            }
+            std::fs::write(
+                custom.join("compatibilitytool.vdf"),
+                b"\"compatibilitytools\"",
+            )
+            .unwrap();
+            std::fs::create_dir_all(&game).unwrap();
+            std::fs::write(game.join("Game.exe"), b"MZ").unwrap();
+            std::fs::create_dir_all(prefix.join("drive_c")).unwrap();
+            std::fs::create_dir_all(client.join("config")).unwrap();
+            std::fs::create_dir_all(client.join("steamapps")).unwrap();
+            std::fs::write(
+                client.join("steamapps/libraryfolders.vdf"),
+                format!(
+                    r#""libraryfolders" {{ "1" {{ "path" "{}" }} }}"#,
+                    library.display().to_string().replace('\\', "/"),
+                ),
+            )
+            .unwrap();
+            let ctx = Ctx::for_testing(tmp.path().join("agora"));
+            crate::game_discovery::steam::roots::connect(&ctx.paths, &client).unwrap();
+            Self {
+                tmp,
+                ctx,
+                client,
+                proton,
+                game,
+                prefix,
+                custom,
+            }
+        }
+
+        /// The record a Steam launch leaves behind: the runtime and its verb, the Proton script and
+        /// its verb, and the environment Steam had.
+        fn template(&self) -> ToolRunnerTemplate {
+            serde_json::from_value(serde_json::json!({
+                "command_prefix": [
+                    self.runtime_entry_point().display().to_string(),
+                    "--verb=waitforexitandrun",
+                    "--",
+                    self.proton.display().to_string(),
+                    "waitforexitandrun",
+                ],
+                "environment": {
+                    "STEAM_COMPAT_CLIENT_INSTALL_PATH": self.client.display().to_string(),
+                    "STEAM_COMPAT_INSTALL_PATH": self.game.display().to_string(),
+                    "STEAM_COMPAT_DATA_PATH": self.prefix.parent().unwrap().display().to_string(),
+                    "STEAM_COMPAT_APP_ID": "42",
+                },
+            }))
+            .expect("a tool-runner.json as the wrapper writes it")
+        }
+
+        fn runtime_entry_point(&self) -> PathBuf {
+            self.game
+                .parent()
+                .unwrap()
+                .join("SteamLinuxRuntime_sniper/_v2-entry-point")
+        }
+
+        /// A folder that exists and is not Steam's.
+        fn elsewhere(&self) -> PathBuf {
+            let elsewhere = self.tmp.path().join("not-steam");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            elsewhere
+        }
+    }
+
+    /// The Proton script is at exactly `<steamapps/common>/<tool>/proton`, or under
+    /// `compatibilitytools.d` in a folder that declares itself. A file called `proton` deeper in a
+    /// library — inside the game's own folder, say, or a mod's — is a file, not a compatibility
+    /// tool, and replaying it would run it as Proton.
+    #[test]
+    fn a_proton_script_inside_a_game_folder_is_not_a_compatibility_tool() {
+        let tree = SteamTree::new();
+        let inside = tree.game.join("proton");
+        std::fs::write(&inside, b"a file called proton inside the game").unwrap();
+        let mut template = tree.template();
+        template.command_prefix[3] = inside.display().to_string();
+        assert_eq!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .unwrap_err(),
+            outside_steam(&inside.display().to_string(), "Test Game"),
+        );
+
+        let deeper = tree.game.join("mods/tool/proton");
+        std::fs::create_dir_all(deeper.parent().unwrap()).unwrap();
+        std::fs::write(&deeper, b"a file called proton in a mod").unwrap();
+        template.command_prefix[3] = deeper.display().to_string();
+        assert_eq!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .unwrap_err(),
+            outside_steam(&deeper.display().to_string(), "Test Game"),
+        );
+
+        // The library's own build still validates: its folder starts with `Proton`.
+        assert!(tree
+            .template()
+            .validate(&tree.ctx, &tree.game, "Test Game")
+            .is_ok());
+    }
+
+    /// A custom tool declares itself with `compatibilitytool.vdf` (Valve's custom-Proton layout) or,
+    /// in newer builds, `toolmanifest.vdf`. A `proton` script in a folder with neither is not a tool
+    /// Steam would offer, so a record naming it is not one Steam wrote.
+    #[test]
+    fn a_custom_tool_must_declare_itself() {
+        let tree = SteamTree::new();
+        let bare = tree.client.join("compatibilitytools.d/Bare/proton");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        std::fs::write(&bare, b"no manifest").unwrap();
+        let mut template = tree.template();
+        template.command_prefix[3] = bare.display().to_string();
+        assert_eq!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .unwrap_err(),
+            outside_steam(&bare.display().to_string(), "Test Game"),
+        );
+
+        // `compatibilitytool.vdf` in the fixture's custom tool, `toolmanifest.vdf` here.
+        let newer = tree.client.join("compatibilitytools.d/Newer/proton");
+        std::fs::create_dir_all(newer.parent().unwrap()).unwrap();
+        std::fs::write(&newer, b"declared").unwrap();
+        std::fs::write(
+            newer.parent().unwrap().join("toolmanifest.vdf"),
+            b"\"manifest\"",
+        )
+        .unwrap();
+        template.command_prefix[3] = newer.display().to_string();
+        assert!(template
+            .validate(&tree.ctx, &tree.game, "Test Game")
+            .is_ok());
+
+        template.command_prefix[3] = tree.custom.join("proton").display().to_string();
+        assert!(template
+            .validate(&tree.ctx, &tree.game, "Test Game")
+            .is_ok());
+    }
+
+    /// Steam's own client root is the only `STEAM_COMPAT_CLIENT_INSTALL_PATH` a tool run can replay:
+    /// the runtime and Proton both take instructions from the tree it names.
+    #[test]
+    fn a_client_install_path_that_is_not_a_steam_client_is_refused() {
+        let tree = SteamTree::new();
+        let elsewhere = tree.elsewhere();
+        let mut template = tree.template();
+        template.environment.insert(
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+            elsewhere.display().to_string(),
+        );
+        let error = template
+            .validate(&tree.ctx, &tree.game, "Test Game")
+            .unwrap_err();
+        assert_eq!(
+            error,
+            outside_steam_value(
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                &elsewhere.display().to_string(),
+                "Test Game"
+            )
+        );
+        assert!(error.contains(&elsewhere.display().to_string()), "{error}");
+        assert!(error.contains("from Steam once more"), "{error}");
+    }
+
+    /// A tool path is where a compatibility tool lives: a Steam library or a custom-tools folder.
+    /// A record pointing anywhere else would tell the runtime to mount a folder Steam never mounts.
+    #[test]
+    fn a_tool_path_outside_steam_is_refused() {
+        let tree = SteamTree::new();
+        let elsewhere = tree.elsewhere();
+        let mut template = tree.template();
+        template.environment.insert(
+            "STEAM_COMPAT_TOOL_PATHS".into(),
+            elsewhere.display().to_string(),
+        );
+        assert_eq!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .unwrap_err(),
+            outside_steam_value(
+                "STEAM_COMPAT_TOOL_PATHS",
+                &elsewhere.display().to_string(),
+                "Test Game"
+            ),
+        );
+
+        // A real tool directory is what Steam records.
+        let mut allowed = tree.template();
+        allowed.environment.insert(
+            "STEAM_COMPAT_TOOL_PATHS".into(),
+            tree.proton.parent().unwrap().display().to_string(),
+        );
+        assert!(allowed.validate(&tree.ctx, &tree.game, "Test Game").is_ok());
+    }
+
+    /// A mount is a host folder the runtime exposes inside the container. Steam passes the game, its
+    /// prefix and its own folders; a record naming any other folder is not one Steam wrote.
+    #[test]
+    fn a_mount_outside_the_game_and_steam_is_refused() {
+        let tree = SteamTree::new();
+        let elsewhere = tree.elsewhere();
+        let mut template = tree.template();
+        template.environment.insert(
+            "STEAM_COMPAT_MOUNTS".into(),
+            elsewhere.display().to_string(),
+        );
+        assert_eq!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .unwrap_err(),
+            outside_steam_value(
+                "STEAM_COMPAT_MOUNTS",
+                &elsewhere.display().to_string(),
+                "Test Game"
+            ),
+        );
+
+        let mut allowed = tree.template();
+        allowed.environment.insert(
+            "STEAM_COMPAT_MOUNTS".into(),
+            tree.game.display().to_string(),
+        );
+        assert!(allowed.validate(&tree.ctx, &tree.game, "Test Game").is_ok());
+        allowed.environment.insert(
+            "STEAM_COMPAT_MOUNTS".into(),
+            tree.prefix.parent().unwrap().display().to_string(),
+        );
+        assert!(allowed.validate(&tree.ctx, &tree.game, "Test Game").is_ok());
+    }
+
+    /// `STEAM_COMPAT_CONFIG` and `STEAM_COMPAT_FLAGS` are Steam's container configuration for the
+    /// game's session. A tool run starts its own container with its own settings, so the game's are
+    /// not recorded and never replayed; a record that still carries them does not get them back.
+    #[test]
+    fn steam_container_configuration_is_not_recorded_or_replayed() {
+        let tree = SteamTree::new();
+        let game_exe = tree.game.join("Game.exe");
+        let recorded = ToolRunnerTemplate::from_steam(
+            &[
+                tree.runtime_entry_point().display().to_string(),
+                "--verb=waitforexitandrun".into(),
+                "--".into(),
+                tree.proton.display().to_string(),
+                "waitforexitandrun".into(),
+                game_exe.display().to_string(),
+            ],
+            &game_exe,
+            &tree.prefix,
+            "42",
+            [
+                (
+                    "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_string(),
+                    tree.client.display().to_string(),
+                ),
+                (
+                    "STEAM_COMPAT_CONFIG".to_string(),
+                    "sdlaudiodriver".to_string(),
+                ),
+                ("STEAM_COMPAT_FLAGS".to_string(), "some-flag".to_string()),
+            ],
+        )
+        .unwrap();
+        let replayed: Vec<&str> = recorded.launch_environment().map(|(key, _)| key).collect();
+        assert!(
+            !replayed.contains(&"STEAM_COMPAT_CONFIG") && !replayed.contains(&"STEAM_COMPAT_FLAGS"),
+            "container configuration was recorded: {replayed:?}"
+        );
+
+        let mut tampered = tree.template();
+        tampered
+            .environment
+            .insert("STEAM_COMPAT_CONFIG".into(), "sdlaudiodriver".into());
+        tampered
+            .environment
+            .insert("STEAM_COMPAT_FLAGS".into(), "some-flag".into());
+        let replayed: Vec<&str> = tampered.launch_environment().map(|(key, _)| key).collect();
+        assert!(
+            !replayed.contains(&"STEAM_COMPAT_CONFIG") && !replayed.contains(&"STEAM_COMPAT_FLAGS"),
+            "container configuration was replayed: {replayed:?}"
+        );
+        assert!(tampered
+            .validate(&tree.ctx, &tree.game, "Test Game")
+            .is_ok());
+    }
+
+    /// Every entry of a recorded path list is checked, not just the first. The lists are
+    /// colon-separated because the record comes from Steam on Linux, so this runs only there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_entry_of_a_recorded_path_list_is_checked() {
+        let tree = SteamTree::new();
+        let elsewhere = tree.elsewhere();
+        let mut template = tree.template();
+        let list = format!(
+            "{}:{}",
+            tree.proton.parent().unwrap().display(),
+            elsewhere.display()
+        );
+        template
+            .environment
+            .insert("STEAM_COMPAT_TOOL_PATHS".into(), list);
+        assert_eq!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .unwrap_err(),
+            outside_steam_value(
+                "STEAM_COMPAT_TOOL_PATHS",
+                &elsewhere.display().to_string(),
+                "Test Game"
+            ),
         );
     }
 
