@@ -242,9 +242,7 @@ fn signed_catalog_fixture(expires_in_days: i64) -> (TempDir, Ctx, PathBuf) {
     drop(seeded);
     let key = ed25519_dalek::SigningKey::from_bytes(&[97; 32]);
     let ctx = crate::testing_context(root.path().to_path_buf()).with_registry_trust(
-        agora_core::registry_bundle::RegistryTrust::with_key(hex::encode(
-            key.verifying_key().to_bytes(),
-        )),
+        RegistryTrust::with_key(hex::encode(key.verifying_key().to_bytes())),
     );
     catalog_with_provider_pack(&ctx, &install::plan_digest(&served_plan()));
     write_signed_bundle(&ctx, &key, expires_in_days);
@@ -254,7 +252,6 @@ fn signed_catalog_fixture(expires_in_days: i64) -> (TempDir, Ctx, PathBuf) {
 /// Sign the catalog the fixture wrote and leave the bundle where the app looks for it, so the open
 /// path sees a signed catalog with a signed expiry rather than an unsigned test fixture.
 fn write_signed_bundle(ctx: &Ctx, key: &ed25519_dalek::SigningKey, expires_in_days: i64) {
-    use agora_core::registry_bundle::{self, CatalogHeader};
     use ed25519_dalek::Signer;
     use sha2::{Digest, Sha256};
 
@@ -281,7 +278,7 @@ fn write_signed_bundle(ctx: &Ctx, key: &ed25519_dalek::SigningKey, expires_in_da
         .sign(&registry_bundle::header_signing_bytes(&header_bytes))
         .to_bytes();
     let bundle = registry_bundle::encode_bundle(&header_bytes, &signature, &payload);
-    let path = agora_core::paths::registry_bundle_path(ctx.paths.root()).unwrap();
+    let path = ctx.paths.registry_bundle();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bundle).unwrap();
 }
