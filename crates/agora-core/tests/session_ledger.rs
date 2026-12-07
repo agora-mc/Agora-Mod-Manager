@@ -287,6 +287,7 @@ fn launch(f: &Fixture, launcher: &CrasherLauncher) -> LaunchedInstance {
             deployment: Some(DeployMode::Links),
             on_vfs_failure: VfsFailure::Ask,
             before_launch: Default::default(),
+            redirects: Default::default(),
         },
         &DiscoveryReport::default,
         launcher,

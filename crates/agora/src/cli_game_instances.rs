@@ -67,6 +67,11 @@ pub(crate) enum GameInstanceCmd {
         /// missing or stale.
         #[arg(long)]
         skip_before_launch: bool,
+        /// Leave alone, and name, every file below a folder inside the instance or its deployed
+        /// farm that points somewhere else, instead of refusing the deploy this launch makes. The
+        /// folder and what it points at are never touched.
+        #[arg(long)]
+        skip_redirected: bool,
         /// On Linux, arm the instance for two minutes and start the game in your Wine or Proton launcher.
         #[arg(long)]
         via_launcher: bool,
@@ -108,11 +113,21 @@ pub(crate) enum GameInstanceCmd {
         /// else the mode a launch would use.
         #[arg(long)]
         deployment: Option<String>,
+        /// Leave alone, and name, every file below a folder inside the instance or its deployed
+        /// farm that points somewhere else, instead of refusing the deploy. The folder and what it
+        /// points at are never touched.
+        #[arg(long)]
+        skip_redirected: bool,
     },
     /// Undeploy content, harvest writes back to writable layer, and remove game folder.
     Undeploy {
         /// Instance ID to undeploy.
         instance_id: String,
+        /// Leave alone, and name, every file below a folder inside the instance or its deployed
+        /// farm that points somewhere else, instead of refusing the undeploy. The folder and what
+        /// it points at are never touched.
+        #[arg(long)]
+        skip_redirected: bool,
     },
     /// Check the framework files against the game version, the plugin load order and the game's
     /// declared INI settings, without launching. Exits 1 when a framework was built for another
@@ -484,6 +499,7 @@ pub(crate) fn run_game_instance_command(
             plain,
             fall_back,
             skip_before_launch,
+            skip_redirected,
             via_launcher,
             without_mods,
         } => cli_game_launch::run_instance_launch_command(
@@ -496,6 +512,7 @@ pub(crate) fn run_game_instance_command(
                 plain,
                 fall_back,
                 skip_before_launch,
+                skip_redirected,
                 via_launcher,
                 without_mods,
             },
@@ -579,6 +596,7 @@ pub(crate) fn run_game_instance_command(
             instance_id,
             copies,
             deployment,
+            skip_redirected,
         } => {
             let record = match agora_core::game_instance::get(ctx, &instance_id)? {
                 Some(r) => r,
@@ -661,6 +679,7 @@ pub(crate) fn run_game_instance_command(
                 game_def,
                 mode,
                 while_running,
+                redirected_folders(skip_redirected),
             ) {
                 Ok(agora_core::game_deploy::DeployOutcome::UpToDate { plugins }) => {
                     if json {
@@ -686,6 +705,7 @@ pub(crate) fn run_game_instance_command(
                     removed,
                     harvest,
                     plugins,
+                    skipped_farm_entries,
                 }) => {
                     if json {
                         let out = serde_json::json!({
@@ -698,6 +718,7 @@ pub(crate) fn run_game_instance_command(
                             "kept": kept,
                             "removed": removed,
                             "harvest": harvest,
+                            "skipped_farm_entries": skipped_farm_entries,
                             "plugins": plugins,
                         });
                         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -727,9 +748,15 @@ pub(crate) fn run_game_instance_command(
                                     );
                                 }
                             }
+                            print_skipped_redirected(&h);
                         }
                         if let Some(report) = &plugins {
                             print_plugin_sync(report);
+                        }
+                        for entry in &skipped_farm_entries {
+                            println!(
+                                "Left alone: {entry} in the deployment folder points somewhere else."
+                            );
                         }
                     }
                 }
@@ -748,9 +775,16 @@ pub(crate) fn run_game_instance_command(
                 }
             }
         }
-        GameInstanceCmd::Undeploy { instance_id } => {
-            match agora_core::game_deploy::undeploy_while_running(ctx, &instance_id, while_running)
-            {
+        GameInstanceCmd::Undeploy {
+            instance_id,
+            skip_redirected,
+        } => {
+            match agora_core::game_deploy::undeploy_while_running(
+                ctx,
+                &instance_id,
+                while_running,
+                redirected_folders(skip_redirected),
+            ) {
                 Ok(harvest) => {
                     if json {
                         let out = serde_json::json!({
@@ -773,6 +807,7 @@ pub(crate) fn run_game_instance_command(
                                 println!("  {} (linked to store: {})", b.path, b.linked_to_store);
                             }
                         }
+                        print_skipped_redirected(&harvest);
                     }
                 }
                 Err(e) => {
@@ -1357,6 +1392,27 @@ fn saves_command(
 
 /// Print base problems one per line, and say plainly when any of them is on a
 /// file hardlinked to the store install: that change happened there too.
+/// The owner's answer to a folder inside the instance or its farm that points somewhere else:
+/// `--skip-redirected` leaves every file below it alone and names them instead of refusing.
+pub(crate) fn redirected_folders(
+    skip_redirected: bool,
+) -> agora_core::game_deploy::RedirectedFolders {
+    if skip_redirected {
+        agora_core::game_deploy::RedirectedFolders::Skip
+    } else {
+        agora_core::game_deploy::RedirectedFolders::Refuse
+    }
+}
+
+/// Say what a harvest left alone because a folder pointed somewhere else, one path per line.
+pub(crate) fn print_skipped_redirected(harvest: &agora_core::game_deploy::HarvestReport) {
+    for path in &harvest.skipped_redirected {
+        println!("Left alone: {path} (a folder on the way to it points somewhere else).");
+    }
+    for entry in &harvest.skipped_farm_entries {
+        println!("Left alone: {entry} in the deployment folder points somewhere else.");
+    }
+}
 /// Parse a deployment mode name: `virtual`, `links`, `copies`, or `auto` (no choice).
 pub(crate) fn parse_deployment_arg(
     s: &str,

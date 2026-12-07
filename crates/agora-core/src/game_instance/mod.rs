@@ -1337,7 +1337,13 @@ pub fn delete_with_options(
         None
     };
     if instance_dir.join("instance_manifest.json").exists() && !base_unreadable {
-        crate::game_deploy::undeploy_locked(ctx, &_guard)?;
+        // The instance is going, so the harvest is the last thing that reads its farm: a folder
+        // inside it that points somewhere else stops the deletion rather than being followed.
+        crate::game_deploy::undeploy_locked(
+            ctx,
+            &_guard,
+            crate::game_deploy::RedirectedFolders::Refuse,
+        )?;
     }
     // What is left is the empty folder Agora made for the farm; the instance is going, so it does.
     if let Some(folder) = deployment_folder {
@@ -1622,6 +1628,9 @@ pub struct LaunchOptions {
     pub deployment: Option<DeployMode>,
     /// What to do if the virtual file system cannot start. Asks by default.
     pub on_vfs_failure: VfsFailure,
+    /// What to do when a folder inside the instance or its deployed farm points somewhere else.
+    /// Refuses the deploy by default; `Skip` leaves those files alone and names them.
+    pub redirects: crate::game_deploy::RedirectedFolders,
     /// How the tools a launch needs are answered (MASTER_SPEC §30.12).
     pub before_launch: BeforeLaunchChoice,
 }
@@ -2119,6 +2128,7 @@ pub fn prepare_launch_with_discovery(
             plain: false,
             deployment: None,
             on_vfs_failure: VfsFailure::default(),
+            redirects: crate::game_deploy::RedirectedFolders::Refuse,
             before_launch: BeforeLaunchChoice::default(),
         },
         discover_fn,
@@ -2433,8 +2443,13 @@ fn prepare_deployed(
     // The launch plans the deployment once. The runtime-file check reads that plan before anything
     // is built, so a refused launch leaves nothing newly built, and the build uses the same plan.
     let mut findings = Vec::new();
-    let (outcome, deployed) =
-        crate::game_deploy::deploy_checked(ctx, id, definition, rung.mode, |plan| {
+    let (outcome, deployed) = crate::game_deploy::deploy_checked(
+        ctx,
+        id,
+        definition,
+        rung.mode,
+        options.redirects,
+        |plan| {
             let visible = crate::game_deploy::visible_paths_of(ctx, id, plan)?;
             let mut runtime = crate::game_launch::runtime_findings(
                 definition,
@@ -2452,7 +2467,8 @@ fn prepare_deployed(
             ));
             findings = crate::game_launch::refuse_runtime_mismatch(runtime, options.launch_anyway)?;
             Ok::<(), InstanceError>(())
-        })??;
+        },
+    )??;
 
     // The load order reads the Links view of the deployment (the deployed plan itself when it is
     // linked) when the game declares the Creation Engine rules: the only load-order check that
@@ -2706,6 +2722,7 @@ pub fn launch_with_discovery(
             plain: false,
             deployment: None,
             on_vfs_failure: VfsFailure::default(),
+            redirects: crate::game_deploy::RedirectedFolders::Refuse,
             before_launch: BeforeLaunchChoice::default(),
         },
         discover_fn,

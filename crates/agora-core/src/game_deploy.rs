@@ -145,6 +145,22 @@ pub enum Placement {
     Copy,
 }
 
+/// What a deploy, an undeploy and a launch do when a folder on the way to a file they must touch is
+/// a link that redirects a name: a symbolic link, a junction or a mount point.
+///
+/// [`RedirectedFolders::Refuse`] is the default and the safe answer: the operation stops, naming the
+/// link. [`RedirectedFolders::Skip`] is the owner's override: that file — and everything below the
+/// link — is left alone and named in the report, and the rest of the operation carries on. The link
+/// is never followed and what it points at is never touched, which is what makes skipping harmless:
+/// the write, delete or copy that would have landed there simply does not happen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedirectedFolders {
+    #[default]
+    Refuse,
+    Skip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Override {
     pub path: RelPath,
@@ -154,6 +170,9 @@ pub struct Override {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+// `Built` carries a whole harvest report and `UpToDate` carries none; boxing one variant would put
+// a pointer in the JSON path the CLI and desktop read for no gain.
+#[allow(clippy::large_enum_variant)]
 pub enum DeployOutcome {
     UpToDate {
         /// What changed in the plugin list; `None` when the game keeps none.
@@ -173,6 +192,10 @@ pub enum DeployOutcome {
         #[serde(default)]
         removed: usize,
         harvest: Option<HarvestReport>,
+        /// The deployment folder's own entries left alone because a folder on the way to them is a
+        /// link, with [`RedirectedFolders::Skip`] chosen (see [`HarvestReport`]).
+        #[serde(default)]
+        skipped_farm_entries: Vec<String>,
         /// What changed in the plugin list; `None` when the game keeps none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plugins: Option<crate::game_plugins::PluginSyncReport>,
@@ -196,6 +219,14 @@ pub struct HarvestReport {
     pub base_files_changed: Vec<BaseFileChanged>,
     pub whiteouts_added: Vec<RelPath>,
     pub writable_files_removed: Vec<RelPath>,
+    /// Files in the game folder left alone because a folder on the way to them is a link, with
+    /// [`RedirectedFolders::Skip`] chosen. Nothing was read, written or deleted through the link.
+    #[serde(default)]
+    pub skipped_redirected: Vec<RelPath>,
+    /// The deployment folder's own entries (its record, its markers, the game folder) left alone for
+    /// the same reason, as paths from the deployment folder. The link and everything below it stays.
+    #[serde(default)]
+    pub skipped_farm_entries: Vec<String>,
 }
 
 impl HarvestReport {
@@ -204,6 +235,13 @@ impl HarvestReport {
             && self.base_files_changed.is_empty()
             && self.whiteouts_added.is_empty()
             && self.writable_files_removed.is_empty()
+            && self.skipped_redirected.is_empty()
+            && self.skipped_farm_entries.is_empty()
+    }
+
+    /// Note a file in the game folder left alone, because a folder on the way to it is a link.
+    fn skip_file(&mut self, path: &RelPath) {
+        self.skipped_redirected.push(path.clone());
     }
 }
 
@@ -327,8 +365,13 @@ pub(crate) fn write_instance_manifest_atomic(
 fn validate_deployment_safety(
     deployment_dir: &Path,
     expected_instance_id: &str,
+    redirects: RedirectedFolders,
 ) -> Result<(), DeployError> {
-    let game_dir = deployment_entry(deployment_dir, "game")?;
+    let Some(game_dir) = deployment_entry(deployment_dir, "game", redirects)? else {
+        // The farm folder goes through a link, so this harvest will not touch it: there is nothing
+        // to prove before skipping it, and the record cannot be reached either.
+        return Ok(());
+    };
     if !game_dir.try_exists()? {
         return Ok(());
     }
@@ -347,7 +390,11 @@ fn validate_deployment_safety(
         )));
     }
 
-    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
+    let Some(record_path) = deployment_entry(deployment_dir, "deployment.json", redirects)? else {
+        // The record cannot be reached without going through a link, so nothing here can be proved;
+        // the harvest will skip this farm's entries rather than trust a record it cannot read.
+        return Ok(());
+    };
     if !record_path.try_exists()? {
         return Err(DeployError::InvalidDeploymentDir(format!(
             "refusing to delete '{}': 'deployment.json' does not exist beside it",
@@ -373,14 +420,36 @@ fn validate_deployment_safety(
 
 /// A farm entry is below the trusted bases root. Check the deployment's own ancestors as well
 /// as the entry so a moved deployment cannot send teardown through a junction or symlink.
-fn deployment_entry(deployment_dir: &Path, name: &str) -> Result<PathBuf, DeployError> {
+///
+/// `None` means a link on the way and [`RedirectedFolders::Skip`]: the entry, and everything below
+/// it, is left alone.
+fn deployment_entry(
+    deployment_dir: &Path,
+    name: &str,
+    redirects: RedirectedFolders,
+) -> Result<Option<PathBuf>, DeployError> {
     let root = deployment_dir
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| DeployError::InvalidDeploymentDir(deployment_dir.display().to_string()))?;
     let path = deployment_dir.join(name);
+    if redirects == RedirectedFolders::Skip && redirecting_component(root, &path)?.is_some() {
+        return Ok(None);
+    }
     refuse_reparse_on_the_way(root, &path)?;
-    Ok(path)
+    Ok(Some(path))
+}
+
+/// A farm entry a build cannot do without. [`RedirectedFolders::Refuse`] already turned a link into
+/// an error, so `None` here cannot happen; it is an error rather than an unwrap so a later change
+/// cannot turn it into a silent skip.
+fn require(entry: Option<PathBuf>) -> Result<PathBuf, DeployError> {
+    entry.ok_or_else(|| {
+        DeployError::Other(
+            "a deployment folder Agora must write to was skipped, which a deploy cannot do"
+                .to_string(),
+        )
+    })
 }
 
 struct StagingGuard<'a> {
@@ -1406,9 +1475,10 @@ fn is_ini_path(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("ini"))
 }
 
-/// Refuse a symlink or junction on the way from `root` to `target`, naming it. A component that
+/// The first component on the way from `root` to `target` that is a link redirecting a name, if
+/// any. `root` itself is not asked about: it is the caller's own choice of folder. A component that
 /// does not exist yet cannot point anywhere and ends the walk.
-fn refuse_reparse_on_the_way(root: &Path, target: &Path) -> Result<(), DeployError> {
+fn redirecting_component(root: &Path, target: &Path) -> Result<Option<PathBuf>, DeployError> {
     let relative = target
         .strip_prefix(root)
         .map_err(|e| DeployError::Other(format!("cannot use '{}': {e}", target.display())))?;
@@ -1421,18 +1491,26 @@ fn refuse_reparse_on_the_way(root: &Path, target: &Path) -> Result<(), DeployErr
                     && agora_game_api::is_link(&current)
                         .map_err(|e| DeployError::Other(e.to_string()))?
                 {
-                    return Err(DeployError::Other(format!(
-                        "refusing to use '{}': '{}' is a link",
-                        target.display(),
-                        current.display(),
-                    )));
+                    return Ok(Some(current));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Refuse a symlink or junction on the way from `root` to `target`, naming it.
+fn refuse_reparse_on_the_way(root: &Path, target: &Path) -> Result<(), DeployError> {
+    match redirecting_component(root, target)? {
+        Some(link) => Err(DeployError::Other(format!(
+            "refusing to use '{}': '{}' is a link",
+            target.display(),
+            link.display(),
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The file on disk whose bytes the game sees at `rel` (a `/`-separated path relative to the game
@@ -1539,16 +1617,25 @@ pub fn deploy(
     definition: &GameDefinition,
     mode: DeployMode,
 ) -> Result<DeployOutcome, DeployError> {
-    deploy_while_running(ctx, instance_id, definition, mode, false)
+    deploy_while_running(
+        ctx,
+        instance_id,
+        definition,
+        mode,
+        false,
+        RedirectedFolders::Refuse,
+    )
 }
 
-/// [`deploy`], with the user's explicit answer to a running game.
+/// [`deploy`], with the user's explicit answers to a running game and to a folder inside the
+/// instance that points somewhere else (`RedirectedFolders::Skip` leaves it alone and names it).
 pub fn deploy_while_running(
     ctx: &Ctx,
     instance_id: &str,
     definition: &GameDefinition,
     mode: DeployMode,
     allow_while_running: bool,
+    redirects: RedirectedFolders,
 ) -> Result<DeployOutcome, DeployError> {
     let (outcome, _plan) = deploy_checked_while_running::<DeployError>(
         ctx,
@@ -1556,6 +1643,7 @@ pub fn deploy_while_running(
         definition,
         mode,
         allow_while_running,
+        redirects,
         |_| Ok(()),
     )??;
     Ok(outcome)
@@ -1570,9 +1658,18 @@ pub(crate) fn deploy_checked<E>(
     instance_id: &str,
     definition: &GameDefinition,
     mode: DeployMode,
+    redirects: RedirectedFolders,
     before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
-    deploy_checked_while_running(ctx, instance_id, definition, mode, false, before_build)
+    deploy_checked_while_running(
+        ctx,
+        instance_id,
+        definition,
+        mode,
+        false,
+        redirects,
+        before_build,
+    )
 }
 
 pub(crate) fn deploy_checked_while_running<E>(
@@ -1581,13 +1678,14 @@ pub(crate) fn deploy_checked_while_running<E>(
     definition: &GameDefinition,
     mode: DeployMode,
     allow_while_running: bool,
+    redirects: RedirectedFolders,
     before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
     let guard = match guard_for(ctx, instance_id, "deploy", allow_while_running) {
         Ok(guard) => guard,
         Err(error) => return Ok(Err(error)),
     };
-    deploy_checked_locked(ctx, &guard, definition, mode, before_build)
+    deploy_checked_locked(ctx, &guard, definition, mode, redirects, before_build)
 }
 
 pub(crate) fn deploy_checked_locked<E>(
@@ -1595,6 +1693,7 @@ pub(crate) fn deploy_checked_locked<E>(
     guard: &InstanceGuard,
     definition: &GameDefinition,
     mode: DeployMode,
+    redirects: RedirectedFolders,
     before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
     let instance_id = guard.instance_id();
@@ -1602,7 +1701,15 @@ pub(crate) fn deploy_checked_locked<E>(
     if let Err(e) = crate::game_tool_swap::recover_game(ctx, definition) {
         return Ok(Err(DeployError::Other(e.to_string())));
     }
-    deploy_locked_checked(ctx, instance_id, definition, mode, None, before_build)
+    deploy_locked_checked(
+        ctx,
+        instance_id,
+        definition,
+        mode,
+        None,
+        redirects,
+        before_build,
+    )
 }
 
 /// [`deploy`] for a caller that already holds the instance's lock: a tool run holds it for the
@@ -1709,6 +1816,7 @@ pub(crate) fn deploy_locked_with_copy(
         definition,
         mode,
         copy_layer,
+        RedirectedFolders::Refuse,
         |_| Ok(()),
     )??;
     Ok(outcome)
@@ -1766,6 +1874,7 @@ fn deploy_locked_checked<E>(
     definition: &GameDefinition,
     mode: DeployMode,
     copy_layer: Option<&str>,
+    redirects: RedirectedFolders,
     before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
     let target = match deploy_target(ctx, instance_id) {
@@ -1799,11 +1908,13 @@ fn deploy_locked_checked<E>(
         copy_layer,
         target,
         plan,
+        redirects,
     ))
 }
 
 /// Build the deployment from `plan`, or keep the one in place when it is up to date. Runs under the
 /// instance lock.
+#[allow(clippy::too_many_arguments)]
 fn build_deployment(
     ctx: &Ctx,
     instance_id: &str,
@@ -1812,6 +1923,7 @@ fn build_deployment(
     copy_layer: Option<&str>,
     target: DeployTarget,
     plan: DeploymentPlan,
+    redirects: RedirectedFolders,
 ) -> Result<(DeployOutcome, DeploymentPlan), DeployError> {
     let DeployTarget {
         manifest,
@@ -1820,11 +1932,35 @@ fn build_deployment(
         deployment_dir,
         ..
     } = target;
-    let game_dir = deployment_entry(&deployment_dir, "game")?;
-    let record_path = deployment_entry(&deployment_dir, "deployment.json")?;
-    let updating = deployment_entry(&deployment_dir, UPDATING_FILE)?;
-    let removing = deployment_entry(&deployment_dir, REMOVING_FILE)?;
-    let farm = deployment_entry(&deployment_dir, FARM_FILE)?;
+    // A build always refuses a redirected farm entry, whatever the caller chose: it has nowhere to
+    // write the folder, the record and the markers, and a deployment that quietly left them out
+    // would show the game no files at all. The override covers the harvest and the teardown, which
+    // is where a link can be skipped without losing the deployment.
+    let game_dir = require(deployment_entry(
+        &deployment_dir,
+        "game",
+        RedirectedFolders::Refuse,
+    )?)?;
+    let record_path = require(deployment_entry(
+        &deployment_dir,
+        "deployment.json",
+        RedirectedFolders::Refuse,
+    )?)?;
+    let updating = require(deployment_entry(
+        &deployment_dir,
+        UPDATING_FILE,
+        RedirectedFolders::Refuse,
+    )?)?;
+    let removing = require(deployment_entry(
+        &deployment_dir,
+        REMOVING_FILE,
+        RedirectedFolders::Refuse,
+    )?)?;
+    let farm = require(deployment_entry(
+        &deployment_dir,
+        FARM_FILE,
+        RedirectedFolders::Refuse,
+    )?)?;
     let mut current_plan = plan;
 
     // Check if current deployment is up to date. A marker left by an update that stopped partway
@@ -1872,15 +2008,16 @@ fn build_deployment(
     // there) is not trusted: it is discarded without a harvest, and built again. A farm being torn
     // down is finished the same way: its missing files are not the game's deletions. Otherwise the
     // farm is harvested first, then updated in place where it can be, and discarded where it cannot.
+    let mut skipped_farm_entries: Vec<String> = Vec::new();
     let harvest = if updating.try_exists()? {
         discard_untrusted_farm(&deployment_dir)?;
         None
     } else if removing.try_exists()? {
         // Finish the teardown the marker announced, without harvesting what is left of it.
-        remove_farm_and_record(&deployment_dir)?;
+        skipped_farm_entries.extend(remove_farm_and_record(&deployment_dir, redirects)?);
         None
     } else if record_path.try_exists()? {
-        let harvested = harvest_changes(ctx, instance_id, &deployment_dir, &manifest)?;
+        let harvested = harvest_changes(ctx, instance_id, &deployment_dir, &manifest, redirects)?;
         // If anything was harvested into the writable layer, re-compute the plan
         if !harvested.report.is_empty() {
             current_plan = plan_with_copy(ctx, instance_id, definition, mode, copy_layer)?;
@@ -1919,12 +2056,13 @@ fn build_deployment(
                     removed: applied.removed,
                     harvest: Some(applied.harvest),
                     plugins,
+                    skipped_farm_entries,
                 };
                 return Ok((outcome, applied.plan));
             }
             None => {
                 // The farm is taken away as the full rebuild takes it (harvest, then delete).
-                remove_farm_and_record(&deployment_dir)?;
+                skipped_farm_entries.extend(remove_farm_and_record(&deployment_dir, redirects)?);
                 Some(harvested.report)
             }
         }
@@ -2003,6 +2141,7 @@ fn build_deployment(
             removed: 0,
             harvest,
             plugins,
+            skipped_farm_entries,
         },
         current_plan,
     ))
@@ -2427,7 +2566,7 @@ fn activate_plugins(
 }
 
 pub fn undeploy(ctx: &Ctx, instance_id: &str) -> Result<HarvestReport, DeployError> {
-    undeploy_while_running(ctx, instance_id, false)
+    undeploy_while_running(ctx, instance_id, false, RedirectedFolders::Refuse)
 }
 
 /// [`undeploy`], with the user's explicit answer to a running game.
@@ -2435,15 +2574,17 @@ pub fn undeploy_while_running(
     ctx: &Ctx,
     instance_id: &str,
     allow_while_running: bool,
+    redirects: RedirectedFolders,
 ) -> Result<HarvestReport, DeployError> {
     let guard = guard_for(ctx, instance_id, "undeploy", allow_while_running)?;
-    undeploy_locked(ctx, &guard)
+    undeploy_locked(ctx, &guard, redirects)
 }
 
 /// [`undeploy`] with the instance's guard already held.
 pub(crate) fn undeploy_locked(
     ctx: &Ctx,
     guard: &InstanceGuard,
+    redirects: RedirectedFolders,
 ) -> Result<HarvestReport, DeployError> {
     let instance_id = guard.instance_id();
     let manifest = crate::game_instance::get_manifest(ctx, instance_id).map_err(|e| match e {
@@ -2467,8 +2608,24 @@ pub(crate) fn undeploy_locked(
 
     let bases_root = trusted_bases_root(ctx, &base_manifest, base_id)?;
     let deployment_dir = bases_root.join("deployments").join(instance_id);
-    let game_dir = deployment_entry(&deployment_dir, "game")?;
-    let record_path = deployment_entry(&deployment_dir, "deployment.json")?;
+
+    // An entry Agora cannot reach without going through a link is named and left alone when the
+    // caller chose to skip: nothing below it is harvested, deleted, or even asked about. Each of
+    // these decides the whole operation, so the report says which entry stopped it.
+    let skipped = |name: &str| HarvestReport {
+        skipped_farm_entries: vec![name.to_string()],
+        ..HarvestReport::default()
+    };
+    let Some(game_dir) = deployment_entry(&deployment_dir, "game", redirects)? else {
+        return Ok(skipped("game"));
+    };
+    let Some(record_path) = deployment_entry(&deployment_dir, "deployment.json", redirects)? else {
+        return Ok(skipped("deployment.json"));
+    };
+    let Some(removing) = deployment_entry(&deployment_dir, REMOVING_FILE, redirects)? else {
+        // Whether a teardown was in progress cannot be told, so nothing is harvested or deleted.
+        return Ok(skipped(REMOVING_FILE));
+    };
 
     if game_dir.try_exists()? {
         let running = crate::game_launch::processes_running_from(&game_dir);
@@ -2477,15 +2634,18 @@ pub(crate) fn undeploy_locked(
         }
     }
 
-    if deployment_entry(&deployment_dir, REMOVING_FILE)?.try_exists()? {
+    if removing.try_exists()? {
         // A teardown stopped part way. Finish it; what is missing from the half-removed farm is
         // not the game's deletions.
-        remove_farm_and_record(&deployment_dir)?;
-        return Ok(HarvestReport::default());
+        let mut report = HarvestReport::default();
+        report
+            .skipped_farm_entries
+            .extend(remove_farm_and_record(&deployment_dir, redirects)?);
+        return Ok(report);
     }
 
     if record_path.try_exists()? {
-        harvest_internal(ctx, instance_id, &deployment_dir, &manifest)
+        harvest_internal(ctx, instance_id, &deployment_dir, &manifest, redirects)
     } else {
         Ok(HarvestReport::default())
     }
@@ -2625,9 +2785,12 @@ pub(crate) fn discard_deployment(
     deployment_dir: &Path,
     instance_id: &str,
 ) -> Result<(), DeployError> {
-    validate_deployment_safety(deployment_dir, instance_id)?;
-    let game_dir = deployment_entry(deployment_dir, "game")?;
-    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
+    // A tool run's farm is thrown away inside Agora's own flow: nothing there has a user answer
+    // attached, so every entry is reached strictly and a link stops it.
+    let strict = RedirectedFolders::Refuse;
+    validate_deployment_safety(deployment_dir, instance_id, strict)?;
+    let game_dir = require(deployment_entry(deployment_dir, "game", strict)?)?;
+    let record_path = require(deployment_entry(deployment_dir, "deployment.json", strict)?)?;
     if game_dir.try_exists()? {
         std::fs::remove_dir_all(game_dir)?;
     }
@@ -2635,10 +2798,22 @@ pub(crate) fn discard_deployment(
     Ok(())
 }
 
-fn writable_entry(instance_dir: &Path, relative: &str) -> Result<PathBuf, DeployError> {
+fn writable_entry(
+    instance_dir: &Path,
+    relative: &str,
+    redirects: RedirectedFolders,
+) -> Result<Option<PathBuf>, DeployError> {
     let path = RelPath::strict(format!("writable/{relative}"))
         .map_err(|e| DeployError::Other(e.to_string()))?;
-    join_under(instance_dir, &path).map_err(|e| DeployError::Other(e.to_string()))
+    match join_under(instance_dir, &path) {
+        Ok(joined) => Ok(Some(joined)),
+        Err(agora_game_api::PathError::LinkOnTheWay { .. })
+            if redirects == RedirectedFolders::Skip =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(DeployError::Other(e.to_string())),
+    }
 }
 
 fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
@@ -2649,21 +2824,36 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
 }
 
 /// Copy a changed or new game file into the writable layer, and clear any deletion marker for it.
+///
+/// A file whose way into the writable layer goes through a link is left alone and named when
+/// [`RedirectedFolders::Skip`] was chosen: the copy and the marker go together, so writing the file
+/// while a marker Agora cannot remove still hid it would lose the bytes from the game's view.
 fn copy_to_writable(
     instance_dir: &Path,
     file: &FarmFile,
     report: &mut HarvestReport,
+    redirects: RedirectedFolders,
 ) -> Result<(), DeployError> {
     let rel = file.rel_path.as_str();
     let marker = format!("{WHITEOUT_DIR}/{rel}{WHITEOUT_SUFFIX}");
-    writable_entry(instance_dir, &marker)?;
-    let dest = writable_entry(instance_dir, rel)?;
+    let Some(dest) = writable_entry(instance_dir, rel, redirects)? else {
+        report.skip_file(&file.rel_path);
+        return Ok(());
+    };
+    let Some(marker) = writable_entry(instance_dir, &marker, redirects)? else {
+        report.skip_file(&file.rel_path);
+        return Ok(());
+    };
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
     // Asked again now the folders exist: what the walk could not see before is checked too.
-    copy_owned(&file.abs_path, &writable_entry(instance_dir, rel)?)?;
-    remove_file_if_present(&writable_entry(instance_dir, &marker)?)?;
+    let Some(dest) = writable_entry(instance_dir, rel, redirects)? else {
+        report.skip_file(&file.rel_path);
+        return Ok(());
+    };
+    copy_owned(&file.abs_path, &dest)?;
+    remove_file_if_present(&marker)?;
     report.copied_to_writable.push(file.rel_path.clone());
     Ok(())
 }
@@ -2684,16 +2874,19 @@ struct HarvestedFarm {
 /// The harvest of a deployed farm: its changes are copied into the writable layer and its
 /// deletions whited out, exactly as a full rebuild always did. The farm and its record are left
 /// where they are, for the caller to delete or update in place (MASTER_SPEC §26.5).
+///
+/// A file whose way into the writable layer, or whose farm entry on the way, is a link is left
+/// alone and named when [`RedirectedFolders::Skip`] was chosen; nothing is read, written or deleted
+/// through the link.
 fn harvest_changes(
     ctx: &Ctx,
     instance_id: &str,
     deployment_dir: &Path,
     manifest: &crate::game_instance::GameInstanceManifest,
+    redirects: RedirectedFolders,
 ) -> Result<HarvestedFarm, DeployError> {
-    let game_dir = deployment_dir.join("game");
-
     // Guard safety checks
-    validate_deployment_safety(deployment_dir, instance_id)?;
+    validate_deployment_safety(deployment_dir, instance_id, redirects)?;
     let record = read_deployment_record(deployment_dir)?;
 
     let instance_dir = ctx
@@ -2704,6 +2897,23 @@ fn harvest_changes(
     let mut new_whiteouts = Vec::new();
     let mut differing = HashSet::new();
     let mut unrecorded = Vec::new();
+
+    // A farm folder Agora cannot reach without going through a link is not compared at all: what it
+    // points at is not this farm's, and reading it as changes would copy another folder's files in.
+    let Some(game_dir) = deployment_entry(deployment_dir, "game", redirects)? else {
+        report.skipped_farm_entries.push("game".to_string());
+        differing = record
+            .files
+            .iter()
+            .map(|f| fold_path_case(f.path.as_str()))
+            .collect();
+        return Ok(HarvestedFarm {
+            report,
+            record,
+            differing,
+            unrecorded,
+        });
+    };
 
     // A missing game folder is a deployment to build again, not a user who deleted every file:
     // reading it as deletions would white out the whole instance and delete its writable files.
@@ -2730,7 +2940,7 @@ fn harvest_changes(
         match change {
             FarmChange::Changed { recorded, file } => {
                 differing.insert(path_key(recorded.path.as_str()));
-                copy_to_writable(&instance_dir, &file, &mut report)?;
+                copy_to_writable(&instance_dir, &file, &mut report, redirects)?;
                 if let (
                     Placement::Link,
                     FileSource::Base {
@@ -2746,7 +2956,7 @@ fn harvest_changes(
             }
             FarmChange::Added(file) => {
                 unrecorded.push(file.rel_path.clone());
-                copy_to_writable(&instance_dir, &file, &mut report)?;
+                copy_to_writable(&instance_dir, &file, &mut report, redirects)?;
             }
         }
     }
@@ -2756,9 +2966,13 @@ fn harvest_changes(
         differing.insert(path_key(rec_file.path.as_str()));
         match rec_file.source {
             FileSource::Writable { .. } => {
-                let dest = writable_entry(&instance_dir, rec_file.path.as_str())?;
-                remove_file_if_present(&dest)?;
-                report.writable_files_removed.push(rec_file.path.clone());
+                match writable_entry(&instance_dir, rec_file.path.as_str(), redirects)? {
+                    Some(dest) => {
+                        remove_file_if_present(&dest)?;
+                        report.writable_files_removed.push(rec_file.path.clone());
+                    }
+                    None => report.skip_file(&rec_file.path),
+                }
             }
             _ => {
                 new_whiteouts.push(rec_file.path.clone());
@@ -2836,43 +3050,82 @@ fn harvest_internal(
     instance_id: &str,
     deployment_dir: &Path,
     manifest: &crate::game_instance::GameInstanceManifest,
+    redirects: RedirectedFolders,
 ) -> Result<HarvestReport, DeployError> {
-    let harvested = harvest_changes(ctx, instance_id, deployment_dir, manifest)?;
-    remove_farm_and_record(deployment_dir)?;
-    Ok(harvested.report)
+    let harvested = harvest_changes(ctx, instance_id, deployment_dir, manifest, redirects)?;
+    let mut report = harvested.report;
+    report
+        .skipped_farm_entries
+        .extend(remove_farm_and_record(deployment_dir, redirects)?);
+    Ok(report)
 }
 
 /// Delete a deployment's game folder and its record. The teardown is marked before anything goes,
 /// so a stop part way is finished as a teardown; a folder Agora cannot prove it built is refused.
-fn remove_farm_and_record(deployment_dir: &Path) -> Result<(), DeployError> {
-    let game_dir = deployment_entry(deployment_dir, "game")?;
-    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
-    let marker = deployment_entry(deployment_dir, REMOVING_FILE)?;
-    let farm = deployment_entry(deployment_dir, FARM_FILE)?;
+///
+/// Returns the entries it left alone because a folder on the way to them is a link, when
+/// [`RedirectedFolders::Skip`] was chosen: those, and everything below them, stay where they are.
+fn remove_farm_and_record(
+    deployment_dir: &Path,
+    redirects: RedirectedFolders,
+) -> Result<Vec<String>, DeployError> {
+    let game_dir = deployment_entry(deployment_dir, "game", redirects)?;
+    let record_path = deployment_entry(deployment_dir, "deployment.json", redirects)?;
+    let marker = deployment_entry(deployment_dir, REMOVING_FILE, redirects)?;
+    let farm = deployment_entry(deployment_dir, FARM_FILE, redirects)?;
+    let mut skipped = Vec::new();
+    for (name, entry) in [
+        ("game", &game_dir),
+        ("deployment.json", &record_path),
+        (REMOVING_FILE, &marker),
+        (FARM_FILE, &farm),
+    ] {
+        if entry.is_none() {
+            skipped.push(name.to_string());
+        }
+    }
 
-    let record_present = record_path.try_exists()?;
-    let marker_present = marker.try_exists()?;
-    let game_present = game_dir.try_exists()?;
+    let record_present = match &record_path {
+        Some(path) => path.try_exists()?,
+        None => false,
+    };
+    let marker_present = match &marker {
+        Some(path) => path.try_exists()?,
+        None => false,
+    };
+    let game_present = match &game_dir {
+        Some(path) => path.try_exists()?,
+        None => false,
+    };
     if game_present && !record_present && !marker_present {
         return Err(DeployError::InvalidDeploymentDir(format!(
             "refusing to delete '{}': no deployment record or teardown marker beside it",
-            game_dir.display()
+            game_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
         )));
     }
     if record_present {
-        if marker_present {
-            std::fs::remove_file(&record_path)?;
-        } else {
-            std::fs::rename(&record_path, &marker)?;
+        // A marker Agora cannot reach is not a marker it may rename the record onto: the record
+        // stays, and the next deploy finds the farm as the record describes it.
+        if let (Some(record), Some(marker)) = (&record_path, &marker) {
+            if marker_present {
+                std::fs::remove_file(record)?;
+            } else {
+                std::fs::rename(record, marker)?;
+            }
         }
     }
     if game_present {
-        std::fs::remove_dir_all(&game_dir)?;
+        if let Some(game_dir) = &game_dir {
+            std::fs::remove_dir_all(game_dir)?;
+        }
     }
-    for leftover in [&marker, &farm] {
+    for leftover in [&marker, &farm].into_iter().flatten() {
         remove_file_if_present(leftover)?;
     }
-    Ok(())
+    Ok(skipped)
 }
 
 // ---------------------------------------------------------------------------
@@ -3277,14 +3530,17 @@ fn apply_marked(
 /// from it: its state is not known. The markers go last, so a stop during the discard leaves the
 /// next deploy to discard again.
 fn discard_untrusted_farm(deployment_dir: &Path) -> Result<(), DeployError> {
-    let record_path = deployment_entry(deployment_dir, "deployment.json")?;
+    // Reached only after a build's own entry checks, which refuse a redirected folder: a build
+    // cannot skip the folder it is about to write.
+    let strict = RedirectedFolders::Refuse;
+    let record_path = require(deployment_entry(deployment_dir, "deployment.json", strict)?)?;
     remove_file_if_present(&record_path)?;
-    let game_dir = deployment_entry(deployment_dir, "game")?;
+    let game_dir = require(deployment_entry(deployment_dir, "game", strict)?)?;
     if game_dir.try_exists()? {
         std::fs::remove_dir_all(&game_dir)?;
     }
     for marker in [UPDATING_FILE, REMOVING_FILE, FARM_FILE] {
-        remove_file_if_present(&deployment_entry(deployment_dir, marker)?)?;
+        remove_file_if_present(&require(deployment_entry(deployment_dir, marker, strict)?)?)?;
     }
     Ok(())
 }
@@ -3292,7 +3548,11 @@ fn discard_untrusted_farm(deployment_dir: &Path) -> Result<(), DeployError> {
 /// Move a farm folder Agora cannot prove it built out of the way, instead of deleting it. The
 /// folder is kept beside the deployment, named so a person can find it.
 fn move_unproven_farm_aside(deployment_dir: &Path) -> Result<PathBuf, DeployError> {
-    let game_dir = deployment_entry(deployment_dir, "game")?;
+    let game_dir = require(deployment_entry(
+        deployment_dir,
+        "game",
+        RedirectedFolders::Refuse,
+    )?)?;
     let unique = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let aside = deployment_dir.join(format!("game.unproven-{unique}"));
     std::fs::rename(&game_dir, &aside)?;

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use agora_core::ctx::CoreContext;
 use agora_core::game_base::{get_file_identity, BaseMode};
 use agora_core::game_deploy::{
-    add_content, deploy, deployment_dir, move_content, plan, remove_content, set_content_enabled,
-    undeploy, DeployError, DeployMode, DeployOutcome, FileSource, Placement,
+    add_content, deploy, deploy_while_running, deployment_dir, move_content, plan, remove_content,
+    set_content_enabled, undeploy, undeploy_while_running, DeployError, DeployMode, DeployOutcome,
+    FileSource, Placement, RedirectedFolders,
 };
 use agora_core::game_discovery::{DiscoveredInstall, DiscoveryReport, InstallCapabilities};
 use agora_core::game_instance::{
@@ -575,6 +576,180 @@ fn deploy_refuses_a_redirected_deployment_folder() {
     assert!(error.contains(id) && error.contains("link"), "{error}");
     assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
     assert_eq!(names(&outside), before, "nothing new was written outside");
+}
+
+// ---------------------------------------------------------------------------
+// The owner's override: skip what a redirected folder holds, name it, carry on
+// ---------------------------------------------------------------------------
+
+/// The setup both override tests start from: a writable file whose folder the game's edit or
+/// deletion has reached, with a junction where the folder was and a victim outside.
+fn redirected_writable_setup(
+    tmp: &TempDir,
+    deleted_in_game: bool,
+) -> (
+    CoreContext,
+    GameDefinition,
+    String,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (ctx, def, inst) = setup(tmp);
+    let id = inst.instance_id.clone();
+    let writable = ctx.paths.instance_dir(&id).unwrap().join("writable");
+    let nested = writable.join("nested");
+    let rel = "nested/settings.txt";
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(writable.join(rel), b"instance bytes").unwrap();
+    deploy(&ctx, &id, &def, DeployMode::Links).unwrap();
+    let game = deployment_dir(&ctx, &id).unwrap().unwrap();
+    if deleted_in_game {
+        std::fs::remove_file(game.join(rel)).unwrap();
+    } else {
+        std::fs::write(game.join(rel), b"longer edited game bytes").unwrap();
+    }
+    std::fs::remove_file(writable.join(rel)).unwrap();
+    std::fs::remove_dir(&nested).unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("settings.txt"), b"outside bytes").unwrap();
+    make_folder_link(&nested, &outside);
+    (ctx, def, id, game, outside)
+}
+
+#[test]
+fn undeploy_skips_a_redirected_writable_folder_when_asked_to_copy() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, _def, id, game, outside) = redirected_writable_setup(&tmp, false);
+    let report = undeploy_while_running(&ctx, &id, false, RedirectedFolders::Skip)
+        .expect("the override must carry on past the link");
+    assert_eq!(
+        report.skipped_redirected,
+        vec![RelPath::new("nested/settings.txt").unwrap()],
+        "{report:?}"
+    );
+    assert!(report.copied_to_writable.is_empty(), "{report:?}");
+    assert_eq!(
+        std::fs::read(outside.join("settings.txt")).unwrap(),
+        b"outside bytes",
+        "the folder the link points at was touched"
+    );
+    assert!(!game.exists(), "the rest of the farm was left in place");
+}
+
+#[test]
+fn undeploy_skips_a_redirected_writable_folder_when_asked_to_remove() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, _def, id, _game, outside) = redirected_writable_setup(&tmp, true);
+    let report = undeploy_while_running(&ctx, &id, false, RedirectedFolders::Skip)
+        .expect("the override must carry on past the link");
+    assert_eq!(
+        report.skipped_redirected,
+        vec![RelPath::new("nested/settings.txt").unwrap()],
+        "{report:?}"
+    );
+    assert!(report.writable_files_removed.is_empty(), "{report:?}");
+    assert_eq!(
+        std::fs::read(outside.join("settings.txt")).unwrap(),
+        b"outside bytes",
+        "the delete went through the link"
+    );
+}
+
+#[test]
+fn deploy_skips_a_redirected_writable_folder_only_when_asked() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, def, id, _game, outside) = redirected_writable_setup(&tmp, false);
+
+    let error = deploy(&ctx, &id, &def, DeployMode::Links)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nested"), "{error}");
+
+    let outcome = deploy_while_running(
+        &ctx,
+        &id,
+        &def,
+        DeployMode::Links,
+        false,
+        RedirectedFolders::Skip,
+    )
+    .expect("the override must carry on past the link");
+    match outcome {
+        DeployOutcome::Built { harvest, .. } => {
+            let harvest = harvest.expect("the farm was harvested");
+            assert_eq!(
+                harvest.skipped_redirected,
+                vec![RelPath::new("nested/settings.txt").unwrap()],
+                "{harvest:?}"
+            );
+        }
+        other => panic!("expected a build, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(outside.join("settings.txt")).unwrap(),
+        b"outside bytes",
+        "the folder the link points at was touched"
+    );
+    let game = deployment_dir(&ctx, &id).unwrap().unwrap();
+    assert!(
+        game.join("base_file.txt").is_file(),
+        "the farm was not built"
+    );
+}
+
+#[test]
+fn undeploy_skips_a_redirected_deployment_folder_and_leaves_it() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, def, inst) = setup(&tmp);
+    let id = &inst.instance_id;
+    deploy(&ctx, id, &def, DeployMode::Links).unwrap();
+    let game = deployment_dir(&ctx, id).unwrap().unwrap();
+    let deployment = game.parent().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::rename(deployment, &outside).unwrap();
+    let victim = outside.join("game/keep.txt");
+    std::fs::write(&victim, b"outside bytes").unwrap();
+    make_folder_link(deployment, &outside);
+
+    let error = undeploy(&ctx, id).unwrap_err().to_string();
+    assert!(error.contains(id) && error.contains("link"), "{error}");
+
+    let report = undeploy_while_running(&ctx, id, false, RedirectedFolders::Skip)
+        .expect("the override must leave the farm alone");
+    assert_eq!(report.skipped_farm_entries, vec!["game".to_string()]);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"outside bytes");
+    assert!(
+        outside.join("deployment.json").is_file(),
+        "the record was taken away from a farm Agora did not touch"
+    );
+}
+
+#[test]
+fn deploy_refuses_a_redirected_deployment_folder_even_when_asked_to_skip() {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, def, inst) = setup(&tmp);
+    let id = &inst.instance_id;
+    deploy(&ctx, id, &def, DeployMode::Links).unwrap();
+    let game = deployment_dir(&ctx, id).unwrap().unwrap();
+    let deployment = game.parent().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::rename(deployment, &outside).unwrap();
+    make_folder_link(deployment, &outside);
+
+    // A build has nowhere to write a farm whose own folder is a link: skipping it would show the
+    // game nothing at all, so the override does not reach this.
+    let error = deploy_while_running(
+        &ctx,
+        id,
+        &def,
+        DeployMode::Links,
+        false,
+        RedirectedFolders::Skip,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(id) && error.contains("link"), "{error}");
 }
 
 #[test]

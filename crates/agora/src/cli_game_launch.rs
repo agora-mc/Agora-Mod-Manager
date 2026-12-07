@@ -91,6 +91,7 @@ pub(crate) struct InstanceLaunchArgs {
     pub(crate) plain: bool,
     pub(crate) fall_back: bool,
     pub(crate) skip_before_launch: bool,
+    pub(crate) skip_redirected: bool,
     pub(crate) via_launcher: bool,
     pub(crate) without_mods: bool,
 }
@@ -108,6 +109,7 @@ pub(crate) fn run_instance_launch_command(
         plain,
         fall_back,
         skip_before_launch,
+        skip_redirected,
         via_launcher,
         without_mods,
     } = args;
@@ -157,6 +159,7 @@ pub(crate) fn run_instance_launch_command(
             plain,
             deployment: None,
             on_vfs_failure,
+            redirects: crate::cli_game_instances::redirected_folders(skip_redirected),
             before_launch: if skip_before_launch {
                 agora_core::game_instance::BeforeLaunchChoice::Skip
             } else {
@@ -168,6 +171,7 @@ pub(crate) fn run_instance_launch_command(
             plain,
             deployment,
             on_vfs_failure,
+            redirects: crate::cli_game_instances::redirected_folders(skip_redirected),
             before_launch: if skip_before_launch {
                 agora_core::game_instance::BeforeLaunchChoice::Skip
             } else {

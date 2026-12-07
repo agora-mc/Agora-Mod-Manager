@@ -477,12 +477,22 @@ fn an_undeploy_is_refused_by_a_live_session_unless_overridden() {
     h.make_instance("live");
     h.open_view_session("live");
 
-    let refused = agora_core::game_deploy::undeploy_while_running(&h.ctx, "live", false)
-        .expect_err("a live session must refuse the undeploy");
+    let refused = agora_core::game_deploy::undeploy_while_running(
+        &h.ctx,
+        "live",
+        false,
+        agora_core::game_deploy::RedirectedFolders::Refuse,
+    )
+    .expect_err("a live session must refuse the undeploy");
     assert!(refused.to_string().contains("running"), "{refused}");
 
-    agora_core::game_deploy::undeploy_while_running(&h.ctx, "live", true)
-        .expect("the override must get past the guard");
+    agora_core::game_deploy::undeploy_while_running(
+        &h.ctx,
+        "live",
+        true,
+        agora_core::game_deploy::RedirectedFolders::Refuse,
+    )
+    .expect("the override must get past the guard");
 }
 
 /// A caller that already holds the instance guard (the launch path) uses the `*_locked` form,
