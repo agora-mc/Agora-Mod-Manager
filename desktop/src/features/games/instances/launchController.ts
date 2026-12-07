@@ -29,6 +29,8 @@ export interface GameLaunchState {
   /** The last launch failed outright, in a sentence. */
   error: string | null;
   canLaunchWithoutMods: boolean;
+  /** The launch stopped on a folder inside the instance that points somewhere else. */
+  canSkipRedirected: boolean;
   /** The before-launch tool Agora is running now, when exactly one is running. */
   runningTool: string | null;
   /** How many before-launch tools the launch is running, so the page can avoid naming one. */
@@ -44,6 +46,8 @@ export interface LaunchOptions {
   beforeLaunch?: Record<string, 'run' | 'launch_anyway'>;
   /** Launch without running any before-launch tool. */
   skipBeforeLaunch?: boolean;
+  /** Leave alone the files below a folder inside the instance that points somewhere else. */
+  skipRedirected?: boolean;
   viaLauncher?: boolean;
   withoutMods?: boolean;
   /** The tool whose run the progress line names, when exactly one is running. */
@@ -52,7 +56,7 @@ export interface LaunchOptions {
   runningTools?: number;
 }
 
-const IDLE: GameLaunchState = Object.freeze({ busy: false, startedAt: null, reply: null, error: null, canLaunchWithoutMods: false, runningTool: null, runningTools: 0 });
+const IDLE: GameLaunchState = Object.freeze({ busy: false, startedAt: null, reply: null, error: null, canLaunchWithoutMods: false, canSkipRedirected: false, runningTool: null, runningTools: 0 });
 
 const states = new Map<string, GameLaunchState>();
 const listeners = new Set<() => void>();
@@ -114,6 +118,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
       deployment: options.deployment,
       beforeLaunch: options.beforeLaunch,
       skipBeforeLaunch: options.skipBeforeLaunch,
+      ...(options.skipRedirected ? { skipRedirected: true } : {}),
       ...(options.viaLauncher ? { viaLauncher: true } : {}),
       ...(options.withoutMods ? { withoutMods: true } : {}),
     });
@@ -150,6 +155,7 @@ export async function startGameLaunch(instanceId: string, options: LaunchOptions
     update(instanceId, {
       ...IDLE,
       canLaunchWithoutMods: sandboxRefusal,
+      canSkipRedirected: gamesErrorCode(failure) === 'redirected_folder',
       error: gamesErrorCode(failure) === 'instance_running'
         ? 'The game is already running from this instance.'
         : sandboxRefusal ? failure.message : `The game did not start. ${gamesErrorMessage(failure)}`,

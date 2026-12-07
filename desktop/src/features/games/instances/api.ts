@@ -565,6 +565,8 @@ export async function launchGameInstance(
     beforeLaunch?: Record<string, 'run' | 'launch_anyway'>;
     /** Launch without running any before-launch tool. */
     skipBeforeLaunch?: boolean;
+    /** Leave alone the files below a folder inside the instance that points somewhere else. */
+    skipRedirected?: boolean;
     /** Arm the instance and let the player start it in an external launcher. */
     viaLauncher?: boolean;
     /** Ask Steam to start this run without Agora's mods or loader. */
@@ -730,12 +732,32 @@ export async function setDefaultGameInstance(instanceId: string): Promise<void> 
 /** What a manual deploy did. `outcome.status` is `up_to_date` or `built`. */
 export interface DeployedInstance {
   mode: string;
-  outcome: { status: 'up_to_date' | 'built'; linked?: number; copied?: number };
+  outcome: {
+    status: 'up_to_date' | 'built';
+    linked?: number;
+    copied?: number;
+    /** The harvest of the old farm, when there was one to harvest. */
+    harvest?: {
+      copied_to_writable?: string[];
+      skipped_redirected?: string[];
+      skipped_farm_entries?: string[];
+    } | null;
+    /** Deployment-folder entries left alone because a folder on the way is a link. */
+    skipped_farm_entries?: string[];
+  };
 }
 
 /** Deploy the game folder now, without launching. `mode` defaults to what a launch would use. */
-export async function deployGameInstance(instanceId: string, mode?: DeploymentChoice): Promise<DeployedInstance> {
-  const reply: unknown = await invoke<unknown>('games_instance_deploy', { instanceId, mode: mode ?? null });
+export async function deployGameInstance(
+  instanceId: string,
+  mode?: DeploymentChoice,
+  skipRedirected?: boolean,
+): Promise<DeployedInstance> {
+  const reply: unknown = await invoke<unknown>('games_instance_deploy', {
+    instanceId,
+    mode: mode ?? null,
+    skipRedirected: skipRedirected ?? null,
+  });
   if (!isRecord(reply) || typeof reply.mode !== 'string' || !isRecord(reply.outcome)) {
     throw shapeError('games_instance_deploy');
   }
@@ -748,11 +770,18 @@ export interface UndeployedInstance {
   base_files_changed: unknown[];
   whiteouts_added: string[];
   writable_files_removed: string[];
+  /** Files left alone because a folder on the way to them is a link. */
+  skipped_redirected?: string[];
+  /** Deployment-folder entries left alone for the same reason. */
+  skipped_farm_entries?: string[];
 }
 
 /** Take the deployed game folder down, keeping what the game wrote. */
-export async function undeployGameInstance(instanceId: string): Promise<UndeployedInstance> {
-  const reply: unknown = await invoke<unknown>('games_instance_undeploy', { instanceId });
+export async function undeployGameInstance(instanceId: string, skipRedirected?: boolean): Promise<UndeployedInstance> {
+  const reply: unknown = await invoke<unknown>('games_instance_undeploy', {
+    instanceId,
+    skipRedirected: skipRedirected ?? null,
+  });
   if (!isRecord(reply) || !Array.isArray(reply.copied_to_writable)) {
     throw shapeError('games_instance_undeploy');
   }

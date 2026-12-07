@@ -307,6 +307,11 @@ pub enum DeployError {
     ProcessesRunning(String),
     #[error("invalid deployment directory: {0}")]
     InvalidDeploymentDir(String),
+    /// A folder on the way to a file Agora must read, write or delete is a link that redirects a
+    /// name, so the operation would land somewhere else. It has its own variant, not `Other`, so a
+    /// caller can offer the person the answer that skips it ([`RedirectedFolders::Skip`]).
+    #[error("refusing to use '{path}': '{link}' is a link")]
+    RedirectedFolder { path: String, link: String },
     #[error("deployment record mismatch or corruption: {0}")]
     CorruptDeployment(String),
     #[error("lock error: {0}")]
@@ -1504,11 +1509,10 @@ fn redirecting_component(root: &Path, target: &Path) -> Result<Option<PathBuf>, 
 /// Refuse a symlink or junction on the way from `root` to `target`, naming it.
 fn refuse_reparse_on_the_way(root: &Path, target: &Path) -> Result<(), DeployError> {
     match redirecting_component(root, target)? {
-        Some(link) => Err(DeployError::Other(format!(
-            "refusing to use '{}': '{}' is a link",
-            target.display(),
-            link.display(),
-        ))),
+        Some(link) => Err(DeployError::RedirectedFolder {
+            path: target.display().to_string(),
+            link: link.display().to_string(),
+        }),
         None => Ok(()),
     }
 }
@@ -2811,6 +2815,9 @@ fn writable_entry(
             if redirects == RedirectedFolders::Skip =>
         {
             Ok(None)
+        }
+        Err(agora_game_api::PathError::LinkOnTheWay { path, link }) => {
+            Err(DeployError::RedirectedFolder { path, link })
         }
         Err(e) => Err(DeployError::Other(e.to_string())),
     }

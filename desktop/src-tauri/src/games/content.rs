@@ -17,7 +17,7 @@ use agora_core::game_instance::{self, InstanceError};
 use agora_game_api::{Layer, LayerSource};
 use serde::Serialize;
 
-use super::error::{GamesError, CORE_FAILED, TASK_FAILED};
+use super::error::{GamesError, CORE_FAILED, REDIRECTED_FOLDER, TASK_FAILED};
 
 /// The item is installed in at least one instance, so the store refuses to remove it.
 pub const IN_USE: &str = "in_use";
@@ -434,6 +434,18 @@ pub(super) fn deploy_error(error: DeployError) -> GamesError {
         DeployError::ContentAlreadyPresent(item_id) => GamesError::new(
             CONTENT_ALREADY_PRESENT,
             format!("content item '{item_id}' is already present in instance"),
+        ),
+        // A folder inside the instance or its farm points somewhere else. Its own code lets the
+        // screen offer the answer that leaves those files alone instead of a dead end.
+        DeployError::RedirectedFolder { path, link } => GamesError::new(
+            REDIRECTED_FOLDER,
+            format!("Agora will not use '{path}': '{link}' is a link that points somewhere else."),
+        )
+        .with_details(serde_json::json!({ "path": path, "link": link })),
+        // A deploy reached through a launch says this one in its own words, as it always has.
+        DeployError::UnreadableBaseManifest(detail) => GamesError::new(
+            super::instances::INSTANCE_BASE_UNREADABLE,
+            format!("Agora cannot read this instance's base record: {detail}"),
         ),
         other => GamesError::new(CORE_FAILED, other.to_string()),
     }
