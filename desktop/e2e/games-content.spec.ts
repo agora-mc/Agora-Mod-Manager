@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { expectNoUnmockedCommands, instanceHeaderReplies, installGamesMock } from './support/games-mock';
 
 /**
@@ -167,6 +167,49 @@ async function openInstanceContent(page: Page) {
 
 function sidebarNav(page: Page) {
   return page.getByRole('navigation', { name: 'Main navigation' });
+}
+
+/**
+ * What a picker row's box is painted with, beside what the theme's own tokens paint: the fill the
+ * box should wear, and the foreground its tick should be drawn in.
+ */
+async function boxPaint(box: Locator) {
+  return box.evaluate((element) => {
+    const probe = document.createElement('span');
+    probe.style.cssText =
+      'position:absolute;color:hsl(var(--primary-foreground));background-color:hsl(var(--primary))';
+    document.body.appendChild(probe);
+    const probeStyle = getComputedStyle(probe);
+    const tokens = { foreground: probeStyle.color, fill: probeStyle.backgroundColor };
+    probe.remove();
+    const tick = element.querySelector('svg');
+    return {
+      tokenForeground: tokens.foreground,
+      tokenFill: tokens.fill,
+      fill: getComputedStyle(element).backgroundColor,
+      tick: tick === null ? null : getComputedStyle(tick).color,
+    };
+  });
+}
+
+/** Run the app in the light theme, with the palette `index.css` ships rather than a custom one. */
+async function lightTheme(page: Page) {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'agora-ui-preferences',
+      JSON.stringify({
+        version: 1,
+        colorMode: 'light',
+        accentMode: 'agora',
+        surfaceMode: 'theme',
+        navMode: 'theme',
+        backgroundMode: 'theme',
+        textMode: 'theme',
+        backgroundTextMode: 'theme',
+        borderMode: 'theme',
+      }),
+    );
+  });
 }
 
 async function openLibrary(page: Page) {
@@ -481,7 +524,7 @@ test('an archive with an installer asks its questions, previews the files, then 
   await expect(wizard).toContainText('It has been added to this instance.');
 });
 
-test('a picker row fills its checkbox, shows the item’s description, and opens the card in the Library', async ({ page }) => {
+test('a picker row’s box fills with the choice, shows the item’s description, and opens the card in the Library', async ({ page }) => {
   const textures = libraryRow(
     { ...sky, itemId: 'eeee5555aaaa6666', name: 'Sky Textures' },
     { description: 'Repaints the shop signs and the market stalls, at twice the resolution.' },
@@ -493,19 +536,35 @@ test('a picker row fills its checkbox, shows the item’s description, and opens
   await openInstanceContent(page);
   await page.goto('/');
 
-  // A row is a checkbox that fills with the choice, not a square painted beside it.
-  const texturesBox = page.getByRole('checkbox', { name: 'Select Sky Textures' });
-  await expect(texturesBox).not.toBeChecked();
-  await page.getByRole('option', { name: /^Sky Textures/ }).click();
-  await expect(texturesBox).toBeChecked();
+  // The row draws its box, and the listbox says what is chosen through `aria-selected`: the two
+  // agree, because the box is painted from the same `picked` the row is.
+  const texturesRow = page.getByRole('option', { name: /^Sky Textures/ });
+  const texturesBox = texturesRow.getByTestId('library-choice-box');
+  await expect(texturesRow).toHaveAttribute('aria-selected', 'false');
+  await expect(texturesBox).not.toHaveClass(/bg-primary/);
+  await expect(texturesBox.locator('svg')).toHaveCount(0);
+  await texturesRow.click();
+  await expect(texturesRow).toHaveAttribute('aria-selected', 'true');
+  await expect(texturesBox).toHaveClass(/bg-primary/);
+  await expect(texturesBox.locator('svg')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
+
+  // The tick is the box's own foreground on the box's own fill, not the row's accent text: in the
+  // light theme that text sits a shade from `--primary`, so a tick painted in it would disappear.
+  const paint = await boxPaint(texturesBox);
+  expect(paint.tick).toBe(paint.tokenForeground);
+  expect(paint.fill).toBe(paint.tokenFill);
+  expect(paint.tick).not.toBe(paint.fill);
+
+  // A click on the box is a click on the row: it unchoses it.
   await texturesBox.click();
-  await expect(texturesBox).not.toBeChecked();
+  await expect(texturesRow).toHaveAttribute('aria-selected', 'false');
+  await expect(texturesBox.locator('svg')).toHaveCount(0);
+  await expect(texturesBox).not.toHaveClass(/bg-primary/);
   await expect(page.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
 
   // The second line is the item's own description, one line with the whole text on hover.
-  const row = page.getByRole('option', { name: /^Sky Textures/ });
-  const description = row.getByText(/Repaints the shop signs/);
+  const description = texturesRow.getByText(/Repaints the shop signs/);
   await expect(description).toHaveAttribute('title', 'Repaints the shop signs and the market stalls, at twice the resolution.');
   await expect(description).toHaveClass(/truncate/);
 
@@ -529,6 +588,28 @@ test('a picker row fills its checkbox, shows the item’s description, and opens
   await expect(card).toHaveAttribute('data-highlighted', 'true');
   // The ring is an answer to the click, so it is gone a few seconds later.
   await expect(card).not.toHaveAttribute('data-highlighted', { timeout: 6000 });
+});
+
+test('a picker row’s tick is drawn in the box’s own foreground in the light theme too', async ({ page }) => {
+  const textures = libraryRow({ ...sky, itemId: 'eeee5555aaaa6666', name: 'Sky Textures' });
+  await boot(page, {
+    ...library([textures]),
+    games_instance_content_list: { instanceId: 'inst-1', items: [] },
+  });
+  await openInstanceContent(page);
+  await lightTheme(page);
+  await page.goto('/');
+  await expect(page.locator('html')).not.toHaveClass(/dark/);
+
+  const row = page.getByRole('option', { name: /^Sky Textures/ });
+  await row.click();
+  await expect(row).toHaveAttribute('aria-selected', 'true');
+  const paint = await boxPaint(row.getByTestId('library-choice-box'));
+  // `--accent-foreground`, the row's own text colour, is 190 71% 22% in this theme against a
+  // `--primary` fill of 190 71% 28%: a tick that inherited it would be all but invisible.
+  expect(paint.tick).toBe(paint.tokenForeground);
+  expect(paint.fill).toBe(paint.tokenFill);
+  expect(paint.tick).not.toBe(paint.fill);
 });
 
 test('the Library shows only this game’s mods; the ones tied to no game have their own filter', async ({ page }) => {

@@ -97,6 +97,17 @@ function addChoiceNames(): string[] {
   return screen.getAllByTestId('library-choice-name').map((node) => node.textContent ?? '');
 }
 
+/** The box a picker row draws beside its name: decoration, so it is found by its test id. */
+function boxIn(row: HTMLElement): HTMLElement {
+  return within(row).getByTestId('library-choice-box');
+}
+
+/** The lines of a picker row: the name line, then the description when the item has one. */
+function linesIn(row: HTMLElement): Element[] {
+  const name = within(row).getByTestId('library-choice-name');
+  return Array.from(name.parentElement?.parentElement?.children ?? []);
+}
+
 /** `games_instance_content_add`'s reply for an item the game's rules could place. */
 function addedReply(itemId: unknown) {
   return {
@@ -266,7 +277,7 @@ describe('the "Add from your library" list', () => {
 
     // No saved description means one line only: the name, and nothing pretending to be a second.
     const withoutDescription = screen.getByRole('option', { name: /^Enhanced Camera/ });
-    expect(withoutDescription.childElementCount).toBe(1);
+    expect(linesIn(withoutDescription).map((line) => line.textContent)).toEqual(['Enhanced Camera']);
     expect(withoutDescription).toHaveTextContent(/^Enhanced Camera$/);
   });
 
@@ -283,7 +294,7 @@ describe('the "Add from your library" list', () => {
     const badge = within(added).getByText('Already added');
     // The first line holds the name and the badge together; the row has no second line.
     expect(badge.parentElement).toBe(within(added).getByTestId('library-choice-name').parentElement);
-    expect(added.childElementCount).toBe(1);
+    expect(linesIn(added)).toHaveLength(1);
 
     // A row that can still be added carries a description and no badge.
     const offered = screen.getByRole('option', { name: /^Sky Mod/ });
@@ -308,11 +319,11 @@ describe('the "Add from your library" list', () => {
     // has nothing to add.
     expect(onOpenLibrary).toHaveBeenCalledWith('s1');
     expect(onOpenLibrary).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('checkbox', { name: 'Select alternate Start' })).not.toBeChecked();
+    expect(addChoices().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'false']);
     expect(screen.getByRole('button', { name: 'Add to instance' })).toBeDisabled();
   });
 
-  it('shows a row’s checkbox checked while the row is chosen, and empty once it is not', async () => {
+  it('draws a row’s box filled and ticked while the row is chosen, and empty once it is not', async () => {
     replies.games_library_list = () => libraryReply(
       libraryRow('s1', 'alternate Start', ['skyrim-se']),
       libraryRow('s2', 'Better UI', ['skyrim-se']),
@@ -320,22 +331,33 @@ describe('the "Add from your library" list', () => {
     mountTab();
     await screen.findByLabelText('Search your library');
 
-    // A real checkbox, bound to the choice: the box a person clicks is the one that fills.
-    const box = screen.getByRole('checkbox', { name: 'Select alternate Start' });
-    expect(box).not.toBeChecked();
-    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).not.toBeChecked();
+    const [first, second] = addChoices();
+    // Nothing is chosen: an outline, and no tick drawn at all.
+    for (const row of [first, second]) {
+      expect(row).toHaveAttribute('aria-selected', 'false');
+      expect(boxIn(row)).not.toHaveClass('bg-primary');
+      expect(boxIn(row).querySelector('svg')).toBeNull();
+    }
 
-    // Choosing the row fills its box, and only its box.
-    fireEvent.click(screen.getByRole('option', { name: /^alternate Start/ }));
-    expect(box).toBeChecked();
-    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).not.toBeChecked();
+    // Choosing the row fills its box: the theme's primary as the fill, and its foreground for
+    // the tick. Never the row's own accent text, which in the light theme sits one shade from
+    // `--primary` — a tick painted in it would vanish into the box.
+    fireEvent.click(first);
+    expect(first).toHaveAttribute('aria-selected', 'true');
+    expect(boxIn(first)).toHaveClass('bg-primary', 'text-primary-foreground');
+    expect(boxIn(first).querySelector('svg')).not.toBeNull();
+    // And only that row's box: the other row is still an empty outline.
+    expect(boxIn(second).querySelector('svg')).toBeNull();
 
-    // The box itself chooses and unchoses the row.
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Better UI' }));
-    expect(screen.getByRole('checkbox', { name: 'Select Better UI' })).toBeChecked();
+    // The box is part of the row, so a click on it chooses the row, as a click anywhere else does.
+    fireEvent.click(boxIn(second));
+    expect(second).toHaveAttribute('aria-selected', 'true');
+    expect(boxIn(second).querySelector('svg')).not.toBeNull();
     expect(screen.getByRole('button', { name: 'Add 2 to instance' })).toBeEnabled();
-    fireEvent.click(box);
-    expect(box).not.toBeChecked();
+
+    fireEvent.click(boxIn(first));
+    expect(first).toHaveAttribute('aria-selected', 'false');
+    expect(boxIn(first).querySelector('svg')).toBeNull();
     expect(screen.getByRole('button', { name: 'Add to instance' })).toBeEnabled();
   });
 
