@@ -28,6 +28,11 @@ pub const ROTATE_AT_BYTES: u64 = 1024 * 1024;
 /// begins an entry; every other line belongs to the entry above.
 pub const ENTRY_TITLE: &str = "agora games wrap";
 
+/// The title of a tool build's entry. A tool build replays a wrap's recorded Steam command, so what
+/// it found in that record — a folder of Steam's that it is not going to use — belongs in the same
+/// log, under a title that says which run wrote it.
+pub const TOOL_ENTRY_TITLE: &str = "agora games instance tools run";
+
 /// Longest single line written. The command Steam passed is written out in full, but one enormous
 /// argument cannot turn an entry into a megabyte.
 pub const MAX_LINE_CHARS: usize = 2_000;
@@ -67,13 +72,22 @@ impl WrapLog {
     /// The entry is written to the file line by line, and kept in memory so the caller can store
     /// the same text beside the instance the run belonged to.
     pub fn start(&self, at: &str) -> Entry {
+        self.start_titled(at, ENTRY_TITLE)
+    }
+
+    /// Start a tool build's entry, in the same log as the wraps ([`TOOL_ENTRY_TITLE`]).
+    pub fn start_tool(&self, at: &str) -> Entry {
+        self.start_titled(at, TOOL_ENTRY_TITLE)
+    }
+
+    fn start_titled(&self, at: &str, title: &str) -> Entry {
         rotate_if_needed(&self.path, self.rotate_at);
         let mut entry = Entry {
             path: self.path.clone(),
             text: String::new(),
             reported_failure: false,
         };
-        entry.line_text(&format!("{at} {ENTRY_TITLE}"));
+        entry.line_text(&format!("{at} {title}"));
         entry
     }
 }
@@ -144,9 +158,9 @@ pub fn entry_count(path: &Path) -> usize {
     }
 }
 
-/// Split a log file into entries. A header is a line starting with a timestamp and
-/// [`ENTRY_TITLE`]; anything before the first header (a hand-edited file, a truncated first line)
-/// is not an entry.
+/// Split a log file into entries. A header is a line starting with a timestamp and one of the
+/// entry titles ([`ENTRY_TITLE`], [`TOOL_ENTRY_TITLE`]); anything before the first header (a
+/// hand-edited file, a truncated first line) is not an entry.
 fn parse(text: &str) -> Vec<LoggedEntry> {
     let mut entries: Vec<LoggedEntry> = Vec::new();
     for line in text.lines() {
@@ -178,7 +192,7 @@ fn is_header(line: &str) -> bool {
     stamp.len() >= 19
         && stamp.as_bytes().get(4) == Some(&b'-')
         && stamp.as_bytes().get(10) == Some(&b'T')
-        && line.contains(ENTRY_TITLE)
+        && (line.contains(ENTRY_TITLE) || line.contains(TOOL_ENTRY_TITLE))
 }
 
 fn one_line(line: &str) -> String {
@@ -312,11 +326,16 @@ const STEAM_DIRECTORY_LISTS: &[&str] = &[
 const STEAM_RUNNER_ENV: &[&str] = &["STEAM_COMPAT_CLIENT_INSTALL_PATH"];
 
 /// A Steam compatibility command without Steam's process trackers or the game's own arguments.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ToolRunnerTemplate {
     pub(crate) command_prefix: Vec<String>,
     pub(crate) environment: BTreeMap<String, String>,
+    /// What the last [`Self::validate`] left out of the replayed environment: folders Steam listed
+    /// for the game's container or as a library that are not Steam's or the game's, each named once
+    /// for the caller to say aloud. Not part of the record, so it is neither written nor read.
+    #[serde(skip)]
+    pub(crate) left_out: Vec<String>,
 }
 
 impl ToolRunnerTemplate {
@@ -362,7 +381,14 @@ impl ToolRunnerTemplate {
         Some(Self {
             command_prefix: command[start..end].to_vec(),
             environment,
+            left_out: Vec::new(),
         })
+    }
+
+    /// Folders the last [`Self::validate`] left out of the replayed environment, in the order they
+    /// were found, each named once.
+    pub(crate) fn left_out(&self) -> &[String] {
+        &self.left_out
     }
 
     pub(crate) fn validate(
@@ -371,6 +397,7 @@ impl ToolRunnerTemplate {
         install: &Path,
         game: &str,
     ) -> Result<PathBuf, String> {
+        self.left_out.clear();
         let argv = &self.command_prefix;
         let proton_index = match argv.as_slice() {
             [_, _] => 0,
@@ -423,30 +450,55 @@ impl ToolRunnerTemplate {
         let prefix =
             check_runner_path(&self.directory("STEAM_COMPAT_DATA_PATH")?.join("pfx"), true)?;
         check_runner_path(&prefix.join("drive_c"), true)?;
-        // Every entry of a recorded path list must be somewhere Steam keeps its own: a tool path in
-        // a Steam library or a custom-tools folder, a mount under the game, its prefix or a Steam
-        // root. A list entry anywhere else would tell the runtime to expose a folder no Steam launch
-        // would have exposed.
+        // The two kinds of recorded path list are held to different rules.
+        //
+        // `STEAM_COMPAT_TOOL_PATHS` decides what runs — it is how the runtime finds the tool in the
+        // command — so an entry outside Steam's tool roots stays a refusal.
+        //
+        // `STEAM_COMPAT_MOUNTS` and `STEAM_COMPAT_LIBRARY_PATHS` only decide what a tool run can
+        // see. An entry that is not Steam's and the game's is dropped from the replayed environment
+        // (so it is never mounted) and named once, and the run goes on: refusing would leave the
+        // player with a record that starting the game from Steam again writes back identically, and
+        // a folder a tool does not need must not be able to stop a build.
         for key in STEAM_DIRECTORY_LISTS {
             let Some(recorded) = self.environment.get(*key).cloned() else {
                 continue;
             };
+            let entries = std::env::split_paths(&recorded)
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect::<Vec<_>>();
             let mut canonical = Vec::new();
-            for entry in
-                std::env::split_paths(&recorded).filter(|path| !path.as_os_str().is_empty())
-            {
-                let path = check_runner_path(&entry, true)?;
-                let allowed = match *key {
-                    "STEAM_COMPAT_TOOL_PATHS" => locations.is_tool_root(&path),
-                    "STEAM_COMPAT_MOUNTS" => locations.is_mount_root(&path, install, &prefix),
-                    // Steam's library list is only ever the libraries Agora already reads; see the
-                    // report for why it is not held to them here.
-                    _ => true,
-                };
-                if !allowed {
-                    return Err(outside_steam_value(key, &entry.display().to_string(), game));
+            for entry in entries {
+                let path = check_runner_path(&entry, true);
+                if *key == "STEAM_COMPAT_TOOL_PATHS" {
+                    let path = path?;
+                    if !locations.is_tool_root(&path) {
+                        return Err(outside_steam_value(key, &entry.display().to_string(), game));
+                    }
+                    canonical.push(path);
+                    continue;
                 }
-                canonical.push(path);
+                match path {
+                    Ok(path) if locations.is_mount_root(&path, install, &prefix) => {
+                        canonical.push(path)
+                    }
+                    Ok(_) => self.leave_out(if *key == "STEAM_COMPAT_LIBRARY_PATHS" {
+                        format!("Left out a folder Steam listed as a library because it is outside Steam and the game: {}", entry.display())
+                    } else {
+                        format!("Left out a folder Steam listed for the game's container because it is outside Steam and the game: {}", entry.display())
+                    }),
+                    Err(_) => self.leave_out(if *key == "STEAM_COMPAT_LIBRARY_PATHS" {
+                        format!("Left out a value Steam listed as a library because it is not a folder on this machine: {}", entry.display())
+                    } else {
+                        format!("Left out a value Steam listed for the game's container because it is not a folder on this machine: {}", entry.display())
+                    }),
+                }
+            }
+            // Nothing survived: the variable goes too, so the runtime falls back to its own
+            // libraries rather than being handed an empty list.
+            if canonical.is_empty() {
+                self.environment.remove(*key);
+                continue;
             }
             let joined =
                 std::env::join_paths(canonical).map_err(|error| format!("{key}: {error}"))?;
@@ -466,6 +518,14 @@ impl ToolRunnerTemplate {
         let canonical = check_runner_path(Path::new(path.as_str()), true)?;
         *path = runner_path_text(&canonical)?.to_owned();
         Ok(canonical)
+    }
+
+    /// Remember one folder this record listed that the tool run will not use, once. Two lists can
+    /// name the same folder; the player is told once.
+    fn leave_out(&mut self, notice: String) {
+        if !self.left_out.contains(&notice) {
+            self.left_out.push(notice);
+        }
     }
 
     pub(crate) fn launch_environment(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -1028,6 +1088,15 @@ mod tests {
         }
     }
 
+    /// A recorded path list, separated the way this platform's `split_paths` expects: the record is
+    /// Steam's, and its `:` becomes `;` only when a test runs on Windows.
+    fn list(entries: impl IntoIterator<Item = PathBuf>) -> String {
+        std::env::join_paths(entries)
+            .expect("a list of paths")
+            .display()
+            .to_string()
+    }
+
     /// The Proton script is at exactly `<steamapps/common>/<tool>/proton`, or under
     /// `compatibilitytools.d` in a folder that declares itself. A file called `proton` deeper in a
     /// library — inside the game's own folder, say, or a mod's — is a file, not a compatibility
@@ -1160,9 +1229,11 @@ mod tests {
     }
 
     /// A mount is a host folder the runtime exposes inside the container. Steam passes the game, its
-    /// prefix and its own folders; a record naming any other folder is not one Steam wrote.
+    /// prefix and its own folders. A folder outside those is not mounted and the run goes on: it is
+    /// a folder the tool does not need, and refusing would leave the player with a record that
+    /// starting the game again writes back identically.
     #[test]
-    fn a_mount_outside_the_game_and_steam_is_refused() {
+    fn an_out_of_root_mount_is_left_out_and_the_run_goes_on() {
         let tree = SteamTree::new();
         let elsewhere = tree.elsewhere();
         let mut template = tree.template();
@@ -1170,28 +1241,123 @@ mod tests {
             "STEAM_COMPAT_MOUNTS".into(),
             elsewhere.display().to_string(),
         );
-        assert_eq!(
+        assert!(
             template
                 .validate(&tree.ctx, &tree.game, "Test Game")
-                .unwrap_err(),
-            outside_steam_value(
-                "STEAM_COMPAT_MOUNTS",
-                &elsewhere.display().to_string(),
-                "Test Game"
-            ),
+                .is_ok(),
+            "a folder outside Steam must not stop a tool run"
+        );
+        assert_eq!(
+            template.left_out(),
+            [format!(
+                "Left out a folder Steam listed for the game's container because it is outside Steam and the game: {}",
+                elsewhere.display()
+            )]
+        );
+        assert!(
+            template
+                .launch_environment()
+                .all(|(key, _)| key != "STEAM_COMPAT_MOUNTS"),
+            "the folder was left in the replayed environment"
+        );
+
+        // A folder the game and Steam own stays, named by its real path.
+        let mut allowed = tree.template();
+        allowed.environment.insert(
+            "STEAM_COMPAT_MOUNTS".into(),
+            list([
+                tree.game.clone(),
+                tree.prefix.parent().unwrap().to_path_buf(),
+            ]),
+        );
+        assert!(allowed.validate(&tree.ctx, &tree.game, "Test Game").is_ok());
+        assert!(allowed.left_out().is_empty(), "{:?}", allowed.left_out());
+        let kept = allowed
+            .launch_environment()
+            .find(|(key, _)| *key == "STEAM_COMPAT_MOUNTS")
+            .expect("the mounts made from the game and its prefix are kept")
+            .1;
+        assert!(
+            kept.contains(&tree.game.canonicalize().unwrap().display().to_string()),
+            "{kept}"
+        );
+    }
+
+    /// The same rule for the libraries Steam lists for the container: a folder that is not a Steam
+    /// library of this player's is not exposed, and the run says so once and continues.
+    #[test]
+    fn a_library_path_outside_steam_is_left_out_and_the_run_goes_on() {
+        let tree = SteamTree::new();
+        let elsewhere = tree.elsewhere();
+        let mut template = tree.template();
+        template.environment.insert(
+            "STEAM_COMPAT_LIBRARY_PATHS".into(),
+            elsewhere.display().to_string(),
+        );
+        assert!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .is_ok(),
+            "a folder outside Steam must not stop a tool run"
+        );
+        assert_eq!(
+            template.left_out(),
+            [format!(
+                "Left out a folder Steam listed as a library because it is outside Steam and the game: {}",
+                elsewhere.display()
+            )]
         );
 
         let mut allowed = tree.template();
         allowed.environment.insert(
-            "STEAM_COMPAT_MOUNTS".into(),
-            tree.game.display().to_string(),
+            "STEAM_COMPAT_LIBRARY_PATHS".into(),
+            tree.proton
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .display()
+                .to_string(),
         );
         assert!(allowed.validate(&tree.ctx, &tree.game, "Test Game").is_ok());
-        allowed.environment.insert(
+        assert!(allowed.left_out().is_empty(), "{:?}", allowed.left_out());
+        assert!(allowed
+            .launch_environment()
+            .any(|(key, _)| key == "STEAM_COMPAT_LIBRARY_PATHS"));
+    }
+
+    /// A value that is not a folder at all — relative, or gone — is left out the same way: dropped
+    /// and named, never mounted and never a refusal.
+    #[test]
+    fn a_malformed_value_in_a_recorded_list_is_left_out() {
+        let tree = SteamTree::new();
+        let mut template = tree.template();
+        let relative = PathBuf::from("relative/mount");
+        template.environment.insert(
             "STEAM_COMPAT_MOUNTS".into(),
-            tree.prefix.parent().unwrap().display().to_string(),
+            list([relative.clone(), tree.game.clone()]),
         );
-        assert!(allowed.validate(&tree.ctx, &tree.game, "Test Game").is_ok());
+        assert!(
+            template
+                .validate(&tree.ctx, &tree.game, "Test Game")
+                .is_ok(),
+            "a value that is not a folder must not stop a tool run"
+        );
+        assert_eq!(
+            template.left_out(),
+            [format!(
+                "Left out a value Steam listed for the game's container because it is not a folder on this machine: {}",
+                relative.display()
+            )]
+        );
+        let kept = template
+            .launch_environment()
+            .find(|(key, _)| *key == "STEAM_COMPAT_MOUNTS")
+            .expect("the game folder is still mounted")
+            .1;
+        assert!(!kept.contains("relative"), "{kept}");
     }
 
     /// `STEAM_COMPAT_CONFIG` and `STEAM_COMPAT_FLAGS` are Steam's container configuration for the
@@ -1347,6 +1513,32 @@ mod tests {
              Warning: the plugin list could not be synced\n"
         );
         assert_eq!(read[0].text, entry.text());
+    }
+
+    #[test]
+    fn a_tool_builds_entry_is_read_beside_the_wraps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = log(tmp.path(), ROTATE_AT_BYTES);
+        let mut wrap = log.start("2026-12-03T19:10:11Z");
+        wrap.say("mounted");
+        let mut tool = log.start_tool("2026-12-03T19:20:00Z");
+        tool.say("Left out a folder Steam listed for the game's container because it is outside Steam and the game: /outside");
+
+        let read = entries(log.path(), 3);
+        assert_eq!(read.len(), 2, "{read:?}");
+        assert_eq!(
+            read[0].text,
+            "2026-12-03T19:10:11Z agora games wrap\n  mounted\n"
+        );
+        assert_eq!(read[1].at, "2026-12-03T19:20:00Z");
+        assert!(
+            read[1]
+                .text
+                .starts_with("2026-12-03T19:20:00Z agora games instance tools run\n"),
+            "{:?}",
+            read[1].text
+        );
+        assert!(read[1].text.contains("Left out a folder"), "{:?}", read[1]);
     }
 
     #[test]
