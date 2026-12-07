@@ -85,6 +85,13 @@ struct Seams {
     process_view_hits: AtomicUsize,
     /// The grace period an object collection gives a newly written object.
     object_grace: Mutex<Option<std::time::Duration>>,
+    /// Between a manual catalog install reading and checking the player's chosen file and the
+    /// content store reading the archive: the window in which a download manager, a browser or a
+    /// sync tool replaces the file.
+    #[cfg(debug_assertions)]
+    catalog_file_checked: Mutex<Option<CatalogFileCheckedHook>>,
+    #[cfg(debug_assertions)]
+    catalog_file_checked_hits: AtomicUsize,
     /// Ubuntu's AppArmor restriction on unprivileged user namespaces, when a test stands in for it.
     apparmor_userns_restriction: Mutex<Option<bool>>,
     apparmor_userns_restriction_hits: AtomicUsize,
@@ -157,6 +164,41 @@ impl TestSeams {
 }
 
 type ObjectCollectionHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(debug_assertions)]
+type CatalogFileCheckedHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(debug_assertions)]
+impl TestSeams {
+    /// Stand in for the moment after a manual catalog install has read and checked the player's
+    /// chosen file, before anything imports it: a test replaces or rewrites the file there.
+    pub fn set_catalog_file_checked(&self, hook: CatalogFileCheckedHook) {
+        *slot(&self.0.catalog_file_checked) = Some(hook);
+    }
+
+    /// How many times the hook above was reached.
+    pub fn catalog_file_checked_hits(&self) -> usize {
+        self.0.catalog_file_checked_hits.load(Ordering::Relaxed)
+    }
+}
+
+impl TestSeams {
+    /// Say the player's chosen file has been read and checked, before the import reads anything.
+    pub(crate) fn catalog_file_checked(&self, file: &Path) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = slot(&self.0.catalog_file_checked).clone();
+            if let Some(hook) = hook {
+                self.0
+                    .catalog_file_checked_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                hook(file);
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = file;
+    }
+}
 
 #[cfg(test)]
 type SnapshotMigrationUnlinkHook = Arc<dyn Fn(&Path) + Send + Sync>;

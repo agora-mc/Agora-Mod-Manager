@@ -589,14 +589,21 @@ pub async fn install(
                 request.install_anyway,
                 &file_name,
             )?;
+            let size = size_of(&bytes);
+            ctx.test_seams.catalog_file_checked(file);
+            // The content store opens the archive again, after taking its lock. It is given a copy
+            // of the bytes just checked, so a download manager, a browser or a sync tool that
+            // replaces the player's file in between cannot get unchecked bytes stored.
+            let staged = stage_checked_copy(ctx, file, &file_name, &bytes)?;
+            drop(bytes);
             return import_and_place(
                 ctx,
                 &request,
                 definition,
                 plan,
-                file,
+                staged.path(),
                 &file_name,
-                size_of(&bytes),
+                size,
                 hash,
             );
         };
@@ -623,14 +630,18 @@ pub async fn install(
             request.install_anyway,
             &file_name,
         )?;
+        let size = size_of(&bytes);
+        ctx.test_seams.catalog_file_checked(file);
+        let staged = stage_checked_copy(ctx, file, &file_name, &bytes)?;
+        drop(bytes);
         return import_and_place(
             ctx,
             &request,
             definition,
             plan,
-            file,
+            staged.path(),
             &file_name,
-            size_of(&bytes),
+            size,
             hash,
         );
     }
@@ -800,9 +811,14 @@ pub fn import_manual_file(
         false,
         &file_name,
     )?;
+    // The store reads the archive itself, so it reads a copy of the bytes just checked rather than
+    // the player's file, which something else may have replaced since.
+    ctx.test_seams.catalog_file_checked(file);
+    let staged = stage_checked_copy(ctx, file, &file_name, &bytes)?;
+    drop(bytes);
     let outcome = content_store::add_archive_replacing(
         ctx,
-        file,
+        staged.path(),
         Some(&item.name),
         content_store::NamePolicy::Refuse,
         &HashSet::new(),
@@ -2321,6 +2337,70 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// A copy of the player's chosen file, written by Agora from the bytes that were checked, so the
+/// import reads exactly those bytes. The copy lives in the scratch folder it carries, which is
+/// removed when this is dropped — on every path, including the ones that fail.
+struct StagedCopy {
+    _scratch: ScratchDir,
+    path: PathBuf,
+}
+
+impl StagedCopy {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Write `bytes` into a folder of Agora's own, read the copy back, and hand it to the caller only
+/// when it is those very bytes.
+///
+/// The content store opens the archive itself, after taking its lock. Reading the player's file a
+/// second time there is what let a download manager, a browser or a sync tool replace it between
+/// the curator's check and the import: the bytes that got stored were never checked. The copy is
+/// written from the checked buffer and hashed back, so neither the player's file nor a write that
+/// did not land can put unchecked bytes in the store. `original` names the player's file in what
+/// is reported.
+fn stage_checked_copy(
+    ctx: &Ctx,
+    original: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> LauncherResult<StagedCopy> {
+    let scratch = ScratchDir::new(ctx)?;
+    let path = scratch.path.join(safe_file_name(file_name));
+    std::fs::write(&path, bytes).map_err(|e| {
+        generic(
+            "ERR_CATALOG_WRITE",
+            format!(
+                "The chosen file '{}' could not be copied for import: {e}",
+                original.display()
+            ),
+        )
+    })?;
+    let written = std::fs::read(&path).map_err(|e| {
+        generic(
+            "ERR_CATALOG_WRITE",
+            format!(
+                "The copy of '{}' could not be read back: {e}",
+                original.display()
+            ),
+        )
+    })?;
+    if written != bytes {
+        return Err(generic(
+            "ERR_CATALOG_WRITE",
+            format!(
+                "The copy of '{}' is not the bytes that were checked; nothing was imported.",
+                original.display()
+            ),
+        ));
+    }
+    Ok(StagedCopy {
+        _scratch: scratch,
+        path,
+    })
 }
 
 fn now_unix_ms() -> i64 {
