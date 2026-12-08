@@ -963,11 +963,6 @@ case "$1" in
     dpi="$STEAM_COMPAT_DATA_PATH/pfx/fake-dpi"
     trace="$STEAM_COMPAT_CLIENT_INSTALL_PATH/dpi-trace"
     case "$2" in
-      query)
-        printf 'query\n' >> "$trace"
-        printf '\n%s\n' "$3"
-        if test -f "$dpi"; then printf '    LogPixels    REG_DWORD    %s\n' "$(cat "$dpi")"; fi
-        ;;
       add)
         printf 'add %s\n' "$9" >> "$trace"
         printf '%s' "$9" > "$dpi"

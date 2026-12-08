@@ -131,6 +131,15 @@ describe('run wording', () => {
     expect(lines).toContain('Captured by link capture.');
     expect(lines).toContain('It runs this way because: the file layer could not start');
   });
+
+  it('says at the normal size when the Windows scale could not be applied', () => {
+    const lines = runDetailLines({
+      ...report,
+      dpiWarning: 'Ran at normal size: could not read the prefix registry.',
+    });
+    expect(lines[0]).toBe('Ran at normal size: could not read the prefix registry.');
+    expect(runHeadline(report)).not.toContain('normal size');
+  });
 });
 
 describe('shownPaths', () => {

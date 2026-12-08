@@ -154,6 +154,8 @@ export function runHeadline(outcome: RunReport, runOnly = false): string {
 /** The lines under a finished run's headline: why it was discarded, where it was kept, what else it did. */
 export function runDetailLines(outcome: RunReport): string[] {
   const lines: string[] = [];
+  // What to say about the temporary Windows scale: why the run was not scaled, or a setting it
+  // could not put back. A note, never an error: the run itself finished.
   if (outcome.dpiWarning) {
     lines.push(outcome.dpiWarning);
   }
