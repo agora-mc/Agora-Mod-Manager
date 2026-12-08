@@ -339,7 +339,8 @@ pub struct RunOutcome {
     /// Why the run was captured from links: the virtual file system's failure, or a request for
     /// links. `None` for a run captured under the virtual file system.
     pub capture_reason: Option<String>,
-    /// A temporary Wine DPI setting that could not be restored.
+    /// What to say about the temporary Wine DPI setting: why the run was not scaled, or the
+    /// temporary setting that could not be restored. A reason not to scale is a note, not a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpi_warning: Option<String>,
     pub promoted: bool,

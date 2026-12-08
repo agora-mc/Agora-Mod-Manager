@@ -1,6 +1,5 @@
 //! Temporary LogPixels overrides for curated Proton tool runs.
 
-use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -56,10 +55,13 @@ impl ToolScale {
 }
 
 const JOURNAL_FILE: &str = "tool-dpi.json";
-const CONTROL_PANEL_KEY: &str = r"HKEY_CURRENT_USER\Control Panel";
 const DESKTOP_KEY: &str = r"HKEY_CURRENT_USER\Control Panel\Desktop";
 const REG_EXE: &str = r"C:\windows\system32\reg.exe";
 const LOG_PIXELS: &str = "LogPixels";
+/// The same key in Wine's own text registry, which spells the separator twice.
+const DESKTOP_SUBKEY: &str = r"Control Panel\Desktop";
+/// Wine's saved HKCU hive, beside `system.reg` in the prefix.
+const USER_REG: &str = "user.reg";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum RegistryValue {
@@ -103,9 +105,10 @@ fn write_journal(path: &Path, journal: &Journal) -> Result<(), String> {
     crate::recovery::sync_parent(path).map_err(|error| error.to_string())
 }
 
-pub(super) struct RegOutput {
+/// reg.exe's verdict on one command. Only the exit status is consulted: Proton does not reliably
+/// forward reg.exe's standard output through the Steam runtime, so nothing is read from it.
+pub(super) struct RegExit {
     success: bool,
-    stdout: Vec<u8>,
 }
 
 // A validated runner's literal argv, with a fixed executable and arguments. No shell, inherited
@@ -113,7 +116,7 @@ pub(super) struct RegOutput {
 pub(super) fn runner<'a>(
     template: &'a ToolRunnerTemplate,
     install: &'a Path,
-) -> impl FnMut(&[&str]) -> Result<RegOutput, String> + 'a {
+) -> impl FnMut(&[&str]) -> Result<RegExit, String> + 'a {
     let environment = super::linux::tool_environment(std::env::vars_os(), template, None);
     move |args| {
         let mut command = Command::new(&template.command_prefix[0]);
@@ -128,11 +131,10 @@ pub(super) fn runner<'a>(
     }
 }
 
-fn run_reg(mut command: Command) -> std::io::Result<RegOutput> {
-    let mut stdout = tempfile::tempfile()?;
+fn run_reg(mut command: Command) -> std::io::Result<RegExit> {
     command
         .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
+        .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(target_os = "linux")]
     {
@@ -162,86 +164,215 @@ fn run_reg(mut command: Command) -> std::io::Result<RegOutput> {
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    stdout.rewind()?;
-    let mut bytes = Vec::new();
-    stdout.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 * 1024 {
-        return Err(std::io::Error::other("registry reply exceeded 1 MiB"));
-    }
-    Ok(RegOutput {
+    Ok(RegExit {
         success: status.success(),
-        stdout: bytes,
     })
 }
 
-fn query(
-    reg: &mut impl FnMut(&[&str]) -> Result<RegOutput, String>,
-) -> Result<RegistryValue, String> {
-    // A missing /v result and a failed query both exit 1. Query the key and only accept absence
-    // from a successful listing. Wine emits a newline even if the key is empty.
-    let output = reg(&[REG_EXE, "query", DESKTOP_KEY])?;
-    if !output.success {
-        let parent = reg(&[REG_EXE, "query", CONTROL_PANEL_KEY])?;
-        let listing = registry_listing(&parent, CONTROL_PANEL_KEY)?;
-        if !listing
-            .lines()
-            .any(|line| line.eq_ignore_ascii_case(DESKTOP_KEY))
-        {
-            return Ok(RegistryValue::Absent);
-        }
-        return Err("reg.exe query did not return the Desktop registry key".into());
+/// What the prefix's own registry file says `LogPixels` is.
+///
+/// Wine keeps HKCU in memory in the wineserver and saves it to `<prefix>/user.reg` on exit and
+/// every 30 seconds (`save_period` in Wine's `server/registry.c`), so the file is the last saved
+/// value and is never written to or confirmed against here: a stale read cannot fail a run.
+fn read_scale(prefix: &Path) -> Result<RegistryValue, String> {
+    let path = prefix.join(USER_REG);
+    match std::fs::read(&path) {
+        Ok(bytes) => parse_user_reg(&bytes).map_err(|error| {
+            format!(
+                "could not tell the tool scale from '{}'. {error}",
+                path.display()
+            )
+        }),
+        // A prefix Wine has never saved has no user hive, so the value really is unset.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RegistryValue::Absent),
+        Err(error) => Err(format!("could not read '{}'. {error}", path.display())),
     }
-    let listing = registry_listing(&output, DESKTOP_KEY)?;
+}
+
+/// Read `LogPixels` out of Wine's text registry, format v2.
+///
+/// The file is `WINE REGISTRY Version 2`, then one `[Control Panel\\Desktop] 1700000000` header per
+/// key — the escaped key name, then the optional time it was last written — then one
+/// `"LogPixels"=dword:000000c0` line per value. Wine names the escapes it uses itself: `\\`, an
+/// escape for each of the characters that would end the name or string, `\0` and octal for other
+/// control characters, and `\xNNNN` for anything above ASCII (`dump_strW` in Wine's
+/// `server/unicode.c`; the format note in `server/registry.c` says the same). This is similar to,
+/// but not the same as, regedit's `.reg` files, which is why nothing here accepts them.
+///
+/// A file this cannot follow is "cannot tell", never "not set": guessing would journal a wrong
+/// original and leave the prefix at the tool's scale.
+fn parse_user_reg(bytes: &[u8]) -> Result<RegistryValue, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| format!("It is not the text Wine writes ({error})."))?;
+    let mut lines = text.lines().peekable();
+    if !lines
+        .peek()
+        .is_some_and(|line| line.starts_with("WINE REGISTRY Version "))
+    {
+        return Err("It does not start with Wine's registry header.".into());
+    }
+    let mut desktop = false;
     let mut value = RegistryValue::Absent;
-    for line in listing.lines().filter(|line| line.starts_with([' ', '\t'])) {
-        let mut fields = line.split_whitespace();
-        if !fields
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(LOG_PIXELS))
-        {
+    let mut seen = false;
+    while let Some(line) = lines.next() {
+        if line.starts_with('[') {
+            desktop = section_name(line)?.eq_ignore_ascii_case(DESKTOP_SUBKEY);
             continue;
         }
-        if value != RegistryValue::Absent || fields.next() != Some("REG_DWORD") {
-            return Err("reg.exe query returned an unexpected LogPixels value or type".into());
+        if !desktop || line.starts_with(';') || line.starts_with('#') || line.is_empty() {
+            continue;
         }
-        let data = fields.next().filter(|_| fields.next().is_none());
-        let dpi = data
-            .and_then(|data| {
-                if let Some(hex) = data.strip_prefix("0x").or_else(|| data.strip_prefix("0X")) {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    data.parse().ok()
-                }
-            })
-            .ok_or("reg.exe query returned an invalid LogPixels DWORD")?;
-        value = RegistryValue::Dword(dpi);
+        // A long value wraps: it ends in `\` and continues on indented lines.
+        if line.ends_with('\\') {
+            while lines.peek().is_some_and(|next| next.starts_with(' ')) {
+                lines.next();
+            }
+        }
+        let (name, data) = value_line(line)?;
+        if !name.eq_ignore_ascii_case(LOG_PIXELS) {
+            continue;
+        }
+        if seen {
+            return Err("The Desktop key sets LogPixels more than once.".into());
+        }
+        seen = true;
+        value = RegistryValue::Dword(
+            data.strip_prefix("dword:")
+                .filter(|hex| hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .ok_or_else(|| format!("LogPixels is not a DWORD ('{data}')."))?,
+        );
     }
     Ok(value)
 }
 
-fn registry_listing<'a>(
-    output: &'a RegOutput,
-    key: &str,
-) -> Result<std::borrow::Cow<'a, str>, String> {
-    let listing = String::from_utf8_lossy(&output.stdout);
-    let empty_key = matches!(listing.as_ref(), "\r\n" | "\n");
-    let named_key = listing.lines().any(|line| {
-        line == key
-            || line
-                .strip_prefix(key)
-                .is_some_and(|suffix| suffix.starts_with('\\'))
-    });
-    if output.success && (empty_key || named_key) {
-        Ok(listing)
-    } else {
-        Err(format!("reg.exe query did not identify '{key}'"))
+/// `[Control Panel\\Desktop] 1700000000`: the escaped key name, then an optional save time.
+fn section_name(line: &str) -> Result<String, String> {
+    let header = format!("The section header '{line}' is not in Wine's format.");
+    let rest = line.strip_prefix('[').ok_or_else(|| header.clone())?;
+    let (name, tail) = rest.rsplit_once(']').ok_or_else(|| header.clone())?;
+    let tail = tail.trim();
+    if !tail.is_empty() && !tail.chars().all(|digit| digit.is_ascii_digit()) {
+        return Err(header);
+    }
+    unescape(name)
+}
+
+/// `"LogPixels"=dword:000000c0`, or `@=...` for a key's own value.
+fn value_line(line: &str) -> Result<(String, &str), String> {
+    if let Some(rest) = line.strip_prefix('@') {
+        let data = rest.strip_prefix('=').ok_or_else(|| {
+            format!("The value line '{line}' has no '=' after the key's own name.")
+        })?;
+        return Ok((String::new(), data));
+    }
+    let rest = line
+        .strip_prefix('"')
+        .ok_or_else(|| format!("The line '{line}' in the Desktop key is not a value."))?;
+    let mut closing = None;
+    let mut escaped = false;
+    for (index, character) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            closing = Some(index);
+            break;
+        }
+    }
+    let closing =
+        closing.ok_or_else(|| format!("The value name in '{line}' has no closing quote."))?;
+    let name = unescape(&rest[..closing])?;
+    let data = rest[closing + 1..]
+        .strip_prefix('=')
+        .ok_or_else(|| format!("The value line '{line}' has no '=' after the name."))?;
+    Ok((name, data))
+}
+
+/// Undo the escapes Wine's `dump_strW` writes. Anything else is a file this cannot follow.
+fn unescape(escaped: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(escaped.len());
+    let mut characters = escaped.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        let Some(next) = characters.next() else {
+            return Err(format!("'{escaped}' ends in a lone backslash."));
+        };
+        match next {
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            't' => out.push('\t'),
+            'n' => out.push('\n'),
+            'v' => out.push('\u{b}'),
+            'f' => out.push('\u{c}'),
+            'r' => out.push('\r'),
+            'e' => out.push('\u{1b}'),
+            '\\' | '[' | ']' | '"' => out.push(next),
+            'x' => {
+                let mut digits = String::new();
+                while digits.len() < 4 {
+                    match characters.clone().next() {
+                        Some(digit) if digit.is_ascii_hexdigit() => {
+                            digits.push(digit);
+                            characters.next();
+                        }
+                        _ => break,
+                    }
+                }
+                let code = u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| format!("'{escaped}' has a broken '\\x' escape."))?;
+                out.push(code);
+            }
+            '0'..='7' => {
+                let mut digits = String::from(next);
+                while digits.len() < 3 {
+                    match characters.clone().next() {
+                        Some(digit @ '0'..='7') => {
+                            digits.push(digit);
+                            characters.next();
+                        }
+                        _ => break,
+                    }
+                }
+                let code = u32::from_str_radix(&digits, 8)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| format!("'{escaped}' has a broken octal escape."))?;
+                out.push(code);
+            }
+            other => return Err(format!("'{escaped}' has an unknown escape '\\{other}'.")),
+        }
+    }
+    Ok(out)
+}
+
+/// Why reg.exe did not set the value.
+enum SetFailure {
+    /// reg.exe ran and answered with a failure status, so the value did not change.
+    Refused(String),
+    /// reg.exe could not be followed to the end, so the value may or may not have changed.
+    Unknown(String),
+}
+
+impl SetFailure {
+    fn reason(self) -> String {
+        match self {
+            Self::Refused(reason) | Self::Unknown(reason) => reason,
+        }
     }
 }
 
 fn set_dword(
-    reg: &mut impl FnMut(&[&str]) -> Result<RegOutput, String>,
+    reg: &mut impl FnMut(&[&str]) -> Result<RegExit, String>,
     dpi: u32,
-) -> Result<(), String> {
+) -> Result<(), SetFailure> {
+    let reason = || format!("reg.exe add could not set LogPixels to {dpi}");
     let result = reg(&[
         REG_EXE,
         "add",
@@ -253,27 +384,34 @@ fn set_dword(
         "/d",
         &dpi.to_string(),
         "/f",
-    ])?;
-    result
-        .success
-        .then_some(())
-        .ok_or_else(|| format!("reg.exe add could not set LogPixels to {dpi}"))
+    ])
+    .map_err(SetFailure::Unknown)?;
+    if result.success {
+        Ok(())
+    } else {
+        Err(SetFailure::Refused(reason()))
+    }
 }
 
 fn restore(
     path: &Path,
     original: RegistryValue,
-    reg: &mut impl FnMut(&[&str]) -> Result<RegOutput, String>,
+    reg: &mut impl FnMut(&[&str]) -> Result<RegExit, String>,
 ) -> Result<(), String> {
     match original {
-        RegistryValue::Dword(dpi) => set_dword(reg, dpi)?,
+        RegistryValue::Dword(dpi) => set_dword(reg, dpi).map_err(SetFailure::reason)?,
         RegistryValue::Absent => {
             let deleted = reg(&[REG_EXE, "delete", DESKTOP_KEY, "/v", LOG_PIXELS, "/f"])?;
-            if !deleted.success && query(reg)? != RegistryValue::Absent {
+            if !deleted.success {
                 return Err("reg.exe delete could not remove LogPixels".into());
             }
         }
     }
+    discard_journal(path)
+}
+
+/// Forget the override, after the original value is back or when reg.exe refused to set one.
+fn discard_journal(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path)
         .and_then(|()| crate::recovery::sync_parent(path))
         .map_err(|error| error.to_string())
@@ -286,37 +424,82 @@ fn restore_failure(path: &Path, error: String) -> String {
     )
 }
 
+/// A run that could not be scaled still runs at the prefix's current scale, and its result says why.
+fn unscaled<T>(
+    result: Result<T, ToolError>,
+    reason: impl std::fmt::Display,
+) -> Result<(T, Option<String>), ToolError> {
+    let note = format!("Ran at normal size: {reason}");
+    match result {
+        Ok(value) => Ok((value, Some(note))),
+        Err(error) => Err(ToolError::Other(format!("{error}\n{note}"))),
+    }
+}
+
 /// The caller holds the prefix lock through recovery, the override, the run, and restore.
 pub(super) fn with_scale<T>(
     path: &Path,
     prefix: &Path,
     percent: u16,
-    mut reg: impl FnMut(&[&str]) -> Result<RegOutput, String>,
+    mut reg: impl FnMut(&[&str]) -> Result<RegExit, String>,
     run: impl FnOnce() -> Result<T, ToolError>,
     mut warn: impl FnMut(&str),
 ) -> Result<(T, Option<String>), ToolError> {
     if percent == 100 {
         return run().map(|result| (result, None));
     }
-    let apply_error =
-        |error| ToolError::Other(format!("Could not apply Windows tool scale. {error}"));
-    let original = query(&mut reg).map_err(apply_error)?;
-    write_journal(
+    // The override is a courtesy. If Agora cannot read, journal or set it, the tool still runs at
+    // the prefix's current scale and the run's result says why, once, as a note. Only a failed
+    // restore is worth an error: it leaves the prefix changed, and its journal keeps the original
+    // for the next recovery.
+    let original = match read_scale(prefix) {
+        Ok(original) => original,
+        Err(reason) => return unscaled(run(), reason),
+    };
+    if let Err(error) = write_journal(
         path,
         &Journal {
             prefix: prefix.to_owned(),
             original,
         },
-    )
-    .map_err(|error| {
-        apply_error(format!(
-            "Cannot journal '{}' before setting LogPixels: {error}",
-            path.display()
-        ))
-    })?;
-    let result = set_dword(&mut reg, 96 * u32::from(percent) / 100)
-        .map_err(apply_error)
-        .and_then(|()| run());
+    ) {
+        return unscaled(
+            run(),
+            format!(
+                "could not journal '{}' before setting LogPixels: {error}",
+                path.display()
+            ),
+        );
+    }
+    match set_dword(&mut reg, 96 * u32::from(percent) / 100) {
+        Ok(()) => {}
+        Err(SetFailure::Refused(reason)) => {
+            // Nothing was written, so the journal must not send a later run to rewrite a value
+            // that is already there.
+            let reason = match discard_journal(path) {
+                Ok(()) => reason,
+                Err(error) => {
+                    format!(
+                        "{reason}, and the journal '{}' stays: {error}",
+                        path.display()
+                    )
+                }
+            };
+            return unscaled(run(), reason);
+        }
+        Err(SetFailure::Unknown(reason)) => {
+            let reason = match restore(path, original, &mut reg) {
+                Ok(()) => reason,
+                Err(error) => {
+                    let message = restore_failure(path, error);
+                    warn(&message);
+                    format!("{reason}\n{message}")
+                }
+            };
+            return unscaled(run(), reason);
+        }
+    }
+    let result = run();
     let warning = restore(path, original, &mut reg).err().map(|error| {
         let message = restore_failure(path, error);
         warn(&message);
@@ -493,52 +676,43 @@ mod tests {
 
     use super::*;
 
+    /// The Desktop key as Wine saves it, with the value or without it.
+    fn user_reg(value: RegistryValue) -> Vec<u8> {
+        let value = match value {
+            RegistryValue::Dword(dpi) => format!("\"LogPixels\"=dword:{dpi:08x}\n"),
+            RegistryValue::Absent => String::new(),
+        };
+        format!(
+            "WINE REGISTRY Version 2\n\
+             ;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\n\
+             #arch=win64\n\
+             [Control Panel\\\\Desktop] 1700000000\n\
+             #time=1d00000000000000\n\
+             {value}"
+        )
+        .into_bytes()
+    }
+
+    /// A prefix whose `user.reg` holds one value, and a reg.exe stand-in that edits that file.
     struct FakeReg {
+        prefix: PathBuf,
         args: RefCell<Vec<Vec<String>>>,
-        value: Cell<RegistryValue>,
+        /// The value the stand-in answers with a failure status, leaving the file alone.
         refuse: Cell<Option<RegistryValue>>,
     }
 
     impl FakeReg {
-        fn new(value: RegistryValue) -> Self {
+        fn new(prefix: &Path, value: RegistryValue) -> Self {
+            std::fs::write(prefix.join(USER_REG), user_reg(value)).unwrap();
             Self {
+                prefix: prefix.to_owned(),
                 args: RefCell::default(),
-                value: Cell::new(value),
                 refuse: Cell::new(None),
             }
         }
 
-        fn run(&self, args: &[&str]) -> Result<RegOutput, String> {
-            self.args
-                .borrow_mut()
-                .push(args.iter().map(|arg| (*arg).into()).collect());
-            let stdout = match args {
-                [REG_EXE, "query", DESKTOP_KEY] => {
-                    let row = match self.value.get() {
-                        RegistryValue::Absent => "    OtherSetting    REG_SZ    example".into(),
-                        RegistryValue::Dword(dpi) => {
-                            format!("    LogPixels    REG_DWORD    0x{dpi:x}")
-                        }
-                    };
-                    return Ok(RegOutput {
-                        success: true,
-                        stdout: format!("\r\n{DESKTOP_KEY}\r\n{row}\r\n").into_bytes(),
-                    });
-                }
-                [REG_EXE, "add", DESKTOP_KEY, "/v", LOG_PIXELS, "/t", "REG_DWORD", "/d", dpi, "/f"] => {
-                    RegistryValue::Dword(dpi.parse().unwrap())
-                }
-                [REG_EXE, "delete", DESKTOP_KEY, "/v", LOG_PIXELS, "/f"] => RegistryValue::Absent,
-                _ => panic!("unexpected argv: {args:?}"),
-            };
-            let success = self.refuse.get() != Some(stdout);
-            if success {
-                self.value.set(stdout);
-            }
-            Ok(RegOutput {
-                success,
-                stdout: vec![],
-            })
+        fn value(&self) -> RegistryValue {
+            parse_user_reg(&std::fs::read(self.prefix.join(USER_REG)).unwrap()).unwrap()
         }
 
         fn operations(&self) -> Vec<String> {
@@ -548,18 +722,111 @@ mod tests {
                 .map(|args| args[1].clone())
                 .collect()
         }
+
+        fn run(&self, args: &[&str]) -> Result<RegExit, String> {
+            self.args
+                .borrow_mut()
+                .push(args.iter().map(|arg| (*arg).into()).collect());
+            let target = match args {
+                [REG_EXE, "add", DESKTOP_KEY, "/v", LOG_PIXELS, "/t", "REG_DWORD", "/d", dpi, "/f"] => {
+                    RegistryValue::Dword(dpi.parse().unwrap())
+                }
+                [REG_EXE, "delete", DESKTOP_KEY, "/v", LOG_PIXELS, "/f"] => RegistryValue::Absent,
+                _ => panic!("unexpected argv: {args:?}"),
+            };
+            let success = self.refuse.get() != Some(target);
+            if success {
+                std::fs::write(self.prefix.join(USER_REG), user_reg(target)).unwrap();
+            }
+            Ok(RegExit { success })
+        }
+    }
+
+    #[test]
+    fn the_saved_prefix_registry_is_read_without_reg_exe() {
+        for (body, expected) in [
+            // The value and its section, as Wine saves them: the name's backslashes doubled and
+            // the DWORD in eight hex digits.
+            (
+                "[Control Panel\\\\Desktop] 1700000000\n#time=1d1\n\"LogPixels\"=dword:000000c0\n",
+                RegistryValue::Dword(192),
+            ),
+            // A section without the value: the value really is unset.
+            (
+                "[Control Panel\\\\Desktop] 1700000000\n\"Other\"=dword:00000001\n",
+                RegistryValue::Absent,
+            ),
+            // No Desktop section at all.
+            (
+                "[Software\\\\Wine] 1700000000\n\"LogPixels\"=dword:000000c0\n",
+                RegistryValue::Absent,
+            ),
+            // A key that only starts with the Desktop key is a different key.
+            (
+                "[Control Panel\\\\Desktop\\\\Extras] 1700000000\n\"LogPixels\"=dword:000000c0\n",
+                RegistryValue::Absent,
+            ),
+            (
+                "[Control Panel\\\\Desktop2] 1700000000\n\"LogPixels\"=dword:000000c0\n",
+                RegistryValue::Absent,
+            ),
+            // Escaped backslashes inside the name, and a header with no save time.
+            (
+                "[Control Panel\\\\Desk\\\\top]\n\"LogPixels\"=dword:000000c0\n",
+                RegistryValue::Absent,
+            ),
+            (
+                "[Control Panel\\\\Desktop]\n\"LogPixels\"=dword:00000064\n",
+                RegistryValue::Dword(100),
+            ),
+            // A long value Wine wrapped, then LogPixels.
+            (
+                "[Control Panel\\\\Desktop] 1700000000\n\"Long\"=hex:00,01,02,03,\\\n  04,05\n\"LogPixels\"=dword:00000084\n",
+                RegistryValue::Dword(132),
+            ),
+        ] {
+            let file = format!("WINE REGISTRY Version 2\n\n{body}");
+            assert_eq!(parse_user_reg(file.as_bytes()).unwrap(), expected, "{body}");
+            let crlf = file.replace('\n', "\r\n");
+            assert_eq!(parse_user_reg(crlf.as_bytes()).unwrap(), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_registry_that_cannot_be_followed_is_cannot_tell() {
+        for body in [
+            // Not Wine's file at all.
+            "LogPixels=dword:000000c0\n",
+            "",
+            // The right key, but a value this could not put back as it was.
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop] 1\n\"LogPixels\"=\"96\"\n",
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop] 1\n\"LogPixels\"=hex:00,00,00,00\n",
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop] 1\n\"LogPixels\"=dword:0000060\n",
+            // The same value twice.
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop] 1\n\"LogPixels\"=dword:00000060\n\"LogPixels\"=dword:00000060\n",
+            // A header or a value that does not parse.
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop\n",
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop] soon\n",
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop] 1\n\"LogPixels=dword:00000060\n",
+            "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop] 1\n\"Log\\qPixels\"=dword:00000060\n",
+        ] {
+            assert!(parse_user_reg(body.as_bytes()).is_err(), "{body}");
+        }
+        assert!(
+            parse_user_reg(b"WINE REGISTRY Version 2\n[Control Panel\\Desktop] 1\n\xff").is_err()
+        );
     }
 
     #[test]
     fn journals_the_original_before_running_at_144_and_restores_it_or_deletes_it() {
         for (original, last_op) in [
-            (RegistryValue::Dword(110), "add"),
+            (RegistryValue::Dword(120), "add"),
             (RegistryValue::Absent, "delete"),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join(JOURNAL_FILE);
-            let reg = FakeReg::new(original);
-            let (_, warning) = with_scale(
+            let reg = FakeReg::new(directory.path(), original);
+            let (_, note) = with_scale(
                 &path,
                 directory.path(),
                 150,
@@ -571,15 +838,15 @@ mod tests {
                     reg.run(args)
                 },
                 || {
-                    assert_eq!(reg.value.get(), RegistryValue::Dword(144));
+                    assert_eq!(reg.value(), RegistryValue::Dword(144));
                     Ok(())
                 },
                 |message| panic!("{message}"),
             )
             .unwrap();
-            assert_eq!(reg.operations(), ["query", "add", last_op]);
-            assert_eq!(reg.value.get(), original);
-            assert!(warning.is_none());
+            assert_eq!(reg.operations(), ["add", last_op]);
+            assert_eq!(reg.value(), original);
+            assert!(note.is_none());
             assert!(!path.exists());
         }
     }
@@ -588,7 +855,7 @@ mod tests {
     fn one_hundred_percent_runs_without_a_registry_command() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(JOURNAL_FILE);
-        let (ran, warning) = with_scale(
+        let (ran, note) = with_scale(
             &path,
             directory.path(),
             100,
@@ -598,7 +865,7 @@ mod tests {
         )
         .unwrap();
         assert!(ran);
-        assert!(warning.is_none());
+        assert!(note.is_none());
         assert!(!path.exists());
     }
 
@@ -606,7 +873,7 @@ mod tests {
     fn a_crash_leaves_the_original_for_the_next_run_to_restore_first() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(JOURNAL_FILE);
-        let reg = FakeReg::new(RegistryValue::Dword(120));
+        let reg = FakeReg::new(directory.path(), RegistryValue::Dword(120));
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = with_scale::<()>(
                 &path,
@@ -618,7 +885,7 @@ mod tests {
             );
         }));
         assert!(crashed.is_err());
-        assert_eq!(reg.value.get(), RegistryValue::Dword(144));
+        assert_eq!(reg.value(), RegistryValue::Dword(144));
         reg.args.borrow_mut().clear();
         let journal = read_journal(&path).unwrap().unwrap();
         restore(&path, journal.original, &mut |args| reg.run(args)).unwrap();
@@ -631,17 +898,17 @@ mod tests {
             |message| panic!("{message}"),
         )
         .unwrap();
-        assert_eq!(reg.operations(), ["add", "query", "add", "add"]);
+        assert_eq!(reg.operations(), ["add", "add", "add"]);
         assert_eq!(reg.args.borrow()[0][8], "120");
-        assert_eq!(reg.value.get(), RegistryValue::Dword(120));
+        assert_eq!(reg.value(), RegistryValue::Dword(120));
     }
 
     #[test]
     fn a_failed_restore_is_reported_and_the_journal_survives() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(JOURNAL_FILE);
-        let reg = FakeReg::new(RegistryValue::Dword(120));
-        reg.refuse.set(Some(reg.value.get()));
+        let reg = FakeReg::new(directory.path(), RegistryValue::Dword(120));
+        reg.refuse.set(Some(RegistryValue::Dword(120)));
         let mut logged = String::new();
         let (_, warning) = with_scale(
             &path,
@@ -659,6 +926,133 @@ mod tests {
             read_journal(&path).unwrap().unwrap().original,
             RegistryValue::Dword(120)
         );
+        assert_eq!(reg.value(), RegistryValue::Dword(144));
+    }
+
+    #[test]
+    fn a_refused_reg_add_runs_the_tool_at_the_current_scale_and_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(JOURNAL_FILE);
+        let reg = FakeReg::new(directory.path(), RegistryValue::Dword(120));
+        reg.refuse.set(Some(RegistryValue::Dword(144)));
+        let mut ran = false;
+        let (_, note) = with_scale(
+            &path,
+            directory.path(),
+            150,
+            |args| reg.run(args),
+            || {
+                ran = true;
+                Ok(())
+            },
+            |message| panic!("{message}"),
+        )
+        .unwrap();
+        assert!(ran);
+        let note = note.unwrap();
+        assert!(note.starts_with("Ran at normal size: "), "{note}");
+        assert!(note.contains("144"), "{note}");
+        assert_eq!(reg.operations(), ["add"]);
+        assert_eq!(reg.value(), RegistryValue::Dword(120));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_registry_file_that_cannot_be_read_runs_the_tool_without_touching_the_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(JOURNAL_FILE);
+        // A prefix Wine has never saved: the value really is unset.
+        assert_eq!(read_scale(directory.path()).unwrap(), RegistryValue::Absent);
+        std::fs::write(directory.path().join(USER_REG), "not Wine's registry").unwrap();
+        let (ran, note) = with_scale(
+            &path,
+            directory.path(),
+            150,
+            |args| panic!("unexpected argv: {args:?}"),
+            || Ok(true),
+            |message| panic!("{message}"),
+        )
+        .unwrap();
+        assert!(ran);
+        let note = note.unwrap();
+        assert!(note.starts_with("Ran at normal size: "), "{note}");
+        assert!(note.contains(USER_REG), "{note}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_written_runs_the_tool_without_touching_the_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gone").join(JOURNAL_FILE);
+        let reg = FakeReg::new(directory.path(), RegistryValue::Dword(120));
+        let (ran, note) = with_scale(
+            &path,
+            directory.path(),
+            150,
+            |args| reg.run(args),
+            || Ok(true),
+            |message| panic!("{message}"),
+        )
+        .unwrap();
+        assert!(ran);
+        let note = note.unwrap();
+        assert!(note.starts_with("Ran at normal size: "), "{note}");
+        assert!(note.contains("could not journal"), "{note}");
+        assert!(reg.operations().is_empty());
+        assert_eq!(reg.value(), RegistryValue::Dword(120));
+    }
+
+    #[test]
+    fn a_reg_exe_that_never_answers_keeps_the_journal_and_the_run_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(JOURNAL_FILE);
+        std::fs::write(
+            directory.path().join(USER_REG),
+            user_reg(RegistryValue::Dword(120)),
+        )
+        .unwrap();
+        let mut logged = String::new();
+        let (ran, note) = with_scale(
+            &path,
+            directory.path(),
+            150,
+            |args| Err(format!("reg.exe {} failed: the Proton prefix", args[1])),
+            || Ok(true),
+            |message| logged = message.to_owned(),
+        )
+        .unwrap();
+        assert!(ran);
+        let note = note.unwrap();
+        assert!(note.starts_with("Ran at normal size: "), "{note}");
+        assert!(note.contains("the Proton prefix"), "{note}");
+        assert!(
+            logged.contains("Could not restore Windows tool DPI"),
+            "{logged}"
+        );
+        assert_eq!(
+            read_journal(&path).unwrap().unwrap().original,
+            RegistryValue::Dword(120)
+        );
+    }
+
+    #[test]
+    fn a_tool_that_fails_after_an_unreadable_scale_still_reports_the_note() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(JOURNAL_FILE);
+        std::fs::write(directory.path().join(USER_REG), "").unwrap();
+        let error = with_scale::<()>(
+            &path,
+            directory.path(),
+            150,
+            |args| panic!("unexpected argv: {args:?}"),
+            || Err(ToolError::Invalid("the tool refused to start".into())),
+            |message| panic!("{message}"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("the tool refused to start"), "{error}");
+        assert!(error.contains("Ran at normal size: "), "{error}");
+        assert!(!path.exists());
     }
 
     #[test]
@@ -678,30 +1072,6 @@ mod tests {
         for percent in [99, 301] {
             assert!(ToolScale::Screen(percent).resolve(&ctx).is_err());
             assert!(ToolScale::Explicit(percent).resolve(&ctx).is_err());
-        }
-    }
-
-    #[test]
-    fn malformed_registry_output_or_the_wrong_value_type_refuses_to_write_or_launch() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(JOURNAL_FILE);
-        for response in ["", "unrelated output", "    LogPixels    REG_SZ    120"] {
-            assert!(with_scale::<()>(
-                &path,
-                directory.path(),
-                150,
-                |args| {
-                    assert_eq!(args, [REG_EXE, "query", DESKTOP_KEY]);
-                    Ok(RegOutput {
-                        success: true,
-                        stdout: response.as_bytes().to_vec(),
-                    })
-                },
-                || panic!("a failed query must not start the tool"),
-                |message| panic!("{message}"),
-            )
-            .is_err());
-            assert!(!path.exists());
         }
     }
 }

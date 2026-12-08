@@ -420,12 +420,16 @@ Linux accepts `--capture auto` and the JSON report names this capture `linux_vie
 
 Use `--scale <percent>` (an integer from 100 to 300) to override the saved **Windows tool scale
 on Linux** in Settings → Steam. With no flag the CLI uses the saved scale, or 100% for Auto.
-At 100% the tool uses the prefix's current DPI. At higher scales Agora temporarily sets
-`HKCU\Control Panel\Desktop\LogPixels` through Wine's `reg.exe` using the recorded runner, then
-restores the original value or removes it if it was absent. An interrupted run leaves a journal
-beside `tool-runner.json`. Agora retries recovery on startup and before another tool run or
-wrapped game launch uses that prefix. If a completed tool run cannot restore the value,
-its JSON report includes `dpi_warning` and the wrap log names the error.
+At 100% the tool uses the prefix's current DPI. At higher scales Agora reads the original
+`HKCU\Control Panel\Desktop\LogPixels` from the prefix's own `user.reg` (read only: Wine saves that
+file on exit and every 30 seconds), temporarily sets it through Wine's `reg.exe` using the recorded
+runner, then restores the original value or removes it if it was absent. reg.exe's exit status is
+the whole verdict; its output is never parsed, because Proton does not reliably forward it. An
+interrupted run leaves a journal beside `tool-runner.json`. Agora retries recovery on startup and
+before another tool run or wrapped game launch uses that prefix. A scale Agora cannot read, journal
+or set never stops the tool: it runs at the prefix's current scale, and its JSON report's
+`dpi_warning` and the tool card say `Ran at normal size:` and why. If a completed tool run cannot
+restore the value, its JSON report includes `dpi_warning` and the wrap log names the error.
 
 The tool uses the recorded Steam Linux Runtime when present,
 followed by the recorded Proton script and verb, with the tool executable in place of Skyrim.
