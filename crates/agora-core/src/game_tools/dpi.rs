@@ -262,27 +262,37 @@ fn value_line(line: &str) -> Result<(String, &str), String> {
 }
 
 /// Undo the escapes Wine's `dump_strW` writes. Anything else is a file this cannot follow.
+///
+/// Wine escapes UTF-16 code units, not characters: a character outside the Basic Multilingual
+/// Plane (an emoji, which Proton's own prefix has in a key name under
+/// `Control Panel\International`) is two `\x` escapes, a surrogate pair. So the text is rebuilt
+/// as UTF-16 and decoded at the end; a lone surrogate becomes U+FFFD, which no name this looks for
+/// contains.
 fn unescape(escaped: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(escaped.len());
+    fn push(out: &mut Vec<u16>, character: char) {
+        let mut units = [0u16; 2];
+        out.extend_from_slice(character.encode_utf16(&mut units));
+    }
+    let mut out: Vec<u16> = Vec::with_capacity(escaped.len());
     let mut characters = escaped.chars();
     while let Some(character) = characters.next() {
         if character != '\\' {
-            out.push(character);
+            push(&mut out, character);
             continue;
         }
         let Some(next) = characters.next() else {
             return Err(format!("'{escaped}' ends in a lone backslash."));
         };
         match next {
-            'a' => out.push('\u{7}'),
-            'b' => out.push('\u{8}'),
-            't' => out.push('\t'),
-            'n' => out.push('\n'),
-            'v' => out.push('\u{b}'),
-            'f' => out.push('\u{c}'),
-            'r' => out.push('\r'),
-            'e' => out.push('\u{1b}'),
-            '\\' | '[' | ']' | '"' => out.push(next),
+            'a' => push(&mut out, '\u{7}'),
+            'b' => push(&mut out, '\u{8}'),
+            't' => push(&mut out, '\t'),
+            'n' => push(&mut out, '\n'),
+            'v' => push(&mut out, '\u{b}'),
+            'f' => push(&mut out, '\u{c}'),
+            'r' => push(&mut out, '\r'),
+            'e' => push(&mut out, '\u{1b}'),
+            '\\' | '[' | ']' | '"' => push(&mut out, next),
             'x' => {
                 let mut digits = String::new();
                 while digits.len() < 4 {
@@ -294,11 +304,9 @@ fn unescape(escaped: &str) -> Result<String, String> {
                         _ => break,
                     }
                 }
-                let code = u32::from_str_radix(&digits, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .ok_or_else(|| format!("'{escaped}' has a broken '\\x' escape."))?;
-                out.push(code);
+                let unit = u16::from_str_radix(&digits, 16)
+                    .map_err(|_| format!("'{escaped}' has a broken '\\x' escape."))?;
+                out.push(unit);
             }
             '0'..='7' => {
                 let mut digits = String::from(next);
@@ -311,16 +319,14 @@ fn unescape(escaped: &str) -> Result<String, String> {
                         _ => break,
                     }
                 }
-                let code = u32::from_str_radix(&digits, 8)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .ok_or_else(|| format!("'{escaped}' has a broken octal escape."))?;
-                out.push(code);
+                let unit = u16::from_str_radix(&digits, 8)
+                    .map_err(|_| format!("'{escaped}' has a broken octal escape."))?;
+                out.push(unit);
             }
             other => return Err(format!("'{escaped}' has an unknown escape '\\{other}'.")),
         }
     }
-    Ok(out)
+    Ok(String::from_utf16_lossy(&out))
 }
 
 /// Why reg.exe did not set the value.
@@ -721,6 +727,33 @@ mod tests {
             }
             Ok(RegExit { success })
         }
+    }
+
+    /// Proton's default prefix has a key named with three globe emoji under
+    /// `Control Panel\International`, which Wine saves as UTF-16 surrogate pairs (seen on a real
+    /// Proton Experimental prefix, 2026-12-08). Reading it must not fail the whole file.
+    #[test]
+    fn a_key_named_with_emoji_does_not_stop_the_read() {
+        let emoji = "[Control Panel\\\\International\\\\\\xd83c\\xdf0e\\xd83c\\xdf0f\\xd83c\\xdf0d] 1700000000\n\
+                     #time=1d00000000000000\n\
+                     \"Default\"=\"\\xd83c\\xdf0e\"\n";
+        for value in [RegistryValue::Dword(144), RegistryValue::Absent] {
+            let mut body = String::from_utf8(user_reg(value)).unwrap();
+            let header = body.find("[Control Panel").unwrap();
+            body.insert_str(header, emoji);
+            assert_eq!(parse_user_reg(body.as_bytes()), Ok(value), "{body}");
+            body.push('\n');
+            body.push_str(emoji);
+            assert_eq!(parse_user_reg(body.as_bytes()), Ok(value), "{body}");
+        }
+        assert_eq!(
+            unescape("\\xd83c\\xdf0e\\xd83c\\xdf0f\\xd83c\\xdf0d").as_deref(),
+            Ok("\u{1F30E}\u{1F30F}\u{1F30D}")
+        );
+        // A lone surrogate is not a character; it reads as U+FFFD instead of failing.
+        assert_eq!(unescape("a\\xd83cb").as_deref(), Ok("a\u{FFFD}b"));
+        // `\x` with no hex digit after it is still a file this cannot follow.
+        assert!(unescape("\\xg").is_err());
     }
 
     #[test]

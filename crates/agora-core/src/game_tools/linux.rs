@@ -245,8 +245,8 @@ pub(super) fn run(
         tool,
         &dir,
         staging,
-        &fingerprint,
         &run,
+        &fingerprint,
         &exit,
         mod_output,
     )

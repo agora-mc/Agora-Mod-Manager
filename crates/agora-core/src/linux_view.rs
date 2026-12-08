@@ -841,9 +841,13 @@ mod linux_impl {
     ) -> Result<ExitStatus, ViewError> {
         let environment = spec.environment.as_deref().unwrap_or_default();
         let command = PreparedCommand::new(spec, environment)?;
+        // The first Proton run after a Proton update upgrades the prefix before reg.exe starts,
+        // which can take far longer than the command itself; stopping it part way would leave a
+        // half-upgraded prefix. A busy prefix is refused before this runs, so the bound only
+        // catches a hang.
         let (status, _) = supervisor::run(
             cancel,
-            Some(std::time::Duration::from_secs(15)),
+            Some(std::time::Duration::from_secs(120)),
             &[],
             Some(prefix_lock.as_raw_fd()),
             || {
