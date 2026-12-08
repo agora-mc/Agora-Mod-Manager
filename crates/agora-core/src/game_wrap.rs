@@ -316,7 +316,7 @@ fn argument_file_name(value: &str) -> &str {
 /// loader replaces. The names come from the game definition; a launcher variant (Steam names Skyrim
 /// SE's game `SkyrimSELauncher.exe` where the definition declares `SkyrimSE.exe`) shares the
 /// declared name's stem. Comparison ignores case, and the argument may be a full path.
-fn is_game_executable_arg(argument: &str, definition: &GameDefinition) -> bool {
+pub(crate) fn is_game_executable_arg(argument: &str, definition: &GameDefinition) -> bool {
     let name = argument_file_name(argument);
     if name.is_empty() {
         return false;
@@ -1088,7 +1088,7 @@ fn wrap_through(
         compatdata.as_deref(),
         std::env::var_os("WINEPREFIX").as_deref(),
     )?;
-    let _prefix_lock = prefix
+    let prefix_lock = prefix
         .as_deref()
         .map(|prefix| lock_proton_prefix(ctx, prefix))
         .transpose()?;
@@ -1119,10 +1119,14 @@ fn wrap_through(
     } else {
         None
     };
-    if let Some(prefix) = prefix.as_deref() {
-        if let Err(message) =
-            crate::game_tools::dpi::recover_prefix(ctx, &instance_id, prefix, tool_runner.as_ref())
-        {
+    if let Some((prefix, lock)) = prefix.as_deref().zip(prefix_lock.as_ref()) {
+        if let Err(message) = crate::game_tools::dpi::recover_prefix(
+            ctx,
+            &instance_id,
+            prefix,
+            tool_runner.as_ref(),
+            lock,
+        ) {
             report.say(message);
         }
     }

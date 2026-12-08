@@ -169,6 +169,7 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
       // which hides nothing (specs that need rows pass their own). The game switcher asks for each
       // game's exe icon; null means "this game has none".
       const replies: Record<string, unknown> = {
+        cancel_operation: true,
         games_support_list: null,
         games_steam_status: [],
         games_icon: null,
@@ -268,6 +269,8 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
       const persistSettings = () => localStorage.setItem(settingsKey, JSON.stringify(settings));
       persistSettings();
 
+      const callbacks = new Map<number, (payload: unknown) => void>();
+      let nextCallback = 1;
       const recordUnmocked = (command: string) => {
         const list = JSON.parse(sessionStorage.getItem(unmockedKey) ?? '[]') as string[];
         list.push(command);
@@ -276,10 +279,20 @@ export async function installGamesMock(page: Page, table: GamesMockTable): Promi
 
       Object.assign(window as unknown as Record<string, unknown>, {
         __TAURI_INTERNALS__: {
-          transformCallback() { return 1; },
-          unregisterCallback() {},
+          transformCallback(callback: (payload: unknown) => void) {
+            const id = nextCallback++;
+            callbacks.set(id, callback);
+            return id;
+          },
+          unregisterCallback(id: number) { callbacks.delete(id); },
           invoke(command: string, args: Record<string, unknown> = {}) {
             if (command.startsWith('plugin:')) return Promise.resolve(1);
+            if (command === 'games_tools_run' || command === 'games_user_tools_run') {
+              const id = (args.onStarted as { id?: number } | undefined)?.id;
+              const callback = id === undefined ? undefined : callbacks.get(id);
+              callback?.({ index: 0, message: `tool-op-${id}` });
+              callback?.({ index: 1, end: true });
+            }
             if (command === 'get_setting') {
               const key = String(args.key);
               return Promise.resolve(Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : null);

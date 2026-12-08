@@ -4,9 +4,10 @@
  * system, a tool that works on the real install, or a full-copy swap, whose costs are shown first).
  */
 
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Wrench } from 'lucide-react';
 import { useConfirm } from '@/components/ui/confirm';
+import { cancelOperation } from '@/lib/tauri';
 import { cn } from '@/lib/utils';
 import {
   diffGameTool,
@@ -28,6 +29,7 @@ import {
   type ToolOffer,
   type ToolOutput,
   type ToolRow,
+  type ToolRunOptions,
   type ToolsView,
 } from './api';
 import { ToolInputsForm } from './ToolInputsForm';
@@ -46,6 +48,7 @@ import {
 /** A question the run has put to the person. Nothing runs until they answer it. */
 type Question =
   | { kind: 'refused'; reason: string; next: 'links' | 'swap' | null }
+  | { kind: 'busyPrefix'; message: string; choice: CaptureChoice; options: ToolRunOptions }
   | {
       kind: 'swap';
       /** The refusal the swap follows, when it follows one. */
@@ -119,6 +122,16 @@ export function ToolCard({
   const [outputs, setOutputs] = useState<ToolOutput[] | null>(null);
   const [outputsError, setOutputsError] = useState<string | null>(null);
   const [askingForInputs, setAskingForInputs] = useState(false);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  const [operationId, setOperationId] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+
+  useEffect(() => {
+    if (startedAt === null) return;
+    const interval = window.setInterval(() => setElapsed(Math.floor((performance.now() - startedAt) / 1000)), 1000);
+    return () => window.clearInterval(interval);
+  }, [startedAt]);
 
   const runOnly = row.runOnly;
   const runLabel = runOnly
@@ -142,13 +155,18 @@ export function ToolCard({
   };
 
   /** Show a run's answer: a finished run's result and offers, or a question to put to the person. */
-  const handle = (result: RunResult) => {
+  const handle = (result: RunResult, choice: CaptureChoice, options: ToolRunOptions) => {
     if (result.status === 'finished') {
       setQuestion(null);
       setOutcome(result.outcome);
       setOffers(result.outcome.offers);
       setNote(null);
       onChanged();
+      return;
+    }
+    if (result.status === 'busyPrefix') {
+      setOutcome(null);
+      setQuestion({ kind: 'busyPrefix', message: result.message, choice, options });
       return;
     }
     if (result.status === 'outputFolderNotEmpty') {
@@ -166,18 +184,43 @@ export function ToolCard({
     openSwap(null, SWAP_WHY_REAL_INSTALL);
   };
 
-  const run = async (choice: CaptureChoice, options: { refusal?: string; confirmSwap?: boolean; moveAside?: boolean } = {}) => {
+  const run = async (choice: CaptureChoice, options: ToolRunOptions = {}) => {
     setBusy(true);
     setActionError(null);
     setNote(null);
+    setQuestion(null);
+    setStartedAt(performance.now());
+    setElapsed(0);
+    let finished = false;
     try {
-      handle(userToolId
-        ? await runUserTool(instanceId, userToolId, choice, options)
-        : await runGameTool(instanceId, row.toolId, choice, options));
+      const request = {
+        ...options,
+        onStarted: (id: string) => { if (!finished) setOperationId(id); },
+      };
+      const result = userToolId
+        ? await runUserTool(instanceId, userToolId, choice, request)
+        : await runGameTool(instanceId, row.toolId, choice, request);
+      handle(result, choice, options);
     } catch (error) {
       setActionError(messageOf(error));
     } finally {
+      finished = true;
+      setStartedAt(null);
+      setOperationId(null);
+      setCancelling(false);
       setBusy(false);
+    }
+  };
+
+  const cancelRun = async () => {
+    if (!operationId || cancelling) return;
+    setCancelling(true);
+    setActionError(null);
+    try {
+      if (!await cancelOperation(operationId)) setCancelling(false);
+    } catch (error) {
+      setActionError(messageOf(error));
+      setCancelling(false);
     }
   };
 
@@ -451,6 +494,41 @@ export function ToolCard({
         <p role="alert" className="rounded-lg border border-destructive bg-destructive/10 p-3 text-sm">{actionError}</p>
       )}
       {note && <p role="status" className="text-sm text-muted-foreground">{note}</p>}
+
+      {startedAt !== null && (
+        <div className="flex items-center gap-3 text-sm">
+          <p role="status" aria-label="Tool progress">
+            {cancelling ? 'Cancelling' : 'Running'} <span aria-live="off">({elapsed}s)</span>
+          </p>
+          <button
+            type="button"
+            disabled={!operationId || cancelling}
+            onClick={() => void cancelRun()}
+            className="rounded-lg border border-border px-3 py-1.5 font-medium hover:bg-accent disabled:opacity-50"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {question?.kind === 'busyPrefix' && (
+        <section role="region" aria-label="Programs still running" className="space-y-3 rounded-lg border border-border p-4 text-sm">
+          <p>{question.message}</p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void run(question.choice, { ...question.options, endRunning: true })}
+              className="rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-foreground disabled:opacity-50"
+            >
+              End them and run
+            </button>
+            <button type="button" onClick={() => setQuestion(null)} className="rounded-lg border border-border px-3 py-1.5 font-medium hover:bg-accent">
+              Keep them running
+            </button>
+          </div>
+        </section>
+      )}
 
       {question?.kind === 'refused' && (
         <section role="region" aria-label="The tool could not run its usual way" className="space-y-3 rounded-lg border border-border p-4 text-sm" data-testid="tool-refused">

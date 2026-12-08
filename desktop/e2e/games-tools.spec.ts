@@ -284,7 +284,7 @@ test('a run that finishes says it is the next generation, and the page asks noth
 
   const calls = await toolCalls(page);
   expect(calls.filter((call) => call.command === 'games_tools_run')).toEqual([
-    { command: 'games_tools_run', args: { instanceId: INSTANCE_ID, toolId: 'nemesis', capture: 'auto', refusal: null, confirmSwap: false, itemId: null } },
+    { command: 'games_tools_run', args: { instanceId: INSTANCE_ID, toolId: 'nemesis', capture: 'auto', refusal: null, confirmSwap: false, itemId: null, onStarted: expect.anything() } },
   ]);
 });
 
@@ -364,7 +364,7 @@ test('a full-copy swap is never run on the first click: its costs are shown and 
   await expect(page.getByTestId('tool-outcome')).toContainText('generation 3');
   const runs = (await toolCalls(page)).filter((call) => call.command === 'games_tools_run');
   expect(runs).toEqual([
-    { command: 'games_tools_run', args: { instanceId: INSTANCE_ID, toolId: 'nemesis', capture: 'swap', refusal: null, confirmSwap: true, itemId: null } },
+    { command: 'games_tools_run', args: { instanceId: INSTANCE_ID, toolId: 'nemesis', capture: 'swap', refusal: null, confirmSwap: true, itemId: null, onStarted: expect.anything() } },
   ]);
 });
 

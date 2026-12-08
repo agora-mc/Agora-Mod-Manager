@@ -488,6 +488,8 @@ export function InstanceContentTab({ gameId, instanceId, onOpenLibrary }: Instan
         setToolError(`${tool.name} could not start the usual way. Open the Tools tab and run it there, where Agora can offer another way.`);
       } else if (result.status === 'needsSwap') {
         setToolError(`${tool.name} needs the game's real install folder. Open the Tools tab and run it there so Agora can ask before it swaps files.`);
+      } else if (result.status === 'busyPrefix') {
+        setToolError(result.message);
       } else {
         setToolError(`${tool.name}'s output folder already has files. Open the Tools tab and choose to move them aside there.`);
       }

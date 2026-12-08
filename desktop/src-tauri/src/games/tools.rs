@@ -3,16 +3,13 @@
 //! Owned by the `tools` slice.
 //!
 //! Each command is an adapter over agora-core's `game_tools`, `game_tool_copy` and `game_tool_swap`.
-//! The desktop decides nothing those services do not. Two answers that need the user are replies,
-//! not errors and not runs: a virtual file system that could not start (`RunResult::VfsRefused`)
-//! and a tool that works on the real install (`RunResult::NeedsSwap`). Nothing ran in either case,
-//! and the screen asks before it captures from the next tier.
+//! Core decides how the tool can run. If a run needs the user's decision, the adapter returns a
+//! reply that the tool card can act on.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use agora_core::ctx::Ctx;
-use agora_core::event_sink::CancellationToken;
 use agora_core::game_launch::SystemLauncher;
 use agora_core::game_tool_copy::{self, CopyKind, SwapCosts};
 use agora_core::game_tool_swap::{self, PendingSwap};
@@ -23,6 +20,7 @@ use agora_core::game_tools::{
 use agora_core::game_user_tools::{self, CandidateSource, NewUserTool, ToolCandidate, UserTool};
 use agora_game_api::{GameDefinition, ToolId};
 use serde::Serialize;
+use tauri::ipc::JavaScriptChannelId;
 
 use super::error::{GamesError, CORE_FAILED, TASK_FAILED};
 
@@ -119,7 +117,7 @@ pub enum OutputKind {
 }
 
 /// What a run answered. `Finished` covers both a promoted run and a discarded one; `outcome.promoted`
-/// says which. The other two are questions for the user, and nothing ran for either.
+/// says which. The other replies ask the user for a decision before the tool starts.
 #[derive(Debug, Serialize)]
 #[serde(
     tag = "status",
@@ -139,6 +137,9 @@ pub enum RunResult {
     },
     NeedsSwap {
         tool: String,
+    },
+    BusyPrefix {
+        message: String,
     },
     /// A mod-output tool's folder already holds files. Nothing ran; the person chooses between moving
     /// it aside and cancelling.
@@ -576,8 +577,7 @@ fn run_report(outcome: &RunOutcome) -> RunReport {
     }
 }
 
-/// Map a run's result to the reply the screen acts on. Only the two questions become replies; every
-/// other failure is an error that names what went wrong.
+/// Map a run's result to the reply the screen acts on.
 pub fn run_reply(result: Result<RunOutcome, ToolError>) -> Result<RunResult, GamesError> {
     match result {
         Ok(outcome) => Ok(RunResult::Finished {
@@ -593,6 +593,7 @@ pub fn run_reply(result: Result<RunOutcome, ToolError>) -> Result<RunResult, Gam
             offers: offers.iter().map(OfferDto::from).collect(),
         }),
         Err(ToolError::InstallPathNeedsSwap { tool, .. }) => Ok(RunResult::NeedsSwap { tool }),
+        Err(ToolError::BusyPrefix { message }) => Ok(RunResult::BusyPrefix { message }),
         Err(ToolError::OutputFolderNotEmpty { folder, aside, .. }) => {
             Ok(RunResult::OutputFolderNotEmpty { folder, aside })
         }
@@ -691,6 +692,7 @@ pub async fn games_tools_save_inputs(
 #[allow(clippy::too_many_arguments)]
 pub async fn games_tools_run(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     instance_id: String,
     tool_id: String,
     capture: String,
@@ -699,15 +701,23 @@ pub async fn games_tools_run(
     item_id: Option<String>,
     while_running: Option<bool>,
     scale: Option<u16>,
+    end_running: Option<bool>,
+    on_started: Option<JavaScriptChannelId>,
 ) -> Result<RunResult, GamesError> {
     let tool = tool_id_of(&tool_id)?;
     let capture = parse_capture(&capture)?;
     require_named_refusal(refusal.as_deref())?;
     let while_running = while_running.unwrap_or(false);
     let scale = scale.map_or(game_tools::ToolScale::Auto, game_tools::ToolScale::Screen);
+    let options = game_tools::ToolRunOptions {
+        scale,
+        end_running: end_running.unwrap_or(false),
+    };
+    let started = on_started.map(|id| id.channel_on::<tauri::Wry, String>(webview));
     with_ctx(app, move |ctx| {
         let game = definition_of(&ctx, &instance_id)?;
-        let cancel = CancellationToken::new();
+        let operation = register_tool_run(&ctx, &instance_id, started)?;
+        let cancel = operation.token();
         let result = match (item_id.as_deref(), refusal) {
             (Some(item), _) => game_tools::run_for_item_while_running(
                 &ctx,
@@ -718,9 +728,9 @@ pub async fn games_tools_run(
                 capture,
                 confirm_swap,
                 &SystemLauncher,
-                &cancel,
+                cancel,
                 while_running,
-                scale,
+                options,
             ),
             (None, Some(reason)) => game_tools::run_after_vfs_refusal_while_running(
                 &ctx,
@@ -731,7 +741,7 @@ pub async fn games_tools_run(
                 confirm_swap,
                 &reason,
                 &SystemLauncher,
-                &cancel,
+                cancel,
                 while_running,
             ),
             (None, None) => game_tools::run_while_running(
@@ -742,14 +752,29 @@ pub async fn games_tools_run(
                 capture,
                 confirm_swap,
                 &SystemLauncher,
-                &cancel,
+                cancel,
                 while_running,
-                scale,
+                options,
             ),
         };
         run_reply(result)
     })
     .await
+}
+
+/// Publish the operation ID only after the token is registered for `cancel_operation`.
+fn register_tool_run(
+    ctx: &Ctx,
+    instance_id: &str,
+    started: Option<tauri::ipc::Channel<String>>,
+) -> Result<agora_core::operation_manager::OpHandle, GamesError> {
+    let operation = ctx
+        .operation_manager
+        .register_for_instance("Run tool", instance_id);
+    if let Some(started) = started {
+        started.send(operation.id().0.clone()).map_err(core_error)?;
+    }
+    Ok(operation)
 }
 
 /// Roll the tool's output back to its previous generation. Nothing is deleted.
@@ -1009,6 +1034,7 @@ pub async fn games_tools_use_output(
 #[allow(clippy::too_many_arguments)]
 pub async fn games_user_tools_run(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     instance_id: String,
     id: String,
     capture: String,
@@ -1016,13 +1042,17 @@ pub async fn games_user_tools_run(
     confirm_swap: bool,
     move_aside: bool,
     while_running: Option<bool>,
+    end_running: Option<bool>,
+    on_started: Option<JavaScriptChannelId>,
 ) -> Result<RunResult, GamesError> {
     let capture = parse_capture(&capture)?;
     require_named_refusal(refusal.as_deref())?;
     let while_running = while_running.unwrap_or(false);
+    let started = on_started.map(|id| id.channel_on::<tauri::Wry, String>(webview));
     with_ctx(app, move |ctx| {
         let game = definition_of(&ctx, &instance_id)?;
-        let cancel = CancellationToken::new();
+        let operation = register_tool_run(&ctx, &instance_id, started)?;
+        let cancel = operation.token();
         let result = match refusal {
             Some(reason) => game_tools::run_user_tool_after_vfs_refusal_while_running(
                 &ctx,
@@ -1034,7 +1064,7 @@ pub async fn games_user_tools_run(
                 &reason,
                 move_aside,
                 &SystemLauncher,
-                &cancel,
+                cancel,
                 while_running,
             ),
             None => game_tools::run_user_tool_while_running(
@@ -1046,8 +1076,9 @@ pub async fn games_user_tools_run(
                 confirm_swap,
                 move_aside,
                 &SystemLauncher,
-                &cancel,
+                cancel,
                 while_running,
+                end_running.unwrap_or(false),
             ),
         };
         run_reply(result)

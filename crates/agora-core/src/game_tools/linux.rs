@@ -6,6 +6,7 @@ use agora_game_api::{LaunchValue, LinuxToolBuild};
 
 use super::*;
 use crate::linux_view::{self, CommandSpec, ViewOutcome, ViewRequest};
+use crate::lock_manager::{LockRefusal, LockResource};
 use crate::wrap_log;
 
 #[allow(clippy::too_many_arguments)]
@@ -18,7 +19,7 @@ pub(super) fn run(
     declared: &LaunchRecipe,
     cancel: &CancellationToken,
     scope_item: Option<&str>,
-    scale: ToolScale,
+    options: ToolRunOptions,
 ) -> Result<RunOutcome, ToolError> {
     let instance_id = guard.instance_id();
     let build = tool.linux_build.as_ref().ok_or_else(|| {
@@ -51,13 +52,25 @@ pub(super) fn run(
             entry.say(notice);
         }
     }
-    let _prefix_lock = crate::game_wrap::lock_proton_prefix(ctx, &prefix)
-        .map_err(|error| ToolError::Other(error.to_string()))?;
-    dpi::recover_prefix(ctx, instance_id, &prefix, None).map_err(|message| {
-        dpi::log(ctx, &message);
-        ToolError::Other(message)
-    })?;
-    let percent = scale.resolve(ctx)?;
+    let prefix_lock = ctx
+        .lock_manager
+        .acquire_with_timeout_typed(
+            LockResource::ProtonPrefix(prefix.clone()),
+            "use Wine prefix",
+            Duration::ZERO,
+            Some(cancel),
+        )
+        .map_err(|error| match error {
+            LockRefusal::Held(_) => ToolError::Invalid(format!(
+                "Another Agora run is using the {} Proton prefix.",
+                definition.name
+            )),
+            LockRefusal::Unavailable(error) => ToolError::Other(error.to_string()),
+        })?;
+    if cancel.is_cancelled() {
+        return Err(ToolError::Invalid("The tool build was cancelled.".into()));
+    }
+    let percent = options.scale.resolve(ctx)?;
     let z_drive = prefix.join("dosdevices/z:");
     let z_root = std::fs::canonicalize(&z_drive).map_err(|error| {
         ToolError::Invalid(format!(
@@ -70,6 +83,12 @@ pub(super) fn run(
             "The Proton prefix needs Z: mapped to the Linux filesystem root.".into(),
         ));
     }
+    #[cfg(target_os = "linux")]
+    prefix::check(&prefix, definition, options.end_running)?;
+    dpi::recover_prefix(ctx, instance_id, &prefix, None, &prefix_lock).map_err(|message| {
+        dpi::log(ctx, &message);
+        ToolError::Other(message)
+    })?;
     if cancel.is_cancelled() {
         return Err(ToolError::Invalid("The tool build was cancelled.".into()));
     }
@@ -168,14 +187,28 @@ pub(super) fn run(
         &dpi::journal_path(ctx, instance_id).map_err(ToolError::Other)?,
         &prefix,
         percent,
-        dpi::runner(&runner, install),
+        dpi::runner(&runner, install, &prefix_lock, Some(cancel)),
         || {
-            linux_view::run_tool_view(ctx, &request, &farm, &writable, &upper, &work)
-                .map_err(|error| ToolError::Other(error.to_string()))
-                .and_then(|viewed| match viewed {
-                    ViewOutcome::Ran(ran) => Ok(ran),
-                    ViewOutcome::SteppedDown(step) => Err(ToolError::Other(step.reason)),
-                })
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // Check again just before launch. Steam can start a game without Agora's lock.
+            #[cfg(target_os = "linux")]
+            prefix::check(&prefix, definition, false)?;
+            match linux_view::run_tool_view(
+                ctx,
+                &request,
+                &[&writable, &farm],
+                &upper,
+                &work,
+                cancel,
+                &prefix_lock,
+            ) {
+                Ok(ViewOutcome::Ran(ran)) => Ok(ran.status.code()),
+                Ok(ViewOutcome::SteppedDown(step)) => Err(ToolError::Other(step.reason)),
+                Err(linux_view::ViewError::Cancelled) => Ok(None),
+                Err(error) => Err(ToolError::Other(error.to_string())),
+            }
         },
         |message| dpi::log(ctx, message),
     )?;
@@ -184,13 +217,24 @@ pub(super) fn run(
         None => error,
     };
     let exit = TreeExit {
-        code: result.status.code(),
+        code: result,
         cancelled: cancel.is_cancelled(),
         output: game_launch::CapturedOutput::default(),
     };
     // The output directory itself can be replaced by the process. Only admit regular files in
     // the original location, even on a failed build kept for diagnostics.
-    check_output_tree(&staging).map_err(report_error)?;
+    let empty_staging;
+    let staging = match check_output_tree(&staging) {
+        Ok(()) => staging.as_path(),
+        Err(_) if exit.cancelled => {
+            // The cancelled run can leave arbitrary entries. Discard the original with the
+            // temporary view and settle against an empty directory we created.
+            empty_staging = tempfile::tempdir_in(temporary.path())
+                .map_err(|error| report_error(error.into()))?;
+            empty_staging.path()
+        }
+        Err(error) => return Err(report_error(error)),
+    };
     let run = new_run_id();
     let dir = tool_dir(&instance_dir, tool.id.as_str());
     std::fs::create_dir_all(&dir).map_err(|error| report_error(error.into()))?;
@@ -200,7 +244,7 @@ pub(super) fn run(
         definition,
         tool,
         &dir,
-        &staging,
+        staging,
         &run,
         &fingerprint,
         &exit,
