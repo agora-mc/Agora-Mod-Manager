@@ -396,7 +396,7 @@ struct PendingChange {
 impl LockGuard {
     /// Retain the same Linux open-file lock in a subprocess through owner death and cleanup.
     #[cfg(target_os = "linux")]
-    pub(crate) fn duplicate_file(&self) -> io::Result<File> {
+    pub(crate) fn duplicate_file(&self) -> std::io::Result<File> {
         lock_table(&self.held)[&self.key]._held.file.try_clone()
     }
 
