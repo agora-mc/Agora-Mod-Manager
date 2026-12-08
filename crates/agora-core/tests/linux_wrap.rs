@@ -1164,6 +1164,13 @@ fn linux_tool_reuses_steam_runtime_and_keeps_only_validated_pandora_output() {
     assert!(!failed.promoted);
     assert_eq!(failed.current, built.current);
     assert!(failed.offers.is_empty());
+    // The same inputs failing again keep a second diagnostics folder, named for the run and not
+    // for the inputs (2026-12-08: the run id and the input fingerprint were swapped, so the
+    // retry's folder collided with the first one, "Directory not empty").
+    let again = build_tool(&fixture, "pandora").unwrap();
+    assert_eq!(again.exit_code, Some(7), "{again:?}");
+    assert!(!again.promoted);
+    assert_eq!(again.current, built.current);
     std::fs::remove_file(fixture._tmp.path().join("Steam/evidence")).unwrap();
     std::env::set_var(REFUSE_OVERLAY_ENV, "1");
     let refused = build_tool(&fixture, "pandora").unwrap_err().to_string();
