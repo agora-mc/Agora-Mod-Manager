@@ -7,7 +7,7 @@
  * a missing answer is never shown as "no tools" or as a finished run.
  */
 
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 /** Whether a tool's output is what the instance's inputs would build now. */
 export type OutputStatus = 'current' | 'stale' | 'unknown' | 'conflict';
@@ -135,7 +135,16 @@ export type RunResult =
   | { status: 'finished'; outcome: RunReport }
   | { status: 'vfsRefused'; reason: string; next: 'links' | 'swap' | null; offers: ToolOffer[] }
   | { status: 'needsSwap'; tool: string }
+  | { status: 'busyPrefix'; message: string }
   | { status: 'outputFolderNotEmpty'; folder: string; aside: string };
+
+export interface ToolRunOptions {
+  refusal?: string;
+  confirmSwap?: boolean;
+  moveAside?: boolean;
+  endRunning?: boolean;
+  onStarted?: (operationId: string) => void;
+}
 
 export interface InterruptedSwap {
   /** `null` when the journal cannot be read, so the tool is unknown. */
@@ -323,6 +332,7 @@ export function isRunResult(value: unknown): value is RunResult {
       && value.offers.every(isOffer);
   }
   if (value.status === 'needsSwap') return isString(value.tool);
+  if (value.status === 'busyPrefix') return isString(value.message);
   if (value.status === 'outputFolderNotEmpty') return isString(value.folder) && isString(value.aside);
   return false;
 }
@@ -414,7 +424,7 @@ export async function runGameTool(
   instanceId: string,
   toolId: string,
   capture: CaptureChoice,
-  options: { refusal?: string; confirmSwap?: boolean; itemId?: string } = {},
+  options: ToolRunOptions & { itemId?: string } = {},
 ): Promise<RunResult> {
   const reply = await invoke<unknown>('games_tools_run', {
     instanceId,
@@ -423,6 +433,8 @@ export async function runGameTool(
     refusal: options.refusal ?? null,
     confirmSwap: options.confirmSwap ?? false,
     itemId: options.itemId ?? null,
+    ...(options.endRunning ? { endRunning: true } : {}),
+    ...(options.onStarted ? { onStarted: new Channel(options.onStarted) } : {}),
     ...(navigator.platform.startsWith('Linux')
       ? { scale: Math.min(300, Math.max(100, Math.round(window.devicePixelRatio * 100))) }
       : {}),
@@ -515,7 +527,7 @@ export async function runUserTool(
   instanceId: string,
   id: string,
   capture: CaptureChoice,
-  options: { refusal?: string; confirmSwap?: boolean; moveAside?: boolean } = {},
+  options: ToolRunOptions = {},
 ): Promise<RunResult> {
   const reply = await invoke<unknown>('games_user_tools_run', {
     instanceId,
@@ -524,6 +536,8 @@ export async function runUserTool(
     refusal: options.refusal ?? null,
     confirmSwap: options.confirmSwap ?? false,
     moveAside: options.moveAside ?? false,
+    ...(options.endRunning ? { endRunning: true } : {}),
+    ...(options.onStarted ? { onStarted: new Channel(options.onStarted) } : {}),
   });
   return expectReply('games_user_tools_run', reply, isRunResult);
 }

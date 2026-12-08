@@ -2,7 +2,7 @@
  * The Tools tab: only the tools present in the instance, the empty state, tools that are no longer
  * installed, the player's own tools, and "Add a tool…".
  */
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { InstanceToolsTab } from './InstanceToolsTab';
 import { nameFromExe, splitArguments } from './AddToolPanel';
@@ -15,6 +15,7 @@ import {
   listUserToolOutputs,
   pickProgram,
   removeUserTool,
+  runGameTool,
   runUserTool,
   useUserToolOutput,
   type ToolCandidate,
@@ -35,10 +36,17 @@ vi.mock('./api', async (importOriginal) => {
     pickProgram: vi.fn(),
     removeUserTool: vi.fn(),
     restoreGameToolSwap: vi.fn(),
+    runGameTool: vi.fn(),
     runUserTool: vi.fn(),
     useUserToolOutput: vi.fn(),
   };
 });
+
+const { cancelOperation } = vi.hoisted(() => ({ cancelOperation: vi.fn() }));
+vi.mock('@/lib/tauri', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/tauri')>(),
+  cancelOperation,
+}));
 
 const KNOWN = ['Nemesis', 'BodySlide', 'Pandora Behaviour Engine', 'TexGen', 'DynDOLOD', 'PGPatcher'];
 
@@ -120,6 +128,8 @@ beforeEach(() => {
     keepsOutput: tool.keepsOutput ?? false,
   }));
   vi.mocked(removeUserTool).mockReset();
+  vi.mocked(runGameTool).mockReset();
+  cancelOperation.mockReset().mockResolvedValue(true);
   vi.mocked(runUserTool).mockReset();
   vi.mocked(listUserToolOutputs).mockReset().mockResolvedValue([]);
   vi.mocked(useUserToolOutput).mockReset();
@@ -128,6 +138,60 @@ beforeEach(() => {
 function mount() {
   return render(<InstanceToolsTab gameId="skyrim-se" instanceId="inst-1" />);
 }
+
+describe('a running tool', () => {
+  it('shows elapsed time and cancels the registered run', async () => {
+    vi.mocked(listGameTools).mockResolvedValue({ instanceId: 'inst-1', tools: [nemesis], known: KNOWN });
+    vi.mocked(runGameTool).mockImplementation((_instance, _tool, _capture, options) => {
+      options?.onStarted?.('op-42');
+      return new Promise((resolve) => {
+        cancelOperation.mockImplementationOnce(async () => {
+          resolve({
+            status: 'finished',
+            outcome: {
+              toolId: 'nemesis', name: 'Nemesis', run: 'run-1', capture: 'linux_view',
+              captureReason: null, promoted: false, current: null, previous: null,
+              written: [], deleted: [], exitCode: null, cancelled: true, failedFolder: null,
+              failure: 'the run was cancelled', copiedLayer: null,
+              installChanges: { created: [], changed: [], deleted: [], mayBeIncomplete: false, unavailable: null },
+              swap: null, offers: [], unchangedDropped: 0,
+            },
+          });
+          return true;
+        });
+      });
+    });
+    mount();
+    const card = await screen.findByRole('article', { name: 'Nemesis' });
+    fireEvent.click(within(card).getByRole('button', { name: 'Build Nemesis' }));
+    expect(within(card).getByRole('status', { name: 'Tool progress' })).toHaveTextContent('Running');
+    await waitFor(() => expect(within(card).getByRole('status', { name: 'Tool progress' })).toHaveTextContent(/\([1-9]\d*s\)/), { timeout: 2500 });
+    await act(async () => fireEvent.click(within(card).getByRole('button', { name: 'Cancel' })));
+    expect(cancelOperation).toHaveBeenCalledWith('op-42');
+    expect(within(card).queryByRole('status', { name: 'Tool progress' })).toBeNull();
+    expect(within(card).getByTestId('tool-outcome')).toHaveTextContent('Nemesis was stopped before it finished.');
+  });
+
+  it('asks on the card before ending programs in the prefix and retrying', async () => {
+    vi.mocked(listGameTools).mockResolvedValue({ instanceId: 'inst-1', tools: [nemesis], known: KNOWN });
+    const message = 'Pandora Behaviour Engine+.exe is still running in the Skyrim Special Edition Proton prefix.';
+    vi.mocked(runGameTool).mockResolvedValue({ status: 'busyPrefix', message });
+    mount();
+    const card = await screen.findByRole('article', { name: 'Nemesis' });
+    fireEvent.click(within(card).getByRole('button', { name: 'Build Nemesis' }));
+    const confirm = await within(card).findByRole('button', { name: 'End them and run' });
+    expect(within(card).getByText(message)).toBeVisible();
+    expect(runGameTool).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(card).getByRole('button', { name: 'Keep them running' }));
+    expect(confirm).not.toBeInTheDocument();
+    expect(runGameTool).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(card).getByRole('button', { name: 'Build Nemesis' }));
+    fireEvent.click(await within(card).findByRole('button', { name: 'End them and run' }));
+    await waitFor(() => expect(runGameTool).toHaveBeenLastCalledWith(
+      'inst-1', 'nemesis', 'auto', expect.objectContaining({ endRunning: true }),
+    ));
+  });
+});
 
 describe('the list', () => {
   it('shows a friendly empty state naming the tools that appear when installed, with a way to add one', async () => {
@@ -286,7 +350,7 @@ describe('the player’s own tools', () => {
     mount();
     await screen.findByTestId('user-tool-card');
     fireEvent.click(screen.getByRole('button', { name: 'Run FNIS' }));
-    await waitFor(() => expect(runUserTool).toHaveBeenCalledWith('inst-1', 'tool-1', 'auto', {}));
+    await waitFor(() => expect(runUserTool).toHaveBeenCalledWith('inst-1', 'tool-1', 'auto', { onStarted: expect.any(Function) }));
     expect(await screen.findByTestId('tool-outcome')).toBeInTheDocument();
   });
 

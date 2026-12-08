@@ -418,6 +418,16 @@ is not copied into the record or replayed, because a tool run sets up its own.
 Run `agora games instance tools run <instance> pandora` or substitute `pgpatcher`.
 Linux accepts `--capture auto` and the JSON report names this capture `linux_view`.
 
+If programs are already using the game's Proton prefix, Agora names them and stops before launching
+the tool. A terminal asks `End them and run? [y/N]`. When running without a terminal or with
+`--json`, Agora prints the retry command with `--end-running`. Use that flag to end the listed
+programs and run the tool. `--yes` only confirms Windows capture choices. The same
+`--end-running` flag applies to `agora games instance user-tools run` when the instance tool uses
+a curated Proton recipe. If the game is running, close it before running a tool.
+
+Press Ctrl+C to stop a Linux tool from the terminal. Agora ends the processes it started for the
+tool, including detached helpers. An interrupted run leaves the previous output in effect.
+
 Use `--scale <percent>` (an integer from 100 to 300) to override the saved **Windows tool scale
 on Linux** in Settings → Steam. With no flag the CLI uses the saved scale, or 100% for Auto.
 At 100% the tool uses the prefix's current DPI. At higher scales Agora reads the original

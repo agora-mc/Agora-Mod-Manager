@@ -245,9 +245,13 @@ impl Fixture {
     }
 
     fn with_tools(direct: bool, tools: bool) -> Self {
+        Self::with_tools_in(direct, tools, Path::new("/tmp"))
+    }
+
+    fn with_tools_in(direct: bool, tools: bool, root: &Path) -> Self {
         let tmp = tempfile::Builder::new()
             .prefix("agora-linux-wrap-")
-            .tempdir_in("/tmp")
+            .tempdir_in(root)
             .expect("a Linux temp folder under /tmp");
         let mut def = test_definition();
         if tools {
@@ -999,6 +1003,15 @@ esac
 test -d "$out"
 mkdir -p "$out/meshes/actors/character/behaviors"
 printf '\127\340\340\127\020\300\300\020' > "$out/meshes/actors/character/behaviors/0_master.hkx"
+if test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/daemon-marker"; then
+    marker=$(cat "$STEAM_COMPAT_CLIENT_INSTALL_PATH/daemon-marker")
+    printf '%s\n' "$$" > "$marker.runner"
+    setsid sh -c 'trap "" TERM; echo "$$" > "$1"; exec sleep 60' sh "$marker" &
+    while ! test -s "$marker"; do sleep 0.02; done
+    if test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/hold-tool"; then
+        exec sleep 15
+    fi
+fi
 if test -f "${STEAM_COMPAT_CLIENT_INSTALL_PATH}/fail"; then exit 7; fi
 "#,
     );
@@ -1059,6 +1072,256 @@ if test -f "${STEAM_COMPAT_CLIENT_INSTALL_PATH}/fail"; then exit 7; fi
         }
         proton
     })
+}
+
+fn lifetime_fixture() -> Option<Fixture> {
+    lifetime_fixture_in(Path::new("/tmp"))
+}
+
+fn lifetime_fixture_in(root: &Path) -> Option<Fixture> {
+    let fixture = Fixture::with_tools_in(false, true, root);
+    record_proton(&fixture, false)?;
+    let item = add_content_folder(
+        &fixture.ctx,
+        "Pandora",
+        &[(
+            "Data/Pandora Behaviour Engine+/Pandora Behaviour Engine+.exe",
+            b"fake tool",
+        )],
+    );
+    add_content(&fixture.ctx, &fixture.instance_id, &item, None, None).unwrap();
+    Some(fixture)
+}
+
+fn daemon_marker(fixture: &Fixture, marker: &Path, hold: bool) {
+    let steam = fixture._tmp.path().join("Steam");
+    std::fs::write(
+        steam.join("daemon-marker"),
+        marker.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    if hold {
+        std::fs::write(steam.join("hold-tool"), []).unwrap();
+    }
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+    let timeout = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < timeout {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    ready()
+}
+
+fn marked_pid(marker: &Path) -> i32 {
+    assert!(
+        wait_until(
+            || std::fs::read_to_string(marker).is_ok_and(|s| s.trim().parse::<i32>().is_ok())
+        ),
+        "missing {}",
+        marker.display()
+    );
+    std::fs::read_to_string(marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn assert_ended(pid: i32) {
+    let live = || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, fields)| !fields.starts_with('Z'))
+        })
+    };
+    if !wait_until(|| !live()) {
+        unsafe { raw_kill(pid, 9) };
+        panic!("detached process {pid} survived");
+    }
+}
+
+#[test]
+fn linux_tool_lifetime_success_ends_detached_descendant() {
+    let _serial = serial();
+    let Some(fixture) = lifetime_fixture() else {
+        return;
+    };
+    let marker = fixture._tmp.path().join("daemon.pid");
+    daemon_marker(&fixture, &marker, false);
+    let result = build_tool(&fixture, "pandora").unwrap();
+    assert_ended(marked_pid(&marker));
+    assert!(result.promoted, "{result:?}");
+}
+
+#[test]
+fn linux_tool_lifetime_cancel_discards_output_and_unlocks() {
+    use agora_core::event_sink::CancellationToken;
+    use agora_core::game_tools::{self, CaptureMode};
+    let _serial = serial();
+    let Some(fixture) = lifetime_fixture() else {
+        return;
+    };
+    let marker = fixture._tmp.path().join("daemon.pid");
+    daemon_marker(&fixture, &marker, true);
+    let cancel = CancellationToken::new();
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            marked_pid(&marker);
+            cancel.cancel();
+        });
+        game_tools::run(
+            &fixture.ctx,
+            &fixture.instance_id,
+            fixture.ctx.games.game(&game_id()).unwrap(),
+            &agora_game_api::ToolId::new("pandora").unwrap(),
+            CaptureMode::Auto,
+            false,
+            &agora_core::game_launch::SystemLauncher,
+            &cancel,
+        )
+    })
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_ended(marked_pid(&marker));
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    assert!(
+        result.cancelled && !result.promoted && result.current.is_none(),
+        "{result:?}"
+    );
+    assert!(matches!(
+        agora_core::instance_runtime::may_mutate(&fixture.ctx, &fixture.instance_id, "test"),
+        agora_core::instance_runtime::MayMutate::Yes(_)
+    ));
+}
+
+#[test]
+fn linux_tool_lifetime_owner_killed_ends_detached_descendant() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("daemon.pid");
+    let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "linux_tool_lifetime_owner_child", "--nocapture"])
+        .env("AGORA_TEST_TOOL_MARKER", &marker)
+        .spawn()
+        .unwrap();
+    if !wait_until(|| marker.exists() || owner.try_wait().unwrap().is_some()) || !marker.exists() {
+        let _ = owner.kill();
+        owner.wait().unwrap();
+        if std::env::var_os(KNOWN_RESTRICTED_ENV).is_some() {
+            return;
+        }
+        panic!("the fake runner did not start");
+    }
+    let pid = marked_pid(&marker);
+    let runner = marked_pid(&marker.with_extension("pid.runner"));
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    assert_ended(runner);
+    assert_ended(pid);
+}
+
+#[test]
+fn linux_tool_lifetime_owner_child() {
+    let Some(marker) = std::env::var_os("AGORA_TEST_TOOL_MARKER") else {
+        return;
+    };
+    let marker = Path::new(&marker);
+    let Some(fixture) = lifetime_fixture_in(marker.parent().unwrap()) else {
+        return;
+    };
+    daemon_marker(&fixture, marker, true);
+    build_tool(&fixture, "pandora").unwrap();
+}
+
+struct FakeWine(std::process::Child);
+
+impl FakeWine {
+    fn start(prefix: &Path, name: &str) -> Self {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sleep")
+            .arg0(name)
+            .arg("60")
+            .env("WINEPREFIX", prefix)
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+}
+
+impl Drop for FakeWine {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn linux_tool_lifetime_busy_prefix_names_program_without_starting() {
+    let _serial = serial();
+    let Some(fixture) = lifetime_fixture() else {
+        return;
+    };
+    let name = "Pandora Behaviour Engine+.exe";
+    let mut wine = FakeWine::start(&fixture.prefix, name);
+    let error = build_tool(&fixture, "pandora").unwrap_err().to_string();
+    assert!(
+        error.contains(name) && error.contains("Wrap Test Game"),
+        "{error}"
+    );
+    assert!(!fixture._tmp.path().join("Steam/evidence").exists());
+    assert!(wine.0.try_wait().unwrap().is_none());
+}
+
+fn build_ending_prefix(
+    fixture: &Fixture,
+) -> Result<agora_core::game_tools::RunOutcome, agora_core::game_tools::ToolError> {
+    use agora_core::game_tools::{self, CaptureMode, ToolRunOptions, ToolScale};
+    game_tools::run_while_running(
+        &fixture.ctx,
+        &fixture.instance_id,
+        fixture.ctx.games.game(&game_id()).unwrap(),
+        &agora_game_api::ToolId::new("pandora").unwrap(),
+        CaptureMode::Auto,
+        false,
+        &agora_core::game_launch::SystemLauncher,
+        &agora_core::event_sink::CancellationToken::new(),
+        false,
+        ToolRunOptions {
+            scale: ToolScale::Auto,
+            end_running: true,
+        },
+    )
+}
+
+#[test]
+fn linux_tool_lifetime_confirmed_end_only_touches_its_prefix() {
+    let _serial = serial();
+    let Some(fixture) = lifetime_fixture() else {
+        return;
+    };
+    let mut other = FakeWine::start(fixture._tmp.path(), "Other.exe");
+    let mut wine = FakeWine::start(&fixture.prefix, "Pandora Behaviour Engine+.exe");
+    let result = build_ending_prefix(&fixture).unwrap();
+    assert!(result.promoted, "{result:?}");
+    assert!(wait_until(|| wine.0.try_wait().unwrap().is_some()));
+    assert!(other.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn linux_tool_lifetime_game_process_is_never_ended() {
+    let _serial = serial();
+    let Some(fixture) = lifetime_fixture() else {
+        return;
+    };
+    let mut game = FakeWine::start(&fixture.prefix, "Game.bin");
+    let error = build_ending_prefix(&fixture).unwrap_err().to_string();
+    assert!(error.contains("Close it before running a tool"), "{error}");
+    assert!(!fixture._tmp.path().join("Steam/evidence").exists());
+    assert!(game.0.try_wait().unwrap().is_none());
 }
 
 #[test]

@@ -25,7 +25,7 @@ use clap::Subcommand;
 use crate::cli_game_tools::{
     ask_yes_no, ini_fail, merge_offers, print_tool_run, swap_cost_lines, switch_to_links_lines,
     tool_tier_name, vfs_fallback_step, vfs_next_tier, vfs_refusal_offers, vfs_refusal_reason,
-    vfs_tool_envelope, VfsFallbackStep,
+    vfs_tool_envelope, with_prefix_consent, VfsFallbackStep,
 };
 use crate::cli_instances::format_size;
 use crate::print_table;
@@ -184,6 +184,9 @@ pub enum UserToolsCmd {
         /// When a mod-writing tool's folder already has files, move them aside and run.
         #[arg(long)]
         move_aside: bool,
+        /// On Linux, end programs already using the game's Proton prefix before running the tool.
+        #[arg(long)]
+        end_running: bool,
     },
     /// List a mod-writing tool's earlier outputs, newest last.
     Outputs {
@@ -1114,6 +1117,7 @@ pub fn user_tools_command(ctx: &Ctx, json: bool, action: UserToolsCmd) -> anyhow
             capture,
             yes,
             move_aside,
+            end_running,
         } => {
             let definition = instance_game(ctx, json, &instance_id);
             run_user_tool(
@@ -1125,6 +1129,7 @@ pub fn user_tools_command(ctx: &Ctx, json: bool, action: UserToolsCmd) -> anyhow
                 &capture,
                 yes,
                 move_aside,
+                end_running,
             )?;
         }
         UserToolsCmd::Outputs { instance_id, id } => {
@@ -1315,6 +1320,7 @@ fn run_user_tool(
     capture: &str,
     yes: bool,
     move_aside: bool,
+    end_running: bool,
 ) -> anyhow::Result<()> {
     let capture = CaptureMode::parse(capture).unwrap_or_else(|| {
         ini_fail(
@@ -1338,8 +1344,8 @@ fn run_user_tool(
     let cancel = CancellationToken::new();
     let launcher = &SystemLauncher;
     // `confirmed` is passed true only on the paths below that showed the swap's costs and got a yes.
-    let run_as = |capture: CaptureMode, confirmed: bool| {
-        game_tools::run_user_tool(
+    let run_as = |capture: CaptureMode, confirmed: bool, end_running: bool| {
+        game_tools::run_user_tool_while_running(
             ctx,
             instance_id,
             definition,
@@ -1349,6 +1355,8 @@ fn run_user_tool(
             move_aside,
             launcher,
             &cancel,
+            false,
+            end_running,
         )
     };
     let confirm = || confirm_user_tool_swap(ctx, json, instance_id, definition, id, &name, yes);
@@ -1356,14 +1364,19 @@ fn run_user_tool(
         if !confirm()? {
             std::process::exit(1);
         }
-        run_as(capture, true)
+        run_as(capture, true, false)
     } else {
-        match run_as(capture, false) {
+        let move_flag = if move_aside { " --move-aside" } else { "" };
+        let retry = format!(
+            "{}{move_flag} --end-running",
+            user_tool_run_command(instance_id, id, capture)
+        );
+        match with_prefix_consent(json, end_running, &retry, |end| run_as(capture, false, end))? {
             Err(ToolError::InstallPathNeedsSwap { .. }) => {
                 if !confirm()? {
                     std::process::exit(1);
                 }
-                run_as(CaptureMode::Swap, true)
+                run_as(CaptureMode::Swap, true, false)
             }
             Err(e) => match vfs_next_tier(&e) {
                 Some(next) => {

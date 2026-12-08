@@ -26,6 +26,16 @@ fn agora(data_dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("run agora")
 }
 
+#[test]
+fn tool_run_help_advertises_explicit_prefix_consent() {
+    let data = tempfile::tempdir().unwrap();
+    for tools in ["tools", "user-tools"] {
+        let output = agora(data.path(), &["games", "instance", tools, "run", "--help"]);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("--end-running"));
+    }
+}
+
 fn interrupted_plugin_upgrade(
     point: agora_core::plugins::install::InstallCrashPoint,
 ) -> (tempfile::TempDir, rusqlite::Connection) {

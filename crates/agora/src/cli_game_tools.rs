@@ -46,6 +46,9 @@ pub(crate) enum InstanceToolsCmd {
         /// Linux Windows tool scale in percent. Defaults to the saved scale, or 100 for Auto.
         #[arg(long, value_name = "percent", value_parser = clap::value_parser!(u16).range(100..=300))]
         scale: Option<u16>,
+        /// On Linux, end programs already using the game's Proton prefix before running the tool.
+        #[arg(long)]
+        end_running: bool,
         /// Confirm a swap without asking, after it has shown what it costs. Needed when there is no
         /// terminal to ask in.
         #[arg(long)]
@@ -295,6 +298,7 @@ pub(crate) fn instance_tools_command(
             tool,
             capture,
             scale,
+            end_running,
             yes,
             ..
         } => {
@@ -309,9 +313,10 @@ pub(crate) fn instance_tools_command(
                 .unwrap_or_else(|error| fail(error.to_string()));
             let cancel = agora_core::event_sink::CancellationToken::new();
             let launcher = &agora_core::game_launch::SystemLauncher;
-            let scale = scale.map_or(game_tools::ToolScale::Auto, game_tools::ToolScale::Explicit);
+            let tool_scale =
+                scale.map_or(game_tools::ToolScale::Auto, game_tools::ToolScale::Explicit);
             // `confirmed` is passed true only on the paths below that showed the swap's costs and got a yes.
-            let run_as = |capture: game_tools::CaptureMode, confirmed: bool| {
+            let run_as = |capture: game_tools::CaptureMode, confirmed: bool, end_running: bool| {
                 game_tools::run_while_running(
                     ctx,
                     &instance_id,
@@ -322,7 +327,10 @@ pub(crate) fn instance_tools_command(
                     launcher,
                     &cancel,
                     while_running,
-                    scale,
+                    game_tools::ToolRunOptions {
+                        scale: tool_scale,
+                        end_running,
+                    },
                 )
             };
             let mut outcome = if capture == game_tools::CaptureMode::Swap {
@@ -330,14 +338,23 @@ pub(crate) fn instance_tools_command(
                 if !confirm_swap(ctx, &instance_id, game_def, tool.as_str(), json, yes)? {
                     std::process::exit(1);
                 }
-                run_as(capture, true).unwrap_or_else(|e| fail(e.to_string()))
+                run_as(capture, true, false).unwrap_or_else(|e| fail(e.to_string()))
             } else {
-                match run_as(capture, false) {
+                let scale_flag =
+                    scale.map_or_else(String::new, |percent| format!(" --scale {percent}"));
+                let retry = format!(
+                    "{}{} --end-running",
+                    tool_run_command(&instance_id, tool.as_str(), capture),
+                    scale_flag
+                );
+                match with_prefix_consent(json, end_running, &retry, |end| {
+                    run_as(capture, false, end)
+                })? {
                     Ok(outcome) => outcome,
                     // `auto` refuses a tool that works on the real install, before anything is deployed.
                     Err(game_tools::ToolError::InstallPathNeedsSwap { .. }) => {
                         if confirm_swap(ctx, &instance_id, game_def, tool.as_str(), json, yes)? {
-                            run_as(game_tools::CaptureMode::Swap, true)
+                            run_as(game_tools::CaptureMode::Swap, true, false)
                                 .unwrap_or_else(|e| fail(e.to_string()))
                         } else {
                             std::process::exit(1);
@@ -404,7 +421,7 @@ pub(crate) fn instance_tools_command(
                             if std::io::stdin().is_terminal()
                                 && ask_yes_no("Try the full-copy swap now? [y/N]: ")?
                             {
-                                outcome = run_as(game_tools::CaptureMode::Swap, true)
+                                outcome = run_as(game_tools::CaptureMode::Swap, true, false)
                                     .unwrap_or_else(|e| fail(e.to_string()));
                                 print_tool_run(&outcome);
                             } else {
@@ -528,6 +545,27 @@ pub(crate) fn instance_tools_command(
         )?,
     }
     Ok(())
+}
+
+pub(crate) fn with_prefix_consent(
+    json: bool,
+    end_running: bool,
+    retry: &str,
+    run: impl Fn(bool) -> Result<agora_core::game_tools::RunOutcome, agora_core::game_tools::ToolError>,
+) -> anyhow::Result<Result<agora_core::game_tools::RunOutcome, agora_core::game_tools::ToolError>> {
+    let result = run(end_running);
+    if let Err(agora_core::game_tools::ToolError::BusyPrefix { message }) = &result {
+        if !end_running {
+            if !json && std::io::stdin().is_terminal() {
+                eprintln!("{message}");
+                if ask_yes_no("End them and run? [y/N]: ")? {
+                    return Ok(run(true));
+                }
+            }
+            ini_fail(json, format!("{message}\nTo end them and run: {retry}"));
+        }
+    }
+    Ok(result)
 }
 
 /// What a tool run wrote and what became of it, for people to read.

@@ -29,6 +29,9 @@ use agora_game_api::GameDefinition;
 use crate::ctx::Ctx;
 use crate::game_deploy::DeployMode;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod supervisor;
+
 /// The Linux tests fail loudly with the reason user namespaces are unavailable unless
 /// this marks the host as known-restricted (Ubuntu runners restrict unprivileged user
 /// namespaces through AppArmor). Test hook; the product never reads it.
@@ -117,6 +120,8 @@ pub enum ViewError {
     InvalidTarget(PathBuf),
     #[error("the command has no program")]
     EmptyProgram,
+    #[error("The tool run was cancelled.")]
+    Cancelled,
     #[error("per-user file '{}' is missing or unreadable", .0.display())]
     UnreadablePerUserFile(PathBuf),
     #[error("the instance '{0}' has no link deployment to show")]
@@ -242,20 +247,50 @@ pub(crate) fn view_and_run_locked(
 pub(crate) fn run_tool_view(
     ctx: &Ctx,
     request: &ViewRequest,
-    farm: &std::path::Path,
-    writable: &std::path::Path,
+    lowers: &[&std::path::Path],
     upper: &std::path::Path,
     work: &std::path::Path,
+    cancel: &crate::event_sink::CancellationToken,
+    prefix_lock: &crate::lock_manager::LockGuard,
 ) -> Result<ViewOutcome, ViewError> {
     #[cfg(target_os = "linux")]
     {
-        linux_impl::run_view(ctx, request, &[writable, farm], upper, work)
+        use std::os::fd::AsFd;
+        let prefix_file = prefix_lock.duplicate_file()?;
+        linux_impl::run_view(
+            ctx,
+            request,
+            lowers,
+            upper,
+            work,
+            Some((cancel, prefix_file.as_fd())),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (ctx, request, farm, writable, upper, work);
+        let _ = (ctx, request, lowers, upper, work, cancel, prefix_lock);
         Err(ViewError::Setup(
-            "the Linux tool view is available on Linux".into(),
+            "The Linux tool view is available on Linux.".into(),
+        ))
+    }
+}
+
+pub(crate) fn run_proton_command(
+    spec: &CommandSpec,
+    prefix_lock: &crate::lock_manager::LockGuard,
+    cancel: Option<&crate::event_sink::CancellationToken>,
+) -> Result<ExitStatus, ViewError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        let prefix_file = prefix_lock.duplicate_file()?;
+        linux_impl::run_proton_command(spec, prefix_file.as_fd(), cancel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (spec, prefix_lock, cancel);
+        Err(ViewError::Setup(
+            "This Proton command is available on Linux.".into(),
         ))
     }
 }
@@ -307,7 +342,7 @@ mod unsupported {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use std::ffi::{CStr, CString};
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
@@ -318,6 +353,7 @@ mod linux_impl {
     use nix::unistd::{fork, getegid, geteuid, pipe2, ForkResult, Pid};
 
     use super::*;
+    use crate::event_sink::CancellationToken;
     use nix::libc as c;
 
     pub(super) struct Native;
@@ -395,7 +431,7 @@ mod linux_impl {
         }
         std::fs::create_dir_all(&work)?;
 
-        run_view(ctx, request, &[&lower], &upper, &work)
+        run_view(ctx, request, &[&lower], &upper, &work, None)
     }
 
     pub(super) fn run_view(
@@ -404,6 +440,7 @@ mod linux_impl {
         lowers: &[&Path],
         upper: &Path,
         work: &Path,
+        tool: Option<(&CancellationToken, BorrowedFd<'_>)>,
     ) -> Result<ViewOutcome, ViewError> {
         validate(request)?;
         let refuse = std::env::var_os(REFUSE_OVERLAY_ENV).is_some_and(|value| !value.is_empty());
@@ -412,7 +449,7 @@ mod linux_impl {
         let prepared = Prepared::new(request, lowers, upper, work, refuse, refuse_kernel)?;
         // A namespace the kernel refuses through AppArmor policy says so, instead of leaving
         // the player with "unprivileged user namespaces are unavailable: errno 1".
-        match run_prepared(prepared) {
+        match run_prepared(prepared, tool) {
             Ok(ViewOutcome::SteppedDown(step)) => Ok(ViewOutcome::SteppedDown(StepDown {
                 reason: explain_namespace_failure(ctx, step.reason),
                 next: step.next,
@@ -471,16 +508,7 @@ mod linux_impl {
         overlay_fs: CString,
         kernel_data: CString,
         target: CString,
-        program: CString,
-        /// The `CString` owners; `argv_ptr` points into these buffers and must not outlive them.
-        #[allow(dead_code)]
-        argv: Vec<CString>,
-        argv_ptr: Vec<*const c::c_char>,
-        /// The `CString` owners; `envp_ptr` points into these buffers and must not outlive them.
-        #[allow(dead_code)]
-        envp: Vec<CString>,
-        envp_ptr: Vec<*const c::c_char>,
-        working_directory: Option<CString>,
+        command: PreparedCommand,
         per_user: Vec<(CString, CString)>,
         fuse_program: Option<CString>,
         fuse_foreground: CString,
@@ -489,6 +517,67 @@ mod linux_impl {
         fuse_mountinfo_probe: Vec<u8>,
         fuse_message_prefix: Vec<u8>,
         kernel_message: Vec<u8>,
+    }
+
+    struct PreparedCommand {
+        program: CString,
+        // Own the buffers for argv_ptr and envp_ptr.
+        _argv: Vec<CString>,
+        argv_ptr: Vec<*const c::c_char>,
+        _envp: Vec<CString>,
+        envp_ptr: Vec<*const c::c_char>,
+        working_directory: Option<CString>,
+    }
+
+    impl PreparedCommand {
+        fn new(
+            spec: &CommandSpec,
+            environment: &[(OsString, OsString)],
+        ) -> Result<Self, ViewError> {
+            let program = path_cstring(&spec.program)?;
+            let mut argv = Vec::with_capacity(spec.args.len() + 1);
+            argv.push(program.clone());
+            for arg in &spec.args {
+                argv.push(
+                    CString::new(arg.as_str()).map_err(|_| {
+                        ViewError::Setup("a command argument contains a NUL".into())
+                    })?,
+                );
+            }
+            let envp = environment
+                .iter()
+                .map(|(key, value)| {
+                    let mut bytes = key.as_bytes().to_vec();
+                    bytes.push(b'=');
+                    bytes.extend_from_slice(value.as_bytes());
+                    CString::new(bytes)
+                        .map_err(|_| ViewError::Setup("an environment value contains a NUL".into()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Self {
+                program,
+                argv_ptr: pointers(&argv),
+                _argv: argv,
+                envp_ptr: pointers(&envp),
+                _envp: envp,
+                working_directory: spec
+                    .working_directory
+                    .as_deref()
+                    .map(path_cstring)
+                    .transpose()?,
+            })
+        }
+
+        fn exec(&self) -> i32 {
+            unsafe {
+                c::execve(
+                    self.program.as_ptr(),
+                    self.argv_ptr.as_ptr(),
+                    self.envp_ptr.as_ptr(),
+                )
+            };
+            last_errno()
+        }
     }
 
     impl Prepared {
@@ -519,30 +608,12 @@ mod linux_impl {
             );
             let uid = geteuid().as_raw();
             let gid = getegid().as_raw();
-            let mut argv = Vec::with_capacity(request.command.args.len() + 1);
-            argv.push(path_cstring(&request.command.program)?);
-            for arg in &request.command.args {
-                argv.push(
-                    CString::new(arg.as_str()).map_err(|_| {
-                        ViewError::Setup("a command argument contains a NUL".into())
-                    })?,
-                );
-            }
             let environment = request
                 .command
                 .environment
                 .clone()
                 .unwrap_or_else(|| std::env::vars_os().collect());
-            let envp = environment
-                .iter()
-                .map(|(key, value)| {
-                    let mut bytes = key.as_bytes().to_vec();
-                    bytes.push(b'=');
-                    bytes.extend_from_slice(value.as_bytes());
-                    CString::new(bytes)
-                        .map_err(|_| ViewError::Setup("an environment value contains a NUL".into()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let command = PreparedCommand::new(&request.command, &environment)?;
             let per_user = request
                 .per_user_files
                 .iter()
@@ -553,8 +624,6 @@ mod linux_impl {
                     ))
                 })
                 .collect::<Result<Vec<_>, ViewError>>()?;
-            let argv_ptr = pointers(&argv);
-            let envp_ptr = pointers(&envp);
             let target = path_cstring(&request.target)?;
             // The fuse daemon is the only mount helper, and the parent finds its mount by the
             // exact mount point field. `mountinfo` escapes spaces and friends, so the probe uses
@@ -575,17 +644,7 @@ mod linux_impl {
                 kernel_data: CString::new(kernel_data)
                     .map_err(|_| ViewError::Setup("a view path contains a NUL".into()))?,
                 target,
-                program: path_cstring(&request.command.program)?,
-                argv,
-                argv_ptr,
-                envp,
-                envp_ptr,
-                working_directory: request
-                    .command
-                    .working_directory
-                    .as_deref()
-                    .map(path_cstring)
-                    .transpose()?,
+                command,
                 per_user,
                 fuse_program: environment
                     .iter()
@@ -668,7 +727,10 @@ mod linux_impl {
         Failed(String),
     }
 
-    fn run_prepared(prepared: Prepared) -> Result<ViewOutcome, ViewError> {
+    fn run_prepared(
+        prepared: Prepared,
+        tool: Option<(&CancellationToken, BorrowedFd<'_>)>,
+    ) -> Result<ViewOutcome, ViewError> {
         let (status_read, status_write) = pipe2(OFlag::O_CLOEXEC).map_err(std::io::Error::from)?;
         // A separate close-on-exec pipe proves the command actually started: the child writes to
         // it only when `execve` fails, and EOF on it means the exec succeeded. The status pipe is
@@ -679,6 +741,27 @@ mod linux_impl {
         let status_write_raw = status_write.as_raw_fd();
         let error_read_raw = error_read.as_raw_fd();
         let error_write_raw = error_write.as_raw_fd();
+        if let Some((cancel, prefix_lock)) = tool {
+            let (status, pid) = supervisor::run(
+                Some(cancel),
+                None,
+                &[status_write_raw, error_write_raw],
+                Some(prefix_lock.as_raw_fd()),
+                || child(&prepared, status_write_raw, error_write_raw),
+            )?;
+            if cancel.is_cancelled() {
+                return Err(ViewError::Cancelled);
+            }
+            drop(status_write);
+            drop(error_write);
+            return view_result(
+                &prepared.command.program,
+                read_message(status_read_raw),
+                read_exec_error(error_read_raw)?,
+                Ok(status),
+                pid,
+            );
+        }
         match unsafe { fork() }.map_err(std::io::Error::from)? {
             ForkResult::Child => {
                 // The child never returns: it either execs the command or exits after
@@ -707,34 +790,94 @@ mod linux_impl {
                 {
                     stop_fuse_daemon(*daemon);
                 }
-                if let Some(errno) = exec_error {
-                    let detail = std::io::Error::from_raw_os_error(errno);
-                    return Err(ViewError::Setup(format!(
-                        "cannot start the command '{}': {detail}",
-                        prepared.program.to_string_lossy()
-                    )));
-                }
-                match message {
-                    Ok(Message::Ran { mechanism, .. }) => {
-                        let status = status?;
-                        Ok(ViewOutcome::Ran(ViewRun {
-                            mechanism,
-                            status,
-                            pid: child.as_raw() as u32,
-                        }))
-                    }
-                    Ok(Message::StepDown(reason)) => Ok(ViewOutcome::SteppedDown(StepDown {
-                        reason,
-                        next: step_down_mode(),
-                    })),
-                    Ok(Message::Failed(reason)) => Err(ViewError::Setup(reason)),
-                    Err(reason) => Err(ViewError::Setup(format!(
-                        "{reason} (the view helper exited as {:?})",
-                        status.map(|s| s.code()).unwrap_or(None)
-                    ))),
-                }
+                view_result(
+                    &prepared.command.program,
+                    message,
+                    exec_error,
+                    status,
+                    child.as_raw() as u32,
+                )
             }
         }
+    }
+
+    fn view_result(
+        program: &CStr,
+        message: Result<Message, String>,
+        exec_error: Option<i32>,
+        status: Result<ExitStatus, ViewError>,
+        pid: u32,
+    ) -> Result<ViewOutcome, ViewError> {
+        if let Some(errno) = exec_error {
+            let detail = std::io::Error::from_raw_os_error(errno);
+            return Err(ViewError::Setup(format!(
+                "cannot start the command '{}': {detail}",
+                program.to_string_lossy()
+            )));
+        }
+        match message {
+            Ok(Message::Ran { mechanism, .. }) => Ok(ViewOutcome::Ran(ViewRun {
+                mechanism,
+                status: status?,
+                pid,
+            })),
+            Ok(Message::StepDown(reason)) => Ok(ViewOutcome::SteppedDown(StepDown {
+                reason,
+                next: step_down_mode(),
+            })),
+            Ok(Message::Failed(reason)) => Err(ViewError::Setup(reason)),
+            Err(reason) => Err(ViewError::Setup(format!(
+                "{reason} (the view helper exited as {:?})",
+                status.map(|s| s.code()).unwrap_or(None)
+            ))),
+        }
+    }
+
+    /// Run the short Proton command used to set or restore tool DPI with the same tree lifetime.
+    pub(crate) fn run_proton_command(
+        spec: &CommandSpec,
+        prefix_lock: BorrowedFd<'_>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ExitStatus, ViewError> {
+        let environment = spec.environment.as_deref().unwrap_or_default();
+        let command = PreparedCommand::new(spec, environment)?;
+        let (status, _) = supervisor::run(
+            cancel,
+            Some(std::time::Duration::from_secs(15)),
+            &[],
+            Some(prefix_lock.as_raw_fd()),
+            || {
+                let fd = unsafe { c::open(c"/dev/null".as_ptr(), c::O_RDWR) };
+                if fd < 0 {
+                    unsafe { c::_exit(126) };
+                }
+                for channel in 0..=2 {
+                    if unsafe { c::dup2(fd, channel) } < 0 {
+                        unsafe { c::_exit(126) };
+                    }
+                }
+                if fd > 2 {
+                    unsafe { c::close(fd) };
+                }
+                if let Some(dir) = &command.working_directory {
+                    if unsafe { c::chdir(dir.as_ptr()) } != 0 {
+                        unsafe { c::_exit(126) };
+                    }
+                }
+                command.exec();
+                unsafe { c::_exit(126) };
+            },
+        )?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ViewError::Cancelled);
+        }
+        if status.code() == Some(126) {
+            return Err(ViewError::Setup(format!(
+                "could not start '{}'",
+                spec.program.display()
+            )));
+        }
+        Ok(status)
     }
 
     /// End the `fuse-overlayfs` daemon Agora started, and only it. A polite SIGTERM unmounts; a
@@ -781,7 +924,7 @@ mod linux_impl {
         }
     }
 
-    fn write_raw(fd: RawFd, mut bytes: &[u8]) -> bool {
+    pub(super) fn write_raw(fd: RawFd, mut bytes: &[u8]) -> bool {
         while !bytes.is_empty() {
             let written = unsafe { c::write(fd, bytes.as_ptr() as *const _, bytes.len()) };
             if written < 0 {
@@ -1000,7 +1143,7 @@ mod linux_impl {
             }
         }
 
-        if let Some(directory) = &prepared.working_directory {
+        if let Some(directory) = &prepared.command.working_directory {
             if unsafe { c::chdir(directory.as_ptr()) } != 0 {
                 kill_daemon(daemon);
                 failed(
@@ -1029,16 +1172,9 @@ mod linux_impl {
                 }
             }
         }
-        unsafe {
-            c::execve(
-                prepared.program.as_ptr(),
-                prepared.argv_ptr.as_ptr(),
-                prepared.envp_ptr.as_ptr(),
-            )
-        };
+        let errno = prepared.command.exec();
         // `execve` only returns on failure. The status pipe already carries the `K` line, so the
         // errno goes on the separate close-on-exec pipe: EOF there is proof the command started.
-        let errno = last_errno();
         let _ = write_raw(error_fd, b"E\t");
         let _ = write_number(error_fd, errno);
         let _ = write_raw(error_fd, b"\n");
@@ -1145,7 +1281,13 @@ mod linux_impl {
                 prepared.target.as_ptr(),
                 std::ptr::null(),
             ];
-            unsafe { c::execve(program.as_ptr(), argv.as_ptr(), prepared.envp_ptr.as_ptr()) };
+            unsafe {
+                c::execve(
+                    program.as_ptr(),
+                    argv.as_ptr(),
+                    prepared.command.envp_ptr.as_ptr(),
+                )
+            };
             unsafe { c::_exit(126) };
         }
         // A mount that was already there (a stale mount from a failed daemon, or the target

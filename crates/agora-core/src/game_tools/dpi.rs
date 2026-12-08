@@ -1,15 +1,16 @@
 //! Temporary LogPixels overrides for curated Proton tool runs.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use super::{ToolError, LINUX_TOOL_SCALE_SETTING};
 use crate::ctx::Ctx;
+use crate::event_sink::CancellationToken;
 use crate::game_instance;
-use crate::lock_manager::LockResource;
+use crate::linux_view::{self, CommandSpec};
+use crate::lock_manager::{LockGuard, LockResource};
 use crate::wrap_log::{self, ToolRunnerTemplate};
 
 /// The adapter's request. Screen scale is the fallback for a saved Auto setting.
@@ -116,57 +117,27 @@ pub(super) struct RegExit {
 pub(super) fn runner<'a>(
     template: &'a ToolRunnerTemplate,
     install: &'a Path,
+    prefix_lock: &'a LockGuard,
+    mut cancel_setup: Option<&'a CancellationToken>,
 ) -> impl FnMut(&[&str]) -> Result<RegExit, String> + 'a {
-    let environment = super::linux::tool_environment(std::env::vars_os(), template, None);
+    let mut environment = super::linux::tool_environment(std::env::vars_os(), template, None);
+    environment.push(("WINEDLLOVERRIDES".into(), "reg.exe=b".into()));
     move |args| {
-        let mut command = Command::new(&template.command_prefix[0]);
-        command
-            .args(&template.command_prefix[1..])
-            .args(args)
-            .current_dir(install)
-            .env_clear()
-            .envs(environment.iter().cloned())
-            .env("WINEDLLOVERRIDES", "reg.exe=b");
-        run_reg(command).map_err(|error| format!("reg.exe {} failed: {error}", args[1]))
+        let mut command_args = template.command_prefix[1..].to_vec();
+        command_args.extend(args.iter().map(|arg| (*arg).to_string()));
+        let spec = CommandSpec {
+            program: PathBuf::from(&template.command_prefix[0]),
+            args: command_args,
+            environment: Some(environment.clone()),
+            working_directory: Some(install.to_owned()),
+        };
+        // The first command sets the new size. A later restore must put it back even on cancel.
+        linux_view::run_proton_command(&spec, prefix_lock, cancel_setup.take())
+            .map(|status| RegExit {
+                success: status.success(),
+            })
+            .map_err(|error| format!("reg.exe {} failed: {error}", args[1]))
     }
-}
-
-fn run_reg(mut command: Command) -> std::io::Result<RegExit> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn()?;
-    // A recorded waitforexitandrun may wait for a Wine process outside Agora. Bound that wait
-    // so a failed recovery does not hold up the wrapper indefinitely.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            #[cfg(target_os = "linux")]
-            // This child's process group was created at spawn. Signal the group before reaping.
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL)
-            };
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out waiting for Proton",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    Ok(RegExit {
-        success: status.success(),
-    })
 }
 
 /// What the prefix's own registry file says `LogPixels` is.
@@ -518,6 +489,7 @@ fn recover_one(
     prefix: &Path,
     path: &Path,
     current_runner: Option<&ToolRunnerTemplate>,
+    prefix_lock: &LockGuard,
 ) -> Result<bool, String> {
     // Read under the prefix lock. A writer that finished while we acquired it cleared the file.
     let Some(journal) = read_journal(path)? else {
@@ -547,7 +519,11 @@ fn recover_one(
         Some(template) => validate(template.clone()),
         None => Err(error),
     })?;
-    restore(path, journal.original, &mut runner(&template, &install))?;
+    restore(
+        path,
+        journal.original,
+        &mut runner(&template, &install, prefix_lock, None),
+    )?;
     Ok(true)
 }
 
@@ -557,6 +533,7 @@ pub(crate) fn recover_prefix(
     instance: &str,
     prefix: &Path,
     current_runner: Option<&ToolRunnerTemplate>,
+    prefix_lock: &LockGuard,
 ) -> Result<(), String> {
     let prefix = prefix.canonicalize().map_err(|error| {
         format!(
@@ -575,7 +552,7 @@ pub(crate) fn recover_prefix(
         let path = journal_path(ctx, id)?;
         let result = match read_journal(&path) {
             Ok(Some(journal)) if journal.prefix == prefix => {
-                recover_one(ctx, id, &prefix, &path, current_runner)
+                recover_one(ctx, id, &prefix, &path, current_runner, prefix_lock)
             }
             Ok(Some(_)) if id == instance => {
                 Err("this instance's recorded Wine prefix changed".into())
@@ -636,7 +613,7 @@ pub(crate) fn recover_at_startup(
                 .prefix
                 .canonicalize()
                 .map_err(|error| error.to_string())?;
-            let _lock = ctx
+            let lock = ctx
                 .lock_manager
                 .acquire_with_timeout(
                     LockResource::ProtonPrefix(prefix.clone()),
@@ -645,7 +622,11 @@ pub(crate) fn recover_at_startup(
                     None,
                 )
                 .map_err(|error| error.to_string())?;
-            recover_one(ctx, id, &prefix, &path, None)
+            #[cfg(target_os = "linux")]
+            if super::prefix::is_busy(&prefix).map_err(|error| error.to_string())? {
+                return Err("Wait for the programs in this Proton prefix to close.".into());
+            }
+            recover_one(ctx, id, &prefix, &path, None, &lock)
         })();
         let line = match result {
             Ok(false) => continue,
