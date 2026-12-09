@@ -344,6 +344,7 @@ test('a virtual file system that cannot start asks before any other tier runs', 
     itemId: null,
     refusal: 'injection failed on this install',
     confirmSwap: false,
+    onStarted: expect.anything(),
   });
 });
 
