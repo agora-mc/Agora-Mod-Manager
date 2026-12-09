@@ -2689,7 +2689,10 @@ pub struct ToolDefinition {
     pub uses_install_path: bool,
     /// Apply automatic Windows tool scaling under Proton. A tool may opt out if it draws
     /// incorrectly when scaled. An explicit scale requested for the run still takes precedence.
-    #[serde(default = "default_tool_scaling")]
+    #[serde(
+        default = "default_tool_scaling",
+        skip_serializing_if = "is_default_tool_scaling"
+    )]
     pub scales_with_screen: bool,
     /// Files the tool writes, as game-relative, case-insensitive glob patterns such as
     /// `Data/meshes/actors/character/**`. A Mod Organizer 2 import uses them to decide which files
@@ -2736,6 +2739,11 @@ pub struct ToolDefinition {
 
 fn default_tool_scaling() -> bool {
     true
+}
+
+/// The default is left out when written, so a package that never mentions it round-trips.
+fn is_default_tool_scaling(scales: &bool) -> bool {
+    *scales
 }
 
 /// How a tool receives paths to the mounted game and its run-owned output on Linux.
