@@ -70,7 +70,22 @@ pub(super) fn run(
     if cancel.is_cancelled() {
         return Err(ToolError::Invalid("The tool build was cancelled.".into()));
     }
-    let mut percent = options.scale.resolve(ctx)?;
+    let instance_dir = ctx.paths.instance_dir(instance_id)?;
+    // The instance guard excludes other tool runs. The prefix lock also outlives a killed
+    // tool owner until its supervisor stops the process tree.
+    #[cfg(target_os = "linux")]
+    linux_view::work_dirs::sweep(&instance_dir, true, |warning| {
+        eprintln!("{warning}");
+        wrap_log::WrapLog::for_paths(&ctx.paths)
+            .start_tool(&wrap_log::timestamp(ctx))
+            .say(warning);
+    });
+    let normal_size = !tool.scales_with_screen && !matches!(options.scale, ToolScale::Explicit(_));
+    let mut percent = if normal_size {
+        100
+    } else {
+        options.scale.resolve(ctx)?
+    };
     let z_drive = prefix.join("dosdevices/z:");
     let z_root = std::fs::canonicalize(&z_drive).map_err(|error| {
         ToolError::Invalid(format!(
@@ -111,7 +126,6 @@ pub(super) fn run(
     let launch = resolve_tool_launch(tool, &roots, None, declared, true)?;
     let exe = mounted_path(&launch.program, &farm, install)?;
     let cwd = mounted_path(&launch.cwd, &farm, install)?;
-    let instance_dir = ctx.paths.instance_dir(instance_id)?;
     let temporary = tempfile::Builder::new()
         .prefix("tool-view-")
         .tempdir_in(&instance_dir)?;
@@ -218,7 +232,14 @@ pub(super) fn run(
         },
         |message| dpi::log(ctx, message),
     )?;
-    let dpi_warning = dpi_warning.or(recovery_note);
+    let dpi_warning = dpi_warning.or(recovery_note).or_else(|| {
+        normal_size.then(|| {
+            format!(
+                "{} runs at normal size: it does not draw correctly when scaled under Proton.",
+                tool.name
+            )
+        })
+    });
     let report_error = |error: ToolError| match &dpi_warning {
         Some(warning) => ToolError::Other(format!("{error}\n{warning}")),
         None => error,

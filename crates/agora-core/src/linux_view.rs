@@ -31,6 +31,8 @@ use crate::game_deploy::DeployMode;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod supervisor;
+#[cfg(target_os = "linux")]
+pub(crate) mod work_dirs;
 
 /// The Linux tests fail loudly with the reason user namespaces are unavailable unless
 /// this marks the host as known-restricted (Ubuntu runners restrict unprivileged user
@@ -414,24 +416,27 @@ mod linux_impl {
             .paths
             .instance_dir(&request.instance_id)
             .map_err(|e| ViewError::Setup(e.to_string()))?;
+        work_dirs::sweep(&instance_dir, false, &mut *narrate);
         let upper = instance_dir.join("writable");
         // One work folder per wrapper process. Wiping a shared one would break a concurrent
         // tool run or a second game session that still has it mounted.
         let work = instance_dir.join(format!("view-work.{}", std::process::id()));
         std::fs::create_dir_all(&upper)?;
-        // Overlay needs an empty work folder. One left by a stopped view is not trusted
-        // (a half-written copy-up is not something to carry into the next run). Never follow
-        // a link here: `remove_dir_all` through it would delete a folder Agora does not own.
-        if let Ok(meta) = std::fs::symlink_metadata(&work) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                std::fs::remove_file(&work)?;
-            } else {
-                std::fs::remove_dir_all(&work)?;
+        // Overlay needs an empty work folder. If this PID was reused and the old folder cannot
+        // be cleared, give the run a fresh folder with the same owner PID in its name.
+        let temporary;
+        let work = match work_dirs::remove(&work).and_then(|()| std::fs::create_dir(&work)) {
+            Ok(()) => work.as_path(),
+            Err(error) => {
+                narrate(&work_dirs::warning(&work, &error));
+                temporary = tempfile::Builder::new()
+                    .prefix(&format!("view-work.{}-", std::process::id()))
+                    .tempdir_in(&instance_dir)?;
+                temporary.path()
             }
-        }
-        std::fs::create_dir_all(&work)?;
+        };
 
-        run_view(ctx, request, &[&lower], &upper, &work, None)
+        run_view(ctx, request, &[&lower], &upper, work, None)
     }
 
     pub(super) fn run_view(

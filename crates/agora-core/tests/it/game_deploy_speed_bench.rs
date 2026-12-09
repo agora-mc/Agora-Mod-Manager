@@ -603,6 +603,7 @@ fn tools_tab_timings() {
         after_tools: vec![],
         conflicts_with: vec![],
         uses_install_path: false,
+        scales_with_screen: true,
         output_patterns: vec![],
         required_outputs: vec![],
         failure_markers: vec![],

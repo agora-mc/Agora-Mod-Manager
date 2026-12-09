@@ -186,6 +186,7 @@ export function ToolCard({
 
   const run = async (choice: CaptureChoice, options: ToolRunOptions = {}) => {
     setBusy(true);
+    setOutcome(null);
     setActionError(null);
     setNote(null);
     setQuestion(null);

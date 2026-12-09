@@ -5718,6 +5718,7 @@ fn games_instance_content_add_thunderstore_and_fallback_to_suggest_placement() {
 /// or writes the machine's real Skyrim, its Documents or its AppData.
 struct VfsFixture {
     _tmp: TempDir,
+    ctx: agora_core::ctx::Ctx,
     data_dir: PathBuf,
     user_data: PathBuf,
     missing_dll: PathBuf,
@@ -6273,6 +6274,7 @@ fn skyrim_fixture_with(
     let missing_dll = tmp.path().join("no-such-dir").join("agora_vfs.dll");
     VfsFixture {
         _tmp: tmp,
+        ctx,
         data_dir,
         user_data,
         missing_dll,
@@ -6636,6 +6638,56 @@ fn local_state_rows(data_dir: &Path) -> std::collections::BTreeMap<String, Vec<S
             (table, rows)
         })
         .collect()
+}
+
+#[test]
+fn games_instance_tools_list_shows_installed_and_output_only_tools_by_default() {
+    let fixture = skyrim_fixture(
+        "1.6.1170.0",
+        &["Data/Pandora Behaviour Engine+/Pandora Behaviour Engine+.exe"],
+    );
+    let id = fixture.instance_id.as_str();
+    let definition = fixture
+        .ctx
+        .games
+        .game(&agora_game_api::GameId::new("skyrim-se").unwrap())
+        .unwrap();
+    let source = fixture._tmp.path().join("imported.hkx");
+    std::fs::write(&source, b"imported output").unwrap();
+    agora_core::game_tools::import_output(
+        &fixture.ctx,
+        id,
+        definition,
+        &agora_game_api::ToolId::new("nemesis").unwrap(),
+        &[("Data/imported.hkx".into(), source)],
+    )
+    .unwrap();
+
+    let read = |extra: &[&str]| {
+        let mut args = vec!["--json", "games", "instance", "tools", "list", id];
+        args.extend_from_slice(extra);
+        let output = run_fixture(&fixture, &args);
+        assert!(output.status.success(), "{:?}", output);
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        body["tools"].as_array().unwrap().clone()
+    };
+    let present = read(&[]);
+    assert_eq!(present.len(), 2, "{present:?}");
+    assert_eq!(present[0]["tool"], "nemesis");
+    assert_eq!(present[0]["installed"], false);
+    assert_eq!(present[0]["status"], "unknown");
+    assert_eq!(present[1]["tool"], "pandora");
+    assert_eq!(present[1]["installed"], true);
+    assert!(read(&["--all"])
+        .iter()
+        .any(|state| state["tool"] == "bodyslide" && state["installed"] == false));
+
+    let output = run_fixture(&fixture, &["games", "instance", "tools", "list", id]);
+    assert!(output.status.success(), "{:?}", output);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("(nemesis): not installed"), "{text}");
+    assert!(text.contains("(pandora): installed"), "{text}");
+    assert!(!text.contains("(bodyslide)"), "{text}");
 }
 
 #[test]

@@ -149,6 +149,7 @@ fn tool_definition() -> ToolDefinition {
         after_tools: Vec::new(),
         conflicts_with: Vec::new(),
         uses_install_path: true,
+        scales_with_screen: true,
         required_outputs: Vec::new(),
         failure_markers: Vec::new(),
         required_magic: Vec::new(),

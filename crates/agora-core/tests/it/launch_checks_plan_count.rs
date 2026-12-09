@@ -102,6 +102,7 @@ fn writes_a_file(id: &str, file: &str) -> ToolDefinition {
         after_tools: Vec::new(),
         conflicts_with: Vec::new(),
         uses_install_path: false,
+        scales_with_screen: true,
         required_outputs: Vec::new(),
         failure_markers: Vec::new(),
         required_magic: Vec::new(),
