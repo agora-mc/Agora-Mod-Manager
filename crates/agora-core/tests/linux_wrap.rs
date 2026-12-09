@@ -1001,8 +1001,15 @@ case "$1" in
     out=$(printf '%s' "${3#Z:}" | tr '\\' '/') ;;
 esac
 test -d "$out"
-mkdir -p "$out/meshes/actors/character/behaviors"
-printf '\127\340\340\127\020\300\300\020' > "$out/meshes/actors/character/behaviors/0_master.hkx"
+behaviors="$out/meshes/actors/character/behaviors"
+if test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/ignore-output"; then
+    # Real Pandora: it writes into the game's Data folder whatever --output says, into the
+    # casing a folder already has there, and logs to its working folder.
+    printf 'engine log\n' > "$root/Data/Engine.log"
+    behaviors="$root/Data/Meshes/actors/character/behaviors"
+fi
+mkdir -p "$behaviors"
+printf '\127\340\340\127\020\300\300\020' > "$behaviors/0_master.hkx"
 if test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/daemon-marker"; then
     marker=$(cat "$STEAM_COMPAT_CLIENT_INSTALL_PATH/daemon-marker")
     printf '%s\n' "$$" > "$marker.runner"
@@ -1454,6 +1461,50 @@ fn linux_tool_reuses_steam_runtime_and_keeps_only_validated_pandora_output() {
     std::fs::remove_file(&proton).unwrap();
     let error = build_tool(&fixture, "pandora").unwrap_err().to_string();
     assert!(error.contains(&proton.display().to_string()), "{error}");
+}
+
+/// Pandora ignores `--output` and writes into the game's `Data` folder (2026-12-08, Ubuntu: the
+/// output folder stayed empty and the run was discarded). What it wrote there that matches its
+/// declared output patterns is its output, as under the Windows capture; nothing else is kept, and
+/// a failed run keeps the rest of what it wrote (its log) for diagnostics.
+#[test]
+fn linux_tool_collects_declared_output_written_into_the_game_view() {
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    let Some(_) = record_proton(&fixture, true) else {
+        return;
+    };
+    let item = add_content_folder(
+        &fixture.ctx,
+        "Pandora",
+        &[(
+            "Data/Pandora Behaviour Engine+/Pandora Behaviour Engine+.exe",
+            b"fake tool",
+        )],
+    );
+    add_content(&fixture.ctx, &fixture.instance_id, &item, None, None).unwrap();
+    std::fs::write(fixture._tmp.path().join("Steam/ignore-output"), b"").unwrap();
+    let built = build_tool(&fixture, "pandora").unwrap();
+    assert!(built.promoted, "{built:?}");
+    assert_eq!(
+        built.written,
+        ["Data/Meshes/actors/character/behaviors/0_master.hkx"]
+    );
+    assert!(!fixture
+        .install
+        .join("Data/Engine.log")
+        .try_exists()
+        .unwrap());
+
+    std::fs::write(fixture._tmp.path().join("Steam/fail"), b"").unwrap();
+    let failed = build_tool(&fixture, "pandora").unwrap();
+    assert!(!failed.promoted);
+    assert_eq!(failed.current, built.current);
+    let kept = failed.failed_folder.expect("a failed run is kept");
+    assert_eq!(
+        std::fs::read_to_string(kept.join("view-writes/Data/Engine.log")).unwrap(),
+        "engine log\n"
+    );
 }
 
 #[test]

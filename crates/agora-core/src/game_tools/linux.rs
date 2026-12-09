@@ -235,6 +235,15 @@ pub(super) fn run(
         }
         Err(error) => return Err(report_error(error)),
     };
+    // A tool that does not use the output folder it was given writes into the game folder it was
+    // started in, which here is the view's upper layer. Pandora does: its `--output` is parsed but
+    // never reaches the path it exports to (2026-12-08). What it wrote there under its declared
+    // output patterns is its output, as the Windows capture would take it; the output folder wins
+    // where both have the file.
+    if mod_output.is_none() && !exit.cancelled {
+        collect_declared_writes(&upper, staging, &tool.output_patterns)
+            .map_err(|error| report_error(error.into()))?;
+    }
     let run = new_run_id();
     let dir = tool_dir(&instance_dir, tool.id.as_str());
     std::fs::create_dir_all(&dir).map_err(|error| report_error(error.into()))?;
@@ -261,7 +270,83 @@ pub(super) fn run(
         None,
     );
     outcome.dpi_warning = dpi_warning;
+    // A discarded run keeps the rest of what it wrote into the game view (its log, a settings
+    // file) beside the output it kept, so the player can see why it failed. Best effort: the
+    // run's result does not depend on it.
+    if let Some(folder) = &outcome.failed_folder {
+        let _ = keep_view_writes(&upper, &folder.join("view-writes"));
+    }
     Ok(outcome)
+}
+
+/// The regular files under `root`, as `/`-separated paths relative to it. Links, overlay
+/// whiteouts and other special files are skipped, and a link to a folder is never followed.
+fn regular_files(root: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    let mut folders = vec![String::new()];
+    while let Some(relative) = folders.pop() {
+        for entry in std::fs::read_dir(root.join(&relative))? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Move what the tool wrote into the game view under its declared output patterns into the
+/// output folder. Both trees are inside the run's temporary folder, so each move is a rename.
+fn collect_declared_writes(
+    upper: &Path,
+    staging: &Path,
+    patterns: &[String],
+) -> std::io::Result<usize> {
+    if patterns.is_empty() {
+        return Ok(0);
+    }
+    let patterns: Vec<String> = patterns.iter().map(|p| fold_path_case(p)).collect();
+    let mut moved = 0;
+    for relative in regular_files(upper)? {
+        let folded = fold_path_case(&relative);
+        if !patterns.iter().any(|pattern| glob_match(pattern, &folded)) {
+            continue;
+        }
+        let destination = staging.join(&relative);
+        if destination.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(upper.join(&relative), destination)?;
+        moved += 1;
+    }
+    Ok(moved)
+}
+
+/// Move the regular files left in the view's upper layer into `kept`.
+fn keep_view_writes(upper: &Path, kept: &Path) -> std::io::Result<()> {
+    for relative in regular_files(upper)? {
+        let destination = kept.join(&relative);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(upper.join(&relative), destination)?;
+    }
+    Ok(())
 }
 
 /// The PATH a Linux tool build runs with: the standard system directories only.
