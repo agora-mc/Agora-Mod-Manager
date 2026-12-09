@@ -6942,6 +6942,41 @@ fn the_same_tool_in_two_mods_is_one_row_for_the_mod_that_wins_by_order() {
     assert!(found.at_declared_path);
 }
 
+/// A copy of the tool's exe in the game's writable layer covers the mod's file in the plan. The
+/// mod still provides the tool (2026-12-08, Ubuntu: Pandora looked removed while its mod was on).
+/// The copy alone provides nothing: with the mod off the tool is gone.
+#[test]
+fn a_copy_of_the_exe_in_the_writable_layer_does_not_hide_the_mods_tool() {
+    let f = fixture(vec![known_tool(
+        "mytool",
+        "My Tool",
+        "Data/MyTool/My Tool.exe",
+    )]);
+    let item = f.add_mod("My Tool mod", &[("Data/MyTool/My Tool.exe", b"MZ")]);
+    let copy = f
+        .ctx
+        .paths
+        .instance_dir(f.id())
+        .unwrap()
+        .join("writable/Data/MyTool/My Tool.exe");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, b"MZ copied up").unwrap();
+
+    let found = state_of(&f, "mytool")
+        .found
+        .expect("the mod still provides the tool");
+    assert_eq!(found.mod_id, item);
+    assert_eq!(found.mod_name, "My Tool mod");
+    assert_eq!(found.exe, "Data/MyTool/My Tool.exe");
+
+    set_content_enabled(&f.ctx, f.id(), &item, false).unwrap();
+    assert_eq!(
+        state_of(&f, "mytool").found,
+        None,
+        "a copy in the game's writes is not an install"
+    );
+}
+
 #[test]
 fn a_tool_with_output_stays_listed_when_its_mod_is_turned_off() {
     let f = fixture(vec![known_tool(

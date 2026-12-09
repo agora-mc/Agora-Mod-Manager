@@ -469,57 +469,106 @@ pub fn detect_known_tools(
                 .map_or(0, |index| index + 1),
         }
     };
+    // Where a tool's exe can come from: a file of a mod or of the base. A tool's output or the
+    // game's own writes never provide a tool, but a copy there does not take it away either: the
+    // mod's file it covers still counts (2026-12-08, Ubuntu: a copy of Pandora's exe in the
+    // writable layer made Pandora look removed while its mod was on).
+    let covered: HashSet<String> = plan
+        .files
+        .iter()
+        .filter(|file| {
+            matches!(
+                file.source,
+                FileSource::Generated { .. } | FileSource::Writable { .. }
+            )
+        })
+        .map(|file| fold_path_case(file.path.as_str()))
+        .collect();
+    let content_of = |layer_id: &str| -> Option<&str> {
+        manifest
+            .layers
+            .layers()
+            .iter()
+            .find(|layer| layer.id.as_str() == layer_id)
+            .and_then(|layer| match &layer.source {
+                agora_game_api::LayerSource::Content { content } => Some(content.as_str()),
+                _ => None,
+            })
+    };
+    // (path, layer, the mod's content id when the layer is a mod)
+    let mut sources: Vec<(&str, &str, Option<&str>)> = Vec::new();
+    for file in &plan.files {
+        if covered.contains(&fold_path_case(file.path.as_str())) {
+            continue;
+        }
+        let item = match &file.source {
+            FileSource::Content { item_id, .. } => Some(item_id.as_str()),
+            _ => None,
+        };
+        sources.push((file.path.as_str(), file.layer_id.as_str(), item));
+    }
+    for covered_file in &plan.overrides {
+        if !covered.contains(&fold_path_case(covered_file.path.as_str())) {
+            continue;
+        }
+        // The highest layer under the copy that is a mod or the base.
+        if let Some(layer) = covered_file
+            .hidden
+            .iter()
+            .rev()
+            .find(|id| id.as_str() == "base" || content_of(id).is_some())
+        {
+            sources.push((
+                covered_file.path.as_str(),
+                layer.as_str(),
+                content_of(layer),
+            ));
+        }
+    }
     let mut found: BTreeMap<String, FoundTool> = BTreeMap::new();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     for tool in &known {
         let declared_folded = fold_path_case(&tool.exe);
-        let mut best: Option<(usize, bool, &game_deploy::PlannedFile)> = None;
-        for file in &plan.files {
-            if matches!(
-                file.source,
-                FileSource::Generated { .. } | FileSource::Writable { .. }
-            ) {
-                continue;
-            }
-            let path = file.path.as_str();
+        let mut best: Option<(usize, bool, &str, Option<&str>)> = None;
+        for &(path, layer_id, item) in &sources {
             if !file_name(path).is_some_and(|name| tool.answers_to(name)) {
                 continue;
             }
-            let rank = rank_of(&file.layer_id);
+            let rank = rank_of(layer_id);
             let exact = fold_path_case(path) == declared_folded;
             let better = match &best {
                 None => true,
-                Some((best_rank, best_exact, best_file)) => {
+                Some((best_rank, best_exact, best_path, _)) => {
                     (rank, exact) > (*best_rank, *best_exact)
                         || ((rank, exact) == (*best_rank, *best_exact)
-                            && fold_path_case(path) < fold_path_case(best_file.path.as_str()))
+                            && fold_path_case(path) < fold_path_case(best_path))
                 }
             };
             if better {
-                best = Some((rank, exact, file));
+                best = Some((rank, exact, path, item));
             }
         }
-        let Some((_, exact, file)) = best else {
+        let Some((_, exact, path, item)) = best else {
             continue;
         };
-        let (mod_id, mod_name) = match &file.source {
-            FileSource::Content { item_id, .. } => {
+        let (mod_id, mod_name) = match item {
+            Some(item_id) => {
                 let name = match names.get(item_id) {
                     Some(name) => name.clone(),
                     None => {
                         let name = crate::content_store::get_item(ctx, item_id)?.name;
-                        names.insert(item_id.clone(), name.clone());
+                        names.insert(item_id.to_string(), name.clone());
                         name
                     }
                 };
-                (item_id.clone(), name)
+                (item_id.to_string(), name)
             }
-            _ => (String::new(), String::new()),
+            None => (String::new(), String::new()),
         };
         found.insert(
             tool.id.clone(),
             FoundTool {
-                exe: file.path.as_str().to_string(),
+                exe: path.to_string(),
                 mod_id,
                 mod_name,
                 at_declared_path: exact,
