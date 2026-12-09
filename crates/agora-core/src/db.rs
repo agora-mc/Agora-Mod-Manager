@@ -5539,13 +5539,15 @@ mod tests {
 
         let holder = local_state_connection(&path).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Open the writer and start the clock before the release timer runs, so a slow open
+        // on a loaded machine cannot eat into the wait being measured.
+        let writer = local_state_connection(&path).unwrap();
+        let started = std::time::Instant::now();
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             holder.execute_batch("COMMIT").unwrap();
         });
 
-        let writer = local_state_connection(&path).unwrap();
-        let started = std::time::Instant::now();
         set_setting(&writer, "busy_probe", &serde_json::json!(true))
             .expect("waits for the lock instead of failing");
         assert!(started.elapsed() >= std::time::Duration::from_millis(200));
