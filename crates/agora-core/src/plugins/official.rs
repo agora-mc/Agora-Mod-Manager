@@ -1184,6 +1184,17 @@ impl PluginService {
         self.finish_official_install(plans, consent)
     }
 
+    /// Read a local package zip file from disk.
+    fn read_package_file(path: &Path) -> LauncherResult<Vec<u8>> {
+        std::fs::read(path).map_err(|error| LauncherError::Generic {
+            code: "ERR_OFFICIAL_PLUGIN_FILE_READ".into(),
+            message: format!(
+                "Could not read the package file {}: {error}.",
+                path.display()
+            ),
+        })
+    }
+
     /// Install an official plugin from a local package zip file.
     pub async fn install_official_from_file(
         &self,
@@ -1191,31 +1202,19 @@ impl PluginService {
         path: &Path,
         consent: impl Into<Consent>,
     ) -> LauncherResult<UpdateOutcome> {
-        let bytes = std::fs::read(path).map_err(|error| LauncherError::Generic {
-            code: "ERR_OFFICIAL_PLUGIN_FILE_READ".into(),
-            message: format!(
-                "Could not read the package file {}: {error}.",
-                path.display()
-            ),
-        })?;
+        let bytes = Self::read_package_file(path)?;
         self.install_official_bytes(plugin_id, &bytes, consent)
             .await
     }
 
-    /// Move an installed plugin to the catalog's current official version.
-    ///
-    /// A same-id plugin that is not verified official (a community copy, or one
-    /// that lost its standing) is replaced by the official package. Dependencies
-    /// the new version needs are brought up to date first, as on install.
-    pub async fn update_official(
+    /// Validate that `plugin_id` is installed and eligible to move to the
+    /// catalog's current official entry.
+    fn prepare_official_update(
         &self,
         plugin_id: &str,
-        consent: impl Into<Consent>,
-        fetcher: &dyn PackageFetcher,
-    ) -> LauncherResult<UpdateOutcome> {
-        let consent: Consent = consent.into();
+    ) -> LauncherResult<(OfficialCatalog, OfficialEntry)> {
         let catalog = self.signed_catalog()?;
-        let entry = known_entry(catalog.current(plugin_id), plugin_id)?;
+        let entry = known_entry(catalog.current(plugin_id), plugin_id)?.clone();
         let Some(installed) = self.live_version(&entry.plugin_id)? else {
             return Err(refused(
                 "ERR_OFFICIAL_PLUGIN_NOT_INSTALLED",
@@ -1230,8 +1229,56 @@ impl PluginService {
                 format!("`{plugin_id}` is already at the current official version {installed}."),
             ));
         }
-        let plans = self.plan_official_install(entry, &catalog, fetcher).await?;
+        Ok((catalog, entry))
+    }
+
+    /// Move an installed plugin to the catalog's current official version.
+    ///
+    /// A same-id plugin that is not verified official (a community copy, or one
+    /// that lost its standing) is replaced by the official package. Dependencies
+    /// the new version needs are brought up to date first, as on install.
+    pub async fn update_official(
+        &self,
+        plugin_id: &str,
+        consent: impl Into<Consent>,
+        fetcher: &dyn PackageFetcher,
+    ) -> LauncherResult<UpdateOutcome> {
+        let consent: Consent = consent.into();
+        let (catalog, entry) = self.prepare_official_update(plugin_id)?;
+        let plans = self
+            .plan_official_install(&entry, &catalog, fetcher)
+            .await?;
         self.finish_official_install(plans, consent)
+    }
+
+    /// Move an installed plugin to the catalog's current official version using
+    /// package bytes obtained without the network.
+    pub async fn update_official_bytes(
+        &self,
+        plugin_id: &str,
+        bytes: &[u8],
+        consent: impl Into<Consent>,
+    ) -> LauncherResult<UpdateOutcome> {
+        let consent: Consent = consent.into();
+        let (catalog, entry) = self.prepare_official_update(plugin_id)?;
+        check_entry(&entry)?;
+        verify_entry_bytes(&entry, bytes)?;
+        let plans = self
+            .plan_official_install_offline(&entry, &catalog, bytes)
+            .await?;
+        self.finish_official_install(plans, consent)
+    }
+
+    /// Move an installed plugin to the catalog's current official version from
+    /// a local package zip file.
+    pub async fn update_official_from_file(
+        &self,
+        plugin_id: &str,
+        path: &Path,
+        consent: impl Into<Consent>,
+    ) -> LauncherResult<UpdateOutcome> {
+        let bytes = Self::read_package_file(path)?;
+        self.update_official_bytes(plugin_id, &bytes, consent).await
     }
 
     /// Return an official plugin to the version before the current one.

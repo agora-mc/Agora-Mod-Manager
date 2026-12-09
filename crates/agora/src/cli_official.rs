@@ -41,6 +41,12 @@ pub enum OfficialCmd {
             help = "Accept capabilities the installed version was not granted"
         )]
         yes: bool,
+        #[arg(
+            long,
+            value_name = "ZIP",
+            help = "Update from a local package file instead of downloading it; it must match the signed catalog's pin"
+        )]
+        file: Option<PathBuf>,
     },
     /// Return an official plugin to the previous version the catalog keeps.
     Rollback {
@@ -139,11 +145,20 @@ pub async fn run(service: &PluginService, action: OfficialCmd, json: bool) -> an
             };
             report(&id, outcome, install_verb(was_installed), json, no_code)?;
         }
-        OfficialCmd::Update { id, yes } => {
+        OfficialCmd::Update { id, yes, file } => {
             let plugin_id = crate::cli_plugins::parse_plugin_id(&id)?;
-            let outcome = service
-                .update_official(plugin_id.as_str(), yes, &service.http_fetcher())
-                .await?;
+            let outcome = match file {
+                Some(path) => {
+                    service
+                        .update_official_from_file(plugin_id.as_str(), &path, yes)
+                        .await?
+                }
+                None => {
+                    service
+                        .update_official(plugin_id.as_str(), yes, &service.http_fetcher())
+                        .await?
+                }
+            };
             report(&id, outcome, "Updated", json, false)?;
         }
         OfficialCmd::Rollback { id, yes } => {
