@@ -70,7 +70,7 @@ pub(super) fn run(
     if cancel.is_cancelled() {
         return Err(ToolError::Invalid("The tool build was cancelled.".into()));
     }
-    let percent = options.scale.resolve(ctx)?;
+    let mut percent = options.scale.resolve(ctx)?;
     let z_drive = prefix.join("dosdevices/z:");
     let z_root = std::fs::canonicalize(&z_drive).map_err(|error| {
         ToolError::Invalid(format!(
@@ -85,10 +85,16 @@ pub(super) fn run(
     }
     #[cfg(target_os = "linux")]
     prefix::check(&prefix, definition, options.end_running)?;
-    dpi::recover_prefix(ctx, instance_id, &prefix, None, &prefix_lock).map_err(|message| {
-        dpi::log(ctx, &message);
-        ToolError::Other(message)
-    })?;
+    // A scale an earlier run left behind that cannot be put back never stops a tool. This run
+    // leaves the prefix's scale alone instead: scaling on top would journal the leftover value as
+    // the original, and the next run tries the restore again.
+    let recovery_note = dpi::recover_prefix(ctx, instance_id, &prefix, None, &prefix_lock)
+        .err()
+        .map(|message| {
+            dpi::log(ctx, &message);
+            percent = 100;
+            format!("Ran without changing the tool scale: {message}")
+        });
     if cancel.is_cancelled() {
         return Err(ToolError::Invalid("The tool build was cancelled.".into()));
     }
@@ -212,6 +218,7 @@ pub(super) fn run(
         },
         |message| dpi::log(ctx, message),
     )?;
+    let dpi_warning = dpi_warning.or(recovery_note);
     let report_error = |error: ToolError| match &dpi_warning {
         Some(warning) => ToolError::Other(format!("{error}\n{warning}")),
         None => error,

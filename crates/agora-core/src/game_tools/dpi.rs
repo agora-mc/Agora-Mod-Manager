@@ -372,6 +372,7 @@ fn set_dword(
 
 fn restore(
     path: &Path,
+    prefix: &Path,
     original: RegistryValue,
     reg: &mut impl FnMut(&[&str]) -> Result<RegExit, String>,
 ) -> Result<(), String> {
@@ -379,7 +380,11 @@ fn restore(
         RegistryValue::Dword(dpi) => set_dword(reg, dpi).map_err(SetFailure::reason)?,
         RegistryValue::Absent => {
             let deleted = reg(&[REG_EXE, "delete", DESKTOP_KEY, "/v", LOG_PIXELS, "/f"])?;
-            if !deleted.success {
+            // reg.exe fails to delete a value that is not there, which is what an interrupted
+            // restore leaves (it removed the value, then lost the journal's removal). Proton has
+            // waited for Wine to exit, and Wine saves the hive on exit, so the saved file is
+            // current here: when it says the value is gone, the original is back.
+            if !deleted.success && read_scale(prefix) != Ok(RegistryValue::Absent) {
                 return Err("reg.exe delete could not remove LogPixels".into());
             }
         }
@@ -465,7 +470,7 @@ pub(super) fn with_scale<T>(
             return unscaled(run(), reason);
         }
         Err(SetFailure::Unknown(reason)) => {
-            let reason = match restore(path, original, &mut reg) {
+            let reason = match restore(path, prefix, original, &mut reg) {
                 Ok(()) => reason,
                 Err(error) => {
                     let message = restore_failure(path, error);
@@ -477,11 +482,13 @@ pub(super) fn with_scale<T>(
         }
     }
     let result = run();
-    let warning = restore(path, original, &mut reg).err().map(|error| {
-        let message = restore_failure(path, error);
-        warn(&message);
-        message
-    });
+    let warning = restore(path, prefix, original, &mut reg)
+        .err()
+        .map(|error| {
+            let message = restore_failure(path, error);
+            warn(&message);
+            message
+        });
     match (result, warning) {
         (Ok(result), warning) => Ok((result, warning)),
         (Err(error), None) => Err(error),
@@ -527,6 +534,7 @@ fn recover_one(
     })?;
     restore(
         path,
+        prefix,
         journal.original,
         &mut runner(&template, &install, prefix_lock, None),
     )?;
@@ -902,7 +910,10 @@ mod tests {
         assert_eq!(reg.value(), RegistryValue::Dword(144));
         reg.args.borrow_mut().clear();
         let journal = read_journal(&path).unwrap().unwrap();
-        restore(&path, journal.original, &mut |args| reg.run(args)).unwrap();
+        restore(&path, directory.path(), journal.original, &mut |args| {
+            reg.run(args)
+        })
+        .unwrap();
         with_scale(
             &path,
             directory.path(),
@@ -941,6 +952,41 @@ mod tests {
             RegistryValue::Dword(120)
         );
         assert_eq!(reg.value(), RegistryValue::Dword(144));
+    }
+
+    /// reg.exe fails to delete a value that is already gone. An interrupted restore removes the
+    /// value and leaves the journal (2026-12-08, Ubuntu: every later tool then failed with
+    /// "reg.exe delete could not remove LogPixels"). Gone is what the restore wanted.
+    #[test]
+    fn deleting_a_value_that_is_already_gone_completes_the_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(JOURNAL_FILE);
+        std::fs::write(&path, b"journal").unwrap();
+        let reg = FakeReg::new(directory.path(), RegistryValue::Absent);
+        reg.refuse.set(Some(RegistryValue::Absent));
+        restore(
+            &path,
+            directory.path(),
+            RegistryValue::Absent,
+            &mut |args| reg.run(args),
+        )
+        .unwrap();
+        assert!(!path.exists());
+
+        // Still there and refused: the restore did not happen, and the journal stays.
+        std::fs::write(&path, b"journal").unwrap();
+        let reg = FakeReg::new(directory.path(), RegistryValue::Dword(192));
+        reg.refuse.set(Some(RegistryValue::Absent));
+        let error = restore(
+            &path,
+            directory.path(),
+            RegistryValue::Absent,
+            &mut |args| reg.run(args),
+        )
+        .unwrap_err();
+        assert!(error.contains("could not remove LogPixels"), "{error}");
+        assert!(path.exists());
+        assert_eq!(reg.value(), RegistryValue::Dword(192));
     }
 
     #[test]
