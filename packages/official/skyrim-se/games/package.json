@@ -602,6 +602,7 @@
         "nemesis"
       ],
       "uses_install_path": true,
+      "scales_with_screen": false,
       "output_patterns": [
         "Data/meshes/actors/character/**",
         "Data/Pandora_Engine/**"

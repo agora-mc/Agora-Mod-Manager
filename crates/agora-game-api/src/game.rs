@@ -2687,6 +2687,10 @@ pub struct ToolDefinition {
     /// both miss its writes. Such a tool runs by swap (MASTER_SPEC §26.9).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_install_path: bool,
+    /// Apply automatic Windows tool scaling under Proton. A tool may opt out if it draws
+    /// incorrectly when scaled. An explicit scale requested for the run still takes precedence.
+    #[serde(default = "default_tool_scaling")]
+    pub scales_with_screen: bool,
     /// Files the tool writes, as game-relative, case-insensitive glob patterns such as
     /// `Data/meshes/actors/character/**`. A Mod Organizer 2 import uses them to decide which files
     /// in an `overwrite` folder are this tool's output (MASTER_SPEC §26.10).
@@ -2728,6 +2732,10 @@ pub struct ToolDefinition {
     /// Whether the tool runs (or is offered) before a launch when it is new or stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_launch: Option<BeforeLaunch>,
+}
+
+fn default_tool_scaling() -> bool {
+    true
 }
 
 /// How a tool receives paths to the mounted game and its run-owned output on Linux.

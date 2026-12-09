@@ -1332,6 +1332,123 @@ fn linux_tool_lifetime_game_process_is_never_ended() {
 }
 
 #[test]
+fn linux_tool_pandora_uses_normal_size_unless_scale_is_explicit() {
+    use agora_core::game_tools::{self, CaptureMode, ToolScale};
+
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    if record_proton(&fixture, true).is_none() {
+        return;
+    }
+    let item = add_content_folder(
+        &fixture.ctx,
+        "Pandora",
+        &[(
+            "Data/Pandora Behaviour Engine+/Pandora Behaviour Engine+.exe",
+            b"fake tool",
+        )],
+    );
+    add_content(&fixture.ctx, &fixture.instance_id, &item, None, None).unwrap();
+    agora_core::settings::SettingsService::new(fixture.ctx.clone())
+        .set_registered(
+            game_tools::LINUX_TOOL_SCALE_SETTING,
+            &serde_json::json!("125"),
+        )
+        .unwrap();
+    std::fs::write(fixture.prefix.join("user.reg"), "WINE REGISTRY Version 2\n").unwrap();
+
+    let trace = fixture._tmp.path().join("Steam/dpi-trace");
+    let built = build_tool(&fixture, "pandora").unwrap();
+    assert!(built.promoted, "{built:?}");
+    assert!(!trace.exists(), "automatic scale ran a registry command");
+    assert_eq!(
+        built.dpi_warning.as_deref(),
+        Some("Pandora Behaviour Engine runs at normal size: it does not draw correctly when scaled under Proton.")
+    );
+
+    let built = game_tools::run_while_running(
+        &fixture.ctx,
+        &fixture.instance_id,
+        fixture.ctx.games.game(&game_id()).unwrap(),
+        &agora_game_api::ToolId::new("pandora").unwrap(),
+        CaptureMode::Auto,
+        false,
+        &agora_core::game_launch::SystemLauncher,
+        &agora_core::event_sink::CancellationToken::new(),
+        false,
+        agora_core::game_tools::ToolRunOptions::from(ToolScale::Explicit(150)),
+    )
+    .unwrap();
+    assert!(built.dpi_warning.is_none(), "{built:?}");
+    assert_eq!(
+        std::fs::read_to_string(trace).unwrap(),
+        "add 144\ntool\ndelete\n"
+    );
+}
+
+#[test]
+fn linux_tool_sweeps_abandoned_views_and_keeps_live_ones() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let _serial = serial();
+    let fixture = Fixture::with_tools(false, true);
+    if record_proton(&fixture, true).is_none() {
+        return;
+    }
+    let item = add_content_folder(
+        &fixture.ctx,
+        "Pandora",
+        &[(
+            "Data/Pandora Behaviour Engine+/Pandora Behaviour Engine+.exe",
+            b"fake tool",
+        )],
+    );
+    add_content(&fixture.ctx, &fixture.instance_id, &item, None, None).unwrap();
+    let instance = fixture
+        .ctx
+        .paths
+        .instance_dir(&fixture.instance_id)
+        .unwrap();
+    let tool_view = instance.join("tool-view-abandoned");
+    let kernel_work = tool_view.join("work/work");
+    std::fs::create_dir_all(&kernel_work).unwrap();
+    std::fs::write(kernel_work.join("entry"), "left by overlay").unwrap();
+    std::fs::set_permissions(&kernel_work, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let victim = fixture._tmp.path().join("keep");
+    std::fs::write(&victim, "keep").unwrap();
+    let link = instance.join("tool-view-link");
+    symlink(&victim, &link).unwrap();
+    let dead_view = instance.join("view-work.2147483647");
+    std::fs::create_dir(&dead_view).unwrap();
+    let mut other_process = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let reused_pid_view = instance.join(format!("view-work.{}", other_process.id()));
+    std::fs::create_dir(&reused_pid_view).unwrap();
+    let live_view = instance.join(format!("view-work.{}", std::process::id()));
+    std::fs::create_dir_all(&live_view).unwrap();
+
+    let outcome = build_tool(&fixture, "pandora");
+    other_process.kill().unwrap();
+    other_process.wait().unwrap();
+    // Restore permissions for fixture cleanup when this test runs against code without the sweep.
+    if kernel_work.exists() {
+        std::fs::set_permissions(&kernel_work, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let outcome = outcome.unwrap();
+    assert!(outcome.promoted, "{outcome:?}");
+    assert!(!tool_view.exists());
+    assert!(link.symlink_metadata().is_err());
+    assert_eq!(std::fs::read_to_string(victim).unwrap(), "keep");
+    assert!(!dead_view.exists());
+    // Any live process keeps its folder, whatever the program: a game view's wrapper can run
+    // under another name, and deleting its work folder breaks the running session.
+    assert!(reused_pid_view.is_dir());
+    assert!(live_view.is_dir());
+}
+
+#[test]
 fn linux_tool_recovers_a_crashed_dpi_override_before_the_next_tool() {
     let _serial = serial();
     let fixture = Fixture::with_tools(false, true);

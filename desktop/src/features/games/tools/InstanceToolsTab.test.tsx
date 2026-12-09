@@ -140,6 +140,38 @@ function mount() {
 }
 
 describe('a running tool', () => {
+  it('hides the previous outcome while a new build runs and shows the new outcome when it finishes', async () => {
+    vi.mocked(listGameTools).mockResolvedValue({ instanceId: 'inst-1', tools: [nemesis], known: KNOWN });
+    const first = {
+      toolId: 'nemesis', name: 'Nemesis', run: 'run-1', capture: 'linux_view' as const,
+      captureReason: null, promoted: false, current: null, previous: null,
+      written: [], deleted: [], exitCode: null, cancelled: true, failedFolder: null,
+      failure: 'the run was cancelled', copiedLayer: null,
+      installChanges: { created: [], changed: [], deleted: [], mayBeIncomplete: false, unavailable: null },
+      swap: null, offers: [], unchangedDropped: 0,
+    };
+    let finish: () => void = () => {};
+    vi.mocked(runGameTool)
+      .mockResolvedValueOnce({ status: 'finished', outcome: first })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({
+          status: 'finished',
+          outcome: { ...first, run: 'run-2', exitCode: 0, cancelled: false, failure: null, promoted: true, current: '2' },
+        });
+      }));
+    mount();
+    const card = within(await screen.findByRole('article', { name: 'Nemesis' }));
+    fireEvent.click(card.getByRole('button', { name: 'Build Nemesis' }));
+    expect(await card.findByTestId('tool-outcome')).toHaveTextContent('Nemesis was stopped before it finished.');
+
+    fireEvent.click(card.getByRole('button', { name: 'Build Nemesis' }));
+    expect(card.getByRole('status', { name: 'Tool progress' })).toHaveTextContent('Running');
+    expect(card.queryByTestId('tool-outcome')).toBeNull();
+
+    await act(async () => finish());
+    expect(await card.findByTestId('tool-outcome')).toHaveTextContent(/Nemesis.*generation 2/i);
+  });
+
   it('shows elapsed time and cancels the registered run', async () => {
     vi.mocked(listGameTools).mockResolvedValue({ instanceId: 'inst-1', tools: [nemesis], known: KNOWN });
     vi.mocked(runGameTool).mockImplementation((_instance, _tool, _capture, options) => {

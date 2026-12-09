@@ -155,6 +155,7 @@ fn nemesis() -> ToolDefinition {
         after_tools: vec![],
         conflicts_with: vec![],
         uses_install_path: false,
+        scales_with_screen: true,
         required_outputs: Vec::new(),
         failure_markers: Vec::new(),
         required_magic: Vec::new(),

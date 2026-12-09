@@ -288,6 +288,7 @@ fn registry_rejects_undefined_game_in_tool_leaving_registry_unchanged() {
         after_tools: vec![],
         conflicts_with: vec![],
         uses_install_path: false,
+        scales_with_screen: true,
         required_outputs: Vec::new(),
         failure_markers: Vec::new(),
         required_magic: Vec::new(),

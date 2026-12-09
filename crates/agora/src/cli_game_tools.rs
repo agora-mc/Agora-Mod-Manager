@@ -24,11 +24,13 @@ pub(crate) enum ToolsSwapCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum InstanceToolsCmd {
-    /// List each tool the game declares, with its current and previous output, and whether that
-    /// output is current, stale or unknown.
+    /// List tools installed in the instance or with output there, with their installation and output status.
     List {
         /// Instance ID.
         instance_id: String,
+        /// Include all tools the game declares, even if they are missing and have no output.
+        #[arg(long)]
+        all: bool,
     },
     /// Run a tool in the instance. A run that exits 0 becomes the tool's output; any other run is
     /// discarded, and the output that was in effect stays.
@@ -43,7 +45,7 @@ pub(crate) enum InstanceToolsCmd {
         /// tool that works on the real install needs `swap`; `auto` asks before it uses it.
         #[arg(long, default_value = "auto", value_name = "auto|vfs|links|swap")]
         capture: String,
-        /// Linux Windows tool scale in percent. Defaults to the saved scale, or 100 for Auto.
+        /// Linux Windows tool scale in percent. Overrides the saved scale and the tool's default.
         #[arg(long, value_name = "percent", value_parser = clap::value_parser!(u16).range(100..=300))]
         scale: Option<u16>,
         /// On Linux, end programs already using the game's Proton prefix before running the tool.
@@ -109,7 +111,7 @@ pub(crate) enum InstanceToolsCmd {
 impl InstanceToolsCmd {
     fn instance_id(&self) -> &str {
         match self {
-            InstanceToolsCmd::List { instance_id }
+            InstanceToolsCmd::List { instance_id, .. }
             | InstanceToolsCmd::Run { instance_id, .. }
             | InstanceToolsCmd::Rollback { instance_id, .. }
             | InstanceToolsCmd::Remove { instance_id, .. }
@@ -266,29 +268,52 @@ pub(crate) fn instance_tools_command(
     };
 
     match action {
-        InstanceToolsCmd::List { .. } => {
-            let states = game_tools::list(ctx, &instance_id, game_def)
+        InstanceToolsCmd::List { all, .. } => {
+            let mut states = game_tools::list(ctx, &instance_id, game_def)
                 .unwrap_or_else(|e| fail(e.to_string()));
+            if !all {
+                states.retain(game_tools::ToolState::is_present);
+            }
             if json {
+                #[derive(serde::Serialize)]
+                struct ListedTool {
+                    #[serde(flatten)]
+                    state: game_tools::ToolState,
+                    installed: bool,
+                }
+                let tools: Vec<_> = states
+                    .into_iter()
+                    .map(|state| ListedTool {
+                        installed: state.found.is_some(),
+                        state,
+                    })
+                    .collect();
                 let out = serde_json::json!({
                     "instance_id": instance_id,
-                    "tools": states,
+                    "tools": tools,
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if states.is_empty() {
+            } else if states.is_empty() && game_def.tool_ids.is_empty() {
                 println!("Game '{}' declares no tools.", game_def.name);
+            } else if states.is_empty() {
+                println!("This instance has no installed tools or tool output. Use --all to see the game's tools.");
             } else {
                 for state in &states {
                     let status = state.status.map(|s| s.as_str()).unwrap_or("not built");
                     let current = state.current.as_deref().unwrap_or("none");
                     let previous = state.previous.as_deref().unwrap_or("none");
+                    let installed = if state.found.is_some() {
+                        "installed"
+                    } else {
+                        "not installed"
+                    };
                     let declared = if state.declared {
                         ""
                     } else {
                         " (no longer declared by the game)"
                     };
                     println!(
-                        "{} ({}): output {status}, generation {current}, previous {previous}{declared}",
+                        "{} ({}): {installed}, output {status}, generation {current}, previous {previous}{declared}",
                         state.name, state.tool
                     );
                 }

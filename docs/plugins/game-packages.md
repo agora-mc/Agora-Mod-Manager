@@ -584,6 +584,7 @@ selected runtime; `user_data` means a known user folder, resolved by Agora.
 | `after_tools` | list of strings | optional | Tools whose output this one sits above |
 | `conflicts_with` | list of strings | optional | Tools whose output would contend with this one |
 | `uses_install_path` | boolean | optional | It needs the real install path, so it runs by swap |
+| `scales_with_screen` | boolean | optional, default `true` | Apply automatic Windows tool scaling under Proton. Set to `false` for tools that draw incorrectly when scaled. An explicit CLI `--scale` takes precedence |
 | `output_patterns` | list of globs | optional | Files it writes, for an MO2 import |
 | `required_outputs` | list of globs | optional | Files a successful run must produce |
 | `failure_markers` | list of failure markers | optional | Text that marks a failed run |

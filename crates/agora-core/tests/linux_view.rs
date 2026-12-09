@@ -782,6 +782,8 @@ fn a_symlinked_work_folder_is_removed_as_a_link_and_is_per_session() {
     write(&victim.join("keep.txt"), b"keep");
     // A leftover link must be unlinked. Following it would wipe the folder it points at.
     std::os::unix::fs::symlink(&victim, &session_work).unwrap();
+    let stale_work = fixture.instance_dir().join("view-work.2147483647");
+    std::os::unix::fs::symlink(&victim, &stale_work).unwrap();
     let target = fixture._tmp.path().join("target");
     std::fs::create_dir_all(&target).unwrap();
     let request = ViewRequest {
@@ -795,6 +797,7 @@ fn a_symlinked_work_folder_is_removed_as_a_link_and_is_per_session() {
     let run = ran(run_view(&fixture, &request)).expect("the fixture host must run the view");
     assert!(run.status.success(), "the command failed: {:?}", run.status);
     assert_eq!(read(&victim.join("keep.txt")), b"keep");
+    assert!(stale_work.symlink_metadata().is_err());
     let meta = std::fs::symlink_metadata(&session_work).expect("a per-session work folder");
     assert!(
         meta.is_dir() && !meta.file_type().is_symlink(),
