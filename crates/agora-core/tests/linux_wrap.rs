@@ -1376,7 +1376,7 @@ fn linux_tool_pandora_uses_normal_size_unless_scale_is_explicit() {
         &agora_core::game_launch::SystemLauncher,
         &agora_core::event_sink::CancellationToken::new(),
         false,
-        ToolScale::Explicit(150).into(),
+        agora_core::game_tools::ToolRunOptions::from(ToolScale::Explicit(150)),
     )
     .unwrap();
     assert!(built.dpi_warning.is_none(), "{built:?}");
@@ -1387,7 +1387,7 @@ fn linux_tool_pandora_uses_normal_size_unless_scale_is_explicit() {
 }
 
 #[test]
-fn linux_tool_sweeps_abandoned_views_and_keeps_live_agora_views() {
+fn linux_tool_sweeps_abandoned_views_and_keeps_live_ones() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     let _serial = serial();
@@ -1442,7 +1442,9 @@ fn linux_tool_sweeps_abandoned_views_and_keeps_live_agora_views() {
     assert!(link.symlink_metadata().is_err());
     assert_eq!(std::fs::read_to_string(victim).unwrap(), "keep");
     assert!(!dead_view.exists());
-    assert!(!reused_pid_view.exists());
+    // Any live process keeps its folder, whatever the program: a game view's wrapper can run
+    // under another name, and deleting its work folder breaks the running session.
+    assert!(reused_pid_view.is_dir());
     assert!(live_view.is_dir());
 }
 
