@@ -304,9 +304,15 @@ fn forget_thread_hold(hold_id: NonZeroU64) {
 fn thread_order_conflict(asked: &LockResource) -> Option<(LockResource, String)> {
     let table = thread_holders();
     let holds = table.by_thread.get(&std::thread::current().id())?;
+    // Instance-locations first: its rule is the one that refuses in every build.
     if let Some(leaf) = holds
         .iter()
-        .find(|hold| matches!(hold.resource.order_role(), Some(OrderRole::Leaf)))
+        .find(|hold| matches!(hold.resource, LockResource::InstanceLocations))
+        .or_else(|| {
+            holds
+                .iter()
+                .find(|hold| matches!(hold.resource.order_role(), Some(OrderRole::Leaf)))
+        })
     {
         return Some((leaf.resource.clone(), leaf.lock_name.clone()));
     }
@@ -664,6 +670,12 @@ impl LockManager {
     /// The check is the *thread's*, not the process's and not one manager's: another thread's
     /// hold belongs to another operation, while a thread holding a later lock and asking for an
     /// earlier one is a self-deadlock waiting to happen.
+    ///
+    /// Only the instance-locations rule refuses in release builds. The chain and the
+    /// `GameUserFiles` leaf refuse in debug and test builds, where the test suites walk every
+    /// path: an instance lock can be held across an `await`, and an async task moves between
+    /// threads, so in a running app another task on the thread its hold was recorded against
+    /// could be refused for a lock it is free to take.
     fn check_lock_order(
         &self,
         resource: &LockResource,
@@ -672,6 +684,9 @@ impl LockManager {
         let Some((held_resource, held)) = thread_order_conflict(resource) else {
             return Ok(());
         };
+        if !cfg!(debug_assertions) && !matches!(held_resource, LockResource::InstanceLocations) {
+            return Ok(());
+        }
         let asked = resource
             .lock_name()
             .unwrap_or_else(|_| format!("{resource:?}"));
