@@ -669,3 +669,21 @@ plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike 
   run, so no fixed AppArmor `@{exec_path}` covers it and the Linux view is refused there. Covering it
   needs the app to install a profile for its own path with the user's consent (pkexec), or a stable
   helper binary the profile can name.
+- [ ] **Scaled Avalonia tools under Proton.** Pandora (Avalonia) draws a full-screen black window
+  with its UI in one corner at any `LogPixels` above 96 (tested 125/150/200%, Proton Experimental,
+  Ubuntu 26.04, 2026-12-08), so the catalog marks it `scales_with_screen: false` and it runs small.
+  Try WineD3D instead of DXVK, gamescope, or a newer Proton/Wine-Wayland before lifting the flag.
+- [ ] **Why a tool's exe was copied into the instance's writable layer.** On the owner's Ubuntu
+  instance `writable/Data/Pandora Behaviour Engine+/` held Pandora's exe and `Pandora_Engine/mod/`.
+  Only the game view writes there; detection now looks under such a copy (b4f425e6), but the cause is
+  unknown (file times vs `wrap.log` launches would tell).
+
+## Official plugins
+
+- [ ] **Update an official plugin from a local file.** `plugin official update` only downloads; an
+  offline machine or test setup with a newer package must `plugin remove` then `install --file`.
+  Add `update --file <ZIP>` with the same pin check as `install --file`.
+- [ ] **Bump the version when an official plugin's package changes.** On the §26 branch the
+  Skyrim SE package changed while staying 0.1.0, which only works because nothing is published yet.
+  Before release, every content change needs a new version, so installed copies see an update
+  instead of being blocked by a hash mismatch.
