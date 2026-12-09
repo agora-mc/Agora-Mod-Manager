@@ -1023,6 +1023,164 @@ async fn a_local_package_accepts_an_already_installed_compatible_dependency() {
 }
 
 #[tokio::test]
+async fn update_official_from_file_updates_to_a_matching_package() {
+    let world = World::new();
+    let v1 = fixture_zip("1.0.0");
+    world.publish(vec![(Release::of("1.0.0", "current", &v1), v1.clone())]);
+    installed(
+        world
+            .service
+            .install_official(PLUGIN, true, &world.fetcher)
+            .await
+            .unwrap(),
+    );
+    let fetch_calls_after_install = world.fetcher.calls();
+
+    let v2 = fixture_zip("1.1.0");
+    world.publish(vec![
+        (Release::of("1.1.0", "current", &v2), v2.clone()),
+        (Release::of("1.0.0", "previous", &v1), v1),
+    ]);
+    let file = world.root().join("v1.1.0.zip");
+    std::fs::write(&file, &v2).unwrap();
+
+    // Without consent when the update asks for capabilities, nothing is changed (Wait: here
+    // capabilities are identical, so check `yes = true` moves to 1.1.0 offline and keeps rollback).
+    let updated = installed(
+        world
+            .service
+            .update_official_from_file(PLUGIN, &file, true)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(updated.version, "1.1.0");
+    assert_eq!(
+        updated.official,
+        OfficialStatus::Official {
+            version: "1.1.0".into()
+        }
+    );
+    assert_eq!(
+        world.fetcher.calls(),
+        fetch_calls_after_install,
+        "updating from a local file must not touch the network fetcher"
+    );
+    assert!(world.service.official_plugins().unwrap().plugins[0].can_roll_back);
+    let conn = agora_core::db::local_state_connection(&world.paths().local_state_db()).unwrap();
+    let provenance = agora_core::plugins::store::list_official(&conn).unwrap();
+    assert_eq!(provenance[PLUGIN].entry_sha256, sha(&v2));
+}
+
+#[tokio::test]
+async fn update_official_from_file_refuses_a_mismatched_package_and_changes_nothing() {
+    let world = World::new();
+    let v1 = fixture_zip("1.0.0");
+    world.publish(vec![(Release::of("1.0.0", "current", &v1), v1.clone())]);
+    installed(
+        world
+            .service
+            .install_official(PLUGIN, true, &world.fetcher)
+            .await
+            .unwrap(),
+    );
+
+    let v2 = fixture_zip("1.1.0");
+    let pinned_hash = sha(&v2);
+    let mut forged = v2.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 0xFF;
+    let file = world.root().join("forged-1.1.0.zip");
+    std::fs::write(&file, &forged).unwrap();
+    world.publish(vec![
+        (Release::of("1.1.0", "current", &v2), v2),
+        (Release::of("1.0.0", "previous", &v1), v1.clone()),
+    ]);
+
+    let error = world
+        .service
+        .update_official_from_file(PLUGIN, &file, true)
+        .await
+        .expect_err("a mismatched local file must be refused on update");
+    assert_eq!(error.code(), "ERR_OFFICIAL_PLUGIN_HASH");
+    assert!(
+        error.to_string().contains(&sha(&forged)) && error.to_string().contains(&pinned_hash),
+        "the refusal must name both hashes: {error}"
+    );
+    assert_eq!(world.version_of(PLUGIN).as_deref(), Some("1.0.0"));
+    assert_eq!(
+        world.status(),
+        OfficialStatus::Official {
+            version: "1.0.0".into()
+        }
+    );
+    let conn = agora_core::db::local_state_connection(&world.paths().local_state_db()).unwrap();
+    let provenance = agora_core::plugins::store::list_official(&conn).unwrap();
+    assert_eq!(provenance[PLUGIN].entry_sha256, sha(&v1));
+}
+
+#[tokio::test]
+async fn update_official_from_file_replaces_same_version_when_catalog_repins_it() {
+    let world = World::new();
+    let old_zip = package_zip(PLUGIN, "0.1.0", GAME, "game:define", "old");
+    world.publish(vec![(Release::of("0.1.0", "current", &old_zip), old_zip)]);
+    installed(
+        world
+            .service
+            .install_official(PLUGIN, true, &world.fetcher)
+            .await
+            .unwrap(),
+    );
+
+    // The catalog re-pins 0.1.0 to different bytes; the installed copy is now blocked and
+    // online `install` refuses with ERR_OFFICIAL_PLUGIN_INSTALLED.
+    let new_zip = package_zip(PLUGIN, "0.1.0", GAME, "game:define", "new");
+    world.publish(vec![(
+        Release::of("0.1.0", "current", &new_zip),
+        new_zip.clone(),
+    )]);
+    assert!(
+        matches!(world.status(), OfficialStatus::Unverified { .. }),
+        "re-pinned 0.1.0 must be blocked before update: {:?}",
+        world.status()
+    );
+    assert_eq!(
+        error_code(
+            world
+                .service
+                .install_official(PLUGIN, true, &world.fetcher)
+                .await
+        ),
+        "ERR_OFFICIAL_PLUGIN_INSTALLED"
+    );
+
+    let file = world.root().join("repinned-0.1.0.zip");
+    std::fs::write(&file, &new_zip).unwrap();
+    let updated = installed(
+        world
+            .service
+            .update_official_from_file(PLUGIN, &file, true)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(updated.version, "0.1.0");
+    assert_eq!(
+        updated.official,
+        OfficialStatus::Official {
+            version: "0.1.0".into()
+        }
+    );
+    assert_eq!(
+        world.status(),
+        OfficialStatus::Official {
+            version: "0.1.0".into()
+        }
+    );
+    let conn = agora_core::db::local_state_connection(&world.paths().local_state_db()).unwrap();
+    let provenance = agora_core::plugins::store::list_official(&conn).unwrap();
+    assert_eq!(provenance[PLUGIN].entry_sha256, sha(&new_zip));
+}
+
+#[tokio::test]
 async fn the_normal_capability_consent_still_applies() {
     let world = World::new();
     let zip = fixture_zip("1.0.0");

@@ -13,7 +13,7 @@ use agora_plugin_api::host::{
     validate_blob_key, GameReads, ScriptReadError, StageBudget, StageLimits, StoredBlobs,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,9 +60,10 @@ const EPOCH_TICK_MILLIS: u64 = 20;
 /// run room to compile its module while still bounding that pile.
 const MAX_CONCURRENT_COMPILES: usize = 2;
 
-/// The process's engine, or why it could not be built. A failure is kept, so every later call
-/// reports it instead of running modules on an engine without the sandbox's settings.
-static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+/// One engine per data root, or why it could not be built. A failure is kept for that root, so
+/// every later call under it reports the refusal instead of running modules without the sandbox's
+/// settings, while another data root in the same process still builds its own engine and cache.
+static ENGINES: OnceLock<Mutex<HashMap<PathBuf, Result<Engine, String>>>> = OnceLock::new();
 /// Whether the epoch ticker thread is running. A failed spawn leaves this
 /// false, so the next module call tries again.
 static TICKER_STARTED: Mutex<bool> = Mutex::new(false);
@@ -422,7 +423,7 @@ async fn execute<S: StdinStream + 'static>(
     text_only: bool,
 ) -> Result<WasmRunResult, WasmError> {
     let engine = engine(data_root)?;
-    start_ticker(&engine)?;
+    start_ticker()?;
     let deadline = tokio::time::Instant::now() + remaining;
 
     // Wait for a compile slot inside the same deadline as the run. A call that
@@ -699,18 +700,44 @@ fn build_engine(
     }
 }
 
-fn engine(data_root: &Path) -> Result<Engine, WasmError> {
-    ENGINE
-        .get_or_init(|| build_engine(data_root, Engine::new))
+fn engines() -> &'static Mutex<HashMap<PathBuf, Result<Engine, String>>> {
+    ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn engine_key(data_root: &Path) -> PathBuf {
+    std::path::absolute(data_root).unwrap_or_else(|_| data_root.to_path_buf())
+}
+
+fn engine_from(
+    engines: &Mutex<HashMap<PathBuf, Result<Engine, String>>>,
+    data_root: &Path,
+    make: impl Fn(&Config) -> wasmtime::Result<Engine>,
+) -> Result<Engine, WasmError> {
+    let key = engine_key(data_root);
+    {
+        let map = engines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return existing
+                .clone()
+                .map_err(|message| WasmError::new("internal", message));
+        }
+    }
+    let built = build_engine(data_root, make);
+    let mut map = engines.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert(built)
         .clone()
         .map_err(|message| WasmError::new("internal", message))
 }
 
+fn engine(data_root: &Path) -> Result<Engine, WasmError> {
+    engine_from(engines(), data_root, Engine::new)
+}
+
 /// Make sure the epoch ticker is running, or say why it is not: a module run
 /// without it never reaches its deadline.
-fn start_ticker(engine: &Engine) -> Result<(), WasmError> {
-    let engine = engine.clone();
-    start_ticker_once(&TICKER_STARTED, move || spawn_ticker(&engine))
+fn start_ticker() -> Result<(), WasmError> {
+    start_ticker_once(&TICKER_STARTED, spawn_ticker)
 }
 
 /// The bookkeeping behind [`start_ticker`], with the spawn injected so a test
@@ -736,14 +763,16 @@ fn start_ticker_once(
 }
 
 /// Epoch interruption needs something to advance the clock. One thread for the
-/// process is enough; it costs a sleep and an atomic add per tick.
-fn spawn_ticker(engine: &Engine) -> std::io::Result<()> {
-    let engine = engine.clone();
+/// process is enough; it costs a sleep and an atomic add per tick per live engine.
+fn spawn_ticker() -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("agora-wasm-epoch".into())
         .spawn(move || loop {
             std::thread::sleep(EPOCH_TICK);
-            engine.increment_epoch();
+            let map = engines().lock().unwrap_or_else(|e| e.into_inner());
+            for engine in map.values().flatten() {
+                engine.increment_epoch();
+            }
         })
         .map(|_| ())
 }
@@ -1454,5 +1483,110 @@ mod tests {
         );
         let value = later.expect("a later call gets the released slot");
         assert_eq!(value.exit_code, 0);
+    }
+
+    fn count_files(dir: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    count_files(&path)
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn each_data_root_gets_its_own_engine_and_wasm_cache() {
+        let root_a = tempfile::tempdir().expect("first data root");
+        let root_b = tempfile::tempdir().expect("second data root");
+        let pkg_a = echo_package(root_a.path());
+        let pkg_b = root_b.path().join("package");
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(
+            pkg_b.join("fs_probe.wasm"),
+            include_bytes!("../tests/wasm-fixtures/wasm/fs_probe.wasm"),
+        )
+        .unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+
+        let first = run_inner(
+            "echo.wasm",
+            &pkg_a,
+            root_a.path(),
+            r#"{"module":"echo.wasm"}"#,
+            None,
+            None,
+            slots.clone(),
+        )
+        .expect("first data root run");
+        assert_eq!(first.exit_code, 0);
+        let root_a_cache_files = count_files(&root_a.path().join("wasm-cache"));
+        assert!(
+            root_a_cache_files > 0,
+            "first data root should populate its own wasm-cache"
+        );
+        assert_eq!(
+            count_files(&root_b.path().join("wasm-cache")),
+            0,
+            "second data root should have no wasm-cache yet"
+        );
+
+        let second = run_inner(
+            "fs_probe.wasm",
+            &pkg_b,
+            root_b.path(),
+            r#"{"module":"fs_probe.wasm","stdin":"list /"}"#,
+            None,
+            None,
+            slots,
+        )
+        .expect("second data root run");
+        assert_eq!(second.exit_code, 0);
+        assert!(
+            count_files(&root_b.path().join("wasm-cache")) > 0,
+            "second data root should populate its own wasm-cache"
+        );
+    }
+
+    #[test]
+    fn a_refused_runtime_for_one_root_is_not_reused_for_another() {
+        let root_a = tempfile::tempdir().expect("first data root");
+        let root_b = tempfile::tempdir().expect("second data root");
+        let engines = Mutex::new(HashMap::new());
+
+        let tries_a = std::cell::Cell::new(0);
+        let err = engine_from(&engines, root_a.path(), |_| {
+            tries_a.set(tries_a.get() + 1);
+            Err(wasmtime::Error::msg("refused for root A"))
+        })
+        .expect_err("first root refusal should fail");
+        assert_eq!(err.code, "internal");
+        assert_eq!(tries_a.get(), 2);
+
+        // The refusal stays recorded for root A instead of retrying or falling back.
+        let tries_a_retry = std::cell::Cell::new(0);
+        let err_again = engine_from(&engines, root_a.path(), |config| {
+            tries_a_retry.set(tries_a_retry.get() + 1);
+            Engine::new(config)
+        })
+        .expect_err("refusal for root A should be remembered");
+        assert_eq!(err_again.code, "internal");
+        assert_eq!(tries_a_retry.get(), 0);
+
+        // Another data root in the same process is unaffected and gets its own working engine.
+        let engine_b = engine_from(&engines, root_b.path(), Engine::new)
+            .expect("second data root should not reuse the first root's refusal");
+        let _ = Module::new(
+            &engine_b,
+            include_bytes!("../tests/wasm-fixtures/wasm/echo.wasm"),
+        )
+        .expect("second root engine compiles modules");
     }
 }

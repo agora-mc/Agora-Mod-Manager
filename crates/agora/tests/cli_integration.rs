@@ -638,6 +638,10 @@ fn critical_command_flags_remain_in_help() {
         ),
         (&["pack", "remove"][..], &["--allow-broken", "--yes"][..]),
         (&["pack", "detach"][..], &["--allow-broken", "--yes"][..]),
+        (
+            &["plugin", "official", "update"][..],
+            &["--yes", "--file"][..],
+        ),
         (&["mcp", "serve"][..], &["--stdio"][..]),
     ] {
         let mut args = command.to_vec();

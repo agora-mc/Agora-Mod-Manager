@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
@@ -228,11 +229,33 @@ fn lock_table(held: &HeldLocks) -> std::sync::MutexGuard<'_, HashMap<PathBuf, He
 }
 
 // ---------------------------------------------------------------------------
-// Instance-locations holds, per thread (MASTER_SPEC §32.8)
+// Thread lock-order tracking (MASTER_SPEC §32.8)
 // ---------------------------------------------------------------------------
 
-/// The threads that hold instance-locations in this process right now, and how many holds each
-/// has.
+/// Order role for resources whose acquisition order on one thread is enforced at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderRole {
+    /// Ordered chain: `GameActivity` (1) -> `Instance` (2) -> `ProtonPrefix` (3).
+    Ordered(u8),
+    /// Leaf lock: nothing may be acquired while held (`GameUserFiles`, `InstanceLocations`).
+    Leaf,
+}
+
+#[derive(Debug, Clone)]
+struct ThreadHold {
+    id: NonZeroU64,
+    resource: LockResource,
+    lock_name: String,
+}
+
+#[derive(Default)]
+struct ThreadHoldTable {
+    next_id: u64,
+    by_thread: HashMap<ThreadId, Vec<ThreadHold>>,
+    hold_threads: HashMap<NonZeroU64, ThreadId>,
+}
+
+/// The ordered and leaf locks each thread holds in this process right now.
 ///
 /// The lock order is a rule about one operation's locks, and an operation's locks belong to the
 /// thread running it, so the record is per thread — but it cannot be a thread-local or a
@@ -241,34 +264,71 @@ fn lock_table(held: &HeldLocks) -> std::sync::MutexGuard<'_, HashMap<PathBuf, He
 /// second `LockManager` in the same thread would not see the first one's hold. One table for the
 /// process answers for both, keyed by the thread that recorded the hold, which is the thread that
 /// is told about it.
-static LOCATION_HOLDERS: OnceLock<Mutex<HashMap<ThreadId, usize>>> = OnceLock::new();
+static THREAD_HOLDERS: OnceLock<Mutex<ThreadHoldTable>> = OnceLock::new();
 
-fn location_holders() -> std::sync::MutexGuard<'static, HashMap<ThreadId, usize>> {
-    LOCATION_HOLDERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
+fn thread_holders() -> std::sync::MutexGuard<'static, ThreadHoldTable> {
+    THREAD_HOLDERS
+        .get_or_init(|| Mutex::new(ThreadHoldTable::default()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Record that `thread` took instance-locations.
-fn record_location_hold(thread: ThreadId) {
-    *location_holders().entry(thread).or_insert(0) += 1;
+/// Record that `thread` took an ordered or leaf lock, returning its unique hold id.
+fn record_thread_hold(thread: ThreadId, resource: LockResource, lock_name: String) -> NonZeroU64 {
+    let mut table = thread_holders();
+    table.next_id += 1;
+    let id = NonZeroU64::new(table.next_id).expect("hold id is non-zero");
+    table.by_thread.entry(thread).or_default().push(ThreadHold {
+        id,
+        resource,
+        lock_name,
+    });
+    table.hold_threads.insert(id, thread);
+    id
 }
 
-/// Forget one of `thread`'s holds, and the thread with its last one.
-fn forget_location_hold(thread: ThreadId) {
-    let mut holders = location_holders();
-    if let Some(count) = holders.get_mut(&thread) {
-        *count -= 1;
-        if *count == 0 {
-            holders.remove(&thread);
+/// Forget one hold by id, and remove the originating thread entry when its last hold ends.
+fn forget_thread_hold(hold_id: NonZeroU64) {
+    let mut table = thread_holders();
+    if let Some(thread) = table.hold_threads.remove(&hold_id) {
+        if let Some(holds) = table.by_thread.get_mut(&thread) {
+            holds.retain(|hold| hold.id != hold_id);
+            if holds.is_empty() {
+                table.by_thread.remove(&thread);
+            }
         }
     }
 }
 
-/// Whether the calling thread holds instance-locations right now.
-fn thread_holds_locations() -> bool {
-    location_holders().contains_key(&std::thread::current().id())
+/// Return the conflicting held lock if acquiring `asked` on the calling thread violates lock order.
+fn thread_order_conflict(asked: &LockResource) -> Option<(LockResource, String)> {
+    let table = thread_holders();
+    let holds = table.by_thread.get(&std::thread::current().id())?;
+    // Instance-locations first: its rule is the one that refuses in every build.
+    if let Some(leaf) = holds
+        .iter()
+        .find(|hold| matches!(hold.resource, LockResource::InstanceLocations))
+        .or_else(|| {
+            holds
+                .iter()
+                .find(|hold| matches!(hold.resource.order_role(), Some(OrderRole::Leaf)))
+        })
+    {
+        return Some((leaf.resource.clone(), leaf.lock_name.clone()));
+    }
+    let Some(OrderRole::Ordered(asked_rank)) = asked.order_role() else {
+        return None;
+    };
+    holds
+        .iter()
+        .filter_map(|hold| match hold.resource.order_role() {
+            Some(OrderRole::Ordered(held_rank)) if held_rank > asked_rank => {
+                Some((held_rank, hold))
+            }
+            _ => None,
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, hold)| (hold.resource.clone(), hold.lock_name.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -381,9 +441,9 @@ pub struct LockGuard {
     /// For an instance lock: the change to record on release, so another
     /// program showing this instance knows to reload it.
     change: Option<PendingChange>,
-    /// For the instance-locations lock: the thread whose hold this guard is, so the hold ends
-    /// when the guard does, whichever thread drops it.
-    location_holder: Option<ThreadId>,
+    /// For ordered or leaf locks: the hold id recorded against the originating thread, so the
+    /// hold ends when the guard does, whichever thread drops it.
+    thread_hold: Option<NonZeroU64>,
 }
 
 #[derive(Debug)]
@@ -440,8 +500,8 @@ impl Drop for LockGuard {
         }
         // The order rule's hold ends with the guard, wherever the guard is dropped: the thread it
         // is recorded against may be this one and may not.
-        if let Some(thread) = self.location_holder.take() {
-            forget_location_hold(thread);
+        if let Some(hold_id) = self.thread_hold.take() {
+            forget_thread_hold(hold_id);
         }
         // Removing the entry drops the handle, which releases the OS lock.
         lock_table(&self.held).remove(&self.key);
@@ -490,6 +550,26 @@ pub enum LockResource {
 }
 
 impl LockResource {
+    fn order_role(&self) -> Option<OrderRole> {
+        match self {
+            LockResource::GameActivity(_) => Some(OrderRole::Ordered(1)),
+            LockResource::Instance(_) => Some(OrderRole::Ordered(2)),
+            LockResource::ProtonPrefix(_) => Some(OrderRole::Ordered(3)),
+            LockResource::GameUserFiles(_, _) | LockResource::InstanceLocations => {
+                Some(OrderRole::Leaf)
+            }
+            LockResource::RegistryUpdate
+            | LockResource::LoaderInstall
+            | LockResource::JavaMajor(_)
+            | LockResource::Materialization
+            | LockResource::ContentStore
+            | LockResource::PendingGameLaunch
+            | LockResource::PluginInstall
+            | LockResource::Base(_)
+            | LockResource::LocalStateDatabase => None,
+        }
+    }
+
     /// Return the filesystem-safe lock name, validating all inputs.
     ///
     /// Returns `Err` if:
@@ -581,42 +661,55 @@ impl LockManager {
             .map(|state| state.operation.clone())
     }
 
-    /// Refuse to take a lock while this thread holds instance-locations (MASTER_SPEC §32.8).
+    /// Refuse to take a lock that violates the runtime lock order (MASTER_SPEC §32.8):
+    /// - Nothing may be acquired while holding `InstanceLocations` or `GameUserFiles` (leaves).
+    /// - `GameActivity` -> `Instance` -> `ProtonPrefix` must be acquired in order; asking for an
+    ///   earlier lock while holding a later one is refused with `ERR_LOCK_ORDER` naming both locks,
+    ///   and nothing is acquired.
     ///
-    /// The order is an instance or base lock first, then the content-store lock, then
-    /// instance-locations, and nothing at all while instance-locations is held. Every operation
-    /// that took the locks the other way round would let two of them each wait for a lock the
-    /// other holds, and the two answers a pinning scan reads (the live rows and both Recently
-    /// deleted roots) are only trustworthy while nothing can change between them. A wrong order
-    /// is a bug that only shows under load in a real run, so it is refused here with an error that
-    /// names both locks, in every build: a release build must not deadlock where a test build
-    /// panics.
+    /// The check is the *thread's*, not the process's and not one manager's: another thread's
+    /// hold belongs to another operation, while a thread holding a later lock and asking for an
+    /// earlier one is a self-deadlock waiting to happen.
     ///
-    /// The check is the *thread's*, not the process's and not one manager's: another thread
-    /// holding instance-locations is another operation's lock, and a thread that holds it and
-    /// asks for something else is a deadlock waiting for itself.
-    fn refuse_lock_while_holding_locations(
+    /// Only the instance-locations rule refuses in release builds. The chain and the
+    /// `GameUserFiles` leaf refuse in debug and test builds, where the test suites walk every
+    /// path: an instance lock can be held across an `await`, and an async task moves between
+    /// threads, so in a running app another task on the thread its hold was recorded against
+    /// could be refused for a lock it is free to take.
+    fn check_lock_order(
         &self,
         resource: &LockResource,
         operation: &str,
     ) -> Result<(), LockRefusal> {
-        if !thread_holds_locations() {
+        let Some((held_resource, held)) = thread_order_conflict(resource) else {
+            return Ok(());
+        };
+        if !cfg!(debug_assertions) && !matches!(held_resource, LockResource::InstanceLocations) {
             return Ok(());
         }
-        let held = LockResource::InstanceLocations
-            .lock_name()
-            .unwrap_or_else(|_| "instance-locations".into());
         let asked = resource
             .lock_name()
             .unwrap_or_else(|_| format!("{resource:?}"));
-        Err(LockRefusal::Unavailable(LauncherError::Generic {
-            code: "ERR_LOCK_ORDER".into(),
-            message: format!(
+        let message = match held_resource {
+            LockResource::InstanceLocations => format!(
                 "lock order (MASTER_SPEC §32.8): '{operation}' asked for '{asked}' while this \
                  thread holds '{held}'. Take the instance or base lock first, then the content \
                  store, then instance-locations, and take nothing while it is held. Nothing was \
                  acquired."
             ),
+            LockResource::GameUserFiles(_, _) => format!(
+                "lock order: '{operation}' asked for '{asked}' while this thread holds leaf lock \
+                 '{held}'. Nothing may be acquired while holding '{held}'. Nothing was acquired."
+            ),
+            _ => format!(
+                "lock order: '{operation}' asked for '{asked}' while this thread holds '{held}'. \
+                 Acquire locks in order GameActivity -> Instance -> ProtonPrefix (with \
+                 GameUserFiles as a leaf). Nothing was acquired."
+            ),
+        };
+        Err(LockRefusal::Unavailable(LauncherError::Generic {
+            code: "ERR_LOCK_ORDER".into(),
+            message,
         }))
     }
 
@@ -733,6 +826,7 @@ impl LockManager {
         &self,
         mut guard: LockGuard,
         resource: &LockResource,
+        lock_name: &str,
         operation: &str,
     ) -> LockGuard {
         if let LockResource::Instance(instance_id) = resource {
@@ -742,12 +836,13 @@ impl LockManager {
                 operation: operation.to_string(),
             });
         }
-        // A locations hold is recorded against the thread that took it, so every later take on
-        // this thread is refused and no take anywhere is refused because of it.
-        if matches!(resource, LockResource::InstanceLocations) {
+        // Ordered and leaf holds are recorded against the thread that took them, so every later
+        // conflicting take on this thread is refused, and releasing the guard clears the hold
+        // whichever thread drops it.
+        if resource.order_role().is_some() {
             let thread = std::thread::current().id();
-            record_location_hold(thread);
-            guard.location_holder = Some(thread);
+            let hold_id = record_thread_hold(thread, resource.clone(), lock_name.to_string());
+            guard.thread_hold = Some(hold_id);
         }
         guard
     }
@@ -801,7 +896,7 @@ impl LockManager {
         timeout: Duration,
         cancel: Option<&CancellationToken>,
     ) -> Result<LockGuard, LockRefusal> {
-        self.refuse_lock_while_holding_locations(&resource, operation)?;
+        self.check_lock_order(&resource, operation)?;
         let (lock_name, lock_path, key) =
             self.prepare(&resource).map_err(LockRefusal::Unavailable)?;
         let deadline = Instant::now() + timeout;
@@ -815,7 +910,7 @@ impl LockManager {
             }
 
             match self.try_acquire(&resource, &key, &lock_path, operation) {
-                Ok(guard) => return Ok(self.with_change(guard, &resource, operation)),
+                Ok(guard) => return Ok(self.with_change(guard, &resource, &lock_name, operation)),
                 Err(LockError::Contested(meta)) => {
                     let now = Instant::now();
                     if now >= deadline {
@@ -879,7 +974,7 @@ impl LockManager {
         timeout: Duration,
         cancel: Option<&CancellationToken>,
     ) -> Result<LockGuard, LockRefusal> {
-        self.refuse_lock_while_holding_locations(&resource, operation)?;
+        self.check_lock_order(&resource, operation)?;
         let (lock_name, lock_path, key) =
             self.prepare(&resource).map_err(LockRefusal::Unavailable)?;
         let deadline = Instant::now() + timeout;
@@ -893,7 +988,7 @@ impl LockManager {
             }
 
             match self.try_acquire(&resource, &key, &lock_path, operation) {
-                Ok(guard) => return Ok(self.with_change(guard, &resource, operation)),
+                Ok(guard) => return Ok(self.with_change(guard, &resource, &lock_name, operation)),
                 Err(LockError::Contested(meta)) => {
                     let now = Instant::now();
                     if now >= deadline {
@@ -1010,7 +1105,7 @@ impl LockManager {
                     key: key.to_path_buf(),
                     held: Arc::clone(&self.held),
                     change: None,
-                    location_holder: None,
+                    thread_hold: None,
                 })
             }
             Ok(false) => {
@@ -1662,6 +1757,248 @@ mod tests {
         );
 
         drop(guard);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn lock_order_refuses_later_to_earlier_and_leaf_with_nothing_acquired() {
+        let (mgr, dir) = test_manager();
+        let other_mgr = LockManager::new(dir.clone());
+        let game = GameId::new("skyrim").unwrap();
+        let store = StoreId::steam();
+        let prefix = dir.join("prefix");
+
+        let assert_refused = |asked: LockResource, expected_held: &str| {
+            let asked_name = asked.lock_name().unwrap();
+            let lock_file = dir.join(format!("{asked_name}.lock"));
+            let refusal = other_mgr
+                .acquire_with_timeout_typed(asked.clone(), "wrong-order", Duration::ZERO, None)
+                .expect_err("out-of-order lock must be refused");
+            assert!(
+                matches!(refusal, LockRefusal::Unavailable(_)),
+                "expected Unavailable, got {refusal:?}"
+            );
+            let error = refusal.into_launcher_error();
+            assert_eq!(error.code(), "ERR_LOCK_ORDER", "{error}");
+            let message = error.to_string();
+            assert!(
+                message.contains(expected_held) && message.contains(&asked_name),
+                "refusal must name both '{expected_held}' and '{asked_name}': {message}"
+            );
+            assert!(
+                mgr.current_operation(&asked).is_none(),
+                "refusal must acquire nothing for {asked_name}"
+            );
+            assert!(
+                !lock_file.exists(),
+                "refusal must not create {}",
+                lock_file.display()
+            );
+        };
+
+        // Holding Instance refuses GameActivity.
+        let inst = mgr
+            .acquire(LockResource::Instance("inst-held".into()), "inst")
+            .unwrap();
+        assert_refused(
+            LockResource::GameActivity(GameId::new("skyrim-a").unwrap()),
+            "instance-inst-held",
+        );
+        drop(inst);
+
+        // Holding ProtonPrefix refuses Instance and GameActivity.
+        let proton_resource = LockResource::ProtonPrefix(prefix.clone());
+        let proton_name = proton_resource.lock_name().unwrap();
+        let proton = mgr.acquire(proton_resource, "proton").unwrap();
+        assert_refused(
+            LockResource::Instance("inst-from-proton".into()),
+            &proton_name,
+        );
+        assert_refused(
+            LockResource::GameActivity(GameId::new("skyrim-b").unwrap()),
+            &proton_name,
+        );
+        drop(proton);
+
+        // Holding GameUserFiles refuses everything (including earlier locks, ContentStore,
+        // InstanceLocations, and another GameUserFiles).
+        let user_files_res = LockResource::GameUserFiles(game.clone(), store.clone());
+        let user_files_name = user_files_res.lock_name().unwrap();
+        let user_files = mgr.acquire(user_files_res, "user-files").unwrap();
+        for asked in [
+            LockResource::GameActivity(GameId::new("skyrim-c").unwrap()),
+            LockResource::Instance("inst-from-uf".into()),
+            LockResource::ProtonPrefix(dir.join("prefix-from-uf")),
+            LockResource::ContentStore,
+            LockResource::InstanceLocations,
+            LockResource::GameUserFiles(game, StoreId::gog()),
+        ] {
+            assert_refused(asked, &user_files_name);
+        }
+        drop(user_files);
+
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn lock_order_refusal_applies_to_async_acquire() {
+        let (mgr, dir) = test_manager();
+        let game = GameId::new("skyrim").unwrap();
+        let _inst = mgr
+            .acquire(LockResource::Instance("inst".into()), "inst")
+            .unwrap();
+        let refusal = mgr
+            .acquire_with_timeout_async_typed(
+                LockResource::GameActivity(game),
+                "async-wrong-order",
+                Duration::ZERO,
+                None,
+            )
+            .await
+            .expect_err("async acquire must refuse out-of-order lock");
+        let error = refusal.into_launcher_error();
+        assert_eq!(error.code(), "ERR_LOCK_ORDER", "{error}");
+        assert!(
+            !dir.join("game-activity-skyrim.lock").exists(),
+            "async refusal must create nothing"
+        );
+        drop(_inst);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn lock_order_allows_valid_chain_and_retaking_same_rank() {
+        let (mgr, dir) = test_manager();
+        let game = GameId::new("skyrim").unwrap();
+        let other_game = GameId::new("oblivion").unwrap();
+        let prefix = dir.join("prefix-a");
+        let other_prefix = dir.join("prefix-b");
+
+        // Full allowed chain: GameActivity -> Instance -> ProtonPrefix -> GameUserFiles.
+        let g = mgr
+            .acquire(LockResource::GameActivity(game.clone()), "act")
+            .unwrap();
+        let g2 = mgr
+            .acquire(LockResource::GameActivity(other_game), "act-2")
+            .unwrap();
+        let i = mgr
+            .acquire(LockResource::Instance("inst-a".into()), "inst-a")
+            .unwrap();
+        let i2 = mgr
+            .acquire(LockResource::Instance("inst-b".into()), "inst-b")
+            .unwrap();
+        let p = mgr
+            .acquire(LockResource::ProtonPrefix(prefix.clone()), "pfx-a")
+            .unwrap();
+        let p2 = mgr
+            .acquire(LockResource::ProtonPrefix(other_prefix), "pfx-b")
+            .unwrap();
+        let u = mgr
+            .acquire(
+                LockResource::GameUserFiles(game.clone(), StoreId::steam()),
+                "uf",
+            )
+            .unwrap();
+
+        drop(u);
+        drop(p2);
+        drop(p);
+        drop(i2);
+        drop(i);
+        drop(g2);
+        drop(g);
+
+        // Re-taking the exact same held lock at GameActivity / Instance / ProtonPrefix hits the
+        // existing non-reentrant ERR_LOCK_TIMEOUT rather than ERR_LOCK_ORDER.
+        for resource in [
+            LockResource::GameActivity(game),
+            LockResource::Instance("inst-same".into()),
+            LockResource::ProtonPrefix(prefix),
+        ] {
+            let held = mgr.acquire(resource.clone(), "outer").unwrap();
+            let err = mgr
+                .acquire_with_timeout(resource, "inner", Duration::from_millis(20), None)
+                .expect_err("same lock is not re-entrant");
+            assert_eq!(err.code(), "ERR_LOCK_TIMEOUT", "{err}");
+            drop(held);
+        }
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn lock_order_guard_moved_and_dropped_on_another_thread_leaves_no_stale_hold() {
+        let (mgr, dir) = test_manager();
+        let game = GameId::new("skyrim").unwrap();
+
+        // Thread 1 takes Instance, sends guard to Thread 2.
+        let inst = mgr
+            .acquire(LockResource::Instance("inst".into()), "inst")
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (t2_checked_tx, t2_checked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mgr_t2 = mgr.clone();
+        let game_t2 = game.clone();
+        let t2 = std::thread::spawn(move || {
+            let moved_guard = rx.recv().unwrap();
+            // Another thread's hold does not block Thread 2 from taking GameActivity.
+            let act = mgr_t2
+                .acquire(LockResource::GameActivity(game_t2), "t2-act")
+                .expect("hold belongs to originating thread, not T2");
+            drop(act);
+            t2_checked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            // Dropped on Thread 2!
+            drop(moved_guard);
+        });
+        tx.send(inst).unwrap();
+        t2_checked_rx.recv().unwrap();
+
+        // While Thread 2 holds the guard taken on Thread 1, Thread 1's hold is still active.
+        let err = mgr
+            .acquire_with_timeout(
+                LockResource::GameActivity(game.clone()),
+                "t1-while-held",
+                Duration::ZERO,
+                None,
+            )
+            .expect_err("originating thread hold remains active until guard drops");
+        assert_eq!(err.code(), "ERR_LOCK_ORDER", "{err}");
+
+        // Once Thread 2 drops the guard, Thread 1 has no stale hold left.
+        release_tx.send(()).unwrap();
+        t2.join().unwrap();
+
+        let act = mgr
+            .acquire(LockResource::GameActivity(game.clone()), "t1-after-drop")
+            .expect("dropping guard on another thread must clear originating thread hold");
+        drop(act);
+
+        // Out-of-order drop on the same thread: GameActivity -> Instance, drop GameActivity first,
+        // Instance must still block GameActivity until Instance itself drops.
+        let g = mgr
+            .acquire(LockResource::GameActivity(game.clone()), "g")
+            .unwrap();
+        let i = mgr
+            .acquire(LockResource::Instance("inst".into()), "i")
+            .unwrap();
+        drop(g);
+        let err = mgr
+            .acquire_with_timeout(
+                LockResource::GameActivity(game.clone()),
+                "after-dropping-earlier",
+                Duration::ZERO,
+                None,
+            )
+            .expect_err("remaining Instance hold must still refuse GameActivity");
+        assert_eq!(err.code(), "ERR_LOCK_ORDER", "{err}");
+        drop(i);
+        let g = mgr
+            .acquire(LockResource::GameActivity(game), "after-all-dropped")
+            .unwrap();
+        drop(g);
+
         cleanup(&dir);
     }
 }
