@@ -2694,24 +2694,42 @@ pub fn mo2_run_profiles(
                 )
                 .map_err(|e| ImportError::Other(e.to_string()))?;
 
+                // Each local-save profile's loadout folder, Proton prefix included, is reported
+                // whether or not the saves are copied, as the separate path reports it: without
+                // `--copy-saves` the player needs it to copy them by hand. Only a copy may fail
+                // the import; finding the folder just for the report is best effort.
                 let mut per_profile_external: HashMap<String, Vec<PathBuf>> = HashMap::new();
-                if base.copy_saves {
-                    let store = game_ini::store_of(ctx, &instance_id)?;
-                    if let Some(rule) = game_saves::rule_for(&definition, &store) {
+                let mut per_profile_folder: HashMap<String, PathBuf> = HashMap::new();
+                let store = if base.copy_saves {
+                    Some(game_ini::store_of(ctx, &instance_id)?)
+                } else {
+                    game_ini::store_of(ctx, &instance_id).ok()
+                };
+                if let Some(store) = &store {
+                    if let Some(rule) = game_saves::rule_for(&definition, store) {
                         for (profile, profile_plan) in profiles.iter().zip(multi.plans.iter()) {
                             if !profile_plan.saves.local {
+                                continue;
+                            }
+                            let folder = game_saves::own_folder_for_instance(
+                                ctx,
+                                &instance_id,
+                                rule,
+                                store,
+                                Some(profile),
+                            );
+                            let folder = match folder {
+                                Ok(folder) => folder,
+                                Err(error) if base.copy_saves => return Err(error.into()),
+                                Err(_) => continue,
+                            };
+                            per_profile_folder.insert(profile.clone(), folder.clone());
+                            if !base.copy_saves {
                                 continue;
                             }
                             let Some(from) = &profile_plan.saves.from else {
                                 continue;
                             };
-                            let folder = game_saves::own_folder_for_instance(
-                                ctx,
-                                &instance_id,
-                                rule,
-                                &store,
-                                Some(profile),
-                            )?;
                             let before = copied_saves_all.len();
                             copy_mo2_saves(ctx, from, &folder, &mut copied_saves_all)?;
                             per_profile_external
@@ -2722,15 +2740,19 @@ pub fn mo2_run_profiles(
 
                 let outcomes = profiles
                     .iter()
-                    .map(|profile| Mo2ProfileOutcome {
+                    .zip(multi.plans.iter())
+                    .map(|(profile, profile_plan)| Mo2ProfileOutcome {
                         profile: profile.clone(),
                         instance_id: Some(instance_id.clone()),
                         error: None,
                         external_files_written: per_profile_external
                             .remove(profile)
                             .unwrap_or_default(),
-                        saves_folder: None,
-                        manual_saves_from: None,
+                        saves_folder: per_profile_folder.remove(profile),
+                        manual_saves_from: Mo2ProfileOutcome::manual_saves_source(
+                            &profile_plan.saves,
+                            base.copy_saves,
+                        ),
                     })
                     .collect();
 

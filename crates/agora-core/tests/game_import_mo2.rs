@@ -1020,6 +1020,30 @@ fn proton_copy_saves_uses_the_instance_folder_in_single_and_separate_imports() {
         Some(f.setup.join("profiles/Test Profile/saves").as_path())
     );
     assert!(!folder.exists());
+
+    // Merged without --copy-saves reports each loadout's Proton folder and where to copy from,
+    // as separate does (review 2026-12-09: merged reported neither).
+    let merged_manual = game_import::mo2_run_profiles(
+        &f.ctx,
+        &f.inventory,
+        &request(&f, Some("Proton merged manual"), false),
+        &["Test Profile".into()],
+        Grouping::Merged,
+        RunOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let outcome = &merged_manual.profiles[0];
+    let folder = outcome
+        .saves_folder
+        .as_ref()
+        .expect("merged reports the loadout's save folder");
+    assert!(folder.starts_with(&documents), "{}", folder.display());
+    assert_eq!(
+        outcome.manual_saves_from.as_deref(),
+        Some(f.setup.join("profiles/Test Profile/saves").as_path())
+    );
+    assert!(outcome.external_files_written.is_empty());
     assert!(f.ctx.test_seams.proton_prefix_hits() > 0);
 }
 

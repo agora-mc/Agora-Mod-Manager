@@ -387,13 +387,14 @@ unsafe fn write_listing(
                 // completely, return the fixed fields and as much of FileName as fits with
                 // STATUS_BUFFER_OVERFLOW.
                 // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile
-                listing.returned_any = true;
                 let iosb = iosb as *mut usize;
                 if out_bytes.len() < fixed_len {
+                    // Nothing is returned, so the caller's retry is still the first call.
                     *iosb = STATUS_INFO_LENGTH_MISMATCH as u32 as usize;
                     *iosb.add(1) = 0;
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
+                listing.returned_any = true;
                 let copy_len = fixed_len + ((out_bytes.len() - fixed_len) & !1);
                 out_bytes[..copy_len].copy_from_slice(&entry[..copy_len]);
                 *iosb = STATUS_BUFFER_OVERFLOW as u32 as usize;
@@ -516,6 +517,47 @@ mod tests {
         };
         assert_eq!(status, STATUS_BUFFER_OVERFLOW);
         assert_eq!(iosb[0], STATUS_BUFFER_OVERFLOW as u32 as usize);
+        assert_eq!(iosb[1], out.len());
+        assert_eq!(&out[..], &entry[..out.len()]);
+    }
+
+    /// A first call whose buffer cannot hold even the fixed fields returns nothing, so the retry
+    /// with a bigger (still too small) buffer is still the first call that returns an entry.
+    #[test]
+    fn a_retry_after_a_buffer_below_the_fixed_fields_still_gets_the_partial_first_entry() {
+        let entry = make_both_dir_entry("very_long_save_name.ess");
+        let (_, name_at) = name_offsets(3).unwrap();
+        let mut listing = Listing {
+            class: 3,
+            entries: vec![entry.clone()],
+            cursor: 0,
+            returned_any: false,
+        };
+        let mut iosb = [0usize; 2];
+        let mut tiny = vec![0u8; name_at - 1];
+        let status = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                tiny.as_mut_ptr() as *mut c_void,
+                tiny.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status, STATUS_INFO_LENGTH_MISMATCH);
+        assert_eq!(iosb[1], 0);
+
+        let mut out = vec![0u8; name_at + 16];
+        let status = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status, STATUS_BUFFER_OVERFLOW);
         assert_eq!(iosb[1], out.len());
         assert_eq!(&out[..], &entry[..out.len()]);
     }
