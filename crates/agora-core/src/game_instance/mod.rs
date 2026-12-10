@@ -1160,7 +1160,13 @@ fn proton_prefix_with_store(
     id: &str,
     session_store: Option<&StoreId>,
 ) -> Result<Option<PathBuf>, InstanceError> {
-    if !cfg!(target_os = "linux") || session_store.is_some_and(|store| *store != StoreId::steam()) {
+    if session_store.is_some_and(|store| *store != StoreId::steam()) {
+        return Ok(None);
+    }
+    if let Some(prefix) = ctx.test_seams.proton_prefix() {
+        return Ok(Some(prefix));
+    }
+    if !cfg!(target_os = "linux") {
         return Ok(None);
     }
     // A Steam launch that ran in a prefix the player set in the launch options: that is where the
@@ -1248,6 +1254,26 @@ fn resolve_proton_prefix(
     };
     crate::game_discovery::steam::proton_prefix_checked(&location, &product)
         .map_err(InstanceError::Other)
+}
+
+/// Resolve the prefix for a new instance before its base and manifest are written.
+pub(crate) fn proton_prefix_for_install(
+    ctx: &Ctx,
+    location: &Path,
+    install_id: &str,
+    store: &StoreId,
+) -> Result<Option<PathBuf>, InstanceError> {
+    if *store != StoreId::steam() {
+        return Ok(None);
+    }
+    if let Some(prefix) = ctx.test_seams.proton_prefix() {
+        return Ok(Some(prefix));
+    }
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let product = install_id.strip_prefix("steam:").map(str::to_owned);
+    resolve_proton_prefix(ctx, location.to_path_buf(), product, store)
 }
 
 /// Delete a generic game instance, moving its folder to Recently deleted so it can be restored.

@@ -42,6 +42,9 @@ pub(crate) enum ImportCmd {
         /// Copy the profile's saves into the instance's own save folder under Documents.
         #[arg(long)]
         copy_saves: bool,
+        /// Proceed even if a destination reports too little free space.
+        #[arg(long)]
+        allow_low_space: bool,
         /// Import onto this install (an id from `agora games list`) instead of the one at the
         /// setup's gamePath. For a setup whose game folder moved, or a game installed elsewhere.
         #[arg(long, value_name = "INSTALL_ID")]
@@ -201,6 +204,7 @@ pub(crate) fn run_games_import(
             name,
             dry_run,
             copy_saves,
+            allow_low_space,
             install,
         } => {
             if suggest {
@@ -254,7 +258,10 @@ pub(crate) fn run_games_import(
                     &request,
                     &chosen,
                     grouping,
-                    RunOptions::default(),
+                    RunOptions {
+                        mo2_allow_low_space: allow_low_space,
+                        ..RunOptions::default()
+                    },
                     &|p: ImportProgress| {
                         if !json && p.phase == ImportPhase::Storing && p.current_mod.is_none() {
                             eprintln!(
@@ -309,7 +316,10 @@ pub(crate) fn run_games_import(
                 ctx,
                 &inventory,
                 &request,
-                RunOptions::default(),
+                RunOptions {
+                    mo2_allow_low_space: allow_low_space,
+                    ..RunOptions::default()
+                },
                 &|p: ImportProgress| {
                     // One line per stored mod: the report that a mod is done carries no mod name.
                     if !json && p.phase == ImportPhase::Storing && p.current_mod.is_none() {
@@ -597,7 +607,7 @@ fn print_mo2_multi_plan(plan: &agora_core::game_import::Mo2MultiPlan) {
     );
     println!("  profiles: {}", plan.profiles.join(", "));
     println!(
-        "  brings in {} of content; {} free on the content store's drive ({})",
+        "  {} to copy across all destinations, {} free on the content store's drive ({})",
         agora_core::game_tool_swap::human_bytes(plan.bytes),
         free_space_text(plan.free_bytes),
         if plan.fits {
@@ -691,6 +701,22 @@ fn print_profile_outcomes(outcomes: &[agora_core::game_import::Mo2ProfileOutcome
     for outcome in outcomes {
         if let Some(error) = &outcome.error {
             eprintln!("Profile '{}' failed: {error}", outcome.profile);
+        }
+        if let Some(folder) = &outcome.saves_folder {
+            if let Some(source) = &outcome.manual_saves_from {
+                println!(
+                    "To copy saves for '{}' by hand, copy the files in {} into {}.",
+                    outcome.profile,
+                    source.display(),
+                    folder.display()
+                );
+            } else {
+                println!(
+                    "Save folder for '{}' is {}.",
+                    outcome.profile,
+                    folder.display()
+                );
+            }
         }
         if !outcome.external_files_written.is_empty() {
             println!(

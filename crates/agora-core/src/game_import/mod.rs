@@ -1252,6 +1252,74 @@ fn saves_entries(from: &Path) -> Result<Vec<std::fs::DirEntry>, ImportError> {
         .collect()
 }
 
+fn copy_mo2_save_bytes(ctx: &Ctx, source: &Path, target: &Path) -> std::io::Result<u64> {
+    if ctx.test_seams.write_fault_fires(source) {
+        use std::io::Read;
+        let mut source = std::fs::File::open(source)?.take(1);
+        let mut target = std::fs::File::create(target)?;
+        std::io::copy(&mut source, &mut target)?;
+        return Err(std::io::Error::other("injected save write failure"));
+    }
+    std::fs::copy(source, target)
+}
+
+fn copy_mo2_saves(
+    ctx: &Ctx,
+    from: &Path,
+    folder: &Path,
+    written: &mut Vec<PathBuf>,
+) -> Result<(usize, usize), ImportError> {
+    let before = written.len();
+    let mut skipped = 0;
+    for entry in saves_entries(from)? {
+        let path = entry.path();
+        let meta = entry
+            .metadata()
+            .map_err(|error| saves_unreadable(&path, &error))?;
+        if !meta.is_file() || content_store::is_reparse_point_or_symlink(&path) {
+            continue;
+        }
+        std::fs::create_dir_all(folder)?;
+        let dest = folder.join(entry.file_name());
+        match dest.symlink_metadata() {
+            Ok(_) => {
+                skipped += 1;
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let staged = tempfile::NamedTempFile::new_in(folder)?;
+        copy_mo2_save_bytes(ctx, &path, staged.path()).map_err(|error| {
+            ImportError::Other(format!(
+                "{} could not be copied to {}: {error}",
+                path.display(),
+                dest.display()
+            ))
+        })?;
+        match staged.persist_noclobber(&dest) {
+            Ok(_) => written.push(dest),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => skipped += 1,
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    Ok((written.len() - before, skipped))
+}
+
+fn with_external_files(error: ImportError, files: &[PathBuf]) -> ImportError {
+    if files.is_empty() {
+        return error;
+    }
+    let paths: Vec<_> = files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    ImportError::Other(format!(
+        "{error}. Save files written outside the instance: {}",
+        paths.join(", ")
+    ))
+}
+
 /// The instance an earlier import of this setup and profile made, if there is one.
 fn find_import(ctx: &Ctx, ini_path: &Path, profile: &str) -> Result<Option<String>, ImportError> {
     find_import_of_kind(ctx, "mo2", ini_path, profile)
@@ -1347,10 +1415,12 @@ pub struct ImportProgress {
     pub bytes_total: u64,
 }
 
-/// Test hooks: stop after storing this many mods, as an interruption would.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOptions {
+    /// Test hook: stop after storing this many mods, as an interruption would.
     pub stop_after_mods: Option<usize>,
+    /// Proceed with an MO2 import even when a destination reports too little space.
+    pub mo2_allow_low_space: bool,
 }
 
 /// Remove the instance an import failed to set up, and return the error to report: `cause` itself
@@ -1403,16 +1473,132 @@ impl<E: Into<ImportError>> From<E> for Box<RunInnerError> {
     }
 }
 
-fn single_copy_bytes(plan: &Mo2Plan, copy_saves: bool) -> u64 {
-    let saves = if copy_saves && plan.saves.local && plan.saves.from.is_some() {
-        plan.saves.bytes
-    } else {
-        0
-    };
-    plan.bytes.saturating_add(saves)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopySpace {
+    folder: PathBuf,
+    bytes: u64,
+    free: Option<u64>,
 }
 
-fn multi_copy_bytes(plans: &[Mo2Plan], grouping: profiles::Grouping, copy_saves: bool) -> u64 {
+impl CopySpace {
+    fn fits(&self) -> bool {
+        self.free.is_some_and(|free| self.bytes <= free)
+    }
+
+    fn problem(&self) -> String {
+        match self.free {
+            Some(free) => format!(
+                "the import needs {} on {}, with {} free",
+                crate::game_tool_swap::human_bytes(self.bytes),
+                self.folder.display(),
+                crate::game_tool_swap::human_bytes(free),
+            ),
+            None => format!(
+                "Agora could not tell how much space was free on {}",
+                self.folder.display()
+            ),
+        }
+    }
+}
+
+fn require_copy_space(space: &[CopySpace], allow_unknown: bool) -> Result<(), ImportError> {
+    for (index, volume) in space.iter().enumerate() {
+        if !volume.fits() && (!allow_unknown || volume.free.is_some()) {
+            if let (0, Some(free)) = (index, volume.free) {
+                return Err(ImportError::NotEnoughSpace {
+                    needed: volume.bytes,
+                    free,
+                });
+            }
+            return Err(ImportError::Other(volume.problem()));
+        }
+    }
+    Ok(())
+}
+
+fn add_copy_space(ctx: &Ctx, volumes: &mut Vec<CopySpace>, folder: PathBuf, bytes: u64) {
+    if let Some(volume) = volumes.iter_mut().find(|volume| {
+        volume.folder == folder || same_copy_volume(&ctx.test_seams, &volume.folder, &folder)
+    }) {
+        volume.bytes = volume.bytes.saturating_add(bytes);
+    } else {
+        volumes.push(CopySpace {
+            folder,
+            bytes,
+            free: None,
+        });
+    }
+}
+
+fn read_copy_space(ctx: &Ctx, volumes: &mut [CopySpace]) {
+    for volume in volumes {
+        volume.free = crate::game_tool_swap::available_bytes(&ctx.test_seams, &volume.folder)
+            .or_else(|| {
+                let existing = volume.folder.ancestors().find(|path| path.is_dir())?;
+                fs2::available_space(existing).ok()
+            });
+    }
+}
+
+#[cfg(unix)]
+fn same_copy_volume(_seams: &crate::test_seams::TestSeams, a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |path: &Path| {
+        path.ancestors()
+            .find_map(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.dev())
+    };
+    dev(a).zip(dev(b)).is_some_and(|(a, b)| a == b)
+}
+
+#[cfg(not(unix))]
+fn same_copy_volume(seams: &crate::test_seams::TestSeams, a: &Path, b: &Path) -> bool {
+    crate::game_tool_swap::same_volume(seams, a, b)
+}
+
+fn mo2_copy_space(
+    ctx: &Ctx,
+    plans: &[Mo2Plan],
+    content_bytes: u64,
+    copy_saves: bool,
+) -> Result<Vec<CopySpace>, ImportError> {
+    let mut volumes = vec![CopySpace {
+        folder: ctx.paths.content_root(),
+        bytes: content_bytes,
+        free: None,
+    }];
+    if copy_saves {
+        for plan in plans
+            .iter()
+            .filter(|plan| plan.saves.local && plan.saves.bytes > 0)
+        {
+            let store =
+                StoreId::new(&plan.store).map_err(|error| ImportError::Other(error.to_string()))?;
+            let rule = ctx
+                .games
+                .game(&plan.game)
+                .and_then(|def| game_saves::rule_for(def, &store))
+                .ok_or_else(|| {
+                    ImportError::Other(format!(
+                        "could not resolve a save destination for {}",
+                        plan.profile
+                    ))
+                })?;
+            let folder = game_saves::own_folder_for_import(
+                ctx,
+                rule,
+                &store,
+                &plan.install_location,
+                &plan.install_id,
+            )?;
+            add_copy_space(ctx, &mut volumes, folder, plan.saves.bytes);
+        }
+    }
+    read_copy_space(ctx, &mut volumes);
+    Ok(volumes)
+}
+
+fn multi_content_bytes(plans: &[Mo2Plan], grouping: profiles::Grouping) -> u64 {
     // Separate mode invokes single-profile import per profile, storing every listed mod (enabled
     // or disabled) into the deduplicated content store. Merged mode stores only the union of
     // enabled mods across the chosen profiles (MASTER_SPEC §26.10).
@@ -1446,18 +1632,7 @@ fn multi_copy_bytes(plans: &[Mo2Plan], grouping: profiles::Grouping, copy_saves:
             rest_once.saturating_add(generated_per_instance)
         }
     };
-    let saves_bytes = if copy_saves {
-        plans
-            .iter()
-            .filter(|plan| plan.saves.local && plan.saves.from.is_some())
-            .map(|plan| plan.saves.bytes)
-            .fold(0u64, u64::saturating_add)
-    } else {
-        0
-    };
-    mods_bytes
-        .saturating_add(overwrite_bytes)
-        .saturating_add(saves_bytes)
+    mods_bytes.saturating_add(overwrite_bytes)
 }
 
 /// Run an import: store the bytes, make the instance, and set it up from the profile. The plan is
@@ -1471,7 +1646,7 @@ pub fn run(
 ) -> Result<Mo2RunReport, ImportError> {
     run_inner(ctx, inventory, request, options, progress, false, true)
         .map(|detail| detail.report)
-        .map_err(|err| err.error)
+        .map_err(|err| with_external_files(err.error, &err.external_files_written))
 }
 
 fn run_inner(
@@ -1487,13 +1662,14 @@ fn run_inner(
         .map_err(|error| -> Box<RunInnerError> { ImportError::Other(error.to_string()).into() })?;
     let plan = plan(ctx, inventory, request)?;
     if check_space {
-        let needed = single_copy_bytes(&plan, request.copy_saves);
-        if let Some(free) =
-            crate::game_tool_swap::available_bytes(&ctx.test_seams, &ctx.paths.content_root())
-        {
-            if needed > free {
-                return Err(ImportError::NotEnoughSpace { needed, free }.into());
-            }
+        let space = mo2_copy_space(
+            ctx,
+            std::slice::from_ref(&plan),
+            plan.bytes,
+            request.copy_saves,
+        )?;
+        if !options.mo2_allow_low_space {
+            require_copy_space(&space, true)?;
         }
     }
     let install = inventory
@@ -1783,42 +1959,29 @@ fn run_inner(
 
         // 7. Saves: the choice is `own`. Copying into Documents needs the flag.
         if plan.saves.local {
-            game_saves::set_choice_inner(
+            let folder = game_saves::set_choice_inner(
                 ctx,
                 &instance_id,
                 &def,
                 SavesChoice::Own,
                 request.copy_saves,
                 None,
-            )?;
-            let rule = game_saves::rule_for(&def, &install.discovered.store).cloned();
-            if let Some(rule) = rule {
-                let folder = game_saves::own_folder(&rule, &instance_id)?;
-                report.saves_folder = Some(folder.clone());
-                if request.copy_saves {
-                    if let Some(from) = &plan.saves.from {
-                        for entry in saves_entries(from)? {
-                            if !entry.path().is_file() {
-                                continue;
-                            }
-                            let dest = folder.join(entry.file_name());
-                            if dest.exists() {
-                                report.saves_skipped_existing += 1;
-                                continue;
-                            }
-                            std::fs::copy(entry.path(), &dest)?;
-                            external_files_written.push(dest);
-                            report.saves_copied += 1;
-                        }
-                    }
-                } else if plan.saves.files > 0 {
-                    report.next_steps.push(format!(
+            )?
+            .in_use
+            .path;
+            report.saves_folder = Some(folder.clone());
+            if request.copy_saves {
+                if let Some(from) = &plan.saves.from {
+                    (report.saves_copied, report.saves_skipped_existing) =
+                        copy_mo2_saves(ctx, from, &folder, &mut external_files_written)?;
+                }
+            } else if plan.saves.files > 0 {
+                report.next_steps.push(format!(
                     "Agora did not copy {} save file(s) (saves go under Documents, which needs --copy-saves). To copy them by hand, copy the files in {} into {}",
                     plan.saves.files,
                     plan.saves.from.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
                     folder.display()
                 ));
-                }
             }
         }
 
@@ -2027,6 +2190,8 @@ pub struct Mo2MultiPlan {
     pub fits: bool,
     pub suggestion: profiles::Suggestion,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    copy_space: Vec<CopySpace>,
 }
 
 pub fn mo2_plan_profiles(
@@ -2048,18 +2213,23 @@ pub fn mo2_plan_profiles(
         };
         plans.push(plan(ctx, inventory, &request)?);
     }
-    let bytes = multi_copy_bytes(&plans, grouping, base.copy_saves);
-    let free_bytes =
-        crate::game_tool_swap::available_bytes(&ctx.test_seams, &ctx.paths.content_root());
-    let fits = free_bytes.is_none_or(|free| bytes <= free);
+    let copy_space = mo2_copy_space(
+        ctx,
+        &plans,
+        multi_content_bytes(&plans, grouping),
+        base.copy_saves,
+    )?;
+    let bytes = copy_space
+        .iter()
+        .map(|volume| volume.bytes)
+        .fold(0, u64::saturating_add);
+    let free_bytes = copy_space[0].free;
+    let space_check = require_copy_space(&copy_space, true);
+    let fits = space_check.is_ok();
     let suggestion = profiles::suggest_grouping(&sets);
     let mut warnings = Vec::new();
-    if !fits {
-        warnings.push(format!(
-            "the choice needs {} but only {} is free on the content store's drive",
-            crate::game_tool_swap::human_bytes(bytes),
-            crate::game_tool_swap::human_bytes(free_bytes.unwrap_or(0))
-        ));
+    if let Err(error) = space_check {
+        warnings.push(error.to_string());
     }
     if suggestion.groups.len() > 1 {
         warnings.push(suggestion.note.clone());
@@ -2073,6 +2243,7 @@ pub fn mo2_plan_profiles(
         fits,
         suggestion,
         warnings,
+        copy_space,
     })
 }
 
@@ -2090,8 +2261,19 @@ pub struct Mo2ProfileOutcome {
     /// kept even when a later step failed so nothing is silently forgotten.
     #[serde(default)]
     pub external_files_written: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saves_folder: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_saves_from: Option<PathBuf>,
 }
 
+impl Mo2ProfileOutcome {
+    fn manual_saves_source(plan: &SavesPlan, copy_saves: bool) -> Option<PathBuf> {
+        plan.from
+            .clone()
+            .filter(|_| !copy_saves && plan.local && plan.files > 0)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Mo2MultiReport {
     pub plan: Mo2MultiPlan,
@@ -2332,11 +2514,8 @@ pub fn mo2_run_profiles(
     progress: &dyn Fn(ImportProgress),
 ) -> Result<Mo2MultiReport, ImportError> {
     let multi = mo2_plan_profiles(ctx, inventory, base, profiles, grouping)?;
-    if !multi.fits {
-        return Err(ImportError::NotEnoughSpace {
-            needed: multi.bytes,
-            free: multi.free_bytes.unwrap_or(0),
-        });
+    if !options.mo2_allow_low_space {
+        require_copy_space(&multi.copy_space, true)?;
     }
     match grouping {
         profiles::Grouping::Separate => {
@@ -2364,6 +2543,11 @@ pub fn mo2_run_profiles(
                             instance_id: report.instance_id,
                             error: None,
                             external_files_written: report.external_files_written,
+                            saves_folder: report.saves_folder,
+                            manual_saves_from: Mo2ProfileOutcome::manual_saves_source(
+                                &report.plan.saves,
+                                request.copy_saves,
+                            ),
                         });
                     }
                     Err(err) => {
@@ -2372,6 +2556,8 @@ pub fn mo2_run_profiles(
                             instance_id: None,
                             error: Some(err.error.to_string()),
                             external_files_written: err.external_files_written,
+                            saves_folder: None,
+                            manual_saves_from: None,
                         });
                     }
                 }
@@ -2515,30 +2701,10 @@ pub fn mo2_run_profiles(
                                 &store,
                                 Some(profile),
                             )?;
-                            let entries = saves_entries(from)?;
-                            let mut created_dir = false;
-                            let written = per_profile_external.entry(profile.clone()).or_default();
-                            for entry in entries {
-                                let path = entry.path();
-                                let meta = std::fs::symlink_metadata(&path)
-                                    .map_err(|e| saves_unreadable(&path, &e))?;
-                                if content_store::is_reparse_point_or_symlink(&path)
-                                    || !meta.is_file()
-                                {
-                                    continue;
-                                }
-                                if !created_dir {
-                                    std::fs::create_dir_all(&folder)?;
-                                    created_dir = true;
-                                }
-                                let dest = folder.join(entry.file_name());
-                                if dest.exists() {
-                                    continue;
-                                }
-                                std::fs::copy(&path, &dest)?;
-                                written.push(dest.clone());
-                                copied_saves_all.push(dest);
-                            }
+                            let before = copied_saves_all.len();
+                            copy_mo2_saves(ctx, from, &folder, &mut copied_saves_all)?;
+                            per_profile_external
+                                .insert(profile.clone(), copied_saves_all[before..].to_vec());
                         }
                     }
                 }
@@ -2552,6 +2718,8 @@ pub fn mo2_run_profiles(
                         external_files_written: per_profile_external
                             .remove(profile)
                             .unwrap_or_default(),
+                        saves_folder: None,
+                        manual_saves_from: None,
                     })
                     .collect();
 
@@ -2566,18 +2734,7 @@ pub fn mo2_run_profiles(
                     profiles: outcomes,
                 }),
                 Err(error) => {
-                    let error = if copied_saves_all.is_empty() {
-                        error
-                    } else {
-                        let listed: Vec<String> = copied_saves_all
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect();
-                        ImportError::Other(format!(
-                            "{error} (files already copied outside the instance were left untouched: {})",
-                            listed.join(", ")
-                        ))
-                    };
+                    let error = with_external_files(error, &copied_saves_all);
                     Err(abandon_half_made_instance(ctx, &instance_id, error))
                 }
             }

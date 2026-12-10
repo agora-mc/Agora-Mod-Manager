@@ -241,6 +241,8 @@ export interface MultiRunDto {
     instance_id: string | null;
     error?: string;
     external_files_written: string[];
+    saves_folder?: string;
+    manual_saves_from?: string;
   }[];
   warnings?: string[];
 }
@@ -269,6 +271,7 @@ export interface Mo2MultiRequest {
   name: string | null;
   dryRun: boolean;
   copySaves: boolean;
+  allowLowSpace?: boolean;
   install: string | null;
 }
 

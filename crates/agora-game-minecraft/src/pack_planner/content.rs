@@ -14,6 +14,7 @@ pub(super) struct Present {
     pub(super) path: String,
     pub(super) entry: InstalledMod,
     identity: ContentIdentity,
+    untracked: bool,
 }
 
 #[derive(Default)]
@@ -182,7 +183,16 @@ impl Planner<'_> {
                 .live
                 .push(entry.clone());
         }
-        for path in live.iter().map(|entry| &entry.path) {
+        let untracked: BTreeSet<_> = live
+            .iter()
+            .filter(|entry| entry.untracked)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        for path in live
+            .iter()
+            .filter(|entry| !entry.untracked)
+            .map(|entry| &entry.path)
+        {
             self.plan.files.remove(path);
         }
         self.plan
@@ -213,6 +223,15 @@ impl Planner<'_> {
             } else if group.wanted.is_empty() {
                 removable.extend(group.live.iter().cloned());
             }
+            if self.choices.versions.contains_key(identity) {
+                for live in group.live.iter().filter(|entry| entry.untracked) {
+                    if self.plan.displace.get(&live.entry.sha256)
+                        == Some(&FileSource::Live(live.path.clone()))
+                    {
+                        self.plan.files.remove(&live.path);
+                    }
+                }
+            }
         }
         self.plan.overrides_for_remaining(&groups);
         let mut entries: Vec<_> = selected
@@ -242,6 +261,7 @@ impl Planner<'_> {
         {
             by_path.entry(path.clone()).or_default();
         }
+        let mut untracked_entries = BTreeSet::new();
         for (path, items) in by_path {
             let Some(Selected { mut entry, source }) = self.choose_path(&path, items)? else {
                 continue;
@@ -251,6 +271,9 @@ impl Planner<'_> {
             entry.filename = logical.rsplit('/').next().unwrap_or_default().into();
             self.observe(&path);
             self.observe(&self.content_path(&logical, !entry.enabled));
+            if matches!(&source, FileSource::Live(source) if untracked.contains(source.as_str())) {
+                untracked_entries.insert(entry_path(&entry));
+            }
             let file = DesiredFile {
                 sha256: entry.sha256.clone(),
                 source,
@@ -260,6 +283,10 @@ impl Planner<'_> {
         }
         self.plan.entries.sort_by_key(entry_path);
         self.check_dependencies(&self.plan.entries.clone());
+        // A player-owned JAR that stayed in place need not become a manifest entry.
+        self.plan
+            .entries
+            .retain(|entry| !untracked_entries.contains(&entry_path(entry)));
         Ok(())
     }
 
@@ -410,7 +437,17 @@ impl Planner<'_> {
             let path = self.logical_spelling(&want.path);
             candidates.entry(path).or_insert(want);
         }
-        let paths: BTreeSet<_> = tracked.keys().chain(candidates.keys()).cloned().collect();
+        let paths: BTreeSet<_> = tracked
+            .keys()
+            .chain(candidates.keys())
+            .chain(
+                self.current
+                    .inventory
+                    .keys()
+                    .filter(|path| is_enabled_jar(path)),
+            )
+            .cloned()
+            .collect();
         let mut present = Vec::new();
         for path in paths {
             let regular = self.observe(&path).map(str::to_owned);
@@ -422,6 +459,7 @@ impl Planner<'_> {
                 _ => continue,
             };
             let logical = logical_path(&path);
+            let untracked = !tracked.contains_key(logical) && !candidates.contains_key(logical);
             let (mut entry, identity) = if let Some(entry) = tracked.get(logical) {
                 let identity = content_identity(entry);
                 if same_hash(&hash, &entry.sha256) {
@@ -434,8 +472,7 @@ impl Planner<'_> {
                     actual.update_pinned = entry.update_pinned;
                     (actual, identity)
                 }
-            } else {
-                let want = candidates[logical];
+            } else if let Some(want) = candidates.get(logical) {
                 if same_hash(&hash, &want.entry.sha256) {
                     (want.entry.clone(), want.identity.clone())
                 } else if old
@@ -451,6 +488,10 @@ impl Planner<'_> {
                     let identity = content_identity(&entry);
                     (entry, identity)
                 }
+            } else {
+                let entry = bare_entry(&path, &hash);
+                let identity = content_identity(&entry);
+                (entry, identity)
             };
             entry.enabled = !is_disabled(&path);
             entry.sha256.make_ascii_lowercase();
@@ -458,6 +499,7 @@ impl Planner<'_> {
                 path,
                 entry,
                 identity,
+                untracked,
             });
         }
         present
@@ -579,10 +621,13 @@ impl Planner<'_> {
         let live = group
             .live
             .iter()
-            .find(|live| {
-                previous_override
-                    .as_ref()
-                    .is_some_and(|record| override_matches(record, &live.entry))
+            .find(|live| live.untracked)
+            .or_else(|| {
+                group.live.iter().find(|live| {
+                    previous_override
+                        .as_ref()
+                        .is_some_and(|record| override_matches(record, &live.entry))
+                })
             })
             .or_else(|| {
                 group.live.iter().find(|live| {
@@ -604,7 +649,8 @@ impl Planner<'_> {
                     .contains(&content_identity(&live.entry).record_key())
             })
             || live.is_some_and(|live| {
-                !old_owns && !live.entry.pack_managed && !live.entry.installed_as_dependency
+                live.untracked
+                    || !old_owns && !live.entry.pack_managed && !live.entry.installed_as_dependency
             });
         // An installed file no member ships is the instance's, whoever put it
         // there: a dependency-installed mod is still a mod decision against the
@@ -768,7 +814,9 @@ impl Planner<'_> {
             {
                 reason = Some(VersionReason::ModifiedVsRemoved);
             }
-        } else if let Some(hash) = &override_hash {
+        } else if let Some(hash) = override_hash.as_ref().filter(|hash| {
+            live.is_none_or(|live| !live.untracked || same_hash(&live.entry.sha256, hash))
+        }) {
             default = Some(hash.clone());
             if (transition.incoming.is_some() || removed_deployed_version)
                 && options.iter().any(|option| option.as_ref() != Some(hash))

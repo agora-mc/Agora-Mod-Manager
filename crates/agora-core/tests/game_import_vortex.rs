@@ -753,6 +753,87 @@ fn copy_saves_copies_the_profiles_saves_and_inis() {
     assert!(folder.join("Save1.ess").is_file());
 }
 
+#[test]
+fn proton_copy_saves_uses_the_instance_folder_in_single_and_separate_imports() {
+    use agora_core::game_import::profiles::Grouping;
+    use agora_core::game_saves;
+
+    let f = fixture();
+    let prefix = f._tmp.path().join("pfx");
+    let documents = prefix.join("drive_c/users/steamuser/Documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    f.ctx.test_seams.set_proton_prefix(prefix);
+    let def = skyrim_like();
+    let rule = game_saves::rule_for(&def, &StoreId::steam()).unwrap();
+
+    let mut req = request(&f, Some("Proton single"));
+    req.copy_saves = true;
+    let single = vortex::run(&f.ctx, &f.inventory, &req, Default::default(), &|_| {}).unwrap();
+    let id = single.instance_id.as_deref().unwrap();
+    let folder = game_saves::in_use_folder(&f.ctx, id, &def).unwrap();
+    assert!(folder.starts_with(&documents));
+    assert_eq!(single.saves_folder.as_ref(), Some(&folder));
+    assert_eq!(
+        std::fs::read(folder.join("Save1.ess")).unwrap(),
+        b"SAVE ONE"
+    );
+    assert!(!game_saves::own_folder(rule, id).unwrap().exists());
+
+    req.name = Some("Proton separate".into());
+    let separate = vortex::run_profiles(
+        &f.ctx,
+        &f.inventory,
+        &req,
+        &["Main".into()],
+        Grouping::Separate,
+        Default::default(),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(separate.instances.len(), 1, "{:?}", separate.profiles);
+    let id = &separate.instances[0];
+    let folder = game_saves::in_use_folder(&f.ctx, id, &def).unwrap();
+    let save = folder.join("Save1.ess");
+    assert!(folder.starts_with(&documents));
+    assert_eq!(separate.profiles[0].saves_folder.as_ref(), Some(&folder));
+    assert!(separate.profiles[0].external_files_written.contains(&save));
+    assert_eq!(std::fs::read(save).unwrap(), b"SAVE ONE");
+    assert!(!game_saves::own_folder(rule, id).unwrap().exists());
+
+    req.name = Some("Proton manual".into());
+    req.copy_saves = false;
+    let manual = vortex::run(&f.ctx, &f.inventory, &req, Default::default(), &|_| {}).unwrap();
+    let id = manual.instance_id.as_deref().unwrap();
+    let folder = game_saves::in_use_folder(&f.ctx, id, &def).unwrap();
+    assert!(folder.starts_with(&documents));
+    assert_eq!(manual.saves_folder.as_ref(), Some(&folder));
+    assert!(manual
+        .next_steps
+        .iter()
+        .any(|step| step.ends_with(&*folder.to_string_lossy())));
+    assert!(!folder.exists());
+
+    req.name = Some("Proton separate manual".into());
+    let batch_manual = vortex::run_profiles(
+        &f.ctx,
+        &f.inventory,
+        &req,
+        &["Main".into()],
+        Grouping::Separate,
+        Default::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let folder = game_saves::in_use_folder(&f.ctx, &batch_manual.instances[0], &def).unwrap();
+    let outcome = &batch_manual.profiles[0];
+    assert!(folder.starts_with(&documents));
+    assert_eq!(outcome.saves_folder.as_ref(), Some(&folder));
+    let source = game_saves::shared_folder(rule).unwrap().join("p1");
+    assert_eq!(outcome.manual_saves_from.as_ref(), Some(&source));
+    assert!(!folder.exists());
+    assert!(f.ctx.test_seams.proton_prefix_hits() > 0);
+}
+
 // ---------------------------------------------------------------------------
 // A Cyberpunk-shaped game: its default deploy target is the game root, not `Data`, and a
 // manifest entry's `target` is the subfolder Vortex placed the file in.

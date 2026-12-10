@@ -980,7 +980,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         },
         {
           title: 'Bring a Mod Organizer 2 setup',
-          body: 'On the game\'s Instances page, Import instances lists the Mod Organizer 2 setups on this computer. Choose a setup and a profile, use Preview the import to see what will happen, then confirm with Import profile. It becomes a new instance, and your Mod Organizer 2 setup is only read, not changed.',
+          body: 'On the game\'s Instances page, Import instances lists the Mod Organizer 2 setups on this computer. Choose a setup and a profile, use Preview the import to see what will happen, then confirm with Import profile. Agora creates a new instance and only reads the Mod Organizer 2 setup. With Copy saves enabled, Agora copies saves into the folder the instance uses. If you leave Copy saves off, the report gives you the paths for a manual copy. You can also choose to proceed despite a low-space estimate.',
         },
         {
           title: 'Bring a Vortex setup',

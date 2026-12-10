@@ -106,6 +106,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
   const [profile, setProfile] = useState('');
   const [instanceName, setInstanceName] = useState('');
   const [copySaves, setCopySaves] = useState(false);
+  const [allowLowSpace, setAllowLowSpace] = useState(false);
   // The default for this game, applied to every setup the user chooses.
   const [copySavesDefault, setCopySavesDefault] = useState(false);
   const [plan, setPlan] = useState<PlanState>({ status: 'idle' });
@@ -161,6 +162,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
     setProfile(setup.profiles[0] ?? '');
     setInstanceName('');
     setCopySaves(copySavesDefault);
+    setAllowLowSpace(false);
     setPlan({ status: 'idle' });
     setRun({ status: 'idle' });
     setInstallChoice(null);
@@ -191,6 +193,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
     profile,
     name: instanceName.trim() === '' ? null : instanceName.trim(),
     copySaves,
+    allowLowSpace,
     dryRun,
     install: onto,
   });
@@ -433,6 +436,15 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
                 />
               </div>
 
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={allowLowSpace}
+                  onChange={(event) => setAllowLowSpace(event.target.checked)}
+                />
+                Import even if a destination reports too little free space
+              </label>
+
               <div>
                 <Button
                   onClick={() => void previewImport()}
@@ -444,6 +456,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
               </div>
 
               <MultiProfilesSection
+                allowLowSpace={allowLowSpace}
                 profiles={chosen.profiles.map((name) => ({ name }))}
                 onSuggest={() => suggestMo2Profiles(chosen.iniPath)}
                 onPlan={async (profiles, mode) => {
@@ -467,6 +480,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
                     name: null,
                     dryRun: false,
                     copySaves,
+                    allowLowSpace,
                     install,
                   });
                   if (reply.kind !== 'run') throw new Error('The import did not return a report.');

@@ -176,6 +176,8 @@ pub struct Mo2ImportRequest {
     /// The new instance's name. Needed only to import the same setup and profile again.
     pub name: Option<String>,
     pub copy_saves: bool,
+    #[serde(default)]
+    pub allow_low_space: bool,
     pub dry_run: bool,
     /// The install to import onto, by id, when the setup's own game folder is not one Agora
     /// found. `None` uses the install at the setup's gamePath.
@@ -313,7 +315,10 @@ pub async fn games_import_mo2(
             &ctx,
             &inventory,
             &core_request,
-            RunOptions::default(),
+            RunOptions {
+                mo2_allow_low_space: request.allow_low_space,
+                ..RunOptions::default()
+            },
             &|progress: ImportProgress| {
                 let payload = ImportProgressDto {
                     phase: phase_name(progress.phase),
@@ -949,6 +954,8 @@ pub struct Mo2MultiRequest {
     #[serde(default)]
     pub copy_saves: bool,
     #[serde(default)]
+    pub allow_low_space: bool,
+    #[serde(default)]
     pub install: Option<String>,
 }
 
@@ -1012,14 +1019,17 @@ pub async fn games_import_mo2_multi(
             &core_request,
             &request.profiles,
             grouping,
-            RunOptions::default(),
+            RunOptions {
+                mo2_allow_low_space: request.allow_low_space,
+                ..RunOptions::default()
+            },
             &|_| {},
         )
         .map_err(import_failed)?;
         Ok(MultiImportReply::Run(Box::new(MultiRunDto {
             instances: report.instances,
             loadouts: report.loadouts,
-            profiles: Vec::new(),
+            profiles: report.profiles,
             warnings: Vec::new(),
         })))
     })

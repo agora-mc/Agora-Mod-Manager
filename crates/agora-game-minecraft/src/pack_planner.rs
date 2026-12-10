@@ -972,6 +972,12 @@ pub(crate) fn entry_for_artifact(path: &str, hash: &str) -> InstalledMod {
     content::bare_entry(path, hash)
 }
 
+pub(crate) fn is_enabled_jar(path: &str) -> bool {
+    !is_disabled(path)
+        && fold_path_case(path).starts_with("mods/")
+        && content::is_content_path(path)
+}
+
 fn same_hash(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }

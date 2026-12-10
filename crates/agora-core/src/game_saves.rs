@@ -301,6 +301,19 @@ pub fn own_folder_for_instance(
     own_folder_in(rule, instance_id, scope, prefix.as_deref())
 }
 
+/// Resolve the destination volume before an import has allocated an instance ID.
+pub(crate) fn own_folder_for_import(
+    ctx: &Ctx,
+    rule: &SaveLocationRule,
+    store: &StoreId,
+    install_location: &Path,
+    install_id: &str,
+) -> Result<PathBuf, SavesError> {
+    let prefix = game_instance::proton_prefix_for_install(ctx, install_location, install_id, store)
+        .map_err(|error| SavesError::Other(error.to_string()))?;
+    own_folder_in(rule, "agora-import-preview", None, prefix.as_deref())
+}
+
 fn own_folder_in(
     rule: &SaveLocationRule,
     instance_id: &str,

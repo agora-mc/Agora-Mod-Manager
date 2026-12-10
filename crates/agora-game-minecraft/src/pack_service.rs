@@ -1719,6 +1719,30 @@ impl Capture {
             }
         }
         paths.extend(displaced_paths(dir)?);
+        let mut directory_names = BTreeMap::new();
+        if let Some(mods) = installed_spelling(dir, "mods", &mut directory_names)? {
+            let folder = dir.join(&mods);
+            if folder.is_dir() && !helpers::unsafe_filesystem_entry(&folder) {
+                let children = fs::read_dir(&folder)
+                    .map_err(|e| error(format!("Cannot list {}: {e}", folder.display())))?;
+                for child in children {
+                    let child = child.map_err(|e| error(e.to_string()))?;
+                    if let Ok(name) = child.file_name().into_string() {
+                        let path = format!("{mods}/{name}");
+                        if pack_planner::is_enabled_jar(&path)
+                            && strict(&path).is_ok()
+                            && child
+                                .file_type()
+                                .map_err(|e| error(e.to_string()))?
+                                .is_file()
+                            && !helpers::unsafe_filesystem_entry(&child.path())
+                        {
+                            paths.insert(path);
+                        }
+                    }
+                }
+            }
+        }
         let mut projected = BTreeMap::new();
         if let Some(migration) = migration {
             for (path, source) in migration
@@ -1737,7 +1761,6 @@ impl Capture {
             }
         }
         let mut inventory = BTreeMap::new();
-        let mut directory_names = BTreeMap::new();
         let mut metadata = BTreeMap::new();
         for requested in paths {
             let (path, source, hash) =
@@ -2174,6 +2197,11 @@ fn apply_desired(
         .keys()
         .filter(|path| !desired.contains_key(*path))
         .collect();
+    if removals.iter().any(|path| {
+        pack_planner::is_enabled_jar(path) && !plan.fingerprint.paths.contains_key(*path)
+    }) {
+        return Err(stale_review().into());
+    }
     let writes: Vec<_> = desired
         .iter()
         .filter(|(path, file)| current.inventory.get(*path) != Some(&file.sha256))
