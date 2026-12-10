@@ -756,6 +756,7 @@ fn an_interrupted_import_finishes_on_rerun() {
         &request(&f, None, false),
         RunOptions {
             stop_after_mods: Some(1),
+            ..Default::default()
         },
         &|_| {},
     )
@@ -930,6 +931,145 @@ fn saves_are_copied_only_with_the_flag_and_never_moved() {
         b"SAVE ONE",
         "the profile's saves are copied, not moved"
     );
+}
+
+#[test]
+fn proton_copy_saves_uses_the_instance_folder_in_single_and_separate_imports() {
+    use game_import::profiles::Grouping;
+
+    let f = fixture();
+    let prefix = f._tmp.path().join("pfx");
+    let documents = prefix.join("drive_c/users/steamuser/Documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    f.ctx.test_seams.set_proton_prefix(prefix);
+    let rule = game_saves::rule_for(&f.def, &StoreId::steam()).unwrap();
+
+    let single = game_import::run(
+        &f.ctx,
+        &f.inventory,
+        &request(&f, Some("Proton single"), true),
+        RunOptions::default(),
+        &|_| {},
+    )
+    .expect("single MO2 import must copy into the Proton folder it configured");
+    let id = single.instance_id.as_deref().unwrap();
+    let folder = game_saves::in_use_folder(&f.ctx, id, &f.def).unwrap();
+    assert!(folder.starts_with(&documents));
+    assert_eq!(single.saves_folder.as_ref(), Some(&folder));
+    assert_eq!(
+        std::fs::read(folder.join("Save1.ess")).unwrap(),
+        b"SAVE ONE"
+    );
+    assert!(!game_saves::own_folder(rule, id).unwrap().exists());
+
+    let separate = game_import::mo2_run_profiles(
+        &f.ctx,
+        &f.inventory,
+        &request(&f, Some("Proton separate"), true),
+        &["Test Profile".into()],
+        Grouping::Separate,
+        RunOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(separate.instances.len(), 1, "{:?}", separate.profiles);
+    let id = &separate.instances[0];
+    let folder = game_saves::in_use_folder(&f.ctx, id, &f.def).unwrap();
+    let save = folder.join("Save1.ess");
+    assert!(folder.starts_with(&documents));
+    assert_eq!(separate.profiles[0].saves_folder.as_ref(), Some(&folder));
+    assert!(separate.profiles[0].external_files_written.contains(&save));
+    assert_eq!(std::fs::read(save).unwrap(), b"SAVE ONE");
+    assert!(!game_saves::own_folder(rule, id).unwrap().exists());
+
+    let manual = game_import::run(
+        &f.ctx,
+        &f.inventory,
+        &request(&f, Some("Proton manual"), false),
+        RunOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let id = manual.instance_id.as_deref().unwrap();
+    let folder = game_saves::in_use_folder(&f.ctx, id, &f.def).unwrap();
+    assert!(folder.starts_with(&documents));
+    assert_eq!(manual.saves_folder.as_ref(), Some(&folder));
+    assert!(manual
+        .next_steps
+        .iter()
+        .any(|step| step.ends_with(&*folder.to_string_lossy())));
+    assert!(!folder.exists());
+
+    let batch_manual = game_import::mo2_run_profiles(
+        &f.ctx,
+        &f.inventory,
+        &request(&f, Some("Proton separate manual"), false),
+        &["Test Profile".into()],
+        Grouping::Separate,
+        RunOptions::default(),
+        &|_| {},
+    )
+    .unwrap();
+    let folder = game_saves::in_use_folder(&f.ctx, &batch_manual.instances[0], &f.def).unwrap();
+    let outcome = &batch_manual.profiles[0];
+    assert!(folder.starts_with(&documents));
+    assert_eq!(outcome.saves_folder.as_ref(), Some(&folder));
+    assert_eq!(
+        outcome.manual_saves_from.as_deref(),
+        Some(f.setup.join("profiles/Test Profile/saves").as_path())
+    );
+    assert!(!folder.exists());
+    assert!(f.ctx.test_seams.proton_prefix_hits() > 0);
+}
+
+#[test]
+fn failure_on_second_save_leaves_only_the_first_and_reports_it() {
+    let f = fixture();
+    let rule = game_saves::rule_for(&f.def, &StoreId::steam()).unwrap();
+    let save_root = game_saves::shared_folder(rule).unwrap().join("Agora");
+    let source_folder = f.setup.join("profiles/Test Profile/saves");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    f.ctx.test_seams.set_write_fault_hook(Some(Arc::new({
+        let seen = Arc::clone(&seen);
+        move |path| {
+            if path.parent() != Some(source_folder.as_path()) {
+                return false;
+            }
+            let mut seen = seen.lock().unwrap();
+            seen.push(path.file_name().unwrap().to_owned());
+            seen.len() == 2
+        }
+    })));
+    let req = request(&f, Some("Second save fails"), true);
+
+    let error = game_import::run(&f.ctx, &f.inventory, &req, RunOptions::default(), &|_| {})
+        .expect_err("the second save write must fail");
+    f.ctx.test_seams.clear_write_fault_hook();
+    assert_eq!(f.ctx.test_seams.write_fault_hits(), 1);
+    let folder = std::fs::read_dir(save_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let seen = seen.lock().unwrap();
+    let completed = folder.join(&seen[0]);
+    let failed = folder.join(&seen[1]);
+
+    assert!(completed.is_file());
+    assert!(
+        !failed.exists(),
+        "a failed save was published at {}",
+        failed.display()
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    assert!(
+        error.to_string().contains(&*completed.to_string_lossy()),
+        "{error}"
+    );
+    let retry = game_import::run(&f.ctx, &f.inventory, &req, RunOptions::default(), &|_| {})
+        .expect("the same import can be retried");
+    assert_eq!(retry.saves_copied, 2);
 }
 
 /// Two mods with identical bytes share one content item: the second is reported as a duplicate and
@@ -2198,6 +2338,88 @@ fn f1f_space_preflight_matches_exact_copies_in_merged_and_separate_modes() {
         !stored_names.iter().any(|n| n == "HugeDisabled"),
         "merged execution must not store mods disabled in every chosen profile: {stored_names:?}"
     );
+}
+
+#[test]
+fn mo2_does_not_charge_saves_to_a_full_content_volume() {
+    check_separate_save_volume(true);
+}
+
+#[test]
+fn mo2_refuses_a_full_save_volume_even_when_content_fits() {
+    check_separate_save_volume(false);
+}
+
+fn check_separate_save_volume(saves_fit: bool) {
+    use game_import::profiles::Grouping;
+
+    let f = fixture();
+    let req = request(&f, Some("Separate volumes"), true);
+    let plan = game_import::plan(&f.ctx, &f.inventory, &req).unwrap();
+    assert!(plan.saves.bytes > 0);
+    let content_folder = f.ctx.paths.content_root();
+    let save_root = f._user_data.path().join("documents");
+    let content_free = if saves_fit { plan.bytes } else { u64::MAX };
+    let save_free = if saves_fit { plan.saves.bytes } else { 0 };
+    f.ctx
+        .test_seams
+        .set_volume_seam(Some(agora_core::game_tool_swap::VolumeSeam {
+            same_volume: Some(false),
+            free_bytes: None,
+        }));
+    let queried = Arc::new(Mutex::new(Vec::new()));
+    f.ctx.test_seams.set_volume_free_space(Arc::new({
+        let queried = Arc::clone(&queried);
+        let save_root = save_root.clone();
+        move |path| {
+            queried.lock().unwrap().push(path.to_path_buf());
+            if path == content_folder {
+                Some(content_free)
+            } else if path.starts_with(&save_root) {
+                Some(save_free)
+            } else {
+                None
+            }
+        }
+    }));
+
+    let result = game_import::run(&f.ctx, &f.inventory, &req, RunOptions::default(), &|_| {});
+    assert_eq!(result.is_ok(), saves_fit, "{result:?}");
+    let names = ["Test Profile".into()];
+    for grouping in [Grouping::Separate, Grouping::Merged] {
+        let batch =
+            game_import::mo2_plan_profiles(&f.ctx, &f.inventory, &req, &names, grouping).unwrap();
+        assert_eq!(batch.fits, saves_fit, "{batch:?}");
+        assert_eq!(batch.free_bytes, Some(content_free));
+    }
+    assert!(queried
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path.starts_with(&save_root)));
+    assert!(f.ctx.test_seams.volume_hits() > 0);
+    if !saves_fit {
+        let options = RunOptions {
+            mo2_allow_low_space: true,
+            ..RunOptions::default()
+        };
+        let report = game_import::run(&f.ctx, &f.inventory, &req, options, &|_| {}).unwrap();
+        assert_eq!(report.saves_copied, plan.saves.files);
+        let batch = game_import::mo2_run_profiles(
+            &f.ctx,
+            &f.inventory,
+            &req,
+            &names,
+            Grouping::Separate,
+            options,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            batch.profiles[0].external_files_written.len(),
+            plan.saves.files
+        );
+    }
 }
 
 #[test]

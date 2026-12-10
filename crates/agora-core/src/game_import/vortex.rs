@@ -40,7 +40,8 @@ use agora_game_api::{fold_path_case, BaseReference, GameDefinition, GameId, RelP
 
 use super::vortex_store::{self, VortexStore};
 use super::{
-    abandon_half_made_instance, find_import_of_kind, mo2, ImportError, ImportPhase, ImportProgress,
+    abandon_half_made_instance, add_copy_space, find_import_of_kind, mo2, read_copy_space,
+    require_copy_space, with_external_files, CopySpace, ImportError, ImportPhase, ImportProgress,
     IniPlan, PluginLinePlan, PluginPlan, Problem, RunOptions, SavesPlan,
 };
 use crate::content_store::{self, ContentSource, VortexProvenance};
@@ -1394,7 +1395,7 @@ pub fn plan(
         request.copy_saves,
         super::profiles::Grouping::Separate,
     )?;
-    require_copy_space(&space)?;
+    require_copy_space(&space, false)?;
     content_store::ensure_room_for_declared(&ctx.paths.content_root(), space[0].bytes)?;
     Ok(plan)
 }
@@ -2989,28 +2990,30 @@ fn run_planned(
         }
 
         // The profile's own saves: the instance uses its own, and --copy-saves copies the files.
-        if plan.saves.local {
-            if let Some(rule) = crate::game_saves::rule_for(&def, &install.discovered.store) {
-                crate::game_saves::set_choice_inner(
-                    ctx,
-                    &instance_id,
-                    &def,
-                    SavesChoice::Own,
-                    request.copy_saves,
-                    None,
+        if plan.saves.local
+            && crate::game_saves::rule_for(&def, &install.discovered.store).is_some()
+        {
+            let folder = crate::game_saves::set_choice_inner(
+                ctx,
+                &instance_id,
+                &def,
+                SavesChoice::Own,
+                request.copy_saves,
+                None,
+            )?
+            .in_use
+            .path;
+            report.saves_folder = Some(folder.clone());
+            if request.copy_saves {
+                let (copied, skipped) = copy_save_files(
+                    &plan.save_files,
+                    &folder,
+                    &mut report.external_files_written,
                 )?;
-                let folder = crate::game_saves::own_folder(rule, &instance_id)?;
-                report.saves_folder = Some(folder.clone());
-                if request.copy_saves {
-                    let (copied, skipped) = copy_save_files(
-                        &plan.save_files,
-                        &folder,
-                        &mut report.external_files_written,
-                    )?;
-                    report.saves_copied = copied;
-                    report.saves_skipped_existing = skipped;
-                } else if plan.saves.files > 0 {
-                    report.next_steps.push(format!(
+                report.saves_copied = copied;
+                report.saves_skipped_existing = skipped;
+            } else if plan.saves.files > 0 {
+                report.next_steps.push(format!(
                         "Agora did not copy {} save file(s) (they are under Documents, which needs --copy-saves). To copy them by hand, copy the files in {} into {}",
                         plan.saves.files,
                         plan.saves
@@ -3020,7 +3023,6 @@ fn run_planned(
                             .unwrap_or_default(),
                         folder.display()
                     ));
-                }
             }
         }
         Ok(())
@@ -3192,49 +3194,6 @@ pub fn plan_profiles(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CopySpace {
-    folder: PathBuf,
-    bytes: u64,
-    free: Option<u64>,
-}
-
-impl CopySpace {
-    fn fits(&self) -> bool {
-        self.free.is_some_and(|free| self.bytes <= free)
-    }
-
-    fn problem(&self) -> String {
-        match self.free {
-            Some(free) => format!(
-                "the import needs {} on {}, with {} free",
-                crate::game_tool_swap::human_bytes(self.bytes),
-                self.folder.display(),
-                crate::game_tool_swap::human_bytes(free),
-            ),
-            None => format!(
-                "Agora could not tell how much space was free on {}",
-                self.folder.display()
-            ),
-        }
-    }
-}
-
-fn require_copy_space(space: &[CopySpace]) -> Result<(), ImportError> {
-    for (index, volume) in space.iter().enumerate() {
-        if !volume.fits() {
-            if let (0, Some(free)) = (index, volume.free) {
-                return Err(ImportError::NotEnoughSpace {
-                    needed: volume.bytes,
-                    free,
-                });
-            }
-            return Err(ImportError::Other(volume.problem()));
-        }
-    }
-    Ok(())
-}
-
 fn copy_space(
     ctx: &Ctx,
     plans: &[VortexPlan],
@@ -3281,46 +3240,18 @@ fn copy_space(
                         plan.profile
                     ))
                 })?;
-            // The instance id is allocated later. Only the destination volume is needed here.
-            let folder = crate::game_saves::own_folder(rule, "agora-import-preview")?;
-            if let Some(volume) = volumes.iter_mut().find(|volume| {
-                volume.folder == folder
-                    || same_copy_volume(&ctx.test_seams, &volume.folder, &folder)
-            }) {
-                volume.bytes = volume.bytes.saturating_add(plan.saves.bytes);
-            } else {
-                volumes.push(CopySpace {
-                    folder,
-                    bytes: plan.saves.bytes,
-                    free: None,
-                });
-            }
+            let folder = crate::game_saves::own_folder_for_import(
+                ctx,
+                rule,
+                &plan.store_id,
+                &plan.install_location,
+                &plan.install_id,
+            )?;
+            add_copy_space(ctx, &mut volumes, folder, plan.saves.bytes);
         }
     }
-    for volume in &mut volumes {
-        volume.free = crate::game_tool_swap::available_bytes(&ctx.test_seams, &volume.folder)
-            .or_else(|| {
-                let existing = volume.folder.ancestors().find(|path| path.is_dir())?;
-                fs2::available_space(existing).ok()
-            });
-    }
+    read_copy_space(ctx, &mut volumes);
     Ok(volumes)
-}
-
-#[cfg(unix)]
-fn same_copy_volume(_seams: &crate::test_seams::TestSeams, a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let dev = |path: &Path| {
-        path.ancestors()
-            .find_map(|path| std::fs::metadata(path).ok())
-            .map(|meta| meta.dev())
-    };
-    dev(a).zip(dev(b)).is_some_and(|(a, b)| a == b)
-}
-
-#[cfg(not(unix))]
-fn same_copy_volume(seams: &crate::test_seams::TestSeams, a: &Path, b: &Path) -> bool {
-    crate::game_tool_swap::same_volume(seams, a, b)
 }
 
 /// What one profile's saves did.
@@ -3447,20 +3378,6 @@ fn copy_save_files(
         }
     }
     Ok((copied, skipped))
-}
-
-fn with_external_files(error: ImportError, files: &[PathBuf]) -> ImportError {
-    if files.is_empty() {
-        return error;
-    }
-    let paths: Vec<_> = files
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
-    ImportError::Other(format!(
-        "{error}. Save files written outside the instance: {}",
-        paths.join(", ")
-    ))
 }
 
 /// One profile's state on the merged instance. Its own INIs and plugin list are the profile's;
@@ -3611,7 +3528,7 @@ pub fn run_profiles(
     progress: &dyn Fn(ImportProgress),
 ) -> Result<MultiProfileReport, ImportError> {
     let plan = plan_profiles(ctx, inventory, base, profiles, grouping)?;
-    require_copy_space(&plan.copy_space)?;
+    require_copy_space(&plan.copy_space, false)?;
     let mut mod_to_item = HashMap::new();
     match grouping {
         super::profiles::Grouping::Separate => {
@@ -3652,6 +3569,11 @@ pub fn run_profiles(
                                 .interrupted
                                 .then(|| "stopped before creating the instance".into()),
                             external_files_written: report.external_files_written,
+                            saves_folder: report.saves_folder,
+                            manual_saves_from: super::Mo2ProfileOutcome::manual_saves_source(
+                                &report.plan.saves,
+                                request.copy_saves,
+                            ),
                         });
                     }
                     Err(error) => outcomes.push(super::Mo2ProfileOutcome {
@@ -3659,6 +3581,8 @@ pub fn run_profiles(
                         instance_id: None,
                         error: Some(error.error.to_string()),
                         external_files_written: error.external_files_written,
+                        saves_folder: None,
+                        manual_saves_from: None,
                     }),
                 }
             }
@@ -3710,6 +3634,8 @@ pub fn run_profiles(
                     instance_id: Some(instance_id.clone()),
                     error: None,
                     external_files_written: Vec::new(),
+                    saves_folder: None,
+                    manual_saves_from: None,
                 })
                 .collect();
             let merged = (|| -> Result<(Vec<String>, Vec<ProfileSavesReport>), ImportError> {

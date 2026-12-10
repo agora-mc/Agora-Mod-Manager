@@ -548,7 +548,10 @@ pub fn same_volume(seams: &crate::test_seams::TestSeams, a: &Path, b: &Path) -> 
 /// The free bytes available to this user on the volume of `path`, or `None` when they cannot be read.
 #[cfg(windows)]
 pub fn available_bytes(seams: &crate::test_seams::TestSeams, path: &Path) -> Option<u64> {
-    if let Some(free) = seams.volume_seam().free_bytes {
+    if let Some(free) = seams
+        .volume_free_space(path)
+        .or_else(|| seams.volume_seam().free_bytes)
+    {
         return Some(free);
     }
     use std::os::windows::ffi::OsStrExt;
@@ -574,7 +577,9 @@ pub fn available_bytes(seams: &crate::test_seams::TestSeams, path: &Path) -> Opt
 
 #[cfg(not(windows))]
 pub fn available_bytes(seams: &crate::test_seams::TestSeams, path: &Path) -> Option<u64> {
-    seams.volume_seam().free_bytes.filter(|_| path.exists())
+    seams
+        .volume_free_space(path)
+        .or_else(|| seams.volume_seam().free_bytes.filter(|_| path.exists()))
 }
 
 /// Bytes in words for a message: "12.4 GB", "830 MB", "512 bytes".

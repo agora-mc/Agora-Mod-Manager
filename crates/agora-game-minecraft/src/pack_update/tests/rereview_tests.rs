@@ -9,6 +9,10 @@ use crate::pack_service::{PackOperation, PackService};
 const CONFIG: &str = "config/merged.toml";
 
 fn fabric_jar(id: &str, depends_on: Option<&str>) -> Vec<u8> {
+    fabric_jar_version(id, "1.0.0", depends_on)
+}
+
+fn fabric_jar_version(id: &str, version: &str, depends_on: Option<&str>) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -18,7 +22,7 @@ fn fabric_jar(id: &str, depends_on: Option<&str>) -> Vec<u8> {
         let mut meta = serde_json::json!({
             "schemaVersion": 1,
             "id": id,
-            "version": "1.0.0",
+            "version": version,
         });
         if let Some(dep) = depends_on {
             meta["depends"] = serde_json::json!({ dep: "*" });
@@ -63,6 +67,94 @@ fn mixed_case_mods_dir_parses_jar_metadata_for_dependencies() {
         reviewed.preview().issues
     );
     assert!(reviewed.preview().applicable);
+}
+
+#[test]
+fn untracked_jar_with_the_same_mod_id_requires_a_decision() {
+    let (root, ctx, dir) = fixture();
+    let player = "mods/example-1.jar";
+    let incoming = "mods/example-2.jar";
+    let bytes = fabric_jar("example", None);
+    write(&dir, player, &bytes);
+    let kit = mod_archive(
+        root.path(),
+        "kit",
+        incoming,
+        &fabric_jar_version("example", "2.0.0", None),
+    );
+    let service = PackService::new(ctx);
+    let reviewed = service.plan("inst", PackOperation::Add(kit)).unwrap();
+
+    assert!(
+        reviewed
+            .preview()
+            .decisions
+            .iter()
+            .any(|decision| matches!(decision, Decision::SameMod { .. })),
+        "the untracked JAR must produce a same-mod decision, got {:?}",
+        reviewed.preview().decisions
+    );
+    assert!(!reviewed.preview().applicable);
+    assert!(service.apply(&reviewed).is_err());
+    let (first, second) = reviewed
+        .preview()
+        .decisions
+        .iter()
+        .find_map(|decision| match decision {
+            Decision::SameMod {
+                primary_id,
+                first,
+                second,
+            } if primary_id == "example" => Some((first.clone(), second.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let mut choices = ReviewChoices::default();
+    choices.same_mod.push(pack_state::SameModAnswer {
+        first,
+        second,
+        same: true,
+    });
+    let resolved = service.replan(&reviewed, &choices).unwrap();
+    assert!(resolved.preview().applicable);
+    service.apply(&resolved).unwrap();
+    assert_eq!(fs::read(dir.join(player)).unwrap(), bytes);
+    assert!(!dir.join(incoming).exists());
+    let manifest = helpers::read_manifest(&dir.join("instance_manifest.json")).unwrap();
+    assert!(manifest
+        .mods
+        .iter()
+        .all(|mod_| mod_.filename != "example-1.jar"));
+
+    let member = read_state(&dir).members.last().unwrap().member_id.clone();
+    apply(&service, PackOperation::Remove(member));
+    assert_eq!(fs::read(dir.join(player)).unwrap(), bytes);
+}
+
+#[test]
+fn untracked_jar_added_after_review_requires_a_new_review() {
+    let (root, ctx, dir) = fixture();
+    let player = "mods/example-1.jar";
+    let incoming = "mods/example-2.jar";
+    let bytes = fabric_jar("example", None);
+    let kit = mod_archive(
+        root.path(),
+        "kit",
+        incoming,
+        &fabric_jar_version("example", "2.0.0", None),
+    );
+    let service = PackService::new(ctx);
+    let reviewed = service.plan("inst", PackOperation::Add(kit)).unwrap();
+    assert!(reviewed.preview().applicable);
+
+    write(&dir, player, &bytes);
+
+    assert_eq!(
+        service.apply(&reviewed).unwrap_err().code(),
+        "ERR_PACK_REVIEW_STALE"
+    );
+    assert_eq!(fs::read(dir.join(player)).unwrap(), bytes);
+    assert!(!dir.join(incoming).exists());
 }
 
 #[test]

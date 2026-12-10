@@ -15,7 +15,6 @@
 //! the test rather than pass it silently.
 
 use std::path::Path;
-#[cfg(debug_assertions)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -45,6 +44,9 @@ struct Seams {
     volume: Mutex<Option<VolumeSeam>>,
     volume_installed: AtomicBool,
     volume_hits: AtomicUsize,
+    volume_free_space: Mutex<Option<VolumeFreeSpaceHook>>,
+    proton_prefix: Mutex<Option<PathBuf>>,
+    proton_prefix_hits: AtomicUsize,
     run_hook: Mutex<Option<RunHook>>,
     run_hook_installed: AtomicBool,
     run_hook_hits: AtomicUsize,
@@ -324,6 +326,7 @@ impl TestSeams {
 
 #[cfg(debug_assertions)]
 type InstallHook = Arc<dyn Fn(crate::plugins::install::InstallCrashPoint) + Send + Sync>;
+type VolumeFreeSpaceHook = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
 /// Lock a slot, taking the value back from a panic that left it poisoned: a seam is test state, and
 /// a test that panicked must not poison every later seam of the same operation.
@@ -367,6 +370,31 @@ impl TestSeams {
     /// How many times an installed volume stand-in was read with this context.
     pub fn volume_hits(&self) -> usize {
         self.0.volume_hits.load(Ordering::Relaxed)
+    }
+
+    /// Stand in for the free space of individual destinations.
+    pub fn set_volume_free_space(&self, hook: VolumeFreeSpaceHook) {
+        *slot(&self.0.volume_free_space) = Some(hook);
+    }
+
+    pub(crate) fn volume_free_space(&self, path: &Path) -> Option<u64> {
+        let hook = slot(&self.0.volume_free_space).clone()?;
+        hook(path)
+    }
+
+    /// Give Steam instances a temporary Proton prefix independent of platform and discovery.
+    pub fn set_proton_prefix(&self, prefix: PathBuf) {
+        *slot(&self.0.proton_prefix) = Some(prefix);
+    }
+
+    pub(crate) fn proton_prefix(&self) -> Option<PathBuf> {
+        let prefix = slot(&self.0.proton_prefix).clone()?;
+        self.0.proton_prefix_hits.fetch_add(1, Ordering::Relaxed);
+        Some(prefix)
+    }
+
+    pub fn proton_prefix_hits(&self) -> usize {
+        self.0.proton_prefix_hits.load(Ordering::Relaxed)
     }
 }
 

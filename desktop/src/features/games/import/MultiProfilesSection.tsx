@@ -22,6 +22,7 @@ interface MultiProfilesSectionProps {
   onSuggest: () => Promise<ProfileSuggestion>;
   onPlan: (profiles: string[], mode: ImportGrouping) => Promise<MultiPlanDto>;
   onRun: (profiles: string[], mode: ImportGrouping) => Promise<MultiRunDto>;
+  allowLowSpace?: boolean;
 }
 
 export function MultiProfilesSection({
@@ -29,6 +30,7 @@ export function MultiProfilesSection({
   onSuggest,
   onPlan,
   onRun,
+  allowLowSpace = false,
 }: MultiProfilesSectionProps) {
   const { confirm } = useConfirm();
   const [selected, setSelected] = useState<string[]>([]);
@@ -176,7 +178,7 @@ export function MultiProfilesSection({
         <Button type="button" size="sm" variant="outline" disabled={selected.length === 0 || busy !== null} onClick={() => void preview()}>
           {busy === 'plan' ? 'Planning…' : 'Preview the choice'}
         </Button>
-        <Button type="button" size="sm" disabled={!plan || !plan.fits || busy !== null} onClick={() => void runImport()}>
+        <Button type="button" size="sm" disabled={!plan || (!plan.fits && !allowLowSpace) || busy !== null} onClick={() => void runImport()}>
           {busy === 'run' ? 'Importing…' : `Import ${selected.length} profile${selected.length === 1 ? '' : 's'}`}
         </Button>
       </div>
@@ -186,9 +188,9 @@ export function MultiProfilesSection({
         <div className="space-y-1 text-xs text-muted-foreground" data-testid="multi-plan">
           <p>
             {plural(plan.profiles.length, 'profile')} · {formatBytes(plan.bytes)}
-            {plan.freeBytes !== null ? ` · ${formatBytes(plan.freeBytes)} free` : ''} ·{' '}
+            {plan.freeBytes !== null ? ` · ${formatBytes(plan.freeBytes)} free on the content drive` : ''} ·{' '}
             <span className={plan.fits ? 'text-foreground' : 'font-medium text-foreground'}>
-              {plan.fits ? 'it fits' : 'it does not fit, so the import is refused'}
+              {plan.fits ? 'it fits' : 'a destination is short on space'}
             </span>
           </p>
           {plan.plans.map((entry) => (
@@ -213,6 +215,11 @@ export function MultiProfilesSection({
                 <p role="alert">{outcome.profile} failed. {outcome.error}</p>
               ) : (
                 <p>{outcome.profile} imported as <span className="font-mono">{outcome.instance_id}</span></p>
+              )}
+              {outcome.saves_folder && (
+                outcome.manual_saves_from
+                  ? <p>To copy saves by hand, copy the files in {outcome.manual_saves_from} into {outcome.saves_folder}.</p>
+                  : <p>Save folder {outcome.saves_folder}</p>
               )}
               {outcome.external_files_written.length > 0 && (
                 <>
