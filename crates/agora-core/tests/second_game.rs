@@ -834,6 +834,7 @@ fn an_mo2_setup_imports_mods_into_both_roots() {
         name: None,
         copy_saves: false,
         install: None,
+        all_mods: false,
     };
     let report = game_import::run(&f.ctx, &inventory, &request, RunOptions::default(), &|_| {})
         .expect("the MO2 setup imports");

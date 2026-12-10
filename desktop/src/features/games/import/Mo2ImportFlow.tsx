@@ -107,6 +107,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
   const [instanceName, setInstanceName] = useState('');
   const [copySaves, setCopySaves] = useState(false);
   const [allowLowSpace, setAllowLowSpace] = useState(false);
+  const [allMods, setAllMods] = useState(false);
   // The default for this game, applied to every setup the user chooses.
   const [copySavesDefault, setCopySavesDefault] = useState(false);
   const [plan, setPlan] = useState<PlanState>({ status: 'idle' });
@@ -445,6 +446,15 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
                 Import even if a destination reports too little free space
               </label>
 
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={allMods}
+                  onChange={(event) => setAllMods(event.target.checked)}
+                />
+                Separate imports: also bring in each profile’s disabled mods, turned off
+              </label>
+
               <div>
                 <Button
                   onClick={() => void previewImport()}
@@ -467,6 +477,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
                     name: null,
                     dryRun: true,
                     copySaves,
+                    allMods,
                     install,
                   });
                   if (reply.kind !== 'plan') throw new Error('The preview did not return a plan.');
@@ -481,6 +492,7 @@ export function Mo2ImportFlow({ gameId, onStateChange }: Mo2ImportFlowProps) {
                     dryRun: false,
                     copySaves,
                     allowLowSpace,
+                    allMods,
                     install,
                   });
                   if (reply.kind !== 'run') throw new Error('The import did not return a report.');

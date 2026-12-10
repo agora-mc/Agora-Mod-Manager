@@ -364,6 +364,10 @@ pub struct Mo2Request {
     /// The install to import onto, by install id. `None` uses the install at the setup's
     /// gamePath, which must be one Agora discovered.
     pub install: Option<String>,
+    /// Separate multi-profile imports: also bring in each profile's disabled mods, turned off.
+    /// By default a separate instance gets only the mods its profile enables (MASTER_SPEC §26.10).
+    /// A single-profile import always keeps every listed mod, enabled and disabled.
+    pub all_mods: bool,
 }
 
 /// A mod folder the profile lists, and what reading it found.
@@ -1598,11 +1602,10 @@ fn mo2_copy_space(
     Ok(volumes)
 }
 
-fn multi_content_bytes(plans: &[Mo2Plan], grouping: profiles::Grouping) -> u64 {
-    // Separate mode invokes single-profile import per profile, storing every listed mod (enabled
-    // or disabled) into the deduplicated content store. Merged mode stores only the union of
-    // enabled mods across the chosen profiles (MASTER_SPEC §26.10).
-    let include_disabled = grouping == profiles::Grouping::Separate;
+fn multi_content_bytes(plans: &[Mo2Plan], grouping: profiles::Grouping, all_mods: bool) -> u64 {
+    // Both modes store only the chosen profiles' enabled mods (MASTER_SPEC §26.10); a separate
+    // import with `all_mods` also stores each profile's disabled ones, turned off.
+    let include_disabled = grouping == profiles::Grouping::Separate && all_mods;
     let mut union: BTreeMap<String, u64> = BTreeMap::new();
     for plan in plans {
         for item in &plan.mods {
@@ -2216,7 +2219,7 @@ pub fn mo2_plan_profiles(
     let copy_space = mo2_copy_space(
         ctx,
         &plans,
-        multi_content_bytes(&plans, grouping),
+        multi_content_bytes(&plans, grouping, base.all_mods),
         base.copy_saves,
     )?;
     let bytes = copy_space
@@ -2532,7 +2535,15 @@ pub fn mo2_run_profiles(
                     ),
                     ..base.clone()
                 };
-                match run_inner(ctx, inventory, &request, options, progress, false, false) {
+                match run_inner(
+                    ctx,
+                    inventory,
+                    &request,
+                    options,
+                    progress,
+                    !base.all_mods,
+                    false,
+                ) {
                     Ok(detail) => {
                         let report = detail.report;
                         if let Some(instance) = &report.instance_id {

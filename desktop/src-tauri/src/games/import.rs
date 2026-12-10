@@ -301,6 +301,8 @@ pub async fn games_import_mo2(
                 .install
                 .map(|id| id.trim().to_string())
                 .filter(|id| !id.is_empty()),
+            // A single profile keeps every listed mod; the flag is for separate imports.
+            all_mods: false,
         };
         let inventory = installed_games(&ctx);
         if request.dry_run {
@@ -954,6 +956,8 @@ pub struct Mo2MultiRequest {
     #[serde(default)]
     pub copy_saves: bool,
     #[serde(default)]
+    pub all_mods: bool,
+    #[serde(default)]
     pub allow_low_space: bool,
     #[serde(default)]
     pub install: Option<String>,
@@ -979,6 +983,7 @@ pub async fn games_import_mo2_multi(
                 .install
                 .map(|id| id.trim().to_string())
                 .filter(|id| !id.is_empty()),
+            all_mods: request.all_mods,
         };
         let inventory = installed_games(&ctx);
         if request.dry_run {

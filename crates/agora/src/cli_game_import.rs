@@ -45,6 +45,10 @@ pub(crate) enum ImportCmd {
         /// Proceed even if a destination reports too little free space.
         #[arg(long)]
         allow_low_space: bool,
+        /// With `--as separate`: also bring in each profile's disabled mods, turned off. By
+        /// default each separate instance gets only the mods its profile enables.
+        #[arg(long)]
+        all_mods: bool,
         /// Import onto this install (an id from `agora games list`) instead of the one at the
         /// setup's gamePath. For a setup whose game folder moved, or a game installed elsewhere.
         #[arg(long, value_name = "INSTALL_ID")]
@@ -205,6 +209,7 @@ pub(crate) fn run_games_import(
             dry_run,
             copy_saves,
             allow_low_space,
+            all_mods,
             install,
         } => {
             if suggest {
@@ -234,6 +239,7 @@ pub(crate) fn run_games_import(
                     name,
                     copy_saves,
                     install,
+                    all_mods,
                 };
                 let inventory = agora_core::game_registry::installed_games(ctx);
                 let plan =
@@ -296,6 +302,7 @@ pub(crate) fn run_games_import(
                 name,
                 copy_saves,
                 install,
+                all_mods,
             };
             let inventory = agora_core::game_registry::installed_games(ctx);
             if dry_run {

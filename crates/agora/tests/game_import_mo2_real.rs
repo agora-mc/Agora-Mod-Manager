@@ -77,6 +77,7 @@ fn real_setup_plan_is_read_only_and_prints_the_plan() {
         name: None,
         copy_saves: false,
         install: None,
+        all_mods: false,
     };
     let plan = game_import::plan(&ctx, &inventory, &request).expect("the real setup plans");
     let after = small_file_bytes(&setup);

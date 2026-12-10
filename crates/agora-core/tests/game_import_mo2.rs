@@ -365,6 +365,7 @@ fn request(f: &Fixture, name: Option<&str>, copy_saves: bool) -> Mo2Request {
         name: name.map(str::to_string),
         copy_saves,
         install: None,
+        all_mods: false,
     }
 }
 
@@ -2291,8 +2292,8 @@ fn f1f_space_preflight_matches_exact_copies_in_merged_and_separate_modes() {
         "merged (copy_saves) must include both profiles' local saves"
     );
 
-    // 3. Separate without copy_saves: union of all listed mods (incl. HugeDisabled, no double
-    //    count of Alpha/Beta/Gamma) + overwrite rest once + generated per instance.
+    // 3. Separate without copy_saves: each profile brings only the mods it enables (MASTER_SPEC
+    //    §26.10), so the union of enabled mods + overwrite rest once + generated per instance.
     let sep_no_saves = game_import::mo2_plan_profiles(
         &f.ctx,
         &f.inventory,
@@ -2303,8 +2304,8 @@ fn f1f_space_preflight_matches_exact_copies_in_merged_and_separate_modes() {
     .unwrap();
     assert_eq!(
         sep_no_saves.bytes,
-        all_union + ow_rest + ow_gen * 2,
-        "separate (no saves) must count all listed mods once + overwrite rest once + generated per instance"
+        enabled_union + ow_rest + ow_gen * 2,
+        "separate (no saves) must count the enabled mods once + overwrite rest once + generated per instance"
     );
 
     // 4. Separate with copy_saves: adds both profiles' local saves.
@@ -2318,8 +2319,43 @@ fn f1f_space_preflight_matches_exact_copies_in_merged_and_separate_modes() {
     .unwrap();
     assert_eq!(
         sep_with_saves.bytes,
-        all_union + ow_rest + ow_gen * 2 + total_saves,
+        enabled_union + ow_rest + ow_gen * 2 + total_saves,
         "separate (copy_saves) must include both profiles' local saves"
+    );
+
+    // 5. Separate with --all-mods: every listed mod (incl. HugeDisabled, no double count).
+    let sep_all = game_import::mo2_plan_profiles(
+        &f.ctx,
+        &f.inventory,
+        &Mo2Request {
+            all_mods: true,
+            ..request(&f, Some("S3"), false)
+        },
+        &profiles,
+        Grouping::Separate,
+    )
+    .unwrap();
+    assert_eq!(
+        sep_all.bytes,
+        all_union + ow_rest + ow_gen * 2,
+        "separate with all_mods must count every listed mod once"
+    );
+
+    // Executing Separate by default must not store a mod every chosen profile disables.
+    game_import::mo2_run_profiles(
+        &f.ctx,
+        &f.inventory,
+        &request(&f, Some("S-Run"), false),
+        &profiles,
+        Grouping::Separate,
+        Default::default(),
+        &|_| {},
+    )
+    .expect("separate import runs");
+    let stored_names: Vec<String> = stored_items(&f.ctx).into_iter().map(|i| i.name).collect();
+    assert!(
+        !stored_names.iter().any(|n| n == "HugeDisabled"),
+        "separate execution must not store mods disabled in every chosen profile: {stored_names:?}"
     );
 
     // Executing Merged must NOT copy HugeDisabled into the content store.

@@ -272,6 +272,8 @@ export interface Mo2MultiRequest {
   dryRun: boolean;
   copySaves: boolean;
   allowLowSpace?: boolean;
+  /** Separate imports: also bring in each profile's disabled mods, turned off. */
+  allMods?: boolean;
   install: string | null;
 }
 
