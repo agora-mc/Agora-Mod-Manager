@@ -26,7 +26,8 @@ use crate::error::{LauncherError, LauncherResult};
 use crate::network;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -238,13 +239,108 @@ const TRANSFER_MIN_TOTAL: Duration = Duration::from_secs(10 * 60);
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connection setup budget for a bulk transfer.
 const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The whole-exchange ceiling for a reply that is a document: an API response, metadata, a JSON
+/// document. It is also what a document request gets when its client carries a transfer budget.
+const API_REPLY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most Agora will read from one GitHub release asset.
+///
+/// GitHub's own limit for a single release asset, so nothing a maintainer can legitimately upload
+/// is left undownloadable. It is separate from the category's cap because a category can carry two
+/// kinds of reply: API documents, which are small, and the files a player installs, which are not.
+const RELEASE_ASSET_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Which size cap a response is read under.
+///
+/// A category's cap is sized for what that category mostly carries, and it is a security bound on
+/// a category rather than on a call: a caller cannot widen it. Two categories carry both a small
+/// document and a large file: GitHub, whose API and release assets share one category, and
+/// `PinnedArtifact`, whose 100 MiB was sized for a fetched artifact rather than for the archive a
+/// Skyrim mod ships. So the kind of response is named at the call site, and only the asset kind gets
+/// the larger cap — GitHub API and auth replies keep the category's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeCap {
+    /// The category's cap: an API reply, metadata, a document.
+    Category,
+    /// A file the player asked to install. GitHub and a curator-pinned artifact raise it; every
+    /// other category a file download reaches is already sized for files, and keeps its own cap.
+    ReleaseAsset,
+}
+
+impl SizeCap {
+    fn max_bytes(self, category: ClientCategory) -> u64 {
+        match self {
+            SizeCap::Category => category.max_response_bytes().unwrap_or(10 * 1024 * 1024),
+            SizeCap::ReleaseAsset => match category {
+                ClientCategory::GitHub | ClientCategory::PinnedArtifact => RELEASE_ASSET_MAX_BYTES,
+                other => other.max_response_bytes().unwrap_or(10 * 1024 * 1024),
+            },
+        }
+    }
+}
+
+/// The refusal a size cap produces, in the terms a player can act on: how big the file is and how
+/// big Agora's limit is, rather than a byte count they cannot weigh.
+fn too_large(category: ClientCategory, limit: u64, size: Option<u64>) -> LauncherError {
+    let from = match category {
+        ClientCategory::GitHub => " from GitHub",
+        ClientCategory::Modrinth => " from Modrinth",
+        _ => "",
+    };
+    let limit = crate::game_tool_swap::human_bytes(limit);
+    let message = match size {
+        Some(size) => format!(
+            "This file is {}; Agora downloads files up to {limit}{from}.",
+            crate::game_tool_swap::human_bytes(size)
+        ),
+        None => format!(
+            "Agora stopped this download once it passed the {limit} limit for a file{from}."
+        ),
+    };
+    LauncherError::Generic {
+        code: "ERR_RESPONSE_TOO_LARGE".into(),
+        message,
+    }
+}
+
+/// Give a document request its own whole-exchange deadline.
+///
+/// `RequestBuilder::timeout` bounds this one request, from connecting to the last byte of the body,
+/// and overrides the client's own timeout (reqwest 0.12, `RequestBuilder::timeout`: the request
+/// "will be aborted if the response is not fully downloaded" within the timeout, and it "overrides
+/// the timeout of the `Client`"). The client carries the category's transfer budget, which is the
+/// right shape for a file and the wrong one for a small reply;
+/// `a_requests_own_timeout_overrides_the_clients` pins that contract for the version in
+/// `Cargo.lock`.
+fn with_reply_deadline(
+    request: reqwest::RequestBuilder,
+    category: ClientCategory,
+    kind: SizeCap,
+) -> reqwest::RequestBuilder {
+    match category.reply_deadline(kind) {
+        Some(deadline) => request.timeout(deadline),
+        None => request,
+    }
+}
+
+/// [`with_reply_deadline`] for the blocking client.
+fn with_blocking_reply_deadline(
+    request: reqwest::blocking::RequestBuilder,
+    category: ClientCategory,
+    kind: SizeCap,
+) -> reqwest::blocking::RequestBuilder {
+    match category.reply_deadline(kind) {
+        Some(deadline) => request.timeout(deadline),
+        None => request,
+    }
+}
 
 impl ClientCategory {
     /// Every category, exactly once.
     ///
     /// This is the single definition that client construction and
     /// [`Self::index`] are both derived from — see [`HttpClients`].
-    const ALL: [ClientCategory; 17] = [
+    pub(crate) const ALL: [ClientCategory; 17] = [
         ClientCategory::MojangMetadata,
         ClientCategory::MojangContent,
         ClientCategory::Loader,
@@ -298,15 +394,51 @@ impl ClientCategory {
                 | ClientCategory::Registry
                 | ClientCategory::JavaRuntime
                 | ClientCategory::Modpack
+                // Modrinth serves its API and its CDN files from one category too, and a CDN file
+                // is the same 200 MiB its cap allows; a 30-second whole-exchange deadline would
+                // cut a healthy mod download off by wall clock.
+                | ClientCategory::Modrinth
+                // GitHub serves release assets — the files a player installs — from the same
+                // category as its API. A whole-exchange deadline kills a healthy 99 MB download
+                // at 30 seconds, so the asset side needs stalls-bounded time like any download.
+                | ClientCategory::GitHub
                 | ClientCategory::PinnedArtifact
                 | ClientCategory::ConsentedContent
                 | ClientCategory::PluginPackage
         )
     }
 
+    /// The largest body this category can be asked to fetch, which its transfer ceiling must cover.
+    fn max_transfer_bytes(&self) -> u64 {
+        SizeCap::ReleaseAsset.max_bytes(*self)
+    }
+
+    /// The whole-exchange deadline a *document* request in this category gets on top of its client.
+    ///
+    /// GitHub and Modrinth each serve an API and the files a player installs from one category, so
+    /// those categories' clients carry the transfer budget the files need. A JSON reply is not a
+    /// transfer: it gets the 30-second whole-exchange deadline every document category's client
+    /// has, set on the request itself. A category that only ever fetches files returns `None` and
+    /// keeps the client's budget.
+    fn document_deadline(&self) -> Option<Duration> {
+        match self {
+            ClientCategory::GitHub | ClientCategory::Modrinth => Some(API_REPLY_TOTAL_TIMEOUT),
+            _ => None,
+        }
+    }
+
+    /// The deadline this reply gets on the request, or `None` to keep the client's own budget.
+    fn reply_deadline(&self, kind: SizeCap) -> Option<Duration> {
+        match kind {
+            SizeCap::Category => self.document_deadline(),
+            // A file is what the client's budget was built for.
+            SizeCap::ReleaseAsset => None,
+        }
+    }
+
     fn time_budget(&self) -> TimeBudget {
         if self.is_bulk_transfer() {
-            let cap = self.max_response_bytes().unwrap_or(0);
+            let cap = self.max_transfer_bytes();
             let derived = Duration::from_secs(cap / TRANSFER_FLOOR_BYTES_PER_SEC);
             return TimeBudget::Transfer {
                 connect: TRANSFER_CONNECT_TIMEOUT,
@@ -315,7 +447,7 @@ impl ClientCategory {
             };
         }
         TimeBudget::Request {
-            total: Duration::from_secs(30),
+            total: API_REPLY_TOTAL_TIMEOUT,
         }
     }
 
@@ -328,7 +460,7 @@ impl ClientCategory {
     }
 
     fn user_agent(&self) -> &'static str {
-        "AgoraLauncher/1.0"
+        "AgoraModManager/1.0"
     }
 
     fn max_response_bytes(&self) -> Option<u64> {
@@ -374,9 +506,42 @@ impl ClientCategory {
 /// category list makes that class of mistake impossible to reintroduce: a new
 /// variant fails to compile in [`ClientCategory::index`] instead of silently
 /// aliasing an existing client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClients {
     by_category: [reqwest::Client; ClientCategory::ALL.len()],
+    test_dns: Option<TestDns>,
+    test_host_policy: Option<HostPolicy<'static>>,
+    /// The gate these clients ask before every request and redirect hop.
+    ///
+    /// It belongs to the context the clients were built for, so two contexts in one process each
+    /// answer by their own settings. Clients built without a context (`HttpClients::new()` outside
+    /// one) fall back to the process-wide gate, which is the context's own gate in production,
+    /// where a process has one context.
+    gate: crate::network_gate::SharedGate,
+}
+
+type ResolveTestHost = dyn Fn(&reqwest::Url) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
+
+#[derive(Clone)]
+struct TestDns(Arc<ResolveTestHost>);
+
+impl std::fmt::Debug for TestDns {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TestDns")
+    }
+}
+
+/// The gate has no `Debug` of its own; a client set is identified by what it can reach, and the
+/// gate it carries is named rather than printed.
+impl std::fmt::Debug for HttpClients {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpClients")
+            .field("test_dns", &self.test_dns)
+            .field("test_host_policy", &self.test_host_policy)
+            .field("gate", &"<gate>")
+            .finish_non_exhaustive()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +573,18 @@ pub enum ProxySetting {
 }
 
 impl ProxySetting {
+    /// The setting as it may be printed: a manual proxy URL keeps its host and user name but
+    /// never its password (CodeQL rust/cleartext-logging).
+    pub fn redacted(&self) -> ProxySetting {
+        match self {
+            ProxySetting::Manual { url, username } => ProxySetting::Manual {
+                url: redact_proxy_url(url),
+                username: username.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+
     /// Refuse a manual proxy reqwest could not use, before it is saved.
     pub fn validate(&self) -> LauncherResult<()> {
         if let ProxySetting::Manual { url, .. } = self {
@@ -427,6 +604,42 @@ impl ProxySetting {
         }
         Ok(())
     }
+}
+
+/// A proxy URL with its password replaced, for showing to the player. A URL without credentials
+/// is returned as it was. An unparseable one is still stripped of anything before an `@`, so a
+/// typo cannot print a secret either.
+pub fn redact_proxy_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return redact_raw_userinfo(trimmed);
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return url.to_string();
+    }
+    if parsed.username().is_empty() {
+        let _ = parsed.set_password(None);
+        let _ = parsed.set_username("***");
+    } else {
+        let _ = parsed.set_password(Some("***"));
+    }
+    parsed.to_string()
+}
+
+fn redact_raw_userinfo(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let Some((userinfo, host)) = rest.rsplit_once('@') else {
+        return raw.to_string();
+    };
+    let user = userinfo.split(':').next().unwrap_or_default();
+    let shown = if user.is_empty() {
+        "***".to_string()
+    } else {
+        format!("{user}:***")
+    };
+    format!("{scheme}://{shown}@{host}")
 }
 
 static PROXY: std::sync::RwLock<Option<ProxySetting>> = std::sync::RwLock::new(None);
@@ -496,36 +709,107 @@ pub fn proxy_password_stored() -> bool {
     .is_some()
 }
 
-fn apply_proxy(builder: reqwest::ClientBuilder) -> LauncherResult<reqwest::ClientBuilder> {
-    let setting = PROXY
+fn configured_proxy() -> ProxySetting {
+    PROXY
         .read()
         .ok()
         .and_then(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Whether a local DNS lookup failure must block the request.
+///
+/// Direct requests (`None`, or `System` with no environment proxy) have only
+/// their own resolver, so a name that does not resolve would fail anyway and is
+/// refused before any socket work. A configured proxy resolves the target
+/// itself: a local failure there does not establish that the destination is
+/// unsafe, so the request may proceed to the proxy.
+fn dns_failure_blocks_the_request() -> bool {
+    match configured_proxy() {
+        ProxySetting::None => true,
+        ProxySetting::Manual { .. } => false,
+        ProxySetting::System => ![
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
+    }
+}
+
+fn proxy_for(setting: &ProxySetting) -> LauncherResult<Option<reqwest::Proxy>> {
+    let ProxySetting::Manual { url, username } = setting else {
+        return Ok(None);
+    };
+    let mut proxy = reqwest::Proxy::all(url.trim()).map_err(|e| LauncherError::Generic {
+        code: "ERR_PROXY_URL".into(),
+        message: format!("The saved proxy cannot be used: {e}"),
+    })?;
+    if let Some(username) = username.as_deref().filter(|name| !name.is_empty()) {
+        let password = crate::auth::load_secret(
+            crate::auth::KEYRING_SERVICE_NAME,
+            PROXY_SECRET_ACCOUNT,
+            PROXY_SECRET_FILE,
+            PROXY_SECRET_CONTEXT,
+        )
+        .ok()
+        .flatten()
         .unwrap_or_default();
+        proxy = proxy.basic_auth(username, &password);
+    }
+    Ok(Some(proxy))
+}
+
+/// Apply the user's proxy choice to an async client builder.
+///
+/// Every client Agora builds goes through this (or its blocking twin), so a
+/// path cannot quietly reach the internet without the proxy the user chose.
+pub fn apply_proxy(builder: reqwest::ClientBuilder) -> LauncherResult<reqwest::ClientBuilder> {
+    let setting = configured_proxy();
     Ok(match setting {
         ProxySetting::System => builder,
         ProxySetting::None => builder.no_proxy(),
-        ProxySetting::Manual { url, username } => {
-            let mut proxy =
-                reqwest::Proxy::all(url.trim()).map_err(|e| LauncherError::Generic {
-                    code: "ERR_PROXY_URL".into(),
-                    message: format!("The saved proxy cannot be used: {e}"),
-                })?;
-            if let Some(username) = username.filter(|name| !name.is_empty()) {
-                let password = crate::auth::load_secret(
-                    crate::auth::KEYRING_SERVICE_NAME,
-                    PROXY_SECRET_ACCOUNT,
-                    PROXY_SECRET_FILE,
-                    PROXY_SECRET_CONTEXT,
-                )
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-                proxy = proxy.basic_auth(&username, &password);
-            }
-            builder.proxy(proxy)
-        }
+        ProxySetting::Manual { .. } => match proxy_for(&setting)? {
+            Some(proxy) => builder.proxy(proxy),
+            None => builder,
+        },
     })
+}
+
+/// The blocking form of [`apply_proxy`]. Blocking requests used to build their
+/// own client and skip the proxy entirely.
+fn apply_proxy_blocking(
+    builder: reqwest::blocking::ClientBuilder,
+) -> LauncherResult<reqwest::blocking::ClientBuilder> {
+    let setting = configured_proxy();
+    Ok(match setting {
+        ProxySetting::System => builder,
+        ProxySetting::None => builder.no_proxy(),
+        ProxySetting::Manual { .. } => match proxy_for(&setting)? {
+            Some(proxy) => builder.proxy(proxy),
+            None => builder,
+        },
+    })
+}
+
+/// The one blocking client builder. Every synchronous request path uses it, so
+/// the proxy, redirect policy and user agent cannot drift between them.
+fn build_blocking_client(category: ClientCategory) -> LauncherResult<reqwest::blocking::Client> {
+    let builder = reqwest::blocking::Client::builder()
+        .timeout(category.timeout())
+        .user_agent(category.user_agent())
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(4);
+    apply_proxy_blocking(builder)?
+        .build()
+        .map_err(|e| LauncherError::Generic {
+            code: "ERR_HTTP_CLIENT_BUILD".into(),
+            message: format!("Failed to build blocking HTTP client for {category:?}: {e}"),
+        })
 }
 
 impl HttpClients {
@@ -545,6 +829,9 @@ impl HttpClients {
                 code: "ERR_HTTP_CLIENT_BUILD".into(),
                 message: "HTTP client table size does not match the category list".into(),
             })?,
+            test_dns: None,
+            test_host_policy: None,
+            gate: crate::network_gate::current(),
         })
     }
 
@@ -556,7 +843,57 @@ impl HttpClients {
     pub fn for_testing(client: reqwest::Client) -> Self {
         Self {
             by_category: std::array::from_fn(|_| client.clone()),
+            test_dns: None,
+            test_host_policy: None,
+            gate: Arc::new(crate::network_gate::AllowAll),
         }
+    }
+
+    /// These clients with a different gate: the context's own, or a test's stand-in.
+    pub fn with_gate(mut self, gate: crate::network_gate::SharedGate) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// The gate these clients ask before every request and redirect hop.
+    pub fn gate(&self) -> &crate::network_gate::SharedGate {
+        &self.gate
+    }
+
+    /// Authorize one request in these clients' gate, or explain why not.
+    ///
+    /// Every checked helper starts here, so a client set carries the policy it was built for
+    /// rather than whatever the process last installed.
+    pub fn authorize(&self, category: ClientCategory) -> LauncherResult<()> {
+        self.gate.check(category)
+    }
+
+    /// Substitute DNS results for checked request and redirect validation in tests.
+    #[doc(hidden)]
+    pub fn with_test_dns(mut self, resolve: Arc<ResolveTestHost>) -> Self {
+        self.test_dns = Some(TestDns(resolve));
+        self
+    }
+
+    /// Let redirect fixtures use the consented HTTP category with synthetic hosts.
+    #[doc(hidden)]
+    pub fn with_test_host_policy(mut self, policy: HostPolicy<'static>) -> Self {
+        self.test_host_policy = Some(policy);
+        self
+    }
+
+    fn validate_url(
+        &self,
+        category: ClientCategory,
+        url: &str,
+        policy: HostPolicy<'_>,
+    ) -> LauncherResult<reqwest::Url> {
+        check_request_url_resolving(
+            category,
+            url,
+            self.test_host_policy.unwrap_or(policy),
+            self.test_dns.as_ref(),
+        )
     }
 
     /// Get the raw client for a category.
@@ -656,6 +993,15 @@ pub fn check_request_url_with_policy(
     url: &str,
     policy: HostPolicy<'_>,
 ) -> LauncherResult<reqwest::Url> {
+    check_request_url_resolving(category, url, policy, None)
+}
+
+fn check_request_url_resolving(
+    category: ClientCategory,
+    url: &str,
+    policy: HostPolicy<'_>,
+    test_dns: Option<&TestDns>,
+) -> LauncherResult<reqwest::Url> {
     let parsed = reqwest::Url::parse(url).map_err(|_| LauncherError::Generic {
         code: "ERR_INVALID_URL".into(),
         message: format!("Cannot parse URL: {url}"),
@@ -729,6 +1075,20 @@ pub fn check_request_url_with_policy(
     }
 
     // 6. SSRF protection: DNS resolution check for private IPs.
+    //
+    //    With no proxy in use, a name that cannot be resolved is not evidence
+    //    that the request is safe, so a DNS failure blocks it. (This used to
+    //    fall through as if the check had passed.)
+    //
+    //    With a proxy configured the promise is narrower: the request connects
+    //    to the proxy, and the proxy resolves the target, so a local lookup
+    //    failure says nothing about where the request would go, and is not
+    //    treated as fatal. The check still runs on the URL host, still refuses
+    //    to name an IP literal, and still blocks a host that resolves locally
+    //    to a private or reserved address; it cannot promise what an
+    //    operator's proxy then connects to. That is the proxy's policy to
+    //    enforce.
+    //
     //    Note: this is best-effort — the IP may change between check and
     //    connect. DNS-level hostname validation without DNSSEC cannot
     //    fully prevent DNS rebinding on attacker-controlled infrastructure.
@@ -736,12 +1096,31 @@ pub fn check_request_url_with_policy(
     //    Every resolved address is checked, not just the first: a host that
     //    resolves to both a public and a private address must not pass because
     //    the public one happened to sort first.
-    if let Ok(addrs) = parsed.socket_addrs(|| None) {
-        if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
-            return Err(LauncherError::Generic {
-                code: "ERR_SSRF_BLOCKED".into(),
-                message: format!("Request blocked: {host} resolves to a private/reserved address"),
-            });
+    let addresses = match test_dns {
+        Some(resolve) => (resolve.0)(&parsed),
+        None => parsed.socket_addrs(|| None),
+    };
+    match addresses {
+        Ok(addrs) if !addrs.is_empty() => {
+            if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+                return Err(LauncherError::Generic {
+                    code: "ERR_SSRF_BLOCKED".into(),
+                    message: format!(
+                        "Request blocked: {host} resolves to a private/reserved address"
+                    ),
+                });
+            }
+        }
+        Ok(_) | Err(_) => {
+            if dns_failure_blocks_the_request() {
+                return Err(LauncherError::Generic {
+                    code: "ERR_SSRF_BLOCKED".into(),
+                    message: format!(
+                        "Request blocked: {host} could not be resolved, so it cannot be shown to \
+                         be a public address"
+                    ),
+                });
+            }
         }
     }
 
@@ -760,14 +1139,36 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
         return true;
     }
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_documentation()
+                // 0.0.0.0/8 "this network".
+                || octets[0] == 0
+                // 100.64.0.0/10 carrier-grade NAT.
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                // 192.0.0.0/24 IETF protocol assignments.
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                // 198.18.0.0/15 benchmarking.
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                // 240.0.0.0/4 reserved, including the broadcast address.
+                || (octets[0] & 0xf0) == 0xf0
+        }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4() {
                 return is_blocked_ip(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            let segments = v6.segments();
+            let first = segments[0];
             // fc00::/7 unique local, fe80::/10 link-local unicast.
-            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                // 2001:db8::/32 documentation.
+                || (first == 0x2001 && segments[1] == 0x0db8)
+                // 2001:10::/28 ORCHID and 2001:2::/48 benchmarking.
+                || (first == 0x2001 && (segments[1] & 0xfff0) == 0x0010)
+                || (first == 0x2001 && segments[1] == 0x0002)
         }
     }
 }
@@ -800,6 +1201,21 @@ pub fn host_matches_domain(host: &str, domain: &str) -> bool {
 }
 
 /// Decide whether `host` is authorized under `policy`.
+/// The hosts a curator-pinned host always redirects its downloads to. A GitHub release URL
+/// (`github.com/<owner>/<repo>/releases/download/…`) answers with a redirect to GitHub's asset CDN,
+/// so a `direct_hash` pin on `github.com` could never download without them. The list is fixed and
+/// names the same origin's own hosts only; the pinned SHA-256 still has to match the bytes.
+fn pinned_host_redirects(pinned: &str) -> &'static [&'static str] {
+    if pinned.eq_ignore_ascii_case("github.com") {
+        &[
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ]
+    } else {
+        &[]
+    }
+}
+
 fn host_authorized(category: ClientCategory, host: &str, policy: HostPolicy<'_>) -> bool {
     match policy {
         HostPolicy::Allowlist => {
@@ -808,7 +1224,12 @@ fn host_authorized(category: ClientCategory, host: &str, policy: HostPolicy<'_>)
                 .iter()
                 .any(|allowed| host_matches_domain(host, allowed))
         }
-        HostPolicy::SignedManifest(pinned) => host_matches_domain(host, pinned),
+        HostPolicy::SignedManifest(pinned) => {
+            host_matches_domain(host, pinned)
+                || pinned_host_redirects(pinned)
+                    .iter()
+                    .any(|allowed| host_matches_domain(host, allowed))
+        }
         HostPolicy::UserConsented => {
             // Host authorization is delegated to the core consent check that
             // precedes this request. The empty ConsentedContent allowlist
@@ -850,7 +1271,7 @@ fn host_authorized(category: ClientCategory, host: &str, policy: HostPolicy<'_>)
 /// the same honest "no internet connection" story, and the failure is recorded
 /// for the Privacy status. Callers that have context attach it with
 /// [`LauncherError::while_attempting`].
-pub(crate) fn transport_failure() -> LauncherError {
+pub fn transport_failure() -> LauncherError {
     crate::connectivity::record_unreachable();
     LauncherError::NetworkOffline
 }
@@ -858,9 +1279,33 @@ pub(crate) fn transport_failure() -> LauncherError {
 /// [`transport_failure`] for a request that failed in reqwest: the user still
 /// sees "offline", but the log keeps why (DNS, TLS, refused, timeout). The URL
 /// is stripped first, since a query string can carry a token.
-pub(crate) fn transport_failure_from(error: reqwest::Error) -> LauncherError {
+pub fn transport_failure_from(error: reqwest::Error) -> LauncherError {
     eprintln!("[http] request failed: {}", describe_transport_error(error));
     transport_failure()
+}
+
+/// The refusal a failed request carries when the gate refused one of its redirect hops.
+///
+/// A redirect policy that answers a hop with `attempt.error(..)` has nothing but `reqwest`'s error
+/// to hand back, and the caller must not read a denied hop as a network hiccup: it is a decision.
+/// So the error is found in the source chain and returned as the refusal it was.
+pub fn denial_from_request_error(error: &reqwest::Error) -> Option<LauncherError> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(denial) = current.downcast_ref::<LauncherError>() {
+            return Some(denial.clone());
+        }
+        source = current.source();
+    }
+    None
+}
+
+/// Map one request's failure: a refused redirect hop keeps its refusal, anything else is transport.
+pub fn request_error(error: reqwest::Error) -> LauncherError {
+    match denial_from_request_error(&error) {
+        Some(denial) => denial,
+        None => transport_failure_from(error),
+    }
 }
 
 fn describe_transport_error(error: reqwest::Error) -> String {
@@ -906,18 +1351,88 @@ pub async fn checked_request(
 /// The same policy is applied to the initial URL and every redirect hop, so a
 /// `SignedManifest` pinned artifact cannot escape to an off-domain host via a
 /// redirect.
+fn next_redirect_hop(
+    clients: &HttpClients,
+    category: ClientCategory,
+    policy: HostPolicy<'_>,
+    original_url: &str,
+    current_url: &str,
+    location: &str,
+    remaining: &mut u8,
+) -> LauncherResult<reqwest::Url> {
+    if *remaining == 0 {
+        return Err(LauncherError::Generic {
+            code: "ERR_TOO_MANY_REDIRECTS".into(),
+            message: format!(
+                "Too many redirects for {}",
+                network::sanitized_url_for_log(original_url)
+            ),
+        });
+    }
+    // Relative redirects resolve against the URL that answered.
+    let next_url = reqwest::Url::parse(current_url)
+        .ok()
+        .and_then(|base| {
+            reqwest::Url::parse(location)
+                .or_else(|_| base.join(location))
+                .ok()
+        })
+        .ok_or_else(|| LauncherError::Generic {
+            code: "ERR_INVALID_REDIRECT".into(),
+            message: format!("Cannot resolve redirect Location: {location}"),
+        })?;
+    // A redirect is a new request: the answer the gate gave for the previous hop does not carry
+    // over, and the policy may have changed while this one was in flight (MASTER_SPEC §32.9).
+    // This runs before the target is resolved or contacted, so a refusal produces no traffic.
+    clients.authorize(category)?;
+    clients.validate_url(category, next_url.as_str(), policy)?;
+    *remaining -= 1;
+    Ok(next_url)
+}
+
+/// The `Location` a redirecting response names.
+fn redirect_location(response: &reqwest::Response) -> LauncherResult<String> {
+    location_header(response.headers())
+}
+
+/// The blocking form of [`redirect_location`].
+fn blocking_redirect_location(response: &reqwest::blocking::Response) -> LauncherResult<String> {
+    location_header(response.headers())
+}
+
+fn location_header(headers: &reqwest::header::HeaderMap) -> LauncherResult<String> {
+    headers
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .ok_or_else(|| LauncherError::Generic {
+            code: "ERR_REDIRECT_NO_LOCATION".into(),
+            message: "Redirect without Location header".into(),
+        })
+}
+
 pub async fn checked_request_with_policy(
     clients: &HttpClients,
     category: ClientCategory,
     url: &str,
     policy: HostPolicy<'_>,
 ) -> LauncherResult<reqwest::Response> {
+    checked_request_inner(clients, category, url, policy, SizeCap::Category).await
+}
+
+async fn checked_request_inner(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+    policy: HostPolicy<'_>,
+    kind: SizeCap,
+) -> LauncherResult<reqwest::Response> {
     // Authorization first: URL validation resolves the hostname, so checking
     // the gate afterwards would already have produced network activity under
     // Lockdown Mode.
-    crate::network_gate::authorize(category)?;
+    clients.authorize(category)?;
     // Validate initial URL against category policies.
-    let _validated = check_request_url_with_policy(category, url, policy)?;
+    let _validated = clients.validate_url(category, url, policy)?;
 
     let client = clients.get(category);
 
@@ -926,8 +1441,7 @@ pub async fn checked_request_with_policy(
     let mut current_url = url.to_string();
 
     loop {
-        let response = client
-            .get(&current_url)
+        let response = with_reply_deadline(client.get(&current_url), category, kind)
             .send()
             .await
             .map_err(transport_failure_from)?;
@@ -936,43 +1450,16 @@ pub async fn checked_request_with_policy(
         // Check if the response is a redirect.
         let status = response.status();
         if status.is_redirection() {
-            if remaining_redirects == 0 {
-                return Err(LauncherError::Generic {
-                    code: "ERR_TOO_MANY_REDIRECTS".into(),
-                    message: format!(
-                        "Too many redirects for {}",
-                        network::sanitized_url_for_log(url)
-                    ),
-                });
-            }
-
-            // Get the Location header.
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| LauncherError::Generic {
-                    code: "ERR_REDIRECT_NO_LOCATION".into(),
-                    message: "Redirect without Location header".to_string(),
-                })?;
-
-            // Resolve relative redirects against the current URL.
-            let next_url = reqwest::Url::parse(&current_url)
-                .ok()
-                .and_then(|base| {
-                    reqwest::Url::parse(location)
-                        .or_else(|_| base.join(location))
-                        .ok()
-                })
-                .ok_or_else(|| LauncherError::Generic {
-                    code: "ERR_INVALID_REDIRECT".into(),
-                    message: format!("Cannot resolve redirect Location: {location}"),
-                })?;
-
-            // Re-validate the redirect target against the same policies.
-            let _ = check_request_url_with_policy(category, next_url.as_str(), policy)?;
-
-            remaining_redirects -= 1;
+            let location = redirect_location(&response)?;
+            let next_url = next_redirect_hop(
+                clients,
+                category,
+                policy,
+                url,
+                &current_url,
+                &location,
+                &mut remaining_redirects,
+            )?;
             current_url = next_url.to_string();
             continue;
         }
@@ -995,8 +1482,29 @@ pub async fn checked_send(
     body: Option<Vec<u8>>,
     content_type: Option<&str>,
 ) -> LauncherResult<reqwest::Response> {
-    crate::network_gate::authorize(category)?;
-    check_request_url(category, url)?;
+    checked_send_with_timeout(
+        clients,
+        category,
+        method,
+        url,
+        headers,
+        body,
+        (content_type, None),
+    )
+    .await
+}
+
+pub(crate) async fn checked_send_with_timeout(
+    clients: &HttpClients,
+    category: ClientCategory,
+    method: reqwest::Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    (content_type, timeout): (Option<&str>, Option<Duration>),
+) -> LauncherResult<reqwest::Response> {
+    clients.authorize(category)?;
+    clients.validate_url(category, url, HostPolicy::Allowlist)?;
     let client = clients.get(category);
     let mut current_method = method;
     let mut current_url = url.to_string();
@@ -1006,6 +1514,11 @@ pub async fn checked_send(
 
     loop {
         let mut request = client.request(current_method.clone(), &current_url);
+        // A caller's own bound, or the category's document deadline: a posted body is a document,
+        // never a file, so it never borrows a transfer budget.
+        if let Some(timeout) = timeout.or_else(|| category.document_deadline()) {
+            request = request.timeout(timeout.min(category.timeout()));
+        }
         if first_request {
             for (key, value) in headers {
                 request = request.header(key, value);
@@ -1023,35 +1536,16 @@ pub async fn checked_send(
         if !response.status().is_redirection() {
             return Ok(response);
         }
-        if remaining_redirects == 0 {
-            return Err(LauncherError::Generic {
-                code: "ERR_TOO_MANY_REDIRECTS".into(),
-                message: format!(
-                    "Too many redirects for {}",
-                    network::sanitized_url_for_log(url)
-                ),
-            });
-        }
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| LauncherError::Generic {
-                code: "ERR_REDIRECT_NO_LOCATION".into(),
-                message: "Redirect without Location header".into(),
-            })?;
-        let next_url = reqwest::Url::parse(&current_url)
-            .ok()
-            .and_then(|base| {
-                reqwest::Url::parse(location)
-                    .or_else(|_| base.join(location))
-                    .ok()
-            })
-            .ok_or_else(|| LauncherError::Generic {
-                code: "ERR_INVALID_REDIRECT".into(),
-                message: "Cannot resolve redirect Location".into(),
-            })?;
-        check_request_url(category, next_url.as_str())?;
+        let location = redirect_location(&response)?;
+        let next_url = next_redirect_hop(
+            clients,
+            category,
+            HostPolicy::Allowlist,
+            url,
+            &current_url,
+            &location,
+            &mut remaining_redirects,
+        )?;
 
         match response.status().as_u16() {
             307 | 308 => {}
@@ -1062,7 +1556,6 @@ pub async fn checked_send(
         }
         current_url = next_url.to_string();
         first_request = false;
-        remaining_redirects -= 1;
     }
 }
 
@@ -1149,6 +1642,47 @@ pub async fn checked_get_bytes(
         category,
         url,
         HostPolicy::Allowlist,
+        SizeCap::Category,
+        |_downloaded, _total| {},
+    )
+    .await
+}
+
+/// Download a file the player asked to install, under the release-asset size cap.
+///
+/// Everything else is [`checked_get_bytes`]: the same URL policy, the same gate, the same
+/// per-hop redirect re-validation, the same body bound. What differs is the cap, because one
+/// category carries both API documents and the files a player installs, and a document-sized cap
+/// applied to a file refuses downloads GitHub itself allows.
+pub async fn checked_get_asset_bytes(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+) -> LauncherResult<Vec<u8>> {
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        HostPolicy::Allowlist,
+        SizeCap::ReleaseAsset,
+        |_downloaded, _total| {},
+    )
+    .await
+}
+
+/// [`checked_get_asset_bytes`] under an explicit host-authorization [`HostPolicy`].
+pub async fn checked_get_asset_bytes_with_policy(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+    policy: HostPolicy<'_>,
+) -> LauncherResult<Vec<u8>> {
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        policy,
+        SizeCap::ReleaseAsset,
         |_downloaded, _total| {},
     )
     .await
@@ -1164,7 +1698,15 @@ pub async fn checked_get_bytes_with_policy(
     url: &str,
     policy: HostPolicy<'_>,
 ) -> LauncherResult<Vec<u8>> {
-    checked_get_bytes_inner(clients, category, url, policy, |_downloaded, _total| {}).await
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        policy,
+        SizeCap::Category,
+        |_downloaded, _total| {},
+    )
+    .await
 }
 
 /// Download bytes while reporting cumulative body progress after each chunk.
@@ -1180,7 +1722,15 @@ pub async fn checked_get_bytes_with_progress<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    checked_get_bytes_inner(clients, category, url, HostPolicy::Allowlist, on_progress).await
+    checked_get_bytes_inner(
+        clients,
+        category,
+        url,
+        HostPolicy::Allowlist,
+        SizeCap::Category,
+        on_progress,
+    )
+    .await
 }
 
 async fn checked_get_bytes_inner<F>(
@@ -1188,17 +1738,18 @@ async fn checked_get_bytes_inner<F>(
     category: ClientCategory,
     url: &str,
     policy: HostPolicy<'_>,
+    kind: SizeCap,
     mut on_progress: F,
 ) -> LauncherResult<Vec<u8>>
 where
     F: FnMut(u64, Option<u64>),
 {
-    let mut response = checked_request_with_policy(clients, category, url, policy).await?;
+    let mut response = checked_request_inner(clients, category, url, policy, kind).await?;
 
     if !response.status().is_success() {
         log_response_error(&response, &format!("{category:?} GET"));
-        return Err(LauncherError::Generic {
-            code: "ERR_HTTP_STATUS".into(),
+        return Err(LauncherError::HttpStatus {
+            status: response.status().as_u16(),
             message: format!(
                 "HTTP {} for {}",
                 response.status(),
@@ -1207,69 +1758,76 @@ where
         });
     }
 
-    let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024) as usize;
+    read_capped(
+        &mut response,
+        category,
+        kind.max_bytes(category),
+        &mut on_progress,
+    )
+    .await
+}
 
-    // Pre-check content-length header if available (fast reject).
-    if let Some(cl) = response.content_length() {
-        if cl as usize > max {
-            return Err(LauncherError::Generic {
-                code: "ERR_RESPONSE_TOO_LARGE".into(),
-                message: format!("Content-Length {cl} exceeds maximum {max}"),
-            });
-        }
+/// Read a response body, refusing more than `limit` bytes.
+///
+/// The refusal happens before the body when the length is declared, and as soon as the bytes read
+/// pass the limit when it is not — so a host that lies about, or omits, its length is still bounded
+/// by what has actually arrived.
+async fn read_capped<F>(
+    response: &mut reqwest::Response,
+    category: ClientCategory,
+    limit: u64,
+    on_progress: &mut F,
+) -> LauncherResult<Vec<u8>>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let content_length = response.content_length();
+    if content_length.is_some_and(|declared| declared > limit) {
+        return Err(too_large(category, limit, content_length));
     }
 
-    let cap = response.content_length().unwrap_or(0).min(max as u64) as usize;
-    let mut data = Vec::with_capacity(cap);
-    let mut total = 0usize;
-    let content_length = response.content_length();
+    let mut data = Vec::with_capacity(content_length.unwrap_or(0).min(limit) as usize);
+    let mut total = 0u64;
     on_progress(0, content_length);
     loop {
         let chunk = response.chunk().await.map_err(transport_failure_from)?;
         let Some(chunk) = chunk else { break };
-        total = total.saturating_add(chunk.len());
-        if total > max {
-            return Err(LauncherError::Generic {
-                code: "ERR_RESPONSE_TOO_LARGE".into(),
-                message: format!("Response exceeds {max} bytes (read {total})"),
-            });
+        total = total.saturating_add(chunk.len() as u64);
+        if total > limit {
+            return Err(too_large(category, limit, None));
         }
         data.extend_from_slice(&chunk);
-        on_progress(total as u64, content_length);
+        on_progress(total, content_length);
     }
     Ok(data)
 }
 
 /// Read an already-validated response with the category size limit.
 pub async fn checked_response_bytes(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     category: ClientCategory,
 ) -> LauncherResult<Vec<u8>> {
-    let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024) as usize;
-    if response
-        .content_length()
-        .is_some_and(|length| length as usize > max)
-    {
-        return Err(LauncherError::Generic {
-            code: "ERR_RESPONSE_TOO_LARGE".into(),
-            message: format!("Content-Length exceeds maximum {max}"),
-        });
-    }
-    let mut data = Vec::new();
-    let mut total = 0usize;
-    loop {
-        let chunk = response.chunk().await.map_err(transport_failure_from)?;
-        let Some(chunk) = chunk else { break };
-        total = total.saturating_add(chunk.len());
-        if total > max {
-            return Err(LauncherError::Generic {
-                code: "ERR_RESPONSE_TOO_LARGE".into(),
-                message: format!("Response exceeds {max} bytes"),
-            });
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
+    checked_response_bytes_with_cap(response, category, None).await
+}
+
+/// Read an already-validated response, with a caller's cap on top of the category's.
+///
+/// The caller's cap can tighten the category's limit, never widen it: a plugin or an adapter that
+/// asks for more than the category allows is held to the category's own.
+pub(crate) async fn checked_response_bytes_with_cap(
+    mut response: reqwest::Response,
+    category: ClientCategory,
+    cap: Option<u64>,
+) -> LauncherResult<Vec<u8>> {
+    let category_max = SizeCap::Category.max_bytes(category);
+    let limit = cap.map_or(category_max, |cap| cap.min(category_max));
+    read_capped(
+        &mut response,
+        category,
+        limit,
+        &mut |_downloaded, _total| {},
+    )
+    .await
 }
 
 /// Read a checked response as UTF-8 with the category size limit.
@@ -1296,8 +1854,8 @@ pub async fn checked_request_with_headers(
     url: &str,
     headers: Vec<(String, String)>,
 ) -> LauncherResult<reqwest::Response> {
-    crate::network_gate::authorize(category)?;
-    let _validated = check_request_url(category, url)?;
+    clients.authorize(category)?;
+    let _validated = clients.validate_url(category, url, HostPolicy::Allowlist)?;
     let client = clients.get(category);
 
     let mut remaining_redirects: u8 = 10;
@@ -1305,7 +1863,7 @@ pub async fn checked_request_with_headers(
     let mut first = true;
 
     loop {
-        let mut req = client.get(&current_url);
+        let mut req = with_reply_deadline(client.get(&current_url), category, SizeCap::Category);
         if first {
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
@@ -1316,39 +1874,16 @@ pub async fn checked_request_with_headers(
         crate::connectivity::record_reachable();
 
         if response.status().is_redirection() {
-            if remaining_redirects == 0 {
-                return Err(LauncherError::Generic {
-                    code: "ERR_TOO_MANY_REDIRECTS".into(),
-                    message: format!(
-                        "Too many redirects for {}",
-                        network::sanitized_url_for_log(url)
-                    ),
-                });
-            }
-
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| LauncherError::Generic {
-                    code: "ERR_REDIRECT_NO_LOCATION".into(),
-                    message: "Redirect without Location header".into(),
-                })?;
-
-            let next_url = reqwest::Url::parse(&current_url)
-                .ok()
-                .and_then(|base| {
-                    reqwest::Url::parse(location)
-                        .or_else(|_| base.join(location))
-                        .ok()
-                })
-                .ok_or_else(|| LauncherError::Generic {
-                    code: "ERR_INVALID_REDIRECT".into(),
-                    message: format!("Cannot resolve redirect Location: {location}"),
-                })?;
-
-            let _ = check_request_url(category, next_url.as_str())?;
-            remaining_redirects -= 1;
+            let location = redirect_location(&response)?;
+            let next_url = next_redirect_hop(
+                clients,
+                category,
+                HostPolicy::Allowlist,
+                url,
+                &current_url,
+                &location,
+                &mut remaining_redirects,
+            )?;
             current_url = next_url.to_string();
             first = false;
             continue;
@@ -1376,70 +1911,47 @@ pub fn blocking_checked_request(
 /// instead of the category allowlist (used by consented-content imports that
 /// run inside blocking workers).
 pub fn blocking_checked_request_with_policy(
-    _clients: &HttpClients,
+    clients: &HttpClients,
     category: ClientCategory,
     url: &str,
     policy: HostPolicy<'_>,
 ) -> LauncherResult<reqwest::blocking::Response> {
-    crate::network_gate::authorize(category)?;
-    let _validated = check_request_url_with_policy(category, url, policy)?;
+    blocking_checked_request_inner(clients, category, url, policy, SizeCap::Category)
+}
 
-    // Build a blocking client with the same security posture.
-    let client = reqwest::blocking::Client::builder()
-        .timeout(category.timeout())
-        .user_agent(category.user_agent())
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(4)
-        .build()
-        .map_err(|e| LauncherError::Generic {
-            code: "ERR_HTTP_CLIENT_BUILD".into(),
-            message: format!("Failed to build blocking HTTP client: {e}"),
-        })?;
+fn blocking_checked_request_inner(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+    policy: HostPolicy<'_>,
+    kind: SizeCap,
+) -> LauncherResult<reqwest::blocking::Response> {
+    clients.authorize(category)?;
+    let _validated = clients.validate_url(category, url, policy)?;
+
+    // Build a blocking client with the same security posture and proxy.
+    let client = build_blocking_client(category)?;
 
     let mut remaining_redirects: u8 = 10;
     let mut current_url = url.to_string();
 
     loop {
-        let response = client
-            .get(&current_url)
+        let response = with_blocking_reply_deadline(client.get(&current_url), category, kind)
             .send()
             .map_err(transport_failure_from)?;
         crate::connectivity::record_reachable();
 
         if response.status().is_redirection() {
-            if remaining_redirects == 0 {
-                return Err(LauncherError::Generic {
-                    code: "ERR_TOO_MANY_REDIRECTS".into(),
-                    message: format!(
-                        "Too many redirects for {}",
-                        network::sanitized_url_for_log(url)
-                    ),
-                });
-            }
-
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| LauncherError::Generic {
-                    code: "ERR_REDIRECT_NO_LOCATION".into(),
-                    message: "Redirect without Location header".into(),
-                })?;
-
-            let next_url = reqwest::Url::parse(&current_url)
-                .ok()
-                .and_then(|base| {
-                    reqwest::Url::parse(location)
-                        .or_else(|_| base.join(location))
-                        .ok()
-                })
-                .ok_or_else(|| LauncherError::Generic {
-                    code: "ERR_INVALID_REDIRECT".into(),
-                    message: format!("Cannot resolve redirect Location: {location}"),
-                })?;
-
-            let _ = check_request_url_with_policy(category, next_url.as_str(), policy)?;
-            remaining_redirects -= 1;
+            let location = blocking_redirect_location(&response)?;
+            let next_url = next_redirect_hop(
+                clients,
+                category,
+                policy,
+                url,
+                &current_url,
+                &location,
+                &mut remaining_redirects,
+            )?;
             current_url = next_url.to_string();
             continue;
         }
@@ -1468,8 +1980,8 @@ pub fn blocking_checked_get_bytes_with_policy(
     let response = blocking_checked_request_with_policy(clients, category, url, policy)?;
 
     if !response.status().is_success() {
-        return Err(LauncherError::Generic {
-            code: "ERR_HTTP_STATUS".into(),
+        return Err(LauncherError::HttpStatus {
+            status: response.status().as_u16(),
             message: format!(
                 "HTTP {} for {}",
                 response.status(),
@@ -1479,22 +1991,75 @@ pub fn blocking_checked_get_bytes_with_policy(
     }
 
     let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024);
+    let declared = response.content_length();
     let mut limited = response.take(max.saturating_add(1));
     let mut bytes = Vec::new();
     limited
         .read_to_end(&mut bytes)
         .map_err(|_| transport_failure())?;
     if bytes.len() as u64 > max {
+        // The reader stops one byte past the cap, so the bytes in hand are not the file's size;
+        // the declared length is, when the host gave one.
+        return Err(too_large(category, max, declared));
+    }
+    // The body is already this `Vec`; a second copy would double a file's memory for nothing.
+    Ok(bytes)
+}
+
+/// Blocking JSON POST through the same policy path as [`blocking_checked_request`], returning the
+/// response bytes under the category's size cap. Used by synchronous metadata lookups.
+///
+/// A redirect is refused rather than followed: the caller posted a body to a specific endpoint,
+/// and silently replaying it elsewhere is exactly what the async path only does for 307/308.
+pub fn blocking_checked_post_json(
+    clients: &HttpClients,
+    category: ClientCategory,
+    url: &str,
+    body: &serde_json::Value,
+) -> LauncherResult<Vec<u8>> {
+    clients.authorize(category)?;
+    check_request_url(category, url)?;
+
+    let client = build_blocking_client(category)?;
+
+    let response = client
+        .post(url)
+        .json(body)
+        .send()
+        .map_err(transport_failure_from)?;
+    crate::connectivity::record_reachable();
+
+    if response.status().is_redirection() {
         return Err(LauncherError::Generic {
-            code: "ERR_RESPONSE_TOO_LARGE".into(),
+            code: "ERR_UNEXPECTED_REDIRECT".into(),
             message: format!(
-                "Response exceeds {} bytes (downloaded {})",
-                max,
-                bytes.len()
+                "Refusing a redirect from {} for a posted lookup",
+                network::sanitized_url_for_log(url)
             ),
         });
     }
-    Ok(bytes.to_vec())
+    if !response.status().is_success() {
+        return Err(LauncherError::HttpStatus {
+            status: response.status().as_u16(),
+            message: format!(
+                "HTTP {} for {}",
+                response.status(),
+                network::sanitized_url_for_log(url)
+            ),
+        });
+    }
+
+    let max = category.max_response_bytes().unwrap_or(10 * 1024 * 1024);
+    let declared = response.content_length();
+    let mut limited = response.take(max.saturating_add(1));
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|_| transport_failure())?;
+    if bytes.len() as u64 > max {
+        return Err(too_large(category, max, declared));
+    }
+    Ok(bytes)
 }
 
 /// Log a sanitized summary of an HTTP response for diagnostics.
@@ -1573,19 +2138,20 @@ mod tests {
         assert_eq!(seen.len(), ClientCategory::ALL.len());
     }
 
-    /// The three categories that used to borrow the Modrinth client must not
-    /// inherit its short deadline.
+    /// A download must not inherit a document's deadline. The three categories that used to
+    /// borrow the Modrinth client are the ones this went wrong for, and Modrinth itself now
+    /// carries a transfer budget for its CDN files, so the reference is a document's 30 seconds.
     #[test]
-    fn bulk_categories_do_not_inherit_the_modrinth_deadline() {
-        let modrinth = ClientCategory::Modrinth.timeout();
+    fn downloads_do_not_inherit_a_document_deadline() {
         for category in [
             ClientCategory::Modpack,
+            ClientCategory::Modrinth,
             ClientCategory::PinnedArtifact,
             ClientCategory::ConsentedContent,
         ] {
             assert!(
-                category.timeout() > modrinth,
-                "{category:?} still has a request-sized deadline ({:?})",
+                category.timeout() > API_REPLY_TOTAL_TIMEOUT,
+                "{category:?} still has a document-sized deadline ({:?})",
                 category.timeout()
             );
         }
@@ -1601,7 +2167,7 @@ mod tests {
                     assert!(idle < total, "{category:?} idle budget exceeds its ceiling");
                     // The ceiling must allow the whole size cap to arrive at
                     // the documented floor throughput.
-                    let cap = category.max_response_bytes().unwrap_or(0);
+                    let cap = category.max_transfer_bytes();
                     let needed = Duration::from_secs(cap / TRANSFER_FLOOR_BYTES_PER_SEC);
                     assert!(
                         total >= needed,
@@ -1810,6 +2376,40 @@ mod tests {
     }
 
     #[test]
+    fn a_github_pin_allows_only_githubs_own_asset_hosts() {
+        // A direct_hash pin on a GitHub release URL is redirected to GitHub's asset CDN.
+        let pinned = HostPolicy::SignedManifest("github.com");
+        for host in [
+            "github.com",
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+        ] {
+            assert!(
+                host_authorized(ClientCategory::PinnedArtifact, host, pinned),
+                "{host}"
+            );
+        }
+        for host in [
+            "raw.githubusercontent.com",
+            "githubusercontent.com",
+            "release-assets.githubusercontent.com.attacker.example",
+            "evil-release-assets.githubusercontent.com",
+        ] {
+            assert!(
+                !host_authorized(ClientCategory::PinnedArtifact, host, pinned),
+                "{host}"
+            );
+        }
+        // Another pinned host gains nothing.
+        let other = HostPolicy::SignedManifest("cdn.example.com");
+        assert!(!host_authorized(
+            ClientCategory::PinnedArtifact,
+            "release-assets.githubusercontent.com",
+            other
+        ));
+    }
+
+    #[test]
     fn test_signed_manifest_policy_rejects_pinned_host_lookalike() {
         // The pinned host comes from the signed registry row; a redirect to a
         // host that merely embeds it must not inherit that authorization.
@@ -1846,12 +2446,9 @@ mod tests {
     #[test]
     fn test_check_allows_subdomain_of_allowlisted_host() {
         // Subdomains of allowlisted hosts are allowed (e.g., github.com
-        // covers *.github.com since GitHub controls all its subdomains).
-        assert!(check_request_url(
-            ClientCategory::GitHub,
-            "https://evil.github.com/malware.jar"
-        )
-        .is_ok());
+        // covers *.github.com since GitHub controls all its subdomains). The
+        // host must resolve, because an unresolvable name is now blocked.
+        assert!(check_request_url(ClientCategory::GitHub, "https://www.github.com/").is_ok());
     }
 
     #[test]
@@ -1918,10 +2515,11 @@ mod tests {
 
     #[test]
     fn test_signed_manifest_policy_allows_pinned_host_subdomain() {
+        // A real subdomain of a real parent, so the SSRF check can resolve it.
         assert!(check_request_url_with_policy(
             ClientCategory::PinnedArtifact,
-            "https://files.developer.com/releases/mod-v1.0.0.jar",
-            HostPolicy::SignedManifest("developer.com"),
+            "https://raw.githubusercontent.com/owner/repo/mod.jar",
+            HostPolicy::SignedManifest("githubusercontent.com"),
         )
         .is_ok());
     }
@@ -2018,6 +2616,50 @@ mod tests {
         assert!(is_blocked_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         assert!(is_blocked_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))));
         assert!(!is_blocked_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn blocked_ip_covers_carrier_grade_nat_and_reserved_ranges() {
+        use std::net::Ipv4Addr;
+
+        // 100.64.0.0/10 carrier-grade NAT, including both edges.
+        assert!(is_blocked_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_blocked_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 255))));
+        // One below and one above the /10 are ordinary public addresses.
+        assert!(!is_blocked_ip(IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255))));
+        assert!(!is_blocked_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
+
+        for address in [
+            [0, 1, 2, 3],         // 0.0.0.0/8
+            [192, 0, 0, 10],      // 192.0.0.0/24
+            [198, 18, 0, 1],      // 198.18.0.0/15
+            [198, 19, 255, 255],  // 198.18.0.0/15
+            [203, 0, 113, 5],     // 203.0.113.0/24 documentation
+            [240, 0, 0, 1],       // 240.0.0.0/4 reserved
+            [255, 255, 255, 255], // broadcast
+        ] {
+            assert!(
+                is_blocked_ip(IpAddr::V4(Ipv4Addr::from(address))),
+                "{address:?} must be blocked"
+            );
+        }
+        assert!(is_blocked_ip(IpAddr::V6("2001:db8::1".parse().unwrap())));
+    }
+
+    #[test]
+    fn a_dns_failure_blocks_the_request() {
+        // Direct connection, so the local resolver is the only one that could
+        // answer. `.invalid` is reserved by RFC 2606 and never resolves. A
+        // pinned host is authorized, so the only reason to refuse is the
+        // failed lookup.
+        configure_proxy(ProxySetting::None);
+        let err = check_request_url_with_policy(
+            ClientCategory::PinnedArtifact,
+            "https://agora-dns-failure.invalid/mod.jar",
+            HostPolicy::SignedManifest("agora-dns-failure.invalid"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "ERR_SSRF_BLOCKED");
     }
 
     #[test]
@@ -2129,6 +2771,28 @@ mod tests {
         assert!(!category_allowlist(ClientCategory::MojangContent).is_empty());
         assert!(!category_allowlist(ClientCategory::Registry).is_empty());
     }
+
+    #[test]
+    fn a_proxy_url_is_shown_without_its_password() {
+        let shown = redact_proxy_url("http://alice:s3cret@proxy.example:8080");
+        assert!(shown.contains("alice:***@proxy.example:8080"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+
+        let shown = redact_proxy_url("socks5h://proxy.example:1080");
+        assert_eq!(shown, "socks5h://proxy.example:1080");
+
+        let shown = redact_proxy_url("http://:s3cret@proxy.example:8080");
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("***@proxy.example:8080"), "{shown}");
+
+        let setting = ProxySetting::Manual {
+            url: "http://alice:s3cret@proxy.example:8080".into(),
+            username: Some("alice".into()),
+        };
+        let shown = serde_json::to_string(&setting.redacted()).unwrap();
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("alice:***@proxy.example:8080"), "{shown}");
+    }
 }
 
 #[cfg(test)]
@@ -2146,7 +2810,7 @@ mod transport_failure_tests {
     async fn request_through_a_dead_proxy_reports_no_internet_not_a_url_error() {
         // Policy is the subject under test here, so the process gate is the
         // permissive test gate, as in `Ctx::for_testing`.
-        crate::network_gate::install(Arc::new(crate::network_gate::AllowAll));
+        let _gate = crate::network_gate::install_for_test(Arc::new(crate::network_gate::AllowAll));
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", closed_local_port()))
             .expect("proxy url");
         let client = reqwest::Client::builder()
@@ -2193,5 +2857,334 @@ mod transport_failure_tests {
         assert!(!described.contains("SECRET-TOKEN"), "{described}");
         assert!(!described.contains("127.0.0.1"), "{described}");
         assert!(described.starts_with("could not connect"), "{described}");
+    }
+}
+
+/// Size caps per kind of reply, read over a loopback fixture.
+///
+/// A category's cap is a bound on the category, so the interesting cases are the two GitHub
+/// answers that share it: an API document, which stays small, and a release asset, which is the
+/// file a player installs and which GitHub itself allows to be 2 GiB.
+#[cfg(test)]
+mod size_cap_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// A loopback server that answers the one request it receives with whatever `answer` writes,
+    /// then closes. The response is a real one on a real socket, so the reader under test is the
+    /// shipped one; nothing here reaches the network.
+    fn serve(answer: impl FnOnce(&mut TcpStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            read_request_head(&mut stream);
+            answer(&mut stream);
+        });
+        url
+    }
+
+    /// Consume the request head, so the client is never writing into a socket nobody reads.
+    fn read_request_head(stream: &mut TcpStream) {
+        let mut seen = Vec::new();
+        let mut byte = [0u8; 1];
+        while !seen.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => seen.push(byte[0]),
+                _ => return,
+            }
+        }
+    }
+
+    /// The response the fixture wrote, as the reader receives it.
+    ///
+    /// A plain client: the URL policy that guards a real request (scheme, port, host, DNS) has its
+    /// own tests, and letting an HTTPS-only category reach a loopback fixture would need TLS.
+    async fn fetch(url: &str) -> reqwest::Response {
+        reqwest::Client::new().get(url).send().await.unwrap()
+    }
+
+    /// Write a body of `len` bytes in pieces, so a slow reader is never overrun.
+    fn write_body(stream: &mut TcpStream, head: &str, len: u64) {
+        stream.write_all(head.as_bytes()).unwrap();
+        let block = vec![b'x'; 64 * 1024];
+        let mut written = 0;
+        while written < len {
+            let take = (len - written).min(block.len() as u64) as usize;
+            let _ = stream.write_all(&block[..take]);
+            written += take as u64;
+        }
+    }
+
+    fn length_headed(len: u64) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+    }
+
+    #[tokio::test]
+    async fn a_github_release_asset_of_12_mib_is_read() {
+        let url = serve(|stream| write_body(stream, &length_headed(12 * MIB), 12 * MIB));
+        let mut response = fetch(&url).await;
+        let limit = SizeCap::ReleaseAsset.max_bytes(ClientCategory::GitHub);
+        let bytes = read_capped(
+            &mut response,
+            ClientCategory::GitHub,
+            limit,
+            &mut |_downloaded, _total| {},
+        )
+        .await
+        .expect("GitHub allows a 12 MiB release asset, so Agora must download one");
+        assert_eq!(bytes.len() as u64, 12 * MIB);
+    }
+
+    #[tokio::test]
+    async fn a_github_api_reply_over_10_mib_is_still_refused() {
+        let url = serve(|stream| write_body(stream, &length_headed(12 * MIB), 12 * MIB));
+        let response = fetch(&url).await;
+        let error = checked_response_bytes(response, ClientCategory::GitHub)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_RESPONSE_TOO_LARGE", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "This file is 12 MB; Agora downloads files up to 10 MB from GitHub."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_asset_over_the_cap_is_refused_before_its_body() {
+        // Declares 3 GiB and sends nothing: a reader that tried the body would end in a transport
+        // failure (the connection closes short of the declared length), not in a size refusal.
+        let url = serve(|stream| {
+            stream
+                .write_all(length_headed(3 * 1024 * MIB).as_bytes())
+                .unwrap();
+        });
+        let mut response = fetch(&url).await;
+        let limit = SizeCap::ReleaseAsset.max_bytes(ClientCategory::GitHub);
+        let error = read_capped(
+            &mut response,
+            ClientCategory::GitHub,
+            limit,
+            &mut |_downloaded, _total| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "ERR_RESPONSE_TOO_LARGE", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "This file is 3.0 GB; Agora downloads files up to 2.0 GB from GitHub."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_streams_past_the_cap_without_a_length_is_refused() {
+        // 11 MiB, declared by the chunked framing only: a host that sends no Content-Length is
+        // still bounded by what has actually arrived, not by a number it did not give.
+        let url = serve(|stream| {
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let frame = vec![b'x'; MIB as usize];
+            for _ in 0..11 {
+                let _ = write!(stream, "{:x}\r\n", frame.len());
+                let _ = stream.write_all(&frame);
+                let _ = stream.write_all(b"\r\n");
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        let response = fetch(&url).await;
+        assert_eq!(
+            response.content_length(),
+            None,
+            "premise: no declared length"
+        );
+        let error = checked_response_bytes(response, ClientCategory::GitHub)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_RESPONSE_TOO_LARGE", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Agora stopped this download once it passed the 10 MB limit for a file from GitHub."
+        );
+    }
+
+    /// Only GitHub serves both kinds from one category, so only GitHub's asset cap differs.
+    #[test]
+    fn only_a_file_download_gets_the_larger_cap() {
+        assert_eq!(
+            SizeCap::Category.max_bytes(ClientCategory::GitHub),
+            10 * MIB
+        );
+        assert_eq!(
+            SizeCap::ReleaseAsset.max_bytes(ClientCategory::GitHub),
+            RELEASE_ASSET_MAX_BYTES
+        );
+        // A curated `direct_hash` entry is a file too, pinned by the curator's SHA-256; its
+        // category's 100 MiB was never a statement that a Skyrim mod is under 100 MiB.
+        assert_eq!(
+            SizeCap::Category.max_bytes(ClientCategory::PinnedArtifact),
+            100 * MIB
+        );
+        assert_eq!(
+            SizeCap::ReleaseAsset.max_bytes(ClientCategory::PinnedArtifact),
+            RELEASE_ASSET_MAX_BYTES
+        );
+        for category in ClientCategory::ALL {
+            if matches!(
+                category,
+                ClientCategory::GitHub | ClientCategory::PinnedArtifact
+            ) {
+                continue;
+            }
+            assert_eq!(
+                SizeCap::ReleaseAsset.max_bytes(category),
+                SizeCap::Category.max_bytes(category),
+                "{category:?}: naming a download an asset changes no other category's cap"
+            );
+        }
+    }
+
+    /// The same 12 MiB body the GitHub test reads, on the other category that carries files and
+    /// documents: a pinned artifact must be readable at a size its own cap refused.
+    #[tokio::test]
+    async fn a_pinned_artifact_over_the_cap_it_used_to_have_is_read() {
+        // One MiB past the category's own 100 MiB: the size a Skyrim mod that ships an archive
+        // reaches, and the size the category's cap used to refuse.
+        let len = 101 * MIB;
+        let url = serve(move |stream| write_body(stream, &length_headed(len), len));
+        let mut response = fetch(&url).await;
+        let limit = SizeCap::ReleaseAsset.max_bytes(ClientCategory::PinnedArtifact);
+        let bytes = read_capped(
+            &mut response,
+            ClientCategory::PinnedArtifact,
+            limit,
+            &mut |_downloaded, _total| {},
+        )
+        .await
+        .expect("a curator-pinned artifact is a file a player installs");
+        assert_eq!(bytes.len() as u64, len);
+    }
+
+    /// The cap is only half the bound: a 218 MB asset is 14 minutes at the transfer floor, which a
+    /// 30-second whole-exchange deadline would cut off whatever the cap says.
+    #[test]
+    fn github_assets_are_bounded_by_stalls_not_by_wall_clock() {
+        assert!(ClientCategory::GitHub.is_bulk_transfer());
+        match ClientCategory::GitHub.time_budget() {
+            TimeBudget::Transfer { idle, total, .. } => {
+                let needed =
+                    Duration::from_secs(RELEASE_ASSET_MAX_BYTES / TRANSFER_FLOOR_BYTES_PER_SEC);
+                assert!(total >= needed, "GitHub cannot fetch a {RELEASE_ASSET_MAX_BYTES} byte asset: {total:?} < {needed:?}");
+                assert!(idle < total, "a stalled GitHub asset is never cut off");
+            }
+            TimeBudget::Request { total } => {
+                panic!("a GitHub asset download has a whole-exchange deadline of {total:?}")
+            }
+        }
+    }
+
+    /// Modrinth's CDN files get the same treatment as GitHub's: stalls bounded, and its API
+    /// replies keep the 30-second whole exchange.
+    #[test]
+    fn modrinth_files_and_modrinth_api_replies_are_bounded_differently() {
+        assert!(ClientCategory::Modrinth.is_bulk_transfer());
+        match ClientCategory::Modrinth.time_budget() {
+            TimeBudget::Transfer { idle, total, .. } => {
+                let cap = SizeCap::Category.max_bytes(ClientCategory::Modrinth);
+                let needed = Duration::from_secs(cap / TRANSFER_FLOOR_BYTES_PER_SEC);
+                assert!(
+                    total >= needed,
+                    "Modrinth cannot fetch its own {cap} byte cap: {total:?} < {needed:?}"
+                );
+                assert!(idle < total);
+            }
+            TimeBudget::Request { total } => {
+                panic!("a Modrinth CDN download has a whole-exchange deadline of {total:?}")
+            }
+        }
+        assert_eq!(
+            ClientCategory::Modrinth.reply_deadline(SizeCap::Category),
+            Some(API_REPLY_TOTAL_TIMEOUT)
+        );
+        assert_eq!(
+            ClientCategory::Modrinth.reply_deadline(SizeCap::ReleaseAsset),
+            None
+        );
+    }
+
+    /// The client carries the transfer budget so a 2 GiB asset can arrive; a document reply from
+    /// the same category gets the whole-exchange deadline back, on the request itself.
+    #[test]
+    fn github_api_replies_keep_a_whole_exchange_deadline() {
+        assert_eq!(API_REPLY_TOTAL_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(
+            ClientCategory::GitHub.reply_deadline(SizeCap::Category),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            ClientCategory::GitHub.reply_deadline(SizeCap::ReleaseAsset),
+            None,
+            "a file keeps the client's transfer budget"
+        );
+        // A category whose calls are all transfers is already bounded by its client, and one whose
+        // client is a 30-second exchange needs nothing per request.
+        for category in [
+            ClientCategory::MojangContent,
+            ClientCategory::Modpack,
+            ClientCategory::PinnedArtifact,
+            ClientCategory::MojangMetadata,
+        ] {
+            assert_eq!(
+                category.reply_deadline(SizeCap::Category),
+                None,
+                "{category:?}"
+            );
+            assert_eq!(
+                category.reply_deadline(SizeCap::ReleaseAsset),
+                None,
+                "{category:?}"
+            );
+        }
+    }
+
+    /// A fixture that writes a status line and headers, then holds the connection open with no
+    /// body until the client goes away: a stalled reply, which is what a deadline is for.
+    fn serve_stall(stream: &mut TcpStream) {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")
+            .unwrap();
+        let mut sink = [0u8; 64];
+        while matches!(stream.read(&mut sink), Ok(read) if read > 0) {}
+    }
+
+    /// `read_capped` and the document deadline both rest on this: a request's own timeout bounds
+    /// the whole exchange and overrides the client's. Pinned here because the deadline policy would
+    /// silently stop working if a reqwest upgrade changed it.
+    #[tokio::test]
+    async fn a_requests_own_timeout_overrides_the_clients() {
+        let url = serve(serve_stall);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let read = async {
+            let response = client
+                .get(&url)
+                .timeout(Duration::from_millis(250))
+                .send()
+                .await
+                .expect("the headers arrive; the body never does");
+            response.bytes().await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("the request's own 250 ms deadline never fired: the client's 60 s budget won");
+        let error = outcome.expect_err("a stalled body must end in a timeout");
+        assert!(error.is_timeout(), "{error}");
     }
 }

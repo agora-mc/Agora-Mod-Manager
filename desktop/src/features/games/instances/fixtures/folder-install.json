@@ -1,0 +1,19 @@
+{
+  "steamStatus": {
+    "supported": false,
+    "appId": null,
+    "expected": "agora games wrap %command%",
+    "configured": null,
+    "wrapperPresent": false,
+    "files": [],
+    "problems": [],
+    "sandboxWarning": null
+  },
+  "check": {
+    "instanceId": "skyrim-se-2",
+    "checked": false,
+    "status": "ok",
+    "findings": [],
+    "passed": []
+  }
+}

@@ -57,7 +57,7 @@
 
 - [x] **GitHub API social metrics integration**
   - **Short:** Fetch reactions, comments, trust scores, and velocity data from the GitHub API during compilation.
-  - **Detail:** Spec-strict §3.1 steps 3-9 + §3.2 fully implemented in `compiler/compile.py` (diff ~600 lines added). Pass 1 (`_hydrate_github_social_metrics`) enumerates governance-repo (`agora-mc/agora-mc`) issues, extracts `mod_id` from the `### Mod Registry ID` field of `review-form.yml`-created issues, fetches reactions on the issue + each comment via paginated GitHub REST API, attaches a `ModSocialMetrics` dataclass. Pass 2 (`_apply_trust_velocity_pass`) applies (a) §3.1 step 4 trust via GraphQL `user.contributionsCollection` scoped to the agora-mc org (30-day-age + 3-interaction gate, `poll_blacklist.json` short-circuit, Sybil single-mod diversity weighting), (b) §3.1 step 5 velocity circuit breaker (6h recent / 7d historical, fires when `recent_downvotes > 5× historical AND > 20` → `status='under_review'` + counts frozen at pre-spike values), (c) §3.1 step 9 immune passthrough (`governance.immune=true` skips ALL score evaluation). Pass 3 (`_respond_to_circuit_breaker` + `_resolve_expired_triage_polls`) handles (a) §3.2 Raid Shield (PUT interaction-limits=existing_users, 24h expiry, once per compile run), (b) §3.1 step 6 DELETE offending reactions (`_gather_offending_reactions` captures pre-DELETE data; `_append_audit_entry` records intent BEFORE destructive API call), (c) §3.1 step 8 create triage discussion poll under a discovered "Triage" / "Mod Reviews" / "Community Triage" category (soft-fails if no matching category; status flip is the hard requirement); (d) organic §3.1 step 5 trigger when `net_score < -10` (no Raid Shield / DELETE, just status flip + poll); (e) resolve expired polls via GraphQL (>7d elapsed): tallies keep-vs-remove reactions, blacklisted users weighted to 0, archiving manifest file to `registry/archived/<id>.json` on REMOVE win, restoring to `active` on KEEP win. Step 7 NLP scrubbing (`_scrub_review_text`): regex filtering (version begging + empty praise) + `profanity-check` SVM + `vaderSentiment` extreme-aggression gate; survivors populate `curator_reviews.top_reviews_json` instead of always `[]`. `insert_registry_item` now writes computed `upvotes`/`downvotes`/`net_score`/`velocity`/`status` from the attached `ModSocialMetrics` instead of hardcoded zeros. `compile.yml` passes `GITHUB_TOKEN` env to the compile step (alongside the pred-existing `ED25519_PRIVATE_KEY`). 50 stdlib `unittest` tests in `compiler/_test_social_metrics.py` cover: mod_id extraction, reaction parsing, dataclasses, Sybil weighting, interaction counts, velocity computation, anomaly firing, regex scrubbing patterns, review-text extraction, NLP fail-open behaviour, audit-log rotation, triage-poll category discovery. Local dev (no GITHUB_TOKEN) is a clean no-op: metrics stay zero, audit log unmutated, no destructive API calls attempted. Additionally supports an optional Discord-webhook real-time push for curator alerts via `DISCORD_WEBHOOK_URL` (silent no-op when unset); paired with the existing audit-trail admin-alert issue filed on the `agora-mc/agora-mc` governance repo itself (no separate admin repo required). One-time manual setup needed before triage-poll creation engages: enable GitHub Discussions on `agora-mc/agora-mc` (repo Settings → General → Features → check "Discussions") and create a category named "Triage" — until then `_create_triage_poll` soft-fails with a warning; status flip + Raid Shield + DELETE + admin-alert + Discord webhook all still fire.
+  - **Detail:** Superseded 2026-11-17: the legacy Pass 1/2/3 implementation in `compiler/compile.py` was deleted; governance now lives only in `compiler/governance.py`. Original note: Spec-strict §3.1 steps 3-9 + §3.2 fully implemented in `compiler/compile.py` (diff ~600 lines added). Pass 1 (`_hydrate_github_social_metrics`) enumerates governance-repo (`agora-mc/agora-mc`) issues, extracts `mod_id` from the `### Mod Registry ID` field of `review-form.yml`-created issues, fetches reactions on the issue + each comment via paginated GitHub REST API, attaches a `ModSocialMetrics` dataclass. Pass 2 (`_apply_trust_velocity_pass`) applies (a) §3.1 step 4 trust via GraphQL `user.contributionsCollection` scoped to the agora-mc org (30-day-age + 3-interaction gate, `poll_blacklist.json` short-circuit, Sybil single-mod diversity weighting), (b) §3.1 step 5 velocity circuit breaker (6h recent / 7d historical, fires when `recent_downvotes > 5× historical AND > 20` → `status='under_review'` + counts frozen at pre-spike values), (c) §3.1 step 9 immune passthrough (`governance.immune=true` skips ALL score evaluation). Pass 3 (`_respond_to_circuit_breaker` + `_resolve_expired_triage_polls`) handles (a) §3.2 Raid Shield (PUT interaction-limits=existing_users, 24h expiry, once per compile run), (b) §3.1 step 6 DELETE offending reactions (`_gather_offending_reactions` captures pre-DELETE data; `_append_audit_entry` records intent BEFORE destructive API call), (c) §3.1 step 8 create triage discussion poll under a discovered "Triage" / "Mod Reviews" / "Community Triage" category (soft-fails if no matching category; status flip is the hard requirement); (d) organic §3.1 step 5 trigger when `net_score < -10` (no Raid Shield / DELETE, just status flip + poll); (e) resolve expired polls via GraphQL (>7d elapsed): tallies keep-vs-remove reactions, blacklisted users weighted to 0, archiving manifest file to `registry/archived/<id>.json` on REMOVE win, restoring to `active` on KEEP win. Step 7 NLP scrubbing (`_scrub_review_text`): regex filtering (version begging + empty praise) + `profanity-check` SVM + `vaderSentiment` extreme-aggression gate; survivors populate `curator_reviews.top_reviews_json` instead of always `[]`. `insert_registry_item` now writes computed `upvotes`/`downvotes`/`net_score`/`velocity`/`status` from the attached `ModSocialMetrics` instead of hardcoded zeros. `compile.yml` passes `GITHUB_TOKEN` env to the compile step (alongside the pred-existing `ED25519_PRIVATE_KEY`). 50 stdlib `unittest` tests in `compiler/_test_social_metrics.py` cover: mod_id extraction, reaction parsing, dataclasses, Sybil weighting, interaction counts, velocity computation, anomaly firing, regex scrubbing patterns, review-text extraction, NLP fail-open behaviour, audit-log rotation, triage-poll category discovery. Local dev (no GITHUB_TOKEN) is a clean no-op: metrics stay zero, audit log unmutated, no destructive API calls attempted. Additionally supports an optional Discord-webhook real-time push for curator alerts via `DISCORD_WEBHOOK_URL` (silent no-op when unset); paired with the existing audit-trail admin-alert issue filed on the `agora-mc/agora-mc` governance repo itself (no separate admin repo required). One-time manual setup needed before triage-poll creation engages: enable GitHub Discussions on `agora-mc/agora-mc` (repo Settings → General → Features → check "Discussions") and create a category named "Triage" — until then `_create_triage_poll` soft-fails with a warning; status flip + Raid Shield + DELETE + admin-alert + Discord webhook all still fire.
   - **Spec:** §3.1 steps 3-9 (all complete), §3.2
   - **Acceptance:** `verify_db.py` shows non-zero `upvotes`/`net_score` for seeded mods (REQUIRES a real `GITHUB_TOKEN` in CI + at least one reaction filed on a tracking issue in the `agora-mc/agora-mc` repo — the code path is in place; data populates when real GitHub activity occurs).
 
@@ -81,7 +81,7 @@
 
 - [x] **Raid Shield (Interaction Limits toggle)**
   - **Short:** Programmatically enable GitHub Interaction Limits on velocity anomalies during compilation.
-  - **Detail:** Implemented inside backlog #1's `_respond_to_circuit_breaker` (in `compiler/compile.py`) rather than as a discrete deliverable: when the velocity circuit breaker fires, `_enable_raid_shield(owner, repo, token=...)` PUTs `interaction-limits = existing_users` for 24h against `PUT /repos/{owner}/{repo}/interaction-limits`. Toggled once per compile run (one shield covers all items). Raid Shield is a §3.2 mutation that DOES require GitHub-side permissions — `compile.yml` already grants `permissions: issues: write, discussions: write`.
+  - **Detail:** Superseded 2026-11-17: the legacy response path was deleted with the duplicate governance implementation; GitHub mutation helpers no longer exist in the compiler. Original note: Implemented inside backlog #1's `_respond_to_circuit_breaker` (in `compiler/compile.py`) rather than as a discrete deliverable: when the velocity circuit breaker fires, `_enable_raid_shield(owner, repo, token=...)` PUTs `interaction-limits = existing_users` for 24h against `PUT /repos/{owner}/{repo}/interaction-limits`. Toggled once per compile run (one shield covers all items). Raid Shield is a §3.2 mutation that DOES require GitHub-side permissions — `compile.yml` already grants `permissions: issues: write, discussions: write`.
   - **Spec:** §3.2
   - **Acceptance:** A simulated velocity spike triggers interaction limits on the test repo. (Verified via unit-test coverage of the underlying `ORGANIC_UNDER_REVIEW_THRESHOLD` constant + integration via live compile once a real GITHUB_TOKEN writes data.)
 
@@ -144,7 +144,7 @@
   - **Acceptance:** New user sees welcome → toggles → can skip OAuth → lands on Home with registry loaded.
 
 - [x] **Crash diagnostics** (§9, Phase 4)
-  - **Short:** Pre-launch interceptor, regex signature matching, GitHub issue duplicate search, preview-before-submit, manual log viewer. Implemented in `desktop/src-tauri/src/crash_diagnostics.rs` (`check_for_crash`, `triage_crash`, `list_crash_reports`, `read_crash_log`).
+  - **Short:** Pre-launch interceptor, crash log analysis, GitHub issue duplicate search, preview-before-submit, manual log viewer. Implemented by the crash engine (`crash analyze`, stored session answers) and the shared `CrashAnswerView`; the old regex-signature diagnoser (`crash_diagnostics.rs`) was deleted when Minecraft moved fully to the engine (MASTER_SPEC §30.11).
   - **Detail:** (a) Pre-launch interceptor reads `last_launched_at` (already fixed to update before spawn); if the previous launch crashed, show crash prompt. (b) Add Rust `regex` crate; read `crash_signatures` table; match against latest crash log. (c) Search GitHub issues for known duplicate patterns. (d) Show preview of what will be submitted before creating a GitHub issue. (e) Manual log viewer panel for browsing `crash-reports/`. (f) Local crash telemetry already has `record_co_crash()` + retention purge; wire it into the crash detection flow.
   - **Spec:** §9, Phase 4
   - **Acceptance:** A simulated crash matches a regex signature, shows the fix hint, and the user can preview + submit a GitHub issue.
@@ -246,6 +246,7 @@
   - **Detail:** New `scripts/fetch_registry_db.py` (stdlib only) queries the GitHub Releases API for the latest `registry-*` release and downloads `registry.db` (+ `.sig` if present) to a target dir. New `.github/workflows/web-build.yml` (dispatch / daily schedule / push to `web/**`) sets up Node 20 + Python 3.11, runs the fetch script to place `registry.db` at the repo root (matching `web/src/lib/db.ts` fallback), then `npm ci && npm run build`, uploading `web/out` as `web-static`. Depends on a `registry-*` release existing (created by `compile.yml`).
   - **Spec:** §13
   - **Acceptance:** `npm run build` in CI works without a local `registry.db`.
+  - **Superseded:** `scripts/fetch_registry_db.py` was deleted with the catalog hash-policy change. `web-build.yml` compiles the catalog itself and never called it.
 
 - [x] **Category / MC version / loader filters on web**
   - **Short:** Category chips + MC version dropdown + loader filter in the web catalog. Implemented in `web/src/components/Catalog.tsx`.
@@ -342,9 +343,33 @@
   - **Spec:** §18.1
   - **Acceptance:** `cargo test` and `pytest` pass; E2E test creates an instance and launches.
 
+- [ ] **Stream mod downloads to disk instead of into a `Vec<u8>`**
+  - **Short:** `http_client` reads a whole response body into memory, so a 218 MB mod holds 218 MB of RAM from its first byte until it has been written to the scratch file a catalog install imports from.
+  - **Detail:** `read_capped` (`crates/agora-core/src/http_client.rs`) bounds the body by a size cap but still returns `Vec<u8>`, and `catalog_install` then writes that buffer to a `ScratchDir` file. Hashing while the bytes stream to the destination file would make peak memory independent of the file's size. It has to keep the `ERR_RESPONSE_TOO_LARGE` refusal ahead of the body and the progress callback working, and it changes public signatures (`checked_get_bytes`, `HostDownload`), so it is its own item.
+  - **Acceptance:** Installing a 218 MB GitHub release asset peaks well under the file's size in RSS, an over-cap file is still refused before its body is read, and the installed file's SHA-256 verification is unchanged.
+
+- [ ] **A write into a deployed base-file link still edits the install for every instance (deploy, all platforms)**
+  - **Short:** A farm file linked to the game install is a plain hard link; a tool that opens it and writes *in place* — rather than replacing it, which the harvest now keeps — changes the install's own file, and every instance sharing that install sees the new bytes. The content store's own objects are protected (read-only mode on Unix, a deny-write ACE on Windows, `content_store/protect.rs`), so the same write against a *mod* file is refused; a base file has no such protection, and today the harvest only reports it afterwards (`HarvestReport::base_files_changed`).
+  - **Detail:** Three ways, none free. (1) **Hash at place time:** hash the source of every link before placing it and refuse to link an object or base file that no longer matches; detects corruption after the fact and costs one full read of the base on every deploy (a 30 GB install), though a cache keyed on size+mtime brings it to a stat per file — and a same-size in-place edit with the mtime restored still slips through. (2) **Copy instead of link for base files a game or tool is known to write:** prevents the write reaching the install, at `copy_patterns` costs, and only for the paths a game definition can name — an unknown tool writing elsewhere is unaffected. (3) **Read-only base copies in the farm:** protects the install without copying, but breaks the games and tools that patch their own files (Skyrim's own INI and plugin writers), and on Unix it is a mode bit that root ignores. Verify-then-link (1) is the fail-closed one and the only one that would also catch a content object corrupted by other means; it wants the same per-file hash the doctor's `VerifyDepth::Full` already computes.
+  - **Spec:** §26.5 (deployment), §26.6 (content store protection)
+  - **Acceptance:** A tool that writes into a deployed base-file link either fails with the path named or leaves the install unchanged; a mod file the same tool writes in place is refused as it is today; the message says which file and which instance.
+
 ---
 
 ## Deferred 
+- [ ] **Mod incompatibility database:** a curated list of mod pairs that break together, beyond the incompatibilities sources declare (Modrinth `incompatible` dependencies). The pack-merge planner (MASTER_SPEC §34.3) would read it as one more input. Owner, 2026-12-02: a good long-term idea, not now.
+
+- [ ] **Launch games through Snap and Flatpak Steam on Linux ("deploy from outside"), deferred until a user asks (owner, 2026-12-04: most Linux players install Steam from Valve's package or their distro's, not an app store):** Ubuntu ships Steam as a Snap, and its sandbox hides `/usr/local/bin/agora` and Agora's hidden data folder from the game, so `agora games wrap %command%` cannot start (owner hit it, 2026-12-04; Flatpak is sandboxed too). PR #20 only detects it and says so. The fix that needs nothing inside the sandbox: Agora deploys the instance into the game folder (the existing links/copies mode) and writes Plugins.txt / INIs into the Proton prefix from outside, asks Steam to start the game with no wrapper, watches it, and puts everything back after (as Vortex does on Windows). Keep the wrapper as the default where it works; warn that Steam verifying or updating mid-session can clash.
+- [ ] **Reload the game list after a game plugin is installed or removed, without a restart.** The game registry is built once per process (`core_context`), so adding a game plugin needs a restart and removing one keeps its game until then (both now say so).
+- [ ] **Pack merge follow-ups (MASTER_SPEC §34), deferred from PR #20 (owner, 2026-12-04):**
+  - **Choose a provider pack's release in the desktop app.** Catalog packs get "Choose a release…" from `list_pack_versions`; a Modrinth or Technic member has no version list in the merge path yet, so its Update menu only offers the newest release or a file.
+  - **"Update available" chip on the Packs tab.** Today you find out by pressing Update and reading the review. The chip needs a cheap, offline-safe "is there a newer release" check per member.
+  - **Merge catalog `.mrpack` entries pinned by hash** (`download_strategy: modrinth_id` with a `sha256`). The merge can't check that pin yet, so "Add a pack…" and Browse hide these entries (`packAddRequest.ts`) rather than merge an unchecked file.
+  - **The pack review should know what the health check knows about incompatibilities.** The planner evaluates declared "breaks" ranges like the health check (2026-12-04), but not the curated compatibility overrides (ManifestDeps, `known_conflicts`) or bridge mods (`compatibility_bridge_present`, e.g. the NeoForge Iris/Embeddium bridge), because it has no registry connection. A pack that ships Iris + Embeddium with the bridge shows as broken in the review while the pre-launch check stays silent.
+  - **A catalog provider pack's later updates should follow the curator's pin.** After a `provider_pack` catalog entry is merged, the member records its provider as its source, so Update takes the provider's newest release rather than the version the curators reviewed. Record the catalog id and re-run the curator check (`install::resolve_catalog_provider_pack`) on update.
+
+- [ ] **Catalog `provides` field:** let a game catalog entry say which framework it provides, so the link from an unmet framework stops relying on the narrow id and name match in `framework_catalog_entry` (`crates/agora-core/src/catalog_install.rs`).
+
 - [x] **Cross-cutting Pack Overrides: mrpack `overrides/` extraction + non-mod file round-trip**
    - **Short:** When importing or exporting `.mrpack` packs, honor Modrinth's `overrides/` (and `client-overrides/` / `server-overrides/`) directory convention and broaden the agora-pack JSON to round-trip non-mod files.
    - **Detail:** `import_mrpack` in `mod_install.rs` now extracts override directories (`overrides/`, `client_overrides/`) alongside mod `.jar`s, applying the override sanitizer's whitelist: `config/`, `defaultconfigs/`, `resourcepacks/`, `shaderpacks/`, `datapacks/`, `kubejs/`. Sanitization runs inline in `import_mrpack` (the archive is already open in-memory, so `override_sanitizer::extract_overrides`'s zip-path API is not used directly). Banned extensions and Zip Slip protection apply.
@@ -602,4 +627,63 @@ Both switches ship **off**: `plugins_enabled` and `network_plugins_enabled`.
         Native companions only if a concrete plugin justifies them.
 
 **Explicitly out of scope for v1:** MO2 integration, Steam discovery, generic
-game adapters. These are a separate initiative and block none of the above.
+game adapters. These are a separate initiative and block none of the above. The
+plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike in
+`scripts/spikes/game-support/`.
+
+## From the PR #20 reviews (2026-12-07)
+
+- [ ] **Enforce the lock order at runtime.** The live order is `GameActivity` -> `Instance` ->
+  `ProtonPrefix`, with `GameUserFiles` as a leaf (verified acyclic by Gemini Neon). `lock_manager.rs`
+  already refuses out-of-order `InstanceLocations` locks (`refuse_lock_while_holding_locations`); add the
+  same check for these so a future change cannot introduce an AB-BA deadlock.
+- [ ] **CLI handlers return an exit code instead of calling `std::process::exit`.** 113 calls skip `Drop`.
+  Audited: none leaks a swap, staging folder or lock today (the only live guard is the `GameActivity` lock,
+  which the OS releases), so this is future-proofing.
+- [ ] **Wasm engine per data root.** `ENGINE` is a process-wide `OnceLock` whose cache directory is the
+  first data root seen; a second data root in one process writes compiled modules into the first one's cache.
+- [ ] **Do less in the VFS DLL's `DllMain`.** It reads files, parses JSON and installs detours under the
+  loader lock; watch for hangs with overlays (Steam overlay, Discord, RivaTuner, ENB/ReShade) in beta testing,
+  and consider deferring the work to the first hooked call.
+- [ ] **Generate the Tauri TypeScript bindings** (`tauri-specta` or `ts-rs`) instead of hand-written decoders
+  for 360+ commands; the shared-fixture tests catch drift per command but not across all of them.
+- [ ] **Split the largest core files** (`game_deploy.rs`, `db.rs`, `snapshot.rs`, `game_import/vortex.rs`,
+  `game_load_order.rs`, `game_user_files.rs`) along their seams.
+- [ ] **Type-check the Creation Engine plugin's JavaScript** (`tsc --allowJs --checkJs`) or author it in TS.
+
+## Linux tool builds (MASTER_SPEC §26)
+
+- [ ] **Generic overlay capture.** Diff the merged view before and after a run and turn changed
+  files and deletions into generated layers, including directory renames and opaque directories.
+- [ ] **Other launchers.** Use the configured Wine or Proton runner and prefix for Lutris, Heroic
+  and Bottles.
+- [ ] **Namespace refusal.** Offer a private copied deployment when the Linux view cannot mount,
+  with translated tool paths and isolated per-user files.
+- [ ] **Steam runner discovery without a prior wrap.** Follow Protontricks' compatibility mappings,
+  Steam defaults and installed runtime metadata. Check the existing prefix against the resolved
+  runner before using it.
+- [ ] **More curated tool builds.** Wire TexGen and DynDOLOD's `-o`, BodySlide's
+  `--targetdir`, SSEEdit's `-o`, and investigate Synthesis's file output and Nemesis's
+  `-stage=` behavior before enabling either.
+- [ ] **AppImage on Ubuntu 24.04+.** The AppImage runs from a `/tmp` mount whose path changes every
+  run, so no fixed AppArmor `@{exec_path}` covers it and the Linux view is refused there. Covering it
+  needs the app to install a profile for its own path with the user's consent (pkexec), or a stable
+  helper binary the profile can name.
+- [ ] **Scaled Avalonia tools under Proton.** Pandora (Avalonia) draws a full-screen black window
+  with its UI in one corner at any `LogPixels` above 96 (tested 125/150/200%, Proton Experimental,
+  Ubuntu 26.04, 2026-12-08), so the catalog marks it `scales_with_screen: false` and it runs small.
+  Try WineD3D instead of DXVK, gamescope, or a newer Proton/Wine-Wayland before lifting the flag.
+- [ ] **Why a tool's exe was copied into the instance's writable layer.** On the owner's Ubuntu
+  instance `writable/Data/Pandora Behaviour Engine+/` held Pandora's exe and `Pandora_Engine/mod/`.
+  Only the game view writes there; detection now looks under such a copy (b4f425e6), but the cause is
+  unknown (file times vs `wrap.log` launches would tell).
+
+## Official plugins
+
+- [ ] **Update an official plugin from a local file.** `plugin official update` only downloads; an
+  offline machine or test setup with a newer package must `plugin remove` then `install --file`.
+  Add `update --file <ZIP>` with the same pin check as `install --file`.
+- [ ] **Bump the version when an official plugin's package changes.** On the §26 branch the
+  Skyrim SE package changed while staying 0.1.0, which only works because nothing is published yet.
+  Before release, every content change needs a new version, so installed copies see an update
+  instead of being blocked by a hash mismatch.

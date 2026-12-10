@@ -44,6 +44,7 @@ import type { BazaarItem } from '../components/browse/bazaar-model';
 import { InstallFlow } from '../components/InstallFlow';
 import { usePackInstall } from '../components/PackInstallProgress';
 import { showToast } from '../components/Toast';
+import { Switch } from '../components/ui/switch';
 import {
   saveBrowseSnapshot,
   peekBrowseSnapshot,
@@ -292,30 +293,10 @@ function presentationFields(registryItem: RegistryItem | null, modrinthResult: M
   };
 }
 
-function failedBatchRootItemId(plan: ResolvedInstallPlan, error: string): string | undefined {
-  if (plan.intent.action.type !== 'batch-install') return undefined;
-  const filename = error.match(/verification failed for ([^:]+):/i)?.[1]?.trim();
-  if (!filename) return undefined;
-  const rootIds = new Set(plan.intent.action.items.map((item) => item.itemId));
-  const find = (operation: ResolvedInstallPlan['operation']): string | undefined => {
-    switch (operation.type) {
-      case 'install':
-        return operation.artifact.filename === filename && rootIds.has(operation.artifact.itemId)
-          ? operation.artifact.itemId
-          : undefined;
-      case 'update':
-        return operation.newArtifact.filename === filename && rootIds.has(operation.newArtifact.itemId)
-          ? operation.newArtifact.itemId
-          : undefined;
-      case 'batch-install':
-      case 'batch-update':
-      case 'reconcile':
-        return operation.operations.map(find).find((itemId): itemId is string => Boolean(itemId));
-      default:
-        return undefined;
-    }
-  };
-  return find(plan.operation);
+/** The failed root item of a batch, named by the outcome itself (never parsed from its words). */
+function failedBatchRootItemId(plan: ResolvedInstallPlan, failedItemId: string | undefined): string | undefined {
+  if (plan.intent.action.type !== 'batch-install' || !failedItemId) return undefined;
+  return plan.intent.action.items.some((item) => item.itemId === failedItemId) ? failedItemId : undefined;
 }
 
 /**
@@ -348,6 +329,7 @@ function computeQueryKey(params: {
   contentType: string | null;
   mcVersion: string | null;
   loader: string | null;
+  kitsOnly: boolean;
   query: string;
 }): string {
   return JSON.stringify({
@@ -356,6 +338,7 @@ function computeQueryKey(params: {
     contentType: params.contentType,
     mcVersion: params.mcVersion,
     loader: params.loader,
+    kitsOnly: params.kitsOnly,
     query: params.query,
   });
 }
@@ -390,7 +373,7 @@ function RegistryRecoveryShell({
   );
 }
 
-export function Browse({ onSelectMod, onOpenInstance, initialInstanceId, initialContentType }: { onSelectMod?: (id: string, instanceId?: string, contentType?: string) => void; onOpenInstance?: (instanceId: string) => void; initialInstanceId?: string; initialContentType?: string }) {
+export function Browse({ onSelectMod, onOpenInstance, onOpenLibrary, initialInstanceId, initialContentType }: { onSelectMod?: (id: string, instanceId?: string, contentType?: string) => void; onOpenInstance?: (instanceId: string) => void; onOpenLibrary?: () => void; initialInstanceId?: string; initialContentType?: string }) {
   // Catalog availability — show the recovery panel when there is nothing left
   // to browse. These are the ONLY hook calls in this component, and both are
   // unconditional, so the hook count is stable.
@@ -433,12 +416,13 @@ export function Browse({ onSelectMod, onOpenInstance, initialInstanceId, initial
 
   // Remount when catalog availability flips (e.g. the first download lands) so
   // every value derived from it — sort options, category metadata — is rebuilt.
-  return <BrowseContent key={catalogAvailable ? 'with-catalog' : 'live-only'} onSelectMod={onSelectMod} onOpenInstance={onOpenInstance} initialInstanceId={initialInstanceId} initialContentType={initialContentType} catalogAvailable={catalogAvailable} registryState={registry.state} registryStatus={registry.status} registryError={registry.error} registryActions={registry.actions} />;
+  return <BrowseContent key={catalogAvailable ? 'with-catalog' : 'live-only'} onSelectMod={onSelectMod} onOpenInstance={onOpenInstance} onOpenLibrary={onOpenLibrary} initialInstanceId={initialInstanceId} initialContentType={initialContentType} catalogAvailable={catalogAvailable} registryState={registry.state} registryStatus={registry.status} registryError={registry.error} registryActions={registry.actions} />;
 }
 
 function BrowseContent({
   onSelectMod,
   onOpenInstance,
+  onOpenLibrary,
   initialInstanceId,
   initialContentType,
   catalogAvailable,
@@ -449,6 +433,7 @@ function BrowseContent({
 }: {
   onSelectMod?: (id: string, instanceId?: string, contentType?: string) => void;
   onOpenInstance?: (instanceId: string) => void;
+  onOpenLibrary?: () => void;
   initialInstanceId?: string;
   initialContentType?: string;
   /** False when the curated catalog is not on disk; live sources carry the page. */
@@ -493,6 +478,17 @@ function BrowseContent({
   const [category, setCategory] = useState<string | null>(null);
   // Every content type by default, so packs are not hidden on a fresh install.
   const [contentType, setContentType] = useState<string | null>(initialContentType ?? null);
+  /**
+   * Only Agora catalog packs the catalog marks as Kits — small packs meant to be
+   * added on top of an instance (MASTER_SPEC §34.1 item 5). Modrinth packs carry
+   * no such marker, so a Kits search never asks a provider and never guesses.
+   */
+  const [kitsOnly, setKitsOnly] = useState(false);
+  const toggleKits = useCallback((next: boolean) => {
+    setKitsOnly(next);
+    // A Kit is a pack: another content type could only empty the list.
+    if (next) setContentType((current) => (current === null || current === 'pack' ? current : null));
+  }, []);
   const [mcVersion, setMcVersion] = useState<string | null>(null);
   // The loader the user (or the instance context) chose. What the search
   // actually uses is `loader`: mod loaders only mean something for mods, so
@@ -500,8 +496,14 @@ function BrowseContent({
   // is not tagged fabric.
   const [modLoader, setLoader] = useState<string | null>(null);
   const loader = loaderFilterApplies(contentType) ? modLoader : null;
-  const [query, setQuery] = useState(() => takeBrowseSearchRequest() ?? '');
-  useEffect(() => onBrowseSearchRequest(setQuery), []);
+  const [query, setQuery] = useState('');
+  // Take a parked "search for this" request after mounting, not in the state initializer:
+  // React's dev mode runs initializers twice, and the second run would find it already taken.
+  useEffect(() => {
+    const parked = takeBrowseSearchRequest();
+    if (parked !== null) setQuery(parked);
+    return onBrowseSearchRequest(setQuery);
+  }, []);
   const debouncedQuery = useDebounce(query, 250);
   const [layout, setLayout] = useState<'list' | 'grid'>(() => {
     try {
@@ -686,7 +688,7 @@ function BrowseContent({
     // the focused review dialog. Clean plans only skip review when the user
     // explicitly enabled auto-confirm in Settings.
     const resolving = startResolvingPlan(label, instanceName);
-    const promoteApplyFailure = (failedPlan: ResolvedInstallPlan, error: string) => {
+    const promoteApplyFailure = (failedPlan: ResolvedInstallPlan, error: string, failedItemId?: string) => {
       resolving.dismiss();
       bulkInstallBusyRef.current = false;
       setInstallTarget({
@@ -696,7 +698,7 @@ function BrowseContent({
         initialError: {
           message: error,
           code: 'ERR_APPLY',
-          skipItemId: failedBatchRootItemId(failedPlan, error),
+          skipItemId: failedBatchRootItemId(failedPlan, failedItemId),
         },
       });
     };
@@ -711,7 +713,7 @@ function BrowseContent({
           setInstallTarget({ intent, instanceName, initialPlan: plan });
         } else {
           clearSelection();
-          resolving.apply(plan, (error, failedPlan) => promoteApplyFailure(failedPlan, error));
+          resolving.apply(plan, (error, failedPlan, failedItemId) => promoteApplyFailure(failedPlan, error, failedItemId));
         }
       })
       .catch(() => {
@@ -850,7 +852,10 @@ function BrowseContent({
 
   const handleSortChange = (next: SortOption) => {
     setSort(next);
-    if (next === 'for_you') setCategory(null);
+    if (next === 'for_you') {
+      setCategory(null);
+      setKitsOnly(false);
+    }
     try { localStorage.setItem('browse_sort', next); } catch { /* ignore */ }
   };
 
@@ -858,6 +863,7 @@ function BrowseContent({
   const clearFilters = useCallback(() => {
     setCategory(null);
     setContentType(null);
+    setKitsOnly(false);
     setMcVersion(activeInstance?.row.minecraft_version ?? null);
     setLoader(activeInstance?.row.loader ?? null);
     setQuery('');
@@ -865,7 +871,7 @@ function BrowseContent({
     generationRef.current += 1;
   }, [activeInstance]);
 
-  const hasActiveFilters = category !== null || contentType !== null || mcVersion !== null || loader !== null || query.trim() !== '';
+  const hasActiveFilters = category !== null || contentType !== null || kitsOnly || mcVersion !== null || loader !== null || query.trim() !== '';
   const hiddenSentence = hiddenByFilters
     ? hiddenResultsSentence(hiddenByFilters, mcVersion, loader)
     : null;
@@ -962,9 +968,10 @@ function BrowseContent({
         contentType,
         mcVersion,
         loader,
+        kitsOnly,
         query: debouncedQuery,
       }),
-    [sort, category, contentType, mcVersion, loader, debouncedQuery],
+    [sort, category, contentType, mcVersion, loader, kitsOnly, debouncedQuery],
   );
 
   // The list on screen belongs to an older query, or the typed query is still
@@ -1178,6 +1185,7 @@ function BrowseContent({
             sort,
             mcVersion ?? undefined,
             loader ?? undefined,
+            kitsOnly,
           );
 
           if (!cancelled && inFlightSearchRef.current === generation) {
@@ -1392,7 +1400,7 @@ function BrowseContent({
               plan,
               bulkInstallLabel(count),
               installTarget.instanceName,
-              (error, failedPlan) => {
+              (error, failedPlan, failedItemId) => {
                 bulkInstallBusyRef.current = false;
                 setInstallTarget({
                   intent: installTarget.intent,
@@ -1401,7 +1409,7 @@ function BrowseContent({
                   initialError: {
                     message: error,
                     code: 'ERR_APPLY',
-                    skipItemId: failedBatchRootItemId(failedPlan, error),
+                    skipItemId: failedBatchRootItemId(failedPlan, failedItemId),
                   },
                 });
               },
@@ -1453,10 +1461,21 @@ function BrowseContent({
         subtitle="Curated mods, packs, shaders, resource packs, and more."
         note={simpleBrowse ? null : 'The Bazaar is a playful, browse-by-stalls view of the same catalog.'}
         actions={
-          /* Simple mode has exactly one Browse. Offering a door to the Bazaar
-             from it would put the thing the mode exists to avoid one click
-             away - the interaction mode is changed in Settings, not here. */
-          simpleBrowse ? null : (
+          <>
+            {onOpenLibrary && (
+              <button
+                type="button"
+                onClick={onOpenLibrary}
+                className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-accent"
+                data-testid="open-library"
+              >
+                Your Library
+              </button>
+            )}
+            {/* Simple mode has exactly one Browse. Offering a door to the Bazaar
+               from it would put the thing the mode exists to avoid one click
+               away - the interaction mode is changed in Settings, not here. */}
+            {simpleBrowse ? null : (
             <button
               type="button"
               onClick={() => setBazaarMode(true)}
@@ -1465,7 +1484,8 @@ function BrowseContent({
             >
               The Bazaar 🎡
             </button>
-          )
+          )}
+          </>
         }
       />
 
@@ -1629,15 +1649,33 @@ function BrowseContent({
           ))}
         </select>
         {activeInstance && (
-          <label className="flex items-center gap-2 text-sm" title={`Leave out what ${activeInstance.row.name} already has`}>
-            <input
-              type="checkbox"
+          <div className="flex items-center gap-2 text-sm" title={`Leave out what ${activeInstance.row.name} already has`}>
+            <Switch
+              aria-label="Hide installed"
               checked={hideInstalled}
-              onChange={(e) => setHideInstalled(e.target.checked)}
-              className="h-4 w-4 accent-primary"
+              onCheckedChange={setHideInstalled}
             />
             Hide installed
-          </label>
+          </div>
+        )}
+        {/* Kits are a claim only the Agora catalog makes (§34.1 item 5), so the
+            filter is not offered while the page runs on live sources alone:
+            Modrinth packs carry no marker and must never be guessed. */}
+        {catalogAvailable && (
+          <div
+            className="flex items-center gap-2 text-sm"
+            title="Only Agora catalog packs marked as Kits: small packs meant to be added on top of an existing instance"
+          >
+            {/* "For You" ranks the whole curated catalog and takes no filters;
+                leaving the switch live there would show non-Kits under it. */}
+            <Switch
+              aria-label="Kits"
+              checked={kitsOnly}
+              onCheckedChange={toggleKits}
+              disabled={sort === 'for_you'}
+            />
+            Kits
+          </div>
         )}
       </div>
 

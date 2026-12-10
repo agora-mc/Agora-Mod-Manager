@@ -1,6 +1,5 @@
 use crate::error::{LauncherError, LauncherResult};
 use crate::http_client::{self, ClientCategory, HttpClients};
-use crate::loader_manifests;
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::{Sha256, Sha512};
 
@@ -37,39 +36,17 @@ pub fn md5_hex(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Produce a stable serialization of a JSON value for hashing.
-///
-/// Sorts object keys recursively, drops `time` and `releaseTime` fields (which
-/// Mojang changes when re-releasing the same version), and uses a deterministic
-/// serializer with no extra whitespace. This is the same algorithm the compiler
-/// generator uses when computing `version_json_sha256`.
-pub fn stable_version_json(value: &serde_json::Value) -> String {
-    fn strip_and_sort(val: &serde_json::Value) -> serde_json::Value {
-        match val {
-            serde_json::Value::Object(map) => {
-                let mut entries: Vec<_> = map
-                    .iter()
-                    .filter(|(key, _)| key.as_str() != "time" && key.as_str() != "releaseTime")
-                    .map(|(key, value)| (key.clone(), strip_and_sort(value)))
-                    .collect();
-                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-                serde_json::Value::Object(entries.into_iter().collect())
-            }
-            serde_json::Value::Array(arr) => {
-                serde_json::Value::Array(arr.iter().map(strip_and_sort).collect())
-            }
-            other => other.clone(),
-        }
-    }
-    let cleaned = strip_and_sort(value);
-    serde_json::to_string(&cleaned).expect("stable_version_json serialization must not fail")
-}
+pub use agora_game_api::stable_version_json;
 
 /// Download a mod artifact using the dedicated GitHub/Modrinth allowlist.
 /// Both the initial URL and every redirect must remain HTTPS on port 443.
 ///
 /// Uses the [`HttpClients`] category system: Modrinth URLs use the Modrinth
 /// category; all others (GitHub, objects.githubusercontent, etc.) use GitHub.
+///
+/// A mod artifact is a release *file*, not an API reply, so it is read under
+/// [`http_client::checked_get_asset_bytes`]: GitHub's 10 MiB document cap would refuse most mods
+/// a maintainer publishes, while GitHub itself allows a 2 GiB asset.
 ///
 /// Picking a category is not authorization. Whichever category is chosen, the
 /// host still has to survive that category's allowlist along with every other
@@ -89,7 +66,7 @@ pub async fn download_mod_bytes(clients: &HttpClients, url: &str) -> LauncherRes
     } else {
         ClientCategory::GitHub
     };
-    http_client::checked_get_bytes(clients, category, url).await
+    http_client::checked_get_asset_bytes(clients, category, url).await
 }
 
 /// Download a registry-pinned artifact (SHA-256 pinned by the curator in the
@@ -112,7 +89,10 @@ pub async fn download_pinned_bytes(
     if pinned_host.trim().is_empty() {
         return Err(LauncherError::UntrustedSource);
     }
-    http_client::checked_get_bytes_with_policy(
+    // A pinned artifact is the file a curated `direct_hash` entry installs, so it is read as a
+    // file: the category's 100 MiB was sized for a fetched artifact, and the curator's pin is what
+    // makes the larger one safe.
+    http_client::checked_get_asset_bytes_with_policy(
         clients,
         ClientCategory::PinnedArtifact,
         url,
@@ -235,96 +215,32 @@ pub async fn download_mod_bytes_standalone(url: &str) -> LauncherResult<Vec<u8>>
 /// Fabric rewrites `time`/`releaseTime` on every request, so the raw response hash
 /// is unstable. This mirrors `_stable_json_sha256` in `scripts/fetch_loader_manifests.py`.
 pub fn stable_json_sha256(data: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(data).ok()?;
-    let mut obj = value;
+    fn sort_keys(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map
+                    .iter()
+                    .map(|(key, value)| (key.clone(), sort_keys(value)))
+                    .collect();
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                serde_json::Value::Object(entries.into_iter().collect())
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sort_keys).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    let mut obj: serde_json::Value = serde_json::from_slice(data).ok()?;
     if let serde_json::Value::Object(map) = &mut obj {
         map.remove("time");
         map.remove("releaseTime");
     }
-    let serialized = serde_json::to_string(&obj).ok()?;
+    let serialized = serde_json::to_string(&sort_keys(&obj)).ok()?;
     let mut hasher = Sha256::new();
     hasher.update(serialized.as_bytes());
     Some(hex::encode(hasher.finalize()))
-}
-
-/// Compute the expected hash for a loader file. Profile JSONs (Fabric/Quilt)
-/// use the stable normalized hash; installer jars use the raw hash.
-pub fn compute_loader_hash(loader: &str, _file_name: &str, file_type: &str, data: &[u8]) -> String {
-    if file_type == "profile_json" && (loader == "fabric" || loader == "quilt") {
-        if let Some(stable) = stable_json_sha256(data) {
-            return stable;
-        }
-    }
-    sha256_hex(data)
-}
-
-/// Download bytes from a URL using a redirect-safe client.
-///
-/// Redirects are only followed when the target host is on the embedded loader
-/// domain allowlist, preventing SSRF via compromised/malicious pinned hosts.
-pub async fn download_bytes(url: &str) -> LauncherResult<Vec<u8>> {
-    loader_manifests::ensure_allowed_domain(url).inspect_err(|_error| {
-        eprintln!(
-            "[loader-download] rejected stage=initial-allowlist url={}",
-            crate::network::sanitized_url_for_log(url)
-        );
-    })?;
-    let clients = HttpClients::new()?;
-    http_client::checked_get_bytes(&clients, ClientCategory::Loader, url).await
-}
-
-/// Download bytes through an already initialized category-aware client set.
-pub async fn download_bytes_with_clients(
-    clients: &HttpClients,
-    url: &str,
-) -> LauncherResult<Vec<u8>> {
-    loader_manifests::ensure_allowed_domain(url).inspect_err(|_error| {
-        eprintln!(
-            "[loader-download] rejected stage=initial-allowlist url={}",
-            crate::network::sanitized_url_for_log(url)
-        );
-    })?;
-    http_client::checked_get_bytes(clients, ClientCategory::Loader, url).await
-}
-
-/// Download a loader file and verify its hash against the pinned value.
-pub async fn download_verified(
-    loader: &str,
-    file_name: &str,
-    file_type: &str,
-    url: &str,
-    expected_sha: &str,
-) -> LauncherResult<Vec<u8>> {
-    loader_manifests::ensure_allowed_domain(url).inspect_err(|_error| {
-        eprintln!(
-            "[loader-download] rejected stage=verified-initial loader={loader} file={file_name} url={}",
-            crate::network::sanitized_url_for_log(url)
-        );
-    })?;
-    let data = download_bytes(url).await?;
-    let actual = compute_loader_hash(loader, file_name, file_type, &data);
-
-    if actual != loader_manifests::strip_sha_prefix(expected_sha) {
-        return Err(LauncherError::HashMismatch);
-    }
-    Ok(data)
-}
-
-/// Download and verify a pinned loader file with shared core clients.
-pub async fn download_verified_with_clients(
-    clients: &HttpClients,
-    loader: &str,
-    file_name: &str,
-    file_type: &str,
-    url: &str,
-    expected_sha: &str,
-) -> LauncherResult<Vec<u8>> {
-    let data = download_bytes_with_clients(clients, url).await?;
-    let actual = compute_loader_hash(loader, file_name, file_type, &data);
-    if actual != loader_manifests::strip_sha_prefix(expected_sha) {
-        return Err(LauncherError::HashMismatch);
-    }
-    Ok(data)
 }
 
 #[cfg(test)]
@@ -340,6 +256,13 @@ mod tests {
         let hash1 = stable_json_sha256(input1).unwrap();
         let hash2 = stable_json_sha256(input2).unwrap();
         assert_eq!(hash1, hash2, "reordering keys must produce the same hash");
+    }
+
+    #[test]
+    fn stable_json_sha256_sorts_nested_keys_and_keeps_unicode() {
+        let input = "{\"z\":9,\"time\":\"2024-01-01T00:00:00Z\",\"nested\":{\"beta\":2,\"alpha\":1,\"time\":\"keep-me\"},\"a\":[{\"y\":\"café\",\"x\":true}],\"releaseTime\":\"2024-01-01T00:00:00Z\"}";
+        let expected = "33b6f37c928bc4c64fcd08ca37c641fc92bd1d35b28508fb688dd474d72d7679";
+        assert_eq!(stable_json_sha256(input.as_bytes()).unwrap(), expected);
     }
 
     #[test]

@@ -1,0 +1,10 @@
+{
+  "rule": 1,
+  "opens": {
+    "crates/agora-core/src/game_base/mod.rs": 1,
+    "crates/agora-core/src/plugins/install_recovery.rs": 1,
+    "crates/agora-core/src/recovery_report.rs": 1,
+    "crates/agora-core/src/settings.rs": 1,
+    "crates/agora-game-minecraft/src/launcher_import.rs": 2
+  }
+}

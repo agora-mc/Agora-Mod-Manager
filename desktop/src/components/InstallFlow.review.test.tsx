@@ -594,7 +594,12 @@ describe('install review: optional choices survive every replan', () => {
 
   it('keeps an extra the user ticked when Skip This Mod re-plans', async () => {
     const blocked = planWith([extraDep()]);
-    blocked.blockingErrors = [{ code: 'ERR_HASH_UNAVAILABLE', message: 'sodium has no acceptable published hash' }];
+    // The sentence names the mod by its display name; the item is only in `itemId`.
+    blocked.blockingErrors = [{
+      code: 'ERR_HASH_UNAVAILABLE',
+      message: 'Sodium has no acceptable published hash for Modrinth source.',
+      itemId: 'sodium',
+    }];
     installFlowMocks.resolveInstallPlan
       .mockResolvedValueOnce(blocked)
       .mockResolvedValueOnce(planWith([extraDep()]));
@@ -639,5 +644,20 @@ describe('install review: optional choices survive every replan', () => {
     expect(replanIntent.optionalDeps).toEqual({ type: 'include', deps: ['amecs'] });
     expect(replanIntent.overrides.allowMissingDependencies).toBe(true);
     await waitFor(() => expect(amecsBox(panel())).toBeChecked());
+  });
+});
+
+describe('install review: a failed batch item is named by the error, not its words', () => {
+  it('offers to skip a provider item whose sentence the old pattern never matched', async () => {
+    installFlowMocks.resolveInstallPlan.mockRejectedValueOnce({
+      code: 'ERR_VERSION_NOT_FOUND',
+      message: "No compatible version found for provider item 'p:sodium' on Minecraft 1.21 / fabric.",
+      itemId: 'sodium',
+      details: null,
+      suggested_action: null,
+    });
+    render(<InstallFlow intent={intent} instanceName="Test Instance" open onClose={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Skip This Mod' })).toBeInTheDocument());
   });
 });

@@ -5,17 +5,19 @@
 //! (`governance`, `registry`, `technic`, `providers`, `plugins`). Nothing in
 //! this module votes, and nothing posts to GitHub.
 
+use std::path::{Path, PathBuf};
+
 use agora_core::ctx::Ctx;
 use agora_core::governance::{self, DiagnosticStatus, GovernanceService};
-use agora_core::import::{ImportResult, TechnicZipPack};
 use agora_core::plugins::PluginService;
 use agora_core::providers::{self, ProviderRegistry};
 use agora_core::registry::RegistryService;
-use agora_core::technic::{self, TechnicTier};
+use agora_game_minecraft::import::{ImportResult, TechnicZipPack};
+use agora_game_minecraft::technic::{self, TechnicTier};
 use anyhow::{bail, Context};
 use clap::Subcommand;
 
-use crate::{print_table, OutputFormat};
+use crate::{cli_content_parity, print_table, OutputFormat};
 
 #[derive(Subcommand)]
 pub enum GovernanceCmd {
@@ -81,6 +83,10 @@ pub enum TechnicCmd {
         loader: Option<String>,
         #[arg(long, help = "Mod loader version (zip packs only)")]
         loader_version: Option<String>,
+        /// Install a zip pack with no integrity information, for this command only. Not needed
+        /// with --sha256, or when the allow_unverified_packs setting is on.
+        #[arg(long)]
+        allow_unverified: bool,
     },
 }
 
@@ -317,6 +323,7 @@ pub async fn run_technic_command(
             loader,
             loader_version,
             sha256,
+            allow_unverified,
         } => {
             let detail = technic::pack_detail(ctx, &slug).await?;
             let result = match detail.tier {
@@ -352,6 +359,7 @@ pub async fn run_technic_command(
                         .with_context(|| format!("Technic pack '{slug}' has no download URL"))?;
                     // Said before the install starts, so it is shown even if
                     // the install then fails.
+                    let pinned = sha256.is_some();
                     if sha256.is_none() {
                         eprintln!(
                             "Warning: no --sha256 given, so the zip for '{slug}' is installed \
@@ -373,7 +381,9 @@ pub async fn run_technic_command(
                             format!("zip pack '{slug}' needs --loader-version <VERSION>")
                         })?,
                     };
-                    technic::install_zip_pack(ctx, pack, name).await?
+                    technic::install_zip_pack(ctx, pack, name, allow_unverified || pinned)
+                        .await
+                        .map_err(low_security_hint)?
                 }
             };
             print_import_result(&result, json, &format!("Technic pack '{slug}'"))?;
@@ -391,18 +401,32 @@ pub async fn install_provider_pack(
     project: &str,
     version: Option<&str>,
     name: Option<&str>,
+    allow_unverified: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let service = crate::plugin_service(ctx);
+    let service = crate::cli_plugins::plugin_service(ctx);
     service.reload()?;
-    let plugins = service.is_enabled().then_some(&service);
+    let plugins = service.plugin_code_allowed().then_some(&service);
     let registry = ProviderRegistry::new(ctx, plugins);
     let item = providers::item_id(provider, project);
-    let result = providers::install::install_pack(ctx, &registry, &item, version, name).await?;
+    let result = agora_game_minecraft::providers::install::install_pack(
+        ctx,
+        &registry,
+        &item,
+        version,
+        name,
+        allow_unverified,
+    )
+    .await
+    .map_err(low_security_hint)?;
     print_import_result(&result, json, &format!("'{item}'"))
 }
 
-fn print_import_result(result: &ImportResult, json: bool, what: &str) -> anyhow::Result<()> {
+pub(crate) fn print_import_result(
+    result: &ImportResult,
+    json: bool,
+    what: &str,
+) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(result)?);
     } else {
@@ -422,7 +446,7 @@ fn print_import_result(result: &ImportResult, json: bool, what: &str) -> anyhow:
 /// `agora plugin settings <id>`: declared settings with their current values.
 pub fn plugin_settings(service: &PluginService, id: &str, json: bool) -> anyhow::Result<()> {
     service.reload()?;
-    let plugin_id = crate::parse_plugin_id(id)?;
+    let plugin_id = crate::cli_plugins::parse_plugin_id(id)?;
     let view = service.settings(&plugin_id)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&view)?);
@@ -462,7 +486,7 @@ pub fn plugin_set(
     json: bool,
 ) -> anyhow::Result<()> {
     service.reload()?;
-    let plugin_id = crate::parse_plugin_id(id)?;
+    let plugin_id = crate::cli_plugins::parse_plugin_id(id)?;
     let value = serde_json::from_str::<serde_json::Value>(raw_value)
         .unwrap_or_else(|_| serde_json::Value::String(raw_value.to_string()));
     service.set_setting(&plugin_id, key, &value)?;
@@ -487,6 +511,199 @@ fn parse_sha256_arg(raw: &str) -> Result<String, String> {
     } else {
         Err("expected exactly 64 hexadecimal characters (a SHA-256 digest)".to_string())
     }
+}
+
+/// Name the CLI's answer to the per-install low security prompt in the error.
+pub(crate) fn low_security_hint(error: agora_core::error::LauncherError) -> anyhow::Error {
+    if error.code() == agora_core::providers::LOW_SECURITY_CONFIRMATION_CODE {
+        anyhow::anyhow!(
+            "{error} Re-run with --allow-unverified to install it this once, or turn on \
+             allow_unverified_packs to allow it for every install."
+        )
+    } else {
+        error.into()
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RegistryCmd {
+    Status,
+    Sync,
+    /// Install a signed catalog bundle from a local file, with the same checks as a download.
+    #[command(name = "install-bundle")]
+    InstallBundle {
+        /// Path to a signed `registry.bundle` file.
+        file: PathBuf,
+    },
+    /// List registry items currently under review, lowest score first.
+    #[command(name = "under-review")]
+    UnderReview,
+    /// Show the curator reviews recorded for one registry item.
+    Reviews {
+        /// Registry item ID.
+        item: String,
+    },
+    /// Show recent audit log entries, newest first.
+    #[command(name = "audit-log")]
+    AuditLog {
+        #[arg(
+            long,
+            default_value_t = 200,
+            value_parser = clap::value_parser!(i64).range(1..=1000),
+            help = "Maximum entries (1-1000)"
+        )]
+        limit: i64,
+    },
+    /// Show recent triage resolutions from the audit log.
+    Resolutions {
+        #[arg(
+            long,
+            default_value_t = 50,
+            value_parser = clap::value_parser!(u32).range(1..=1000),
+            help = "Maximum resolutions (1-1000)"
+        )]
+        limit: u32,
+    },
+    #[command(flatten)]
+    Parity(crate::cli_content_parity::RegistryParityCmd),
+    /// Show your vote on a curated item, or vote up, down, or clear it. Needs `auth github login`.
+    Vote {
+        /// Registry item ID.
+        item: String,
+        /// up, down, or clear. Omit to show your current vote.
+        #[arg(value_enum)]
+        vote: Option<crate::cli_misc_parity::VoteChoice>,
+    },
+}
+
+pub(crate) async fn run_registry_command(
+    action: RegistryCmd,
+    _data_dir: &Path,
+    ctx: &agora_core::ctx::Ctx,
+    output_fmt: OutputFormat,
+    registry_repo: Option<&str>,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    match action {
+        RegistryCmd::Parity(action) => cli_content_parity::run_registry(action, ctx, output_fmt)?,
+        RegistryCmd::Vote { item, vote } => {
+            crate::cli_misc_parity::run_registry_vote(ctx, &item, vote, output_fmt).await?
+        }
+        RegistryCmd::Status => {
+            let _repo = agora_core::registry_sync::resolve_registry_repo(registry_repo);
+            let status = agora_core::registry_sync::get_status(ctx);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!("Cached DB:     {}", status.has_cached_db);
+                println!(
+                    "Cached tag:    {}",
+                    status.cached_tag.as_deref().unwrap_or("none")
+                );
+                println!(
+                    "Schema:        {}",
+                    status
+                        .cached_schema_version
+                        .map_or("N/A".into(), |v| v.to_string())
+                );
+                println!("Update avail:  {}", status.update_available);
+                println!("Message:       {}", status.message);
+                if !status.has_cached_db {
+                    println!("Hint:          Run `agora registry sync` to download it.");
+                }
+            }
+        }
+        RegistryCmd::Sync => {
+            let repo = agora_core::registry_sync::resolve_registry_repo(registry_repo);
+            let local_state = ctx.paths.local_state_db();
+            if !local_state.exists() {
+                agora_core::db::init_local_state_db(&local_state)?;
+            }
+            let report =
+                agora_core::registry_sync::check_and_download_update(ctx, true, None, None, &repo)
+                    .await?;
+            let catalog_warnings = ctx.reload_game_catalogs()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "report": report,
+                        "catalog_warnings": catalog_warnings,
+                    }))?
+                );
+            } else {
+                println!("Registry sync: {}", report.message);
+                for warning in catalog_warnings {
+                    println!("Catalog: {warning}");
+                }
+            }
+        }
+        RegistryCmd::InstallBundle { file } => {
+            let local_state = ctx.paths.local_state_db();
+            if !local_state.exists() {
+                agora_core::db::init_local_state_db(&local_state)?;
+            }
+            let installed = agora_core::registry_sync::install_bundle_from_file(ctx, &file)?;
+            let catalog_warnings = ctx.reload_game_catalogs()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "file": file,
+                        "tag": installed.tag,
+                        "schema_version": installed.schema_version,
+                        "expires_at": installed.expires_at,
+                        "catalog_warnings": catalog_warnings,
+                    }))?
+                );
+            } else {
+                println!("Installed catalog bundle from {}.", file.display());
+                println!("Tag:           {}", installed.tag);
+                println!("Schema:        {}", installed.schema_version);
+                println!("Expires:       {}", installed.expires_at);
+                for warning in catalog_warnings {
+                    println!("Catalog: {warning}");
+                }
+            }
+        }
+        RegistryCmd::UnderReview => registry_under_review(ctx, json)?,
+        RegistryCmd::Reviews { item } => registry_reviews(ctx, &item, json)?,
+        RegistryCmd::AuditLog { limit } => registry_audit_log(ctx, limit, json)?,
+        RegistryCmd::Resolutions { limit } => registry_resolutions(ctx, limit, json)?,
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_sync_command(
+    _data_dir: &Path,
+    ctx: &Ctx,
+    output_fmt: OutputFormat,
+    registry_repo: Option<&str>,
+) -> anyhow::Result<()> {
+    let json = output_fmt.is_json_output();
+    let repo = agora_core::registry_sync::resolve_registry_repo(registry_repo);
+    let local_state = ctx.paths.local_state_db();
+    if !local_state.exists() {
+        agora_core::db::init_local_state_db(&local_state)?;
+    }
+    let report =
+        agora_core::registry_sync::check_and_download_update(ctx, true, None, None, &repo).await?;
+    let catalog_warnings = ctx.reload_game_catalogs()?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "report": report,
+                "catalog_warnings": catalog_warnings,
+            }))?
+        );
+    } else {
+        println!("{}", report.message);
+        for warning in catalog_warnings {
+            println!("Catalog: {warning}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

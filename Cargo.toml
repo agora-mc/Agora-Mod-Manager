@@ -19,13 +19,19 @@ resolver = "2"
 members = [
     "crates/agora-core",
     "crates/agora-plugin-api",
+    "crates/agora-game-api",
+    "crates/agora-game-minecraft",
+    "crates/agora-game-creation",
     "crates/agora-plugin-host",
     "desktop/src-tauri",
     "crates/agora",
+    "crates/agora-vfs",
+    "crates/agora-vfs-inject",
+    "crates/agora-vfs/fixtures/early-import",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.5"
 edition = "2021"
 authors = ["Agora Contributors"]
 license = "GPL-3.0-only"
@@ -35,7 +41,7 @@ license = "GPL-3.0-only"
 # specific version via `workspace = true` in their own Cargo.toml.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "serialize"] }
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
@@ -49,7 +55,6 @@ anyhow = "1"
 dirs = "5"
 ed25519-dalek = { version = "2", features = ["alloc"] }
 async-trait = "0.1"
-p256 = { version = "0.13", features = ["ecdsa"] }
 base64 = "0.22"
 uuid = { version = "1", features = ["v4", "serde"] }
 sysinfo = "0.30"

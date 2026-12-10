@@ -1,6 +1,8 @@
+import { useEffect } from 'react';
 import { Check, ExternalLink } from 'lucide-react';
+import { cacheCatalogIcon } from '../../features/library/api';
 import { BrowseIcon } from './BrowseIcon';
-import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge } from './BrowseContextLabels';
+import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge, KitBadge } from './BrowseContextLabels';
 import type { BrowseCardProps } from './types';
 import { sourceLabel } from './sourceLabel';
 import { downloadSourceLabel, downloadSourcesOf, openExternalUrl } from '../../lib/tauri';
@@ -22,6 +24,14 @@ function sourceSummary(item: BrowseCardProps['item']): string {
 }
 
 export function BrowseListCard({ item, context, onSelectMod, selected = false, onToggleSelect }: BrowseCardProps) {
+  // While this icon is shown online, keep a copy so the Library can show it offline. A failed
+  // save is never an error for the page.
+  useEffect(() => {
+    if (item.source === 'curated') {
+      void cacheCatalogIcon(item.id, item.iconUrl);
+    }
+  }, [item.id, item.source, item.iconUrl]);
+
   return (
     <li
       className={[
@@ -52,6 +62,7 @@ export function BrowseListCard({ item, context, onSelectMod, selected = false, o
           <div className="browse-card-title-row">
             <h3 className="browse-card-title">{item.name}</h3>
             {item.source === 'curated' && <CuratedBadge />}
+            {item.contentType === 'pack' && item.registryItem?.pack_role === 'kit' && <KitBadge />}
           </div>
           <p className="browse-card-source">{sourceSummary(item)}</p>
           {item.description && <p className="browse-list-card__description">{item.description}</p>}

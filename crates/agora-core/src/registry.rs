@@ -5,6 +5,7 @@ use crate::governance::{
     get_governance_summary, list_governance_events, table_exists, GovernanceEvent,
     GovernanceSummary,
 };
+#[cfg(debug_assertions)]
 use crate::registry_sync::APP_REGISTRY_SCHEMA_VERSION;
 use crate::version_match::{evaluate_version_match, VersionMatch};
 use rusqlite::Connection;
@@ -67,7 +68,8 @@ fn curated_strategy_whitelist(enabled: &[String]) -> (Option<String>, Vec<String
     let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     (
         Some(format!(
-            "EXISTS (SELECT 1 FROM json_each({DOWNLOAD_SOURCES_SQL}) src              WHERE json_extract(src.value, '$.strategy') IN ({placeholders}))"
+            "EXISTS (SELECT 1 FROM json_each({DOWNLOAD_SOURCES_SQL}) src \
+             WHERE json_extract(src.value, '$.strategy') IN ({placeholders}))"
         )),
         allowed,
     )
@@ -88,6 +90,23 @@ pub struct DownloadSource {
     /// `technic_pack`, the pack id for `curated_pack`, and
     /// `<provider-id>:<project-id>@<version-id>` for `provider_pack`.
     pub identifier: String,
+    /// Curator pins for exact release files of a `github_release` source. A
+    /// pin is compared only with the file it names (tag and asset).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<SourcePin>,
+}
+
+/// One curator pin on a `github_release` source: the expected SHA-256 of the
+/// asset `asset` in the release tagged `tag`.
+///
+/// A `manual_link` pin has no release tag; it names the exact file the player
+/// downloads from the page. `tag` is therefore empty for those pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePin {
+    #[serde(default)]
+    pub tag: String,
+    pub asset: String,
+    pub sha256: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -214,12 +233,78 @@ impl RegistryService {
     }
 
     /// Open a read-only connection to the resolved registry database.
+    ///
+    /// The catalog is verified in this call. A debug-only `AGORA_DEV_REGISTRY_DB`
+    /// override is an explicit developer choice and is opened unsigned, as before.
     pub fn connection(&self) -> LauncherResult<rusqlite::Connection> {
+        #[cfg(debug_assertions)]
+        if self.development_registry_active() {
+            return self.connection_unverified();
+        }
+        self.ctx.registry_connection()
+    }
+
+    /// An unsigned connection to the resolved path. Only the debug-only dev
+    /// override reaches this.
+    #[cfg(debug_assertions)]
+    fn connection_unverified(&self) -> LauncherResult<rusqlite::Connection> {
         let path = self.resolve_db_path()?;
         if !path.exists() {
             return Err(LauncherError::RegistryMissing);
         }
         crate::db::registry_connection(&path).map_err(|_| LauncherError::RegistryMissing)
+    }
+
+    /// Catalog entries for another game, with their compatibility parsed.
+    pub fn list_game_items(&self, game: &str) -> LauncherResult<Vec<GameCatalogItem>> {
+        let conn = self.connection()?;
+        list_game_items(&conn, game)
+    }
+
+    /// One catalog entry for another game, whichever game it is for.
+    pub fn get_game_item(&self, item_id: &str) -> LauncherResult<Option<GameCatalogItem>> {
+        let conn = self.connection()?;
+        get_game_item(&conn, item_id)
+    }
+
+    /// One catalog entry an install is about to act on.
+    ///
+    /// The entry names a download URL and the hash to expect, so the database it came from is
+    /// verified in this call rather than trusted from startup. A file changed after the startup
+    /// check therefore cannot choose what an install downloads.
+    pub fn get_game_item_for_install(
+        &self,
+        item_id: &str,
+    ) -> LauncherResult<Option<GameCatalogItem>> {
+        // A debug-only dev registry is an explicit developer choice and is not signed.
+        #[cfg(debug_assertions)]
+        if self.development_registry_active() {
+            return get_game_item(&self.connection()?, item_id);
+        }
+        let registry = crate::registry_sync::open_verified_registry_with_trust(
+            self.ctx.paths.root(),
+            &self.ctx.registry_trust,
+        )?;
+        registry.require_fresh()?;
+        get_game_item(registry.connection(), item_id)
+    }
+
+    /// [`get_game_item_for_install`] against an explicit key.
+    ///
+    /// Test support only: production adapters call the no-key method, which uses the
+    /// compiled-in key.
+    #[doc(hidden)]
+    pub fn get_game_item_for_install_with_key(
+        &self,
+        item_id: &str,
+        pubkey_hex: &str,
+    ) -> LauncherResult<Option<GameCatalogItem>> {
+        let registry = crate::registry_sync::open_verified_registry_with_trust(
+            self.ctx.paths.root(),
+            &crate::registry_bundle::RegistryTrust::with_key(pubkey_hex),
+        )?;
+        registry.require_fresh()?;
+        get_game_item(registry.connection(), item_id)
     }
 
     /// Fetch a single registry item by ID.
@@ -228,45 +313,33 @@ impl RegistryService {
         get_item_by_id(&conn, item_id)
     }
 
-    /// Fetch registry items and their category labels in one read session.
+    /// One catalog entry an install is about to act on.
+    ///
+    /// A `provider_pack` entry names a source, a project and a pinned plan the source is asked
+    /// for, so the database that carries it is verified *and* still inside its signed expiry in
+    /// this call rather than trusted from startup. An expired catalog stays readable for browsing;
+    /// it cannot authorize an install or an update.
+    pub fn get_item_for_install(&self, item_id: &str) -> LauncherResult<Option<RegistryItem>> {
+        // A debug-only dev registry is an explicit developer choice and is not signed.
+        #[cfg(debug_assertions)]
+        if self.development_registry_active() {
+            return get_item_by_id(&self.connection()?, item_id);
+        }
+        let registry = crate::registry_sync::open_verified_registry_with_trust(
+            self.ctx.paths.root(),
+            &self.ctx.registry_trust,
+        )?;
+        registry.require_fresh()?;
+        get_item_by_id(registry.connection(), item_id)
+    }
+
+    /// Fetch registry items in one read session (the free function does the read).
     pub fn get_items_by_ids(
         &self,
         item_ids: &[String],
     ) -> LauncherResult<HashMap<String, RegistryItem>> {
         let conn = self.connection()?;
-        let mut items = HashMap::new();
-        if item_ids.is_empty() {
-            return Ok(items);
-        }
-        for chunk in item_ids.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|index| format!("?{index}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT {REGISTRY_ITEM_COLUMNS} FROM registry_items ri WHERE ri.id IN ({placeholders})"
-            );
-            let mut statement = conn
-                .prepare(&query)
-                .map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-            let rows = statement
-                .query_map(rusqlite::params_from_iter(chunk.iter()), row_to_item)
-                .map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-            for row in rows {
-                let item = row.map_err(|error| LauncherError::Generic {
-                    code: "ERR_INVALID_QUERY".to_string(),
-                    message: error.to_string(),
-                })?;
-                items.insert(item.id.clone(), item);
-            }
-        }
-        Ok(items)
+        get_items_by_ids(&conn, item_ids)
     }
 
     /// Fetch category display names for registry items in one query.
@@ -374,6 +447,7 @@ impl RegistryService {
         mc_version: Option<&str>,
         loader: Option<&str>,
         query: Option<&str>,
+        kits_only: bool,
         limit: i64,
     ) -> LauncherResult<Vec<RegistryItem>> {
         let conn = self.connection()?;
@@ -386,6 +460,7 @@ impl RegistryService {
             mc_version,
             loader,
             query,
+            kits_only,
             limit,
         )
     }
@@ -648,6 +723,208 @@ pub fn check_dev_registry_env_set() -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Catalog entries for other games (MASTER_SPEC §26.8)
+// ---------------------------------------------------------------------------
+
+/// One compatibility entry of an entry for another game, as the compiler wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameCompatibility {
+    pub stores: Vec<String>,
+    /// Exact game versions, or `*` globs on whole dot-separated components.
+    pub game_versions: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<FrameworkRequirement>,
+    /// The release asset to pick (`github_release`), or the file-name pattern a
+    /// player's download must match (`manual_link`).
+    #[serde(default)]
+    pub asset: Option<String>,
+    /// One short line shown to the player with a `manual_link` entry, such as
+    /// which file on the page to download.
+    #[serde(default)]
+    pub download_hint: Option<String>,
+}
+
+/// A framework an entry needs, with an optional minimum version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameworkRequirement {
+    pub framework: String,
+    #[serde(default)]
+    pub min_version: Option<String>,
+}
+
+/// An entry for another game, read from `game_catalog_items`.
+///
+/// Only what an installer needs is carried. Votes, governance, categories and
+/// curator notes are not stored for other games yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameCatalogItem {
+    pub id: String,
+    pub game: String,
+    pub name: String,
+    pub author: Option<String>,
+    pub content_type: String,
+    /// The preferred source's strategy, mirrored from `download_sources[0]`.
+    pub download_strategy: String,
+    pub source_identifier: String,
+    /// The manifest's sha256 when it states one. Never a stand-in for another
+    /// source's file; see [`crate::artifact_hash`].
+    pub sha256: Option<String>,
+    /// Ordered download sources, best first.
+    pub download_sources: Vec<DownloadSource>,
+    pub game_compatibility: Vec<GameCompatibility>,
+    /// The framework this entry installs, when it says so. Used to offer the
+    /// entry when another mod needs that framework.
+    pub provides_framework: Option<String>,
+    pub description: Option<String>,
+    pub license_id: Option<String>,
+    pub page_url: Option<String>,
+    pub icon_url: Option<String>,
+    pub status: String,
+    pub date_added: Option<String>,
+}
+
+/// Whether the registry has the `game_catalog_items` table. A registry without
+/// it, which every registry before this table was, has no other games. A
+/// registry that cannot be queried is an error, not an empty catalog.
+fn has_game_catalog(conn: &Connection) -> LauncherResult<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'game_catalog_items'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .map_err(|error| LauncherError::Generic {
+        code: "ERR_INVALID_QUERY".to_string(),
+        message: format!("The catalog could not be read: {error}"),
+    })
+}
+
+/// Whether `table` has `column`. Older registries are missing columns added
+/// after they were compiled, and an optional column must not make them unreadable.
+fn has_column(conn: &Connection, table: &str, column: &str) -> LauncherResult<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?;
+    for name in names {
+        let name = name.map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The catalog entries for `game`, by name. `"minecraft"` yields nothing here,
+/// because Minecraft has its own browse path, and so does a registry without
+/// the table.
+pub fn list_game_items(conn: &Connection, game: &str) -> LauncherResult<Vec<GameCatalogItem>> {
+    if game == "minecraft" || !has_game_catalog(conn)? {
+        return Ok(Vec::new());
+    }
+    query_game_items(conn, "game = ?1", game)
+}
+
+/// The catalog entry `item_id`, whatever game it is for, or `None` when there is no such entry.
+pub fn get_game_item(conn: &Connection, item_id: &str) -> LauncherResult<Option<GameCatalogItem>> {
+    if !has_game_catalog(conn)? {
+        return Ok(None);
+    }
+    Ok(query_game_items(conn, "id = ?1", item_id)?
+        .into_iter()
+        .next())
+}
+
+/// The catalog entries whose `filter` (a `WHERE` clause over one `?1` parameter) matches `param`.
+fn query_game_items(
+    conn: &Connection,
+    filter: &str,
+    param: &str,
+) -> LauncherResult<Vec<GameCatalogItem>> {
+    // A registry compiled before `provides_framework` existed is still readable:
+    // the column is optional data, and the name/id fallback still finds entries.
+    let has_provides = has_column(conn, "game_catalog_items", "provides_framework")?;
+    let provides_column = if has_provides {
+        "provides_framework, "
+    } else {
+        ""
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT id, game, name, author, content_type, download_strategy,
+                    source_identifier, sha256, download_sources_json,
+                    game_compatibility_json, {provides_column}description, license_id,
+                    page_url, icon_url, status, date_added
+             FROM game_catalog_items WHERE {filter} ORDER BY name ASC, id ASC"
+        ))
+        .map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?;
+    let description_index = if has_provides { 11 } else { 10 };
+    let rows = stmt
+        .query_map([param], |row| {
+            Ok((
+                GameCatalogItem {
+                    id: row.get(0)?,
+                    game: row.get(1)?,
+                    name: row.get(2)?,
+                    author: row.get(3)?,
+                    content_type: row.get(4)?,
+                    download_strategy: row.get(5)?,
+                    source_identifier: row.get(6)?,
+                    sha256: row.get(7)?,
+                    download_sources: Vec::new(),
+                    game_compatibility: Vec::new(),
+                    provides_framework: if has_provides { row.get(10)? } else { None },
+                    description: row.get(description_index)?,
+                    license_id: row.get(description_index + 1)?,
+                    page_url: row.get(description_index + 2)?,
+                    icon_url: row.get(description_index + 3)?,
+                    status: row.get(description_index + 4)?,
+                    date_added: row.get(description_index + 5)?,
+                },
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })
+        .map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (mut item, sources_json, compatibility_json) =
+            row.map_err(|e| LauncherError::Generic {
+                code: "ERR_INVALID_QUERY".to_string(),
+                message: e.to_string(),
+            })?;
+        let invalid = |column: &str, error: serde_json::Error| LauncherError::Generic {
+            code: "ERR_REGISTRY_GAME_CATALOG".to_string(),
+            message: format!("{}: {column} is not valid: {error}", item.id),
+        };
+        item.download_sources =
+            serde_json::from_str(&sources_json).map_err(|e| invalid("download_sources_json", e))?;
+        item.game_compatibility = serde_json::from_str(&compatibility_json)
+            .map_err(|e| invalid("game_compatibility_json", e))?;
+        out.push(item);
+    }
+    Ok(out)
+}
+
 /// Shared column list for `registry_items` selects that feed `row_to_item`.
 ///
 /// Single source of truth: `browse_items` and `for_you_items` both select this
@@ -663,6 +940,26 @@ pub const REGISTRY_ITEM_COLUMNS: &str = "ri.id, ri.name, ri.content_type, ri.dow
         ri.description, ri.body_markdown, ri.page_url, ri.license_id,
         ri.source_updated_at, ri.modrinth_id, ri.download_sources_json";
 
+/// Position of `pack_role` in a `row_to_item` query: it always trails
+/// [`REGISTRY_ITEM_COLUMNS`], and any query that appends more columns reads
+/// past it.
+const PACK_ROLE_INDEX: usize = 25;
+
+/// The Kit marker column, or a NULL in its place on a catalog compiled before
+/// the marker existed (MASTER_SPEC §34.1 item 5).
+///
+/// The column is additive on purpose: the catalog schema version does not move
+/// for it, because a bump locks every older client out of catalog updates
+/// (§20). A newer client therefore has to read an older catalog without it,
+/// and "no marker" is the honest answer — not a Kit.
+fn pack_role_column(conn: &Connection) -> &'static str {
+    if table_has_column(conn, "registry_items", "pack_role") {
+        "ri.pack_role"
+    } else {
+        "NULL AS pack_role"
+    }
+}
+
 /// A registry item row for browsing (§6.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryItem {
@@ -671,7 +968,8 @@ pub struct RegistryItem {
     pub content_type: String,
     pub download_strategy: String,
     pub source_identifier: String,
-    pub sha256: String,
+    /// The manifest's sha256 when it states one, otherwise `None`.
+    pub sha256: Option<String>,
     pub upvotes: i64,
     pub downvotes: i64,
     pub net_score: i64,
@@ -705,6 +1003,12 @@ pub struct RegistryItem {
     /// column and describe only their preferred source.
     #[serde(default)]
     pub download_sources_json: Option<String>,
+    /// `Some("kit")` when the pack is a Kit: a small pack meant to be added on
+    /// top of an existing instance (MASTER_SPEC §34.1 item 5). `None` for an
+    /// ordinary pack, for everything that is not a pack, and for a catalog
+    /// compiled before the marker existed. Prefer [`RegistryItem::is_kit`].
+    #[serde(default)]
+    pub pack_role: Option<String>,
     /// Present only for recommendation queries. Explains the concrete ranking
     /// signal instead of asking the frontend to invent generic copy.
     #[serde(default)]
@@ -744,6 +1048,7 @@ impl RegistryItem {
             sources.push(DownloadSource {
                 strategy: self.download_strategy.clone(),
                 identifier: self.source_identifier.clone(),
+                pins: Vec::new(),
             });
             if let Some(modrinth_id) = self
                 .modrinth_id
@@ -755,6 +1060,7 @@ impl RegistryItem {
                     sources.push(DownloadSource {
                         strategy: "modrinth_id".into(),
                         identifier: modrinth_id.to_string(),
+                        pins: Vec::new(),
                     });
                 }
             }
@@ -767,6 +1073,16 @@ impl RegistryItem {
         self.download_sources()
             .iter()
             .any(|source| source.strategy == strategy)
+    }
+
+    /// Whether the catalog marks this pack as a Kit (§34.1 item 5).
+    ///
+    /// Anything other than the one value the compiler writes is *not* a Kit: a
+    /// marker this build does not recognise is a claim it cannot make sense of,
+    /// and showing an ordinary pack as a Kit would be worse than showing a Kit
+    /// as ordinary.
+    pub fn is_kit(&self) -> bool {
+        self.content_type == "pack" && self.pack_role.as_deref() == Some("kit")
     }
 }
 
@@ -801,7 +1117,9 @@ impl SortOption {
 /// listed are excluded. This is the per-source content axis — it is separate
 /// from live third-party browsing gating. `mc_version` and `loader` filter
 /// against `compatible_versions_json` using SQLite's JSON1 functions (same
-/// approach as the web `browseItems`).
+/// approach as the web `browseItems`). `kits_only` keeps the packs the catalog
+/// marks as Kits (§34.1 item 5); a catalog without the marker column matches
+/// nothing rather than offering every pack.
 #[allow(clippy::too_many_arguments)]
 pub fn browse_items(
     conn: &Connection,
@@ -812,6 +1130,7 @@ pub fn browse_items(
     mc_version: Option<&str>,
     loader: Option<&str>,
     query: Option<&str>,
+    kits_only: bool,
     limit: i64,
 ) -> LauncherResult<Vec<RegistryItem>> {
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -820,6 +1139,17 @@ pub fn browse_items(
     if let Some(ct) = content_type {
         where_parts.push("ri.content_type = ?".to_string());
         params.push(Box::new(ct.to_string()));
+    }
+    if kits_only {
+        // Only a catalog compiled with the marker can answer; one without the
+        // column matches nothing rather than falling back to "every pack", so
+        // an old catalog shows no Kits instead of guessing (MASTER SPEC §34.1
+        // item 5: Modrinth packs are never guessed either).
+        where_parts.push(if table_has_column(conn, "registry_items", "pack_role") {
+            "(ri.content_type = 'pack' AND ri.pack_role = 'kit')".to_string()
+        } else {
+            "0".to_string()
+        });
     }
     if let Some(q) = query {
         let trimmed = q.trim();
@@ -876,8 +1206,9 @@ pub fn browse_items(
     };
 
     let sql = format!(
-        "SELECT {REGISTRY_ITEM_COLUMNS}
+        "SELECT {REGISTRY_ITEM_COLUMNS}, {pack_role}
          FROM registry_items ri{join}{where_clause} {order} LIMIT ?",
+        pack_role = pack_role_column(conn),
         join = join,
         where_clause = where_clause,
         order = sort.order_clause(),
@@ -925,7 +1256,8 @@ pub fn get_items_by_ids(
             .collect::<Vec<_>>()
             .join(", ");
         let query = format!(
-            "SELECT {REGISTRY_ITEM_COLUMNS} FROM registry_items ri WHERE ri.id IN ({placeholders})"
+            "SELECT {REGISTRY_ITEM_COLUMNS}, {pack_role} FROM registry_items ri WHERE ri.id IN ({placeholders})",
+            pack_role = pack_role_column(conn)
         );
         let mut statement = conn
             .prepare(&query)
@@ -953,16 +1285,18 @@ pub fn get_items_by_ids(
 /// Fetch a single registry item by ID.
 pub fn get_item_by_id(conn: &Connection, item_id: &str) -> LauncherResult<Option<RegistryItem>> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, name, content_type, download_strategy,
                     source_identifier, sha256, upvotes, downvotes,
                     net_score, velocity, status, is_immune,
                     immunity_reason, allow_comments, icon_url,
                     gallery_urls_json, date_added, compatible_versions_json,
                     description, body_markdown, page_url, license_id,
-                    source_updated_at, modrinth_id, download_sources_json
-             FROM registry_items WHERE id = ?1",
-        )
+                    source_updated_at, modrinth_id, download_sources_json,
+                    {pack_role}
+             FROM registry_items ri WHERE ri.id = ?1",
+            pack_role = pack_role_column(conn)
+        ))
         .map_err(|e| LauncherError::Generic {
             code: "ERR_INVALID_QUERY".to_string(),
             message: e.to_string(),
@@ -1238,6 +1572,7 @@ pub fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RegistryItem> {
         source_updated_at: row.get(22)?,
         modrinth_id: row.get(23)?,
         download_sources_json: row.get(24)?,
+        pack_role: row.get(PACK_ROLE_INDEX)?,
         recommendation_reason: None,
         recommendation_overlap: None,
     })
@@ -1642,7 +1977,8 @@ pub fn get_all_manifest_dependencies(
 pub fn registry_mean_approval(conn: &Connection) -> f64 {
     let mean: Option<f64> = conn
         .query_row(
-            "SELECT AVG(CAST(upvotes AS REAL) / (upvotes + downvotes))              FROM registry_items              WHERE status = 'active' AND (upvotes + downvotes) > 0",
+            "SELECT AVG(CAST(upvotes AS REAL) / (upvotes + downvotes)) \
+             FROM registry_items WHERE status = 'active' AND (upvotes + downvotes) > 0",
             [],
             |row| row.get(0),
         )
@@ -2124,6 +2460,9 @@ fn collect_installed_registry_ids(
     for entry in entries.flatten() {
         let manifest_path = entry.path().join("instance_manifest.json");
         if let Ok(manifest) = crate::helpers::read_manifest(&manifest_path) {
+            if manifest.game_data.game.as_str() != "minecraft" {
+                continue;
+            }
             for m in &manifest.mods {
                 if let Some(rid) = &m.registry_id {
                     let rid = rid.trim();
@@ -2237,6 +2576,7 @@ fn for_you_items_query(
             mc_version,
             loader,
             query,
+            false,
             limit,
         )?;
         if !installed.is_empty() {
@@ -2290,13 +2630,14 @@ fn for_you_items_query(
     };
 
     let sql = format!(
-        "SELECT {REGISTRY_ITEM_COLUMNS}, COUNT(ic.category_id) AS recommendation_overlap
+        "SELECT {REGISTRY_ITEM_COLUMNS}, {pack_role}, COUNT(ic.category_id) AS recommendation_overlap
          FROM registry_items ri
          LEFT JOIN item_categories ic ON ri.id = ic.item_id AND ic.category_id IN ({interest_ph})
          {where_clause}
          GROUP BY ri.id
          ORDER BY COUNT(ic.category_id) DESC, ri.net_score DESC
-         LIMIT ?"
+         LIMIT ?",
+        pack_role = pack_role_column(conn)
     );
 
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -2329,8 +2670,9 @@ fn for_you_items_query(
     let rows = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             let mut item = row_to_item(row)?;
-            // Trails REGISTRY_ITEM_COLUMNS, so its index moves with that list.
-            let overlap: i64 = row.get(25)?;
+            // Trails REGISTRY_ITEM_COLUMNS and the pack_role column, so its
+            // index moves with that list.
+            let overlap: i64 = row.get(PACK_ROLE_INDEX + 1)?;
             item.recommendation_overlap = Some(overlap);
             item.recommendation_reason = Some(if overlap == 1 {
                 "Shares 1 category with mods installed in your instances.".to_string()
@@ -2526,6 +2868,118 @@ mod tests {
         let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
         let mods = pack_mods_for_pack(&conn, "test-pack").unwrap();
         assert_eq!(mods[0].modrinth_id, None);
+    }
+
+    /// A catalog compiled with the Kit marker (§34.1 item 5). `temp_registry_db`
+    /// has no such column, so the marker is added the way the compiler writes
+    /// it: an additive column, no schema bump.
+    fn temp_kit_registry_db() -> TempDir {
+        let dir = temp_registry_db();
+        // Readers open the catalog read-only, so the column is added first.
+        let conn = Connection::open(dir.path().join("registry.db")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE registry_items ADD COLUMN pack_role TEXT;
+             INSERT INTO registry_items VALUES (
+                 'essentials', 'Essentials', 'pack', 'curated_pack',
+                 'essentials', NULL, 0, 0, 0, 0.0, 'active',
+                 0, NULL, 1, NULL, NULL,
+                 '2024-01-01T00:00:00Z', '[]',
+                 'A small pack to add on top of an instance', NULL, NULL, NULL,
+                 NULL, NULL, NULL, 'kit');
+             INSERT INTO registry_items VALUES (
+                 'big-pack', 'Big Pack', 'pack', 'curated_pack',
+                 'big-pack', NULL, 0, 0, 0, 0.0, 'active',
+                 0, NULL, 1, NULL, NULL,
+                 '2024-01-01T00:00:00Z', '[]',
+                 'An ordinary pack', NULL, NULL, NULL,
+                 NULL, NULL, NULL, NULL);",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_kit_row_exposes_its_pack_role() {
+        let dir = temp_kit_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let kit = get_item_by_id(&conn, "essentials").unwrap().unwrap();
+        assert_eq!(kit.pack_role.as_deref(), Some("kit"));
+        assert!(kit.is_kit());
+        let ordinary = get_item_by_id(&conn, "big-pack").unwrap().unwrap();
+        assert_eq!(ordinary.pack_role, None);
+        assert!(!ordinary.is_kit());
+    }
+
+    #[test]
+    fn a_catalog_without_the_pack_role_column_reads_as_not_a_kit() {
+        let dir = temp_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let item = get_item_by_id(&conn, "test-mod-1").unwrap().unwrap();
+        assert_eq!(item.pack_role, None);
+        let browsed = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &all_curated_strategies(),
+            None,
+            None,
+            None,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(browsed[0].pack_role, None);
+        let by_ids = get_items_by_ids(&conn, &["test-mod-1".to_string()]).unwrap();
+        assert_eq!(by_ids["test-mod-1"].pack_role, None);
+    }
+
+    #[test]
+    fn browse_items_narrows_to_kits() {
+        let dir = temp_kit_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let ids = |kits_only: bool| -> Vec<String> {
+            browse_items(
+                &conn,
+                Some("pack"),
+                None,
+                &SortOption::NetScore,
+                &all_curated_strategies(),
+                None,
+                None,
+                None,
+                kits_only,
+                100,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect()
+        };
+        let mut both = ids(false);
+        both.sort();
+        assert_eq!(both, vec!["big-pack".to_string(), "essentials".to_string()]);
+        assert_eq!(ids(true), vec!["essentials".to_string()]);
+    }
+
+    #[test]
+    fn the_kit_filter_on_an_older_catalog_matches_nothing() {
+        let dir = temp_registry_db();
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+        let kits = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &all_curated_strategies(),
+            None,
+            None,
+            None,
+            true,
+            100,
+        )
+        .unwrap();
+        assert!(kits.is_empty());
     }
 
     #[test]
@@ -2819,6 +3273,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -2840,6 +3295,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -2860,6 +3316,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -2880,6 +3337,7 @@ mod tests {
             None,
             None,
             Some("test mod"),
+            false,
             100,
         )
         .unwrap();
@@ -2892,6 +3350,7 @@ mod tests {
             None,
             None,
             Some("does not exist"),
+            false,
             100,
         )
         .unwrap();
@@ -2935,6 +3394,7 @@ mod tests {
                 None,
                 Some("fabric"),
                 None,
+                false,
                 100,
             )
             .unwrap()
@@ -3008,6 +3468,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3027,6 +3488,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3043,6 +3505,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3050,7 +3513,10 @@ mod tests {
         assert_eq!(direct[0].id, "dh-mod");
 
         let empty: Vec<String> = vec![];
-        let none = browse_items(&conn, None, None, &sort, &empty, None, None, None, 100).unwrap();
+        let none = browse_items(
+            &conn, None, None, &sort, &empty, None, None, None, false, 100,
+        )
+        .unwrap();
         assert!(
             none.is_empty(),
             "a whitelist with nothing enabled must hide everything"
@@ -3100,6 +3566,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -3107,8 +3574,10 @@ mod tests {
 
         // Every source the item declares is off: nothing can serve it.
         let unrelated: Vec<String> = vec!["direct_hash".into()];
-        let hidden =
-            browse_items(&conn, None, None, &sort, &unrelated, None, None, None, 100).unwrap();
+        let hidden = browse_items(
+            &conn, None, None, &sort, &unrelated, None, None, None, false, 100,
+        )
+        .unwrap();
         assert!(hidden.is_empty(), "no enabled source must hide the item");
     }
 
@@ -3124,7 +3593,7 @@ mod tests {
             content_type: "mod".into(),
             download_strategy: strategy.into(),
             source_identifier: identifier.into(),
-            sha256: "a".repeat(64),
+            sha256: Some("a".repeat(64)),
             upvotes: 0,
             downvotes: 0,
             net_score: 0,
@@ -3144,6 +3613,7 @@ mod tests {
             source_updated_at: None,
             modrinth_id: modrinth_id.map(str::to_string),
             download_sources_json: sources_json.map(str::to_string),
+            pack_role: None,
             recommendation_reason: None,
             recommendation_overlap: None,
         }
@@ -3190,6 +3660,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             100,
         )
         .unwrap();
@@ -4056,5 +4527,391 @@ mod tests {
         let items = svc.list_under_review_items().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "review-mod");
+    }
+}
+
+#[cfg(test)]
+mod game_catalog_tests {
+    //! Catalog entries for other games (MASTER_SPEC §26.8) live in their own
+    //! table. Minecraft's readers never see that table, and a registry without
+    //! it has no other games.
+    use super::*;
+
+    const SKYRIM_COMPAT: &str = r#"[{"stores":["steam","gog"],"game_versions":["1.6.1170.*","1.6.1179.0"],"requires":[{"framework":"skse","min_version":"2.2.6"}],"asset":"CrashLogger-*.7z"}]"#;
+    const SKYRIM_DIRECT_COMPAT: &str = r#"[{"stores":["steam"],"game_versions":["1.6.1170.0"]}]"#;
+
+    fn registry_with_catalog(with_table: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE registry_items (
+                id TEXT PRIMARY KEY, name TEXT, content_type TEXT,
+                download_strategy TEXT, source_identifier TEXT, sha256 TEXT,
+                upvotes INTEGER, downvotes INTEGER, net_score INTEGER,
+                velocity REAL, status TEXT, is_immune INTEGER,
+                immunity_reason TEXT, allow_comments INTEGER, icon_url TEXT,
+                gallery_urls_json TEXT, date_added TEXT,
+                compatible_versions_json TEXT, description TEXT,
+                body_markdown TEXT, page_url TEXT, license_id TEXT,
+                source_updated_at TEXT, modrinth_id TEXT,
+                download_sources_json TEXT
+            );
+            CREATE TABLE categories (id TEXT PRIMARY KEY, display_name TEXT, is_community INTEGER);
+            CREATE TABLE item_categories (item_id TEXT, category_id TEXT);
+            CREATE TABLE curator_reviews (item_id TEXT PRIMARY KEY, curator_note TEXT, top_reviews_json TEXT);",
+        )
+        .unwrap();
+        if with_table {
+            conn.execute_batch(
+                "CREATE TABLE game_catalog_items (
+                    id TEXT PRIMARY KEY, game TEXT NOT NULL, name TEXT NOT NULL,
+                    author TEXT, content_type TEXT NOT NULL, download_strategy TEXT NOT NULL,
+                    source_identifier TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    download_sources_json TEXT NOT NULL DEFAULT '[]',
+                    game_compatibility_json TEXT NOT NULL, description TEXT,
+                    license_id TEXT, page_url TEXT, icon_url TEXT,
+                    status TEXT NOT NULL DEFAULT 'active', date_added TEXT
+                );",
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn insert_minecraft(conn: &Connection, id: &str, net: i64) {
+        conn.execute(
+            "INSERT INTO registry_items (id, name, content_type, download_strategy, source_identifier,
+                sha256, upvotes, downvotes, net_score, velocity, status, is_immune, allow_comments,
+                compatible_versions_json, download_sources_json)
+             VALUES (?1, ?1, 'mod', 'github_release', 'owner/repo', ?2, 0, 0, ?3, 0.0, 'active', 0, 1,
+                '[{\"mc_version\":\"1.21\",\"loader\":\"fabric\",\"mod_version\":\"1.0\"}]',
+                '[{\"strategy\":\"github_release\",\"identifier\":\"owner/repo\"}]')",
+            rusqlite::params![id, "a".repeat(64), net],
+        )
+        .unwrap();
+    }
+
+    fn insert_other(conn: &Connection, id: &str, game: &str, compat: &str) {
+        conn.execute(
+            "INSERT INTO game_catalog_items (id, game, name, content_type, download_strategy,
+                source_identifier, sha256, download_sources_json, game_compatibility_json, license_id)
+             VALUES (?1, ?2, ?1, 'mod', 'github_release', 'owner/repo', ?3,
+                '[{\"strategy\":\"github_release\",\"identifier\":\"owner/repo\"}]', ?4, 'MIT')",
+            rusqlite::params![id, game, "b".repeat(64), compat],
+        )
+        .unwrap();
+    }
+
+    fn seeded() -> Connection {
+        let conn = registry_with_catalog(true);
+        insert_minecraft(&conn, "sodium", 9);
+        insert_other(&conn, "crash-logger", "skyrim-se", SKYRIM_COMPAT);
+        insert_other(&conn, "skyrim-archive", "skyrim-se", SKYRIM_DIRECT_COMPAT);
+        conn
+    }
+
+    fn every_strategy() -> Vec<String> {
+        ["github_release", "direct_hash", "modrinth_id"]
+            .iter()
+            .map(|strategy| strategy.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn list_game_items_returns_the_skyrim_entries_with_compatibility_parsed() {
+        let conn = seeded();
+        let items = list_game_items(&conn, "skyrim-se").unwrap();
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["crash-logger", "skyrim-archive"]);
+        assert!(items
+            .iter()
+            .all(|item| item.game == "skyrim-se" && item.status == "active"));
+
+        let logger = &items[0];
+        assert_eq!(logger.download_sources[0].strategy, "github_release");
+        let compat = &logger.game_compatibility[0];
+        assert_eq!(compat.stores, vec!["steam", "gog"]);
+        assert_eq!(compat.game_versions, vec!["1.6.1170.*", "1.6.1179.0"]);
+        assert_eq!(
+            compat.requires,
+            vec![FrameworkRequirement {
+                framework: "skse".into(),
+                min_version: Some("2.2.6".into()),
+            }]
+        );
+        assert_eq!(compat.asset.as_deref(), Some("CrashLogger-*.7z"));
+        assert_eq!(items[1].game_compatibility[0].asset, None);
+    }
+
+    #[test]
+    fn list_game_items_is_empty_for_minecraft_and_for_games_with_no_entries() {
+        let conn = seeded();
+        assert!(list_game_items(&conn, "minecraft").unwrap().is_empty());
+        assert!(list_game_items(&conn, "valheim").unwrap().is_empty());
+    }
+
+    #[test]
+    fn minecraft_readers_never_see_an_other_game_entry() {
+        let conn = seeded();
+        let browsed = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &every_strategy(),
+            None,
+            None,
+            None,
+            false,
+            100,
+        )
+        .unwrap();
+        let ids: Vec<&str> = browsed.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["sodium"]);
+        assert!(get_item_by_id(&conn, "crash-logger").unwrap().is_none());
+        assert!(get_item_by_id(&conn, "sodium").unwrap().is_some());
+        let found =
+            get_items_by_ids(&conn, &["crash-logger".to_string(), "sodium".to_string()]).unwrap();
+        assert_eq!(
+            found.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["sodium"]
+        );
+    }
+
+    #[test]
+    fn a_registry_without_the_table_has_no_other_games_and_still_browses() {
+        let conn = registry_with_catalog(false);
+        insert_minecraft(&conn, "sodium", 9);
+        assert!(list_game_items(&conn, "skyrim-se").unwrap().is_empty());
+        let browsed = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &every_strategy(),
+            None,
+            None,
+            None,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(browsed.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_game_compatibility_is_a_named_error() {
+        let conn = registry_with_catalog(true);
+        insert_other(&conn, "broken", "skyrim-se", "{not json");
+        match list_game_items(&conn, "skyrim-se") {
+            Err(LauncherError::Generic { code, message }) => {
+                assert_eq!(code, "ERR_REGISTRY_GAME_CATALOG");
+                assert!(message.starts_with("broken:"), "{message}");
+            }
+            other => panic!("expected a named error, got {other:?}"),
+        }
+    }
+
+    /// `has_game_catalog` turns any SQL failure into `false`, so a database that cannot be read
+    /// reads as "this registry has no other games" instead of an error.
+    #[test]
+    fn an_unreadable_registry_is_an_error_not_an_empty_game_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garbage.db");
+        std::fs::write(&path, vec![0x5Au8; 8192]).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert!(
+            list_game_items(&conn, "skyrim-se").is_err(),
+            "listing must fail on a file that is not a database"
+        );
+        assert!(
+            get_game_item(&conn, "any").is_err(),
+            "a lookup must fail, not answer 'no such entry'"
+        );
+    }
+
+    /// An install takes the URL and hash from the entry, so it must read a registry whose
+    /// signature is checked in that call, not one that merely verified at startup. A file
+    /// swapped after the startup check must be refused.
+    #[test]
+    fn a_catalog_install_refuses_a_registry_tampered_after_verification() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::Digest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::for_testing(dir.path().to_owned());
+        let db_path = ctx.paths.registry_db();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE game_catalog_items (
+                    id TEXT PRIMARY KEY, game TEXT NOT NULL, name TEXT NOT NULL,
+                    author TEXT, content_type TEXT NOT NULL, download_strategy TEXT NOT NULL,
+                    source_identifier TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    download_sources_json TEXT NOT NULL DEFAULT '[]',
+                    game_compatibility_json TEXT NOT NULL, description TEXT,
+                    license_id TEXT, page_url TEXT, icon_url TEXT,
+                    status TEXT NOT NULL DEFAULT 'active', date_added TEXT
+                );",
+            )
+            .unwrap();
+            insert_other(&conn, "crash-logger", "skyrim-se", SKYRIM_COMPAT);
+        }
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let public = hex::encode(key.verifying_key().to_bytes());
+        let payload = std::fs::read(&db_path).unwrap();
+        let header = crate::registry_bundle::CatalogHeader {
+            format: crate::registry_bundle::BUNDLE_FORMAT,
+            key_id: crate::registry_bundle::key_id_for_public_key(&public),
+            schema_version: 10,
+            tag: "registry-test".into(),
+            built_at: "2026-11-16T12:00:00+00:00".into(),
+            issued_at: "2026-11-16T12:00:00+00:00".into(),
+            expires_at: "2099-01-01T00:00:00+00:00".into(),
+            db_len: payload.len() as u64,
+            db_sha256: hex::encode(sha2::Sha256::digest(&payload)),
+            certificates: Vec::new(),
+            revocations: Vec::new(),
+        };
+        let header_bytes = crate::registry_bundle::header_bytes(&header);
+        let signature = key
+            .sign(&crate::registry_bundle::header_signing_bytes(&header_bytes))
+            .to_bytes();
+        let bundle = crate::registry_bundle::encode_bundle(&header_bytes, &signature, &payload);
+        let bundle_path = ctx.paths.registry_bundle();
+        std::fs::write(&bundle_path, &bundle).unwrap();
+
+        let svc = RegistryService::new(ctx.clone());
+        let item = svc
+            .get_game_item_for_install_with_key("crash-logger", &public)
+            .unwrap()
+            .expect("the signed registry has the entry");
+        assert_eq!(item.source_identifier, "owner/repo");
+
+        // The readable database is changed after verification. The install must
+        // either refuse or re-extract the signed bytes; it must not read the
+        // attacker's entry.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE game_catalog_items
+                SET source_identifier = 'attacker/repo', name = 'Swapped'
+              WHERE id = 'crash-logger'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        match svc.get_game_item_for_install_with_key("crash-logger", &public) {
+            Ok(Some(item)) => assert_eq!(
+                item.source_identifier, "owner/repo",
+                "the readable database was replaced, but the signed payload must win"
+            ),
+            Err(_) => {}
+            Ok(None) => panic!("the signed payload still has the entry"),
+        }
+
+        // A changed bundle cannot verify at all.
+        let mut tampered = bundle;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        std::fs::write(&bundle_path, tampered).unwrap();
+        assert!(
+            svc.get_game_item_for_install_with_key("crash-logger", &public)
+                .is_err(),
+            "an install must not read a bundle whose signature no longer matches"
+        );
+    }
+}
+
+#[cfg(test)]
+mod kits_review_tests {
+    use super::*;
+    use crate::db::registry_connection;
+    use tempfile::TempDir;
+
+    fn all_curated_strategies() -> Vec<String> {
+        CURATED_DOWNLOAD_STRATEGIES
+            .iter()
+            .map(|strategy| strategy.to_string())
+            .collect()
+    }
+
+    fn kit_db_with_schema() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("registry.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE registry_items (
+                id TEXT PRIMARY KEY, name TEXT, content_type TEXT, download_strategy TEXT,
+                source_identifier TEXT, sha256 TEXT, upvotes INTEGER, downvotes INTEGER,
+                net_score INTEGER, velocity REAL, status TEXT, is_immune INTEGER,
+                immunity_reason TEXT, allow_comments INTEGER, icon_url TEXT,
+                gallery_urls_json TEXT, date_added TEXT, compatible_versions_json TEXT,
+                description TEXT, body_markdown TEXT, page_url TEXT, license_id TEXT,
+                source_updated_at TEXT, modrinth_id TEXT, download_sources_json TEXT,
+                pack_role TEXT
+            );
+            CREATE TABLE categories (id TEXT PRIMARY KEY, display_name TEXT, is_community INTEGER);
+            CREATE TABLE item_categories (item_id TEXT, category_id TEXT);",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn insert_row(
+        conn: &Connection,
+        id: &str,
+        content_type: &str,
+        strategy: &str,
+        pack_role_sql: &str,
+    ) {
+        conn.execute_batch(&format!(
+            "INSERT INTO registry_items VALUES (
+                '{id}', '{id}', '{content_type}', '{strategy}',
+                'src', NULL, 0, 0, 0, 0.0, 'active',
+                0, NULL, 1, NULL, NULL,
+                '2026-01-01T00:00:00Z', '[]',
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, {pack_role_sql}
+            );"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn non_pack_with_kit_role_is_not_treated_as_a_kit() {
+        let dir = kit_db_with_schema();
+        {
+            let rw = Connection::open(dir.path().join("registry.db")).unwrap();
+            insert_row(&rw, "real-kit", "pack", "curated_pack", "'kit'");
+            insert_row(&rw, "forged-mod", "mod", "github_release", "'kit'");
+        }
+        let conn = registry_connection(&dir.path().join("registry.db")).unwrap();
+
+        let forged = get_item_by_id(&conn, "forged-mod").unwrap().unwrap();
+        assert!(
+            !forged.is_kit(),
+            "a non-pack row with pack_role = 'kit' must not report is_kit()"
+        );
+
+        let kits: Vec<String> = browse_items(
+            &conn,
+            None,
+            None,
+            &SortOption::NetScore,
+            &all_curated_strategies(),
+            None,
+            None,
+            None,
+            true,
+            100,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+        assert_eq!(
+            kits,
+            vec!["real-kit".to_string()],
+            "kits_only must exclude non-packs even if pack_role = 'kit' is present in the row"
+        );
     }
 }

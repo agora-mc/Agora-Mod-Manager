@@ -329,6 +329,60 @@ fn discover_linux() -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
+// Launcher path helpers (B3)
+// ---------------------------------------------------------------------------
+
+/// Auto-detect the Mojang launcher executable path.
+///
+/// Calls `mojang::resolve_launcher_path(None)` to discover the launcher
+/// via OS-specific heuristics (registry, AppX, default install paths).
+/// Returns the detected path or `ERR_MOJANG_NOT_FOUND`.
+#[tauri::command]
+pub fn detect_mojang_launcher(
+    _app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+) -> LauncherResult<String> {
+    let path = resolve_launcher_path(None)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Validate that a given launcher path exists and appears to be a valid
+/// executable.
+///
+/// Returns `true` on success, or an error with a descriptive message.
+#[tauri::command]
+pub fn test_launcher_path(
+    _app: tauri::AppHandle,
+    _state: tauri::State<'_, crate::state::LauncherState>,
+    path: String,
+) -> LauncherResult<bool> {
+    let p = std::path::Path::new(&path);
+    if !p.exists() {
+        return Err(LauncherError::Generic {
+            code: "ERR_LAUNCHER_PATH_NOT_FOUND".to_string(),
+            message: format!("Path does not exist: {}", path),
+        });
+    }
+    if !p.is_file() {
+        return Err(LauncherError::Generic {
+            code: "ERR_LAUNCHER_PATH_NOT_FILE".to_string(),
+            message: format!("Path is not a file: {}", path),
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ext = p.extension().and_then(|e| e.to_str());
+        if !ext.is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            return Err(LauncherError::Generic {
+                code: "ERR_LAUNCHER_PATH_NOT_EXE".to_string(),
+                message: "The selected file is not an executable (.exe).".to_string(),
+            });
+        }
+    }
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
 // Tests for launcher path resolution (B3)
 // ---------------------------------------------------------------------------
 #[cfg(test)]

@@ -1,11 +1,21 @@
+import { useEffect } from 'react';
 import { Check, ExternalLink } from 'lucide-react';
+import { cacheCatalogIcon } from '../../features/library/api';
 import { BrowseHeroMedia } from './BrowseHeroMedia';
-import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge } from './BrowseContextLabels';
+import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge, KitBadge } from './BrowseContextLabels';
 import type { BrowseCardProps } from './types';
 import { sourceLabel } from './sourceLabel';
 import { openExternalUrl } from '../../lib/tauri';
 
 export function BrowseTileCard({ item, context, onSelectMod, selected = false, onToggleSelect }: BrowseCardProps) {
+  // Keep a copy of a shown curated icon, so the Library can show it offline. A failed save is
+  // never an error for the page.
+  useEffect(() => {
+    if (item.source === 'curated') {
+      void cacheCatalogIcon(item.id, item.iconUrl);
+    }
+  }, [item.id, item.source, item.iconUrl]);
+
   return (
     <article
       className={[
@@ -35,6 +45,7 @@ export function BrowseTileCard({ item, context, onSelectMod, selected = false, o
         <div className="browse-card-title-row">
           <h3 className="browse-card-title">{item.name}</h3>
           {item.source === 'curated' && <CuratedBadge />}
+          {item.contentType === 'pack' && item.registryItem?.pack_role === 'kit' && <KitBadge />}
         </div>
         <p className="browse-card-source">
           {item.author ? `by ${item.author} · ` : ''}{sourceLabel(item)}

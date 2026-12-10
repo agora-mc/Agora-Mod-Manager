@@ -1,0 +1,35 @@
+# AppArmor profile for Agora.
+#
+# Ubuntu 24.04 and later ship `kernel.apparmor_restrict_unprivileged_userns=1`: a program without a
+# profile of its own gets no mount rights in a user namespace, so Agora's Linux view cannot mount
+# the instance's view over the game folder and the game runs without the instance's content. This
+# profile grants only that namespace (`userns,`) and is otherwise unconfined, exactly like the
+# per-application profiles Ubuntu ships for `code` and `steam`.
+#
+# The Linux packages (.deb and .rpm) install this file as /etc/apparmor.d/agora and load it after
+# installing, so a package install needs nothing from you. To install it by hand, from the folder
+# that holds this file:
+#
+#   sudo cp agora /etc/apparmor.d/agora
+#   sudo apparmor_parser -r /etc/apparmor.d/agora
+#
+# The line below must name the programs that make the namespace. A package installs two of them and
+# both are covered: `/usr/bin/agora-desktop` (the app, which makes the namespace in its own process
+# when a build starts from the app) and `/usr/bin/agora` (the CLI beside it). `/usr/local/bin` is
+# covered too, which is where the test setup script puts them. An AppImage (which runs from a mount
+# under /tmp), a development build, or `cargo install` (which puts the binary in `~/.cargo/bin`)
+# needs its own line: `which agora` prints the CLI's path, and Settings -> Services -> AI assistant
+# in the desktop app prints the desktop's.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+@{exec_path}=/usr/{,local/}bin/agora{,-desktop}
+
+profile agora @{exec_path} flags=(unconfined) {
+  userns,
+  @{exec_path} mr,
+
+  # Site-specific additions and overrides.
+  include if exists <local/agora>
+}
