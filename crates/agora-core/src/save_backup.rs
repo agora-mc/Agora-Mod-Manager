@@ -63,7 +63,7 @@ pub enum SaveBackupError {
     /// own; named here so an adapter can offer that choice instead of matching on the message.
     #[error(
         "'{instance_id}' is running and its game saves into {}, the folder this backup belongs \
-         in. Close it, then restore again.",
+         in. Close it, then try again — or allow while running to proceed anyway.",
         folder.display()
     )]
     SaveFolderInUse {
@@ -127,6 +127,10 @@ struct StoredBackup {
     id: String,
     created_at: String,
     source: String,
+    /// Loadout save scope that produced this backup when `saves = Own` and scoped; `None` for
+    /// shared saves, the instance's single own folder, or older records written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_scope: Option<String>,
     file_count: usize,
     bytes: u64,
     files: Vec<StoredFile>,
@@ -204,6 +208,15 @@ pub(crate) fn copy_save_files(
     source: &Path,
     destination: &Path,
 ) -> Result<(), SaveBackupError> {
+    copy_save_files_measured(files, source, destination).map(|_| ())
+}
+
+fn copy_save_files_measured(
+    files: &[(String, u64)],
+    source: &Path,
+    destination: &Path,
+) -> Result<Vec<StoredFile>, SaveBackupError> {
+    let mut stored = Vec::with_capacity(files.len());
     for (rel, _) in files {
         let from = source.join(rel);
         let to = destination.join(rel);
@@ -213,8 +226,16 @@ pub(crate) fn copy_save_files(
             fs::create_dir_all(parent).map_err(|source| write_error(parent, source))?;
         }
         fs::copy(&from, &to).map_err(|source| write_error(&to, source))?;
+        // Measure the staged file after copying so a backup published while a game writes
+        // never records pre-copy sizes that fail restore's size check.
+        let staged = game_saves::checked_metadata(&to, destination)?
+            .ok_or_else(|| read_error(&to, std::io::ErrorKind::NotFound.into()))?;
+        stored.push(StoredFile {
+            path: rel.clone(),
+            size: staged.len(),
+        });
     }
-    Ok(())
+    Ok(stored)
 }
 
 /// A per-process sequence keeps ids in creation order when two backups share a clock tick.
@@ -360,6 +381,9 @@ pub fn backup_while_running(
     definition: &GameDefinition,
     allow_while_running: bool,
 ) -> Result<SaveBackup, SaveBackupError> {
+    let _admission =
+        crate::instance_runtime::lock_game_activity(ctx, &definition.id, "backup-saves")
+            .map_err(|error| SaveBackupError::Other(error.to_string()))?;
     let guard = if allow_while_running {
         InstanceGuard::for_mutation_while_running(ctx, instance_id, "save_backup")
     } else {
@@ -381,47 +405,65 @@ pub fn backup_while_running(
     if game_saves::checked_metadata(folder, folder)?.is_none() {
         return Err(SaveBackupError::NoSaveFolder);
     }
+    if !allow_while_running {
+        if let Some(other) =
+            crate::instance_runtime::session_using_folder(ctx, instance_id, &definition.id, folder)
+                .map_err(SaveBackupError::Other)?
+        {
+            return Err(SaveBackupError::SaveFolderInUse {
+                instance_id: other,
+                folder: folder.clone(),
+            });
+        }
+    }
     let files = area.files()?;
     if files.is_empty() {
         return Err(SaveBackupError::EmptySaveFolder);
     }
-    let bytes = files.iter().map(|(_, size)| *size).sum::<u64>();
+    let estimated_bytes = files.iter().map(|(_, size)| *size).sum::<u64>();
     let root = backup_root(ctx, instance_id)?;
     game_saves::checked_metadata(&root, ctx.paths.root())?;
-    check_room(bytes, helpers::available_disk_space_bytes(&root))?;
+    check_room(estimated_bytes, helpers::available_disk_space_bytes(&root))?;
 
     let id = new_id();
     let staging = root.join(format!("{STAGING_PREFIX}{id}"));
     fs::create_dir_all(&staging).map_err(|source| write_error(&staging, source))?;
     let files_dir = staging.join(BACKUP_FILES);
     let created_at = Utc::now().to_rfc3339();
+    let save_scope = if manifest.saves == game_instance::SavesChoice::Own {
+        manifest.save_scope.clone()
+    } else {
+        None
+    };
 
-    let result = (|| -> Result<(), SaveBackupError> {
-        copy_save_files(&files, folder, &files_dir)?;
+    let result = (|| -> Result<(usize, u64), SaveBackupError> {
+        #[cfg(debug_assertions)]
+        ctx.test_seams.save_backup_before_copy();
+        let staged_files = copy_save_files_measured(&files, folder, &files_dir)?;
+        let staged_bytes = staged_files.iter().map(|file| file.size).sum::<u64>();
+        let staged_count = staged_files.len();
         let stored = StoredBackup {
             schema_version: BACKUP_SCHEMA_VERSION,
             id: id.clone(),
             created_at: created_at.clone(),
             source: folder.display().to_string(),
-            file_count: files.len(),
-            bytes,
-            files: files
-                .iter()
-                .map(|(path, size)| StoredFile {
-                    path: path.clone(),
-                    size: *size,
-                })
-                .collect(),
+            save_scope,
+            file_count: staged_count,
+            bytes: staged_bytes,
+            files: staged_files,
         };
         write_manifest(&staging, &stored)?;
         fs::rename(&staging, root.join(&id)).map_err(|source| write_error(&staging, source))?;
-        Ok(())
+        Ok((staged_count, staged_bytes))
     })();
 
-    if let Err(error) = result {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
+    let (file_count, bytes) = match result {
+        Ok(counts) => counts,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
 
     prune(&root, &id);
     Ok(SaveBackup {
@@ -429,7 +471,7 @@ pub fn backup_while_running(
         id,
         created_at,
         source: folder.clone(),
-        file_count: files.len(),
+        file_count,
         bytes,
     })
 }
@@ -662,23 +704,22 @@ pub fn restore_while_running(
     }
 
     // The folder the backup was taken from, as it was recorded at backup time. The instance's
-    // current Shared/Own choice may have changed since, and the restore must not follow it: a
-    // backup taken under Own belongs back in the Own folder, and a shared save belongs in the
-    // shared folder it came from.
+    // current Shared/Own choice or selected loadout may have changed since, and the restore must
+    // follow the backup's own folder rather than the current selection.
     let manifest = manifest_of(ctx, instance_id)?;
     let store =
         game_ini::store_of(ctx, instance_id).map_err(|e| SaveBackupError::Other(e.to_string()))?;
-    let folders = game_saves::save_folders(
-        definition,
-        &store,
+    let prefix = game_saves::save_prefix_if_declared(ctx, instance_id, definition, &store)?;
+    let area = resolve_restore_area(
+        ctx,
         instance_id,
-        manifest.save_scope.as_deref(),
-        game_saves::save_prefix_if_declared(ctx, instance_id, definition, &store)?,
+        definition,
+        backup_id,
+        &stored,
+        &manifest,
+        &store,
+        prefix,
     )?;
-    let recorded = Path::new(&stored.source);
-    let area = std::iter::once(&folders.shared).chain(folders.own.as_ref())
-        .find(|area| area.path == recorded)
-        .ok_or_else(|| SaveBackupError::Other(format!("backup {backup_id} names a folder that does not belong to this instance's save rule")))?;
     let folder = &area.path;
     // Another instance of the same game writes to this folder too: its game being live is the same
     // corruption the instance guard refuses for this instance's own game, so it is refused under
@@ -747,6 +788,89 @@ pub fn restore_while_running(
         restored: files.len(),
         kept_current,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_restore_area(
+    ctx: &Ctx,
+    instance_id: &str,
+    definition: &GameDefinition,
+    backup_id: &str,
+    stored: &StoredBackup,
+    manifest: &game_instance::GameInstanceManifest,
+    store: &agora_game_api::StoreId,
+    prefix: Option<PathBuf>,
+) -> Result<game_saves::SaveArea, SaveBackupError> {
+    let recorded = Path::new(&stored.source);
+    if let Some(scope) = stored.save_scope.as_deref() {
+        let folders =
+            game_saves::save_folders(definition, store, instance_id, Some(scope), prefix)?;
+        return folders
+            .own
+            .filter(|area| area.path == recorded)
+            .ok_or_else(|| {
+                SaveBackupError::Other(format!(
+                    "backup {backup_id} names a folder that does not belong to this instance's \
+                     save rule"
+                ))
+            });
+    }
+
+    let unscoped = game_saves::save_folders(definition, store, instance_id, None, prefix.clone())?;
+    if unscoped.shared.path == recorded {
+        return Ok(unscoped.shared);
+    }
+    if let Some(own) = unscoped.own {
+        if own.path == recorded {
+            return Ok(own);
+        }
+        let instance_dir = ctx
+            .paths
+            .instance_dir(instance_id)
+            .map_err(|e| SaveBackupError::Other(e.to_string()))?;
+        let mut scopes: Vec<String> = Vec::new();
+        if let Some(current) = manifest.save_scope.as_deref() {
+            scopes.push(current.to_string());
+        }
+        let listing =
+            crate::loadout::list_profiles(&instance_dir).map_err(SaveBackupError::Other)?;
+        for profile in listing.profiles {
+            if let Some(game) = profile.game {
+                if game.saves == game_instance::SavesChoice::Own {
+                    if let Some(scope) = game.save_folder {
+                        if !scopes.contains(&scope) {
+                            scopes.push(scope);
+                        }
+                    }
+                }
+            }
+        }
+        for scope in scopes {
+            let folders = game_saves::save_folders(
+                definition,
+                store,
+                instance_id,
+                Some(&scope),
+                prefix.clone(),
+            )?;
+            if let Some(scoped_own) = folders.own {
+                if scoped_own.path == recorded {
+                    return Ok(scoped_own);
+                }
+            }
+        }
+        if recorded.parent() == Some(own.path.as_path()) {
+            return Err(SaveBackupError::Other(format!(
+                "backup {backup_id} belongs to an unrecognised private loadout save folder ({}); \
+                 select or recreate that loadout before restoring",
+                recorded.display()
+            )));
+        }
+    }
+
+    Err(SaveBackupError::Other(format!(
+        "backup {backup_id} names a folder that does not belong to this instance's save rule"
+    )))
 }
 
 #[cfg(test)]
