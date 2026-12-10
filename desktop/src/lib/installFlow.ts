@@ -37,6 +37,17 @@ export interface PlanOverrides {
   skipHealthScan: boolean;
   allowClosestVersion?: boolean;
   /**
+   * The user confirmed installing content provider files that publish no
+   * integrity information, for this install (`ERR_LOW_SECURITY_DISABLED`).
+   */
+  allowUnverified?: boolean;
+  /**
+   * The user confirmed a download that differs from a curator pin or from the
+   * hash recorded on an earlier install (`hashConfirmation` on a failed
+   * outcome). Never overrides a mismatch with the hash the source published.
+   */
+  acceptHashConfirmation?: boolean;
+  /**
    * What a raw Modrinth install is (`resourcepack`, `shader`, `datapack`).
    * Absent means a mod. Decides which Modrinth loader tags are acceptable and
    * which folder the file installs into.
@@ -234,7 +245,12 @@ export interface SnapshotPlan { label: string; estimatedBytes: number; }
 export interface DiskSpaceEstimate { downloadBytes: number; snapshotBytes: number; applyOverheadBytes: number; peakAdditionalBytes: number; postCommitDeltaBytes: number; }
 
 export interface PlanWarning { code: string; message: string; }
-export interface PlanError { code: string; message: string; }
+export interface PlanError {
+  code: string;
+  message: string;
+  /** The batch item this error stops, when it belongs to one (never parsed out of `message`). */
+  itemId?: string;
+}
 
 /** Plan-warning code for a curator's install warning on an item the plan writes. Set by core. */
 export const CURATOR_WARNING_CODE = 'WARN_CURATOR_WARNING';
@@ -324,7 +340,19 @@ export type InstallOutcome =
   // snapshot for manual rollback if desired.
   | { type: 'health-rollback'; healthReport: HealthReportLike; snapshotId: string; warnings: PlanWarning[] }
   | { type: 'cancelled'; phase: string; rollbackPerformed: boolean }
-  | { type: 'failed'; error: string; rollbackPerformed: boolean; snapshotId: string | null };
+  | { type: 'failed'; error: string; rollbackPerformed: boolean; snapshotId: string | null; hashConfirmation?: HashConfirmation | null; failedItemId?: string };
+
+/**
+ * A download that does not match a curator pin or the hash recorded on an
+ * earlier install. The user may install it anyway; see `acceptHashConfirmation`.
+ */
+export interface HashConfirmation {
+  file: string;
+  release: string | null;
+  expected: string;
+  actual: string;
+  expectedFrom: 'curator_pin' | 'previous_install';
+}
 
 export type HealthOutcome =
   | { type: 'completed'; report: HealthReportLike }

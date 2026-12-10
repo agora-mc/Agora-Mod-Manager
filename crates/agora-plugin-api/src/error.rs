@@ -32,6 +32,10 @@ pub enum PluginErrorCode {
     NotActivated,
     /// The plugin's script threw, or failed to load.
     ScriptError,
+    /// The plugin does not export the function the host was asked to run (a required export of a
+    /// contribution it declared). Its own code, so a thrown message that reads like this is still a
+    /// `ScriptError`.
+    MissingExport,
     /// The call exceeded its deadline and was interrupted.
     Timeout,
     /// The call was cancelled by the host or the user.
@@ -78,6 +82,7 @@ impl PluginErrorCode {
                 | PluginErrorCode::UnknownMethod
                 | PluginErrorCode::InvalidArguments
                 | PluginErrorCode::ScriptError
+                | PluginErrorCode::MissingExport
                 | PluginErrorCode::InvalidResponse
         )
     }

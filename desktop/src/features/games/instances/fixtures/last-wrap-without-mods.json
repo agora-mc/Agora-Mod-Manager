@@ -1,0 +1,9 @@
+{
+  "supported": true,
+  "at": "2026-12-03T19:40:00Z",
+  "startedOnly": false,
+  "modsApplied": false,
+  "mechanism": "untouched",
+  "note": "no pending launch and no default instance for this game",
+  "entry": "2026-12-03T19:40:00Z agora games wrap\n  command: SkyrimSE.exe, 1 argument(s)\n  arguments: -test\n  instance: none, no pending launch and no default instance for this game\n  result: ran untouched: no pending launch and no default instance for this game\n  exit: 0\n"
+}

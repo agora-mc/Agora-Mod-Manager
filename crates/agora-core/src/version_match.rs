@@ -185,10 +185,7 @@ fn tilde_matches(version: &str, reference: &str) -> bool {
     }
     let v_minor = v_segs.get(1).copied().unwrap_or("0");
     let r_minor = r_segs.get(1).copied().unwrap_or("0");
-    if compare_segments(v_minor, r_minor) != Ordering::Equal {
-        return false;
-    }
-    true
+    compare_segments(v_minor, r_minor) == Ordering::Equal
 }
 
 fn caret_matches(version: &str, reference: &str) -> bool {
@@ -518,8 +515,11 @@ fn parse_semantic(input: &str, store_x: bool) -> Result<StrictSemVer, String> {
         Some((core, prerelease)) => (core, Some(prerelease.to_string())),
         None => (version_part, None),
     };
+    // An empty prerelease is valid in Fabric's superset (`1.21-`), where it is
+    // the lowest possible prerelease of that version. It is not a release
+    // version and is not normalized away.
     if let Some(prerelease) = &prerelease {
-        if prerelease.is_empty() || !valid_prerelease(prerelease) {
+        if !prerelease.is_empty() && !valid_prerelease(prerelease) {
             return Err(format!("Invalid prerelease string '{prerelease}'!"));
         }
     }
@@ -1481,6 +1481,48 @@ mod tests {
         // Numeric identifiers sort before non-numeric ones.
         assert!(unsat(&fabric_decl(&["=1.0.0-alpha"]), "1.0.0-1"));
         assert!(sat(&fabric_decl(&["<1.0.0-alpha"]), "1.0.0-1"));
+    }
+
+    #[test]
+    fn strict_fabric_empty_prerelease_is_a_valid_lowest_prerelease() {
+        // Fabric's semantic-version superset allows an EMPTY prerelease
+        // (fabric.mod.json spec: "empty pre-release"), so `1.21-` is a valid
+        // version: the lowest possible 1.21, below `1.21` itself and below
+        // every named 1.21 pre-release. Real mods declare `>=1.21-`
+        // (Cloth Config 15.0.130, Placeholder API 2.4.1).
+        assert!(sat(&fabric_decl(&[">=1.21-"]), "1.21.1"));
+        assert!(sat(&fabric_decl(&[">=1.21-"]), "1.21"));
+        assert!(sat(&fabric_decl(&[">=1.21-"]), "1.21-"));
+        assert!(sat(&fabric_decl(&[">=1.21-"]), "1.21-pre1"));
+        assert!(sat(&fabric_decl(&[">=1.21-"]), "1.22"));
+        assert!(unsat(&fabric_decl(&[">=1.21-"]), "1.20.6"));
+
+        // The empty prerelease still sorts below its own release.
+        assert!(sat(&fabric_decl(&["<1.21-"]), "1.20.6"));
+        assert!(unsat(&fabric_decl(&["<1.21-"]), "1.21-"));
+        assert!(unsat(&fabric_decl(&["<1.21-"]), "1.21"));
+        assert!(unsat(&fabric_decl(&["<1.21-"]), "1.21-pre1"));
+        assert!(unsat(&fabric_decl(&["<1.21-"]), "1.21.1"));
+
+        // Exact `1.21-` matches only the empty prerelease of 1.21.
+        assert!(sat(&fabric_decl(&["1.21-"]), "1.21-"));
+        assert!(sat(&fabric_decl(&["=1.21-"]), "1.21-"));
+        assert!(unsat(&fabric_decl(&["1.21-"]), "1.21"));
+        assert!(unsat(&fabric_decl(&["1.21-"]), "1.21.1"));
+        assert!(unsat(&fabric_decl(&["1.21-"]), "1.21-pre1"));
+
+        // `~1.21-` keeps the same-minor rule.
+        assert!(sat(&fabric_decl(&["~1.21-"]), "1.21-"));
+        assert!(sat(&fabric_decl(&["~1.21-"]), "1.21"));
+        assert!(sat(&fabric_decl(&["~1.21-"]), "1.21.1"));
+        assert!(sat(&fabric_decl(&["~1.21-"]), "1.21-pre1"));
+        assert!(unsat(&fabric_decl(&["~1.21-"]), "1.22"));
+        assert!(unsat(&fabric_decl(&["~1.21-"]), "1.20.6"));
+
+        // An invalid prerelease is not turned into an empty one: it stays the
+        // non-semver string fallback, so `>=1.21-!` still only equals itself.
+        assert!(unsat(&fabric_decl(&[">=1.21-!"]), "1.21.1"));
+        assert!(sat(&fabric_decl(&[">=1.21-!"]), "1.21-!"));
     }
 
     #[test]
