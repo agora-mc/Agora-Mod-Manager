@@ -103,7 +103,7 @@ pub(super) fn run(
     // A scale an earlier run left behind that cannot be put back never stops a tool. This run
     // leaves the prefix's scale alone instead: scaling on top would journal the leftover value as
     // the original, and the next run tries the restore again.
-    let recovery_note = dpi::recover_prefix(ctx, instance_id, &prefix, None, &prefix_lock)
+    let recovery_note = dpi::recover_prefix(ctx, instance_id, &prefix, Some(&runner), &prefix_lock)
         .err()
         .map(|message| {
             dpi::log(ctx, &message);
@@ -232,14 +232,18 @@ pub(super) fn run(
         },
         |message| dpi::log(ctx, message),
     )?;
-    let dpi_warning = dpi_warning.or(recovery_note).or_else(|| {
-        normal_size.then(|| {
-            format!(
-                "{} runs at normal size: it does not draw correctly when scaled under Proton.",
-                tool.name
-            )
-        })
-    });
+    let cancelled = cancel.is_cancelled();
+    let dpi_warning = dpi_warning
+        .filter(|warning| !cancelled || warning.contains("Could not restore Windows tool DPI"))
+        .or(recovery_note)
+        .or_else(|| {
+            (!cancelled && normal_size).then(|| {
+                format!(
+                    "{} runs at normal size: it does not draw correctly when scaled under Proton.",
+                    tool.name
+                )
+            })
+        });
     let report_error = |error: ToolError| match &dpi_warning {
         Some(warning) => ToolError::Other(format!("{error}\n{warning}")),
         None => error,
@@ -346,6 +350,10 @@ fn collect_declared_writes(
         return Ok(0);
     }
     let patterns: Vec<String> = patterns.iter().map(|p| fold_path_case(p)).collect();
+    let mut existing: std::collections::HashSet<String> = regular_files(staging)?
+        .into_iter()
+        .map(|relative| fold_path_case(&relative))
+        .collect();
     let mut moved = 0;
     for relative in regular_files(upper)? {
         let folded = fold_path_case(&relative);
@@ -353,13 +361,14 @@ fn collect_declared_writes(
             continue;
         }
         let destination = staging.join(&relative);
-        if destination.symlink_metadata().is_ok() {
+        if existing.contains(&folded) || destination.symlink_metadata().is_ok() {
             continue;
         }
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(upper.join(&relative), destination)?;
+        existing.insert(folded);
         moved += 1;
     }
     Ok(moved)
@@ -647,5 +656,31 @@ mod tests {
             );
         }
         assert!(!forbidden_windows_path_chars("/tmp/Skyrim Special Edition"));
+    }
+
+    #[test]
+    fn collect_declared_writes_keeps_staging_copy_across_case_differences() {
+        let root = tempfile::tempdir().unwrap();
+        let upper = root.path().join("upper");
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(upper.join("data/meshes")).unwrap();
+        std::fs::create_dir_all(staging.join("Data/Meshes")).unwrap();
+        std::fs::write(staging.join("Data/Meshes/0_master.hkx"), b"from-staging").unwrap();
+        std::fs::write(upper.join("data/meshes/0_master.hkx"), b"from-upper").unwrap();
+        std::fs::write(upper.join("data/meshes/extra.hkx"), b"extra").unwrap();
+
+        let moved =
+            collect_declared_writes(&upper, &staging, &["data/meshes/**".to_string()]).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(
+            std::fs::read(staging.join("Data/Meshes/0_master.hkx")).unwrap(),
+            b"from-staging"
+        );
+        assert_eq!(regular_files(&staging).unwrap().len(), 2);
+        assert!(upper.join("data/meshes/0_master.hkx").exists());
+        assert_eq!(
+            std::fs::read(staging.join("data/meshes/extra.hkx")).unwrap(),
+            b"extra"
+        );
     }
 }

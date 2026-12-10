@@ -225,7 +225,7 @@ fn signal_children(children: RawFd, signal: i32) {
         return;
     }
     let mut buffer = [0u8; 512];
-    let mut pid = 0i32;
+    let mut pid: Option<i32> = Some(0);
     loop {
         let count = unsafe { c::read(children, buffer.as_mut_ptr().cast(), buffer.len()) };
         if count < 0 {
@@ -240,15 +240,25 @@ fn signal_children(children: RawFd, signal: i32) {
         }
         for byte in &buffer[..count as usize] {
             if byte.is_ascii_digit() {
-                pid = pid * 10 + i32::from(*byte - b'0');
-            } else if pid > 0 {
-                // A direct child keeps its PID until this process reaps it.
-                unsafe { c::kill(pid, signal) };
-                pid = 0;
+                pid = pid.and_then(|value| {
+                    value
+                        .checked_mul(10)
+                        .and_then(|value| value.checked_add(i32::from(*byte - b'0')))
+                });
+            } else {
+                if let Some(value) = pid {
+                    if value > 0 {
+                        // A direct child keeps its PID until this process reaps it.
+                        unsafe { c::kill(value, signal) };
+                    }
+                }
+                pid = Some(0);
             }
         }
     }
-    if pid > 0 {
-        unsafe { c::kill(pid, signal) };
+    if let Some(value) = pid {
+        if value > 0 {
+            unsafe { c::kill(value, signal) };
+        }
     }
 }

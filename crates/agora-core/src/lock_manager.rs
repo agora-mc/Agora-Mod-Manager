@@ -237,7 +237,7 @@ fn lock_table(held: &HeldLocks) -> std::sync::MutexGuard<'_, HashMap<PathBuf, He
 enum OrderRole {
     /// Ordered chain: `GameActivity` (1) -> `Instance` (2) -> `ProtonPrefix` (3).
     Ordered(u8),
-    /// Leaf lock: nothing may be acquired while held (`GameUserFiles`, `InstanceLocations`).
+    /// Leaf lock: nothing may be acquired while held (`InstanceLocations`).
     Leaf,
 }
 
@@ -555,9 +555,10 @@ impl LockResource {
             LockResource::GameActivity(_) => Some(OrderRole::Ordered(1)),
             LockResource::Instance(_) => Some(OrderRole::Ordered(2)),
             LockResource::ProtonPrefix(_) => Some(OrderRole::Ordered(3)),
-            LockResource::GameUserFiles(_, _) | LockResource::InstanceLocations => {
-                Some(OrderRole::Leaf)
-            }
+            LockResource::InstanceLocations => Some(OrderRole::Leaf),
+            // Not a leaf: an INI edit or a tool run takes the content store while it holds the
+            // game's user files (snapshot capture, content-add), as the 2026-12-09 gate showed.
+            LockResource::GameUserFiles(_, _) => None,
             LockResource::RegistryUpdate
             | LockResource::LoaderInstall
             | LockResource::JavaMajor(_)
@@ -662,7 +663,7 @@ impl LockManager {
     }
 
     /// Refuse to take a lock that violates the runtime lock order (MASTER_SPEC §32.8):
-    /// - Nothing may be acquired while holding `InstanceLocations` or `GameUserFiles` (leaves).
+    /// - Nothing may be acquired while holding `InstanceLocations` (a leaf).
     /// - `GameActivity` -> `Instance` -> `ProtonPrefix` must be acquired in order; asking for an
     ///   earlier lock while holding a later one is refused with `ERR_LOCK_ORDER` naming both locks,
     ///   and nothing is acquired.
@@ -671,8 +672,8 @@ impl LockManager {
     /// hold belongs to another operation, while a thread holding a later lock and asking for an
     /// earlier one is a self-deadlock waiting to happen.
     ///
-    /// Only the instance-locations rule refuses in release builds. The chain and the
-    /// `GameUserFiles` leaf refuse in debug and test builds, where the test suites walk every
+    /// Only the instance-locations rule refuses in release builds. The chain refuses in debug
+    /// and test builds, where the test suites walk every
     /// path: an instance lock can be held across an `await`, and an async task moves between
     /// threads, so in a running app another task on the thread its hold was recorded against
     /// could be refused for a lock it is free to take.
@@ -697,14 +698,10 @@ impl LockManager {
                  store, then instance-locations, and take nothing while it is held. Nothing was \
                  acquired."
             ),
-            LockResource::GameUserFiles(_, _) => format!(
-                "lock order: '{operation}' asked for '{asked}' while this thread holds leaf lock \
-                 '{held}'. Nothing may be acquired while holding '{held}'. Nothing was acquired."
-            ),
             _ => format!(
                 "lock order: '{operation}' asked for '{asked}' while this thread holds '{held}'. \
-                 Acquire locks in order GameActivity -> Instance -> ProtonPrefix (with \
-                 GameUserFiles as a leaf). Nothing was acquired."
+                 Acquire locks in order GameActivity -> Instance -> ProtonPrefix. Nothing was \
+                 acquired."
             ),
         };
         Err(LockRefusal::Unavailable(LauncherError::Generic {
@@ -1820,21 +1817,14 @@ mod tests {
         );
         drop(proton);
 
-        // Holding GameUserFiles refuses everything (including earlier locks, ContentStore,
-        // InstanceLocations, and another GameUserFiles).
-        let user_files_res = LockResource::GameUserFiles(game.clone(), store.clone());
-        let user_files_name = user_files_res.lock_name().unwrap();
-        let user_files = mgr.acquire(user_files_res, "user-files").unwrap();
-        for asked in [
-            LockResource::GameActivity(GameId::new("skyrim-c").unwrap()),
-            LockResource::Instance("inst-from-uf".into()),
-            LockResource::ProtonPrefix(dir.join("prefix-from-uf")),
-            LockResource::ContentStore,
-            LockResource::InstanceLocations,
-            LockResource::GameUserFiles(game, StoreId::gog()),
-        ] {
-            assert_refused(asked, &user_files_name);
-        }
+        // GameUserFiles is not a leaf: an INI edit takes the content store while holding it.
+        let user_files = mgr
+            .acquire(LockResource::GameUserFiles(game, store), "user-files")
+            .unwrap();
+        let content = mgr
+            .acquire(LockResource::ContentStore, "snapshot capture")
+            .expect("the content store may be taken while the user files are held");
+        drop(content);
         drop(user_files);
 
         cleanup(&dir);

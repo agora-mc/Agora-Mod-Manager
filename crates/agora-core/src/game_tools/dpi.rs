@@ -50,7 +50,8 @@ impl ToolScale {
         Ok(setting
             .as_ref()
             .and_then(serde_json::Value::as_str)
-            .and_then(|value| value.parse().ok())
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|percent| (100..=300).contains(percent))
             .unwrap_or(fallback))
     }
 }

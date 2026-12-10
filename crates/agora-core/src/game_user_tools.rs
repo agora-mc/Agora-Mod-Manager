@@ -511,13 +511,10 @@ pub fn detect_known_tools(
         if !covered.contains(&fold_path_case(covered_file.path.as_str())) {
             continue;
         }
-        // The highest layer under the copy that is a mod or the base.
-        if let Some(layer) = covered_file
-            .hidden
-            .iter()
-            .rev()
-            .find(|id| id.as_str() == "base" || content_of(id).is_some())
-        {
+        // The highest layer under the copy that is a mod, the base, or the instance's overrides.
+        if let Some(layer) = covered_file.hidden.iter().rev().find(|id| {
+            id.as_str() == "base" || id.as_str() == "overrides" || content_of(id).is_some()
+        }) {
             sources.push((
                 covered_file.path.as_str(),
                 layer.as_str(),
