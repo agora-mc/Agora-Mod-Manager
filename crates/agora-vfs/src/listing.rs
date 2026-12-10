@@ -176,25 +176,71 @@ pub unsafe fn read_real_dir(dir: &Path, class: u32) -> Vec<Vec<u8>> {
 }
 
 /// Windows file-name matching, including the DOS wildcards FindFirstFile translates to.
+///
+/// Implements the MS-FSA "Algorithm for Determining if a FileName Is in an Expression" rules
+/// (`FsRtlIsNameInExpression`,
+/// <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/0b034646-4e23-4874-8488-2adac231ff23>):
+/// - `*`: Matches zero or more characters.
+/// - `?`: Matches a single character.
+/// - `"` (`DOS_DOT`): Matches either a period (`.`) or zero characters beyond the name string.
+/// - `>` (`DOS_QM`): Matches any single character or, upon encountering a period or the end of
+///   the name string, advances the expression to the end of the set of contiguous `DOS_QM`s.
+/// - `<` (`DOS_STAR`): Matches zero or more characters until encountering and matching the final
+///   `.` in the name.
 pub fn wildcard(pattern: &str, name: &str) -> bool {
-    fn go(p: &[char], n: &[char]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some('*'), _) | (Some('<'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some('?'), Some(_)) | (Some('>'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some('"'), Some('.')) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) => {
-                agora_game_api::fold_path_case(&a.to_string())
-                    == agora_game_api::fold_path_case(&b.to_string())
-                    && go(&p[1..], &n[1..])
-            }
-            (Some(_), None) => p.iter().all(|c| matches!(c, '*' | '<' | '>' | '"')),
-            (None, Some(_)) => false,
-        }
-    }
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
-    go(&p, &n)
+    let plen = p.len();
+    let nlen = n.len();
+    let last_dot = n.iter().rposition(|&c| c == '.');
+    let cols = nlen + 1;
+    let mut dp = vec![false; (plen + 1) * cols];
+    dp[plen * cols + nlen] = true;
+
+    for pi in (0..plen).rev() {
+        let row = pi * cols;
+        let next_row = (pi + 1) * cols;
+        dp[row + nlen] = matches!(p[pi], '*' | '<' | '>' | '"') && dp[next_row + nlen];
+
+        let after_dos_qm = if p[pi] == '>' {
+            let mut k = pi + 1;
+            while k < plen && p[k] == '>' {
+                k += 1;
+            }
+            k * cols
+        } else {
+            next_row
+        };
+
+        for ni in (0..nlen).rev() {
+            dp[row + ni] = match p[pi] {
+                '*' => dp[next_row + ni] || dp[row + ni + 1],
+                '<' => {
+                    dp[next_row + ni] || (last_dot.is_none_or(|dot| ni <= dot) && dp[row + ni + 1])
+                }
+                '?' => dp[next_row + ni + 1],
+                '>' => {
+                    if n[ni] == '.' {
+                        dp[after_dos_qm + ni]
+                    } else {
+                        dp[next_row + ni + 1]
+                    }
+                }
+                '"' => n[ni] == '.' && dp[next_row + ni + 1],
+                a => {
+                    let b = n[ni];
+                    let same = if a.is_ascii() && b.is_ascii() {
+                        a.eq_ignore_ascii_case(&b)
+                    } else {
+                        agora_game_api::fold_path_case(&a.to_string())
+                            == agora_game_api::fold_path_case(&b.to_string())
+                    };
+                    same && dp[next_row + ni + 1]
+                }
+            };
+        }
+    }
+    dp[0]
 }
 
 /// The VFS's own whiteout folder, matched through the same case fold as every other name.
@@ -331,14 +377,27 @@ unsafe fn write_listing(
     let out_bytes = std::slice::from_raw_parts_mut(out as *mut u8, length as usize);
     let mut written = 0usize;
     let mut last_entry_at: Option<usize> = None;
+    let fixed_len = name_offsets(listing.class).map_or(0, |(_, name_at)| name_at);
     while listing.cursor < listing.entries.len() {
         let entry = &listing.entries[listing.cursor];
         let start = written.next_multiple_of(8);
         if start + entry.len() > out_bytes.len() {
-            if last_entry_at.is_none() {
+            if last_entry_at.is_none() && !listing.returned_any {
+                // Per NtQueryDirectoryFile: on the first call, when the first entry does not fit
+                // completely, return the fixed fields and as much of FileName as fits with
+                // STATUS_BUFFER_OVERFLOW.
+                // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile
+                listing.returned_any = true;
                 let iosb = iosb as *mut usize;
+                if out_bytes.len() < fixed_len {
+                    *iosb = STATUS_INFO_LENGTH_MISMATCH as u32 as usize;
+                    *iosb.add(1) = 0;
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                let copy_len = fixed_len + ((out_bytes.len() - fixed_len) & !1);
+                out_bytes[..copy_len].copy_from_slice(&entry[..copy_len]);
                 *iosb = STATUS_BUFFER_OVERFLOW as u32 as usize;
-                *iosb.add(1) = 0;
+                *iosb.add(1) = copy_len;
                 return STATUS_BUFFER_OVERFLOW;
             }
             break;
@@ -358,7 +417,13 @@ unsafe fn write_listing(
         listing.returned_any = true;
         STATUS_SUCCESS
     } else if listing.returned_any {
-        STATUS_NO_MORE_FILES
+        if listing.cursor < listing.entries.len() {
+            // Subsequent call whose buffer cannot hold the next complete entry: return
+            // STATUS_SUCCESS with Information = 0 so the caller can resize and retry.
+            STATUS_SUCCESS
+        } else {
+            STATUS_NO_MORE_FILES
+        }
     } else {
         listing.returned_any = true;
         STATUS_NO_SUCH_FILE
@@ -371,7 +436,184 @@ unsafe fn write_listing(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_whiteout_dir, listings, with_listing};
+    use super::{
+        is_whiteout_dir, listings, name_offsets, wildcard, with_listing, write_listing, Listing,
+    };
+    use crate::nt::{
+        STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH, STATUS_NO_MORE_FILES, STATUS_SUCCESS,
+    };
+    use std::ffi::c_void;
+
+    fn make_both_dir_entry(name: &str) -> Vec<u8> {
+        let (len_at, name_at) = name_offsets(3).unwrap();
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let name_len = wide.len() * 2;
+        let mut buf = vec![0u8; name_at + name_len];
+        buf[len_at..len_at + 4].copy_from_slice(&(name_len as u32).to_le_bytes());
+        for (i, ch) in wide.iter().enumerate() {
+            buf[name_at + i * 2..name_at + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn dos_wildcard_semantics_match_ms_fsa() {
+        // DOS_QM (>): matches any single character, or zero characters at '.' or end of name.
+        assert!(wildcard("slot>.ess", "slot.ess"));
+        assert!(wildcard("slot>.ess", "slot1.ess"));
+        assert!(!wildcard("slot>.ess", "slot12.ess"));
+        assert!(!wildcard("slot>.ess", "slot..ess"));
+        assert!(wildcard("slot>>.ess", "slot.ess"));
+        assert!(wildcard("slot>>.ess", "slot1.ess"));
+        assert!(wildcard("slot>>.ess", "slot12.ess"));
+        assert!(!wildcard("slot>>.ess", "slot123.ess"));
+        assert!(wildcard("slot>", "slot"));
+        assert!(!wildcard("slot>", "slot."));
+
+        // DOS_STAR (<): matches zero or more chars up to and including the final '.'.
+        assert!(wildcard("<.ess", "slot.ess"));
+        assert!(wildcard("<.ess", "a.b.ess"));
+        assert!(wildcard("<.ess", ".ess"));
+        assert!(!wildcard("<.ess", "slot.txt"));
+        assert!(wildcard("slot<\"", "slot"));
+        assert!(wildcard("slot<\"", "slot."));
+        assert!(wildcard("slot<\"", "slot123"));
+        assert!(wildcard("slot<\"", "slot123."));
+        assert!(!wildcard("slot<\"", "slot.ess"));
+        assert!(!wildcard("slot<\"", "slot.a.b"));
+        assert!(wildcard("foo<txt", "foo.txt"));
+        assert!(!wildcard("foo<bar", "foo.txtbar"));
+
+        // DOS_DOT ("): matches a '.' or zero characters beyond the end of name.
+        assert!(wildcard("slot\"", "slot"));
+        assert!(wildcard("slot\"", "slot."));
+        assert!(!wildcard("slot\"", "slot.ess"));
+        assert!(!wildcard("slot\"", "slota"));
+        assert!(wildcard("slot\".ess", "slot..ess"));
+        assert!(!wildcard("slot\".ess", "slot.ess"));
+    }
+
+    #[test]
+    fn first_call_small_buffer_returns_fixed_fields_and_partial_name_with_overflow() {
+        let entry = make_both_dir_entry("very_long_save_name.ess");
+        let (_, name_at) = name_offsets(3).unwrap();
+        let mut listing = Listing {
+            class: 3,
+            entries: vec![entry.clone()],
+            cursor: 0,
+            returned_any: false,
+        };
+        let mut out = vec![0u8; name_at + 16];
+        let mut iosb = [0usize; 2];
+        let status = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status, STATUS_BUFFER_OVERFLOW);
+        assert_eq!(iosb[0], STATUS_BUFFER_OVERFLOW as u32 as usize);
+        assert_eq!(iosb[1], out.len());
+        assert_eq!(&out[..], &entry[..out.len()]);
+    }
+
+    #[test]
+    fn subsequent_call_small_buffer_returns_success_with_zero_bytes_and_keeps_cursor() {
+        let first = make_both_dir_entry("a.ess");
+        let second = make_both_dir_entry("very_long_second_entry.ess");
+        let mut listing = Listing {
+            class: 3,
+            entries: vec![first.clone(), second.clone()],
+            cursor: 0,
+            returned_any: false,
+        };
+        let mut out = vec![0u8; first.len() + 4];
+        let mut iosb = [0usize; 2];
+
+        let status1 = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status1, STATUS_SUCCESS);
+        assert_eq!(iosb[1], first.len());
+        assert_eq!(listing.cursor, 1);
+
+        // Next call cannot fit `second`: returns STATUS_SUCCESS with 0 bytes so caller can resize.
+        let status2 = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status2, STATUS_SUCCESS);
+        assert_eq!(iosb[0], STATUS_SUCCESS as u32 as usize);
+        assert_eq!(iosb[1], 0);
+        assert_eq!(listing.cursor, 1);
+
+        // Retry with a larger buffer succeeds and yields `second`.
+        let mut big = vec![0u8; 256];
+        let status3 = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                big.as_mut_ptr() as *mut c_void,
+                big.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status3, STATUS_SUCCESS);
+        assert_eq!(iosb[1], second.len());
+        assert_eq!(listing.cursor, 2);
+
+        let status4 = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                big.as_mut_ptr() as *mut c_void,
+                big.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status4, STATUS_NO_MORE_FILES);
+        assert_eq!(iosb[1], 0);
+    }
+
+    #[test]
+    fn first_call_buffer_smaller_than_fixed_fields_returns_info_length_mismatch() {
+        let entry = make_both_dir_entry("a.ess");
+        let (_, name_at) = name_offsets(3).unwrap();
+        let mut listing = Listing {
+            class: 3,
+            entries: vec![entry],
+            cursor: 0,
+            returned_any: false,
+        };
+        let mut out = vec![0u8; name_at - 4];
+        let mut iosb = [0usize; 2];
+        let status = unsafe {
+            write_listing(
+                &mut listing,
+                iosb.as_mut_ptr() as *mut c_void,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+                false,
+            )
+        };
+        assert_eq!(status, STATUS_INFO_LENGTH_MISMATCH);
+        assert_eq!(iosb[0], STATUS_INFO_LENGTH_MISMATCH as u32 as usize);
+        assert_eq!(iosb[1], 0);
+    }
 
     #[test]
     fn directory_listing_io_does_not_hold_the_listing_table_lock() {

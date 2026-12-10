@@ -109,6 +109,8 @@ struct Seams {
     snapshot_migration_stops: AtomicUsize,
     #[cfg(test)]
     snapshot_migration_before_unlink: Mutex<Option<SnapshotMigrationUnlinkHook>>,
+    #[cfg(debug_assertions)]
+    save_backup_before_copy: Mutex<Option<ObjectCollectionHook>>,
 }
 
 impl TestSeams {
@@ -863,5 +865,18 @@ impl TestSeams {
     /// Stop the restore here if this context asked it to.
     pub(crate) fn restore_manifest_pause_point(&self, instance_id: &str) {
         self.0.restore_manifest_pause.wait_if_target(instance_id);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_save_backup_before_copy(&self, hook: Option<ObjectCollectionHook>) {
+        *slot(&self.0.save_backup_before_copy) = hook;
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn save_backup_before_copy(&self) {
+        let hook = slot(&self.0.save_backup_before_copy).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }

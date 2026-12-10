@@ -401,3 +401,260 @@ fn list_is_empty_before_any_backup_and_unknown_backups_are_errors() {
     let error = save_backup::restore(&h.ctx, "never-backed-up", &def, "../escape").unwrap_err();
     assert!(matches!(error, SaveBackupError::InvalidBackupId(_)));
 }
+
+#[test]
+fn a_private_backup_from_loadout_a_restores_while_loadout_b_is_selected_without_touching_b() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("loadout-saves", SavesChoice::Shared);
+    let rule =
+        agora_core::game_saves::rule_for(&def, &StoreId::steam()).expect("skyrim has a save rule");
+
+    let loadout_a = agora_core::loadout::game::GameLoadout {
+        saves: SavesChoice::Own,
+        save_folder: Some("Loadout A".to_string()),
+        ..Default::default()
+    };
+    let loadout_b = agora_core::loadout::game::GameLoadout {
+        saves: SavesChoice::Own,
+        save_folder: Some("Loadout B".to_string()),
+        ..Default::default()
+    };
+    agora_core::loadout::game::save_game_profile(&h.ctx, "loadout-saves", "Loadout A", loadout_a)
+        .unwrap();
+    agora_core::loadout::game::save_game_profile(&h.ctx, "loadout-saves", "Loadout B", loadout_b)
+        .unwrap();
+
+    agora_core::loadout::game::apply_game_profile_with_undo(
+        &h.ctx,
+        "loadout-saves",
+        &def,
+        "Loadout A",
+        false,
+    )
+    .unwrap();
+    let folder_a =
+        agora_core::game_saves::own_folder_scoped(rule, "loadout-saves", Some("Loadout A"))
+            .unwrap();
+    let folder_b =
+        agora_core::game_saves::own_folder_scoped(rule, "loadout-saves", Some("Loadout B"))
+            .unwrap();
+    std::fs::write(folder_a.join("SaveA.ess"), b"save A v1").unwrap();
+    let backup_a = h.backup("loadout-saves", &def);
+    std::fs::write(folder_a.join("SaveA.ess"), b"save A v2").unwrap();
+
+    agora_core::loadout::game::apply_game_profile_with_undo(
+        &h.ctx,
+        "loadout-saves",
+        &def,
+        "Loadout B",
+        false,
+    )
+    .unwrap();
+    std::fs::write(folder_b.join("SaveA.ess"), b"save B untouched").unwrap();
+    std::fs::write(folder_b.join("SaveB.ess"), b"only in B").unwrap();
+
+    let restored = save_backup::restore(&h.ctx, "loadout-saves", &def, &backup_a.id).unwrap();
+    assert_eq!(restored.folder, folder_a);
+    assert_eq!(
+        std::fs::read(folder_a.join("SaveA.ess")).unwrap(),
+        b"save A v1"
+    );
+    assert_eq!(
+        std::fs::read(folder_b.join("SaveA.ess")).unwrap(),
+        b"save B untouched"
+    );
+    assert_eq!(
+        std::fs::read(folder_b.join("SaveB.ess")).unwrap(),
+        b"only in B"
+    );
+}
+
+#[test]
+fn an_older_private_backup_without_save_scope_from_loadout_a_restores_while_b_is_selected() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("legacy-loadout-saves", SavesChoice::Shared);
+    let rule =
+        agora_core::game_saves::rule_for(&def, &StoreId::steam()).expect("skyrim has a save rule");
+
+    let loadout_a = agora_core::loadout::game::GameLoadout {
+        saves: SavesChoice::Own,
+        save_folder: Some("Loadout A".to_string()),
+        ..Default::default()
+    };
+    let loadout_b = agora_core::loadout::game::GameLoadout {
+        saves: SavesChoice::Own,
+        save_folder: Some("Loadout B".to_string()),
+        ..Default::default()
+    };
+    agora_core::loadout::game::save_game_profile(
+        &h.ctx,
+        "legacy-loadout-saves",
+        "Loadout A",
+        loadout_a,
+    )
+    .unwrap();
+    agora_core::loadout::game::save_game_profile(
+        &h.ctx,
+        "legacy-loadout-saves",
+        "Loadout B",
+        loadout_b,
+    )
+    .unwrap();
+
+    agora_core::loadout::game::apply_game_profile_with_undo(
+        &h.ctx,
+        "legacy-loadout-saves",
+        &def,
+        "Loadout A",
+        false,
+    )
+    .unwrap();
+    let folder_a =
+        agora_core::game_saves::own_folder_scoped(rule, "legacy-loadout-saves", Some("Loadout A"))
+            .unwrap();
+    let folder_b =
+        agora_core::game_saves::own_folder_scoped(rule, "legacy-loadout-saves", Some("Loadout B"))
+            .unwrap();
+    std::fs::write(folder_a.join("SaveA.ess"), b"legacy A v1").unwrap();
+    let backup_a = h.backup("legacy-loadout-saves", &def);
+    // Simulate an older backup record written before save_scope was persisted.
+    let manifest_path = backup_a.path.join("backup.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    stored.as_object_mut().unwrap().remove("save_scope");
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
+    std::fs::write(folder_a.join("SaveA.ess"), b"legacy A v2").unwrap();
+
+    agora_core::loadout::game::apply_game_profile_with_undo(
+        &h.ctx,
+        "legacy-loadout-saves",
+        &def,
+        "Loadout B",
+        false,
+    )
+    .unwrap();
+    std::fs::write(folder_b.join("SaveA.ess"), b"save B untouched").unwrap();
+
+    let restored =
+        save_backup::restore(&h.ctx, "legacy-loadout-saves", &def, &backup_a.id).unwrap();
+    assert_eq!(restored.folder, folder_a);
+    assert_eq!(
+        std::fs::read(folder_a.join("SaveA.ess")).unwrap(),
+        b"legacy A v1"
+    );
+    assert_eq!(
+        std::fs::read(folder_b.join("SaveA.ess")).unwrap(),
+        b"save B untouched"
+    );
+}
+
+#[test]
+fn a_live_backup_whose_save_grows_before_copy_still_restores() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("live-grow", SavesChoice::Shared);
+    h.write_save("Run.ess", b"initial");
+
+    let save_for_hook = h.shared_saves().join("Run.ess");
+    h.ctx
+        .test_seams
+        .set_save_backup_before_copy(Some(std::sync::Arc::new(move || {
+            std::fs::write(&save_for_hook, b"initial-plus-more-bytes-written-live").unwrap();
+        })));
+
+    let backup = save_backup::backup_while_running(&h.ctx, "live-grow", &def, true).unwrap();
+    h.ctx.test_seams.set_save_backup_before_copy(None);
+
+    h.write_save("Run.ess", b"later");
+    let restored = save_backup::restore(&h.ctx, "live-grow", &def, &backup.id).unwrap();
+    assert_eq!(restored.restored, 1);
+    assert_eq!(
+        h.read_save("Run.ess"),
+        b"initial-plus-more-bytes-written-live"
+    );
+}
+
+#[test]
+fn an_older_private_backup_whose_loadout_was_removed_refuses_without_touching_current_saves() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("deleted-loadout-saves", SavesChoice::Shared);
+    let rule =
+        agora_core::game_saves::rule_for(&def, &StoreId::steam()).expect("skyrim has a save rule");
+
+    let loadout_a = agora_core::loadout::game::GameLoadout {
+        saves: SavesChoice::Own,
+        save_folder: Some("Loadout A".to_string()),
+        ..Default::default()
+    };
+    let loadout_b = agora_core::loadout::game::GameLoadout {
+        saves: SavesChoice::Own,
+        save_folder: Some("Loadout B".to_string()),
+        ..Default::default()
+    };
+    agora_core::loadout::game::save_game_profile(
+        &h.ctx,
+        "deleted-loadout-saves",
+        "Loadout A",
+        loadout_a,
+    )
+    .unwrap();
+    agora_core::loadout::game::save_game_profile(
+        &h.ctx,
+        "deleted-loadout-saves",
+        "Loadout B",
+        loadout_b,
+    )
+    .unwrap();
+    agora_core::loadout::game::apply_game_profile_with_undo(
+        &h.ctx,
+        "deleted-loadout-saves",
+        &def,
+        "Loadout A",
+        false,
+    )
+    .unwrap();
+    let folder_a =
+        agora_core::game_saves::own_folder_scoped(rule, "deleted-loadout-saves", Some("Loadout A"))
+            .unwrap();
+    let folder_b =
+        agora_core::game_saves::own_folder_scoped(rule, "deleted-loadout-saves", Some("Loadout B"))
+            .unwrap();
+    std::fs::write(folder_a.join("SaveA.ess"), b"legacy A").unwrap();
+    let backup_a = h.backup("deleted-loadout-saves", &def);
+    let manifest_path = backup_a.path.join("backup.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    stored.as_object_mut().unwrap().remove("save_scope");
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
+
+    agora_core::loadout::game::apply_game_profile_with_undo(
+        &h.ctx,
+        "deleted-loadout-saves",
+        &def,
+        "Loadout B",
+        false,
+    )
+    .unwrap();
+    std::fs::write(folder_b.join("SaveA.ess"), b"save B untouched").unwrap();
+    std::fs::remove_file(
+        h.instance_dir("deleted-loadout-saves")
+            .join(".agora_loadouts")
+            .join("Loadout A.json"),
+    )
+    .unwrap();
+
+    let error = save_backup::restore(&h.ctx, "deleted-loadout-saves", &def, &backup_a.id)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("select or recreate that loadout"),
+        "expected actionable loadout message, got: {error}"
+    );
+    assert_eq!(
+        std::fs::read(folder_b.join("SaveA.ess")).unwrap(),
+        b"save B untouched"
+    );
+}

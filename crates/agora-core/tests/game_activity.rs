@@ -423,6 +423,40 @@ fn save_review_restore_while_another_instance_runs_is_allowed_when_the_user_says
     assert_eq!(std::fs::read(save).unwrap(), b"backed up");
 }
 
+#[test]
+fn save_review_backup_refuses_another_live_instance_using_shared_saves() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("backing-up");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"shared save");
+    h.open_view_session("playing");
+
+    let error = save_backup::backup(&h.ctx, "backing-up", &def).unwrap_err();
+    assert!(
+        matches!(error, save_backup::SaveBackupError::SaveFolderInUse { .. }),
+        "expected SaveFolderInUse, got {error:?}"
+    );
+    assert!(error.to_string().contains("playing"), "{error}");
+    assert!(save_backup::list(&h.ctx, "backing-up").unwrap().is_empty());
+}
+
+#[test]
+fn save_review_backup_while_another_instance_runs_is_allowed_when_the_user_says_so() {
+    let h = Harness::new();
+    let def = skyrim();
+    h.make_instance("backing-up");
+    h.make_instance("playing");
+    let save = h.shared_saves().join("Run.ess");
+    put(&save, b"shared save");
+    h.open_view_session("playing");
+
+    let backup = save_backup::backup_while_running(&h.ctx, "backing-up", &def, true)
+        .expect("the user's explicit answer allows the backup");
+    assert_eq!(backup.file_count, 1);
+}
+
 /// A journal that cannot be read is not "no session". A save restore must refuse and say it could
 /// not tell, leaving the current save in place.
 #[test]
