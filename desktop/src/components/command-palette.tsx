@@ -265,7 +265,7 @@ export function CommandPalette({
         {/* pr-12 keeps the Esc hint clear of the dialog's own close button,
             which is absolutely positioned in the top-right corner. */}
         <div className="flex items-center gap-3 pl-4 pr-12 border-b border-gray-200 dark:border-gray-700">
-          <span className="text-[rgb(var(--muted))] text-lg" aria-hidden="true">⌕</span>
+          <span className="text-muted-foreground text-lg" aria-hidden="true">⌕</span>
           <Input
             ref={searchRef}
             value={query}
@@ -275,9 +275,9 @@ export function CommandPalette({
               setSelectedIndex(actionableIndices.length > 0 ? actionableIndices[0] : 0);
             }}
             placeholder="Type a command or search…"
-            className="border-0 shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 h-12 text-base bg-transparent placeholder:text-[rgb(var(--muted))]"
+            className="border-0 shadow-none focus-visible:ring-0 focus-visible:ring-offset-0 h-12 text-base bg-transparent placeholder:text-muted-foreground"
           />
-          <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-[rgb(var(--muted))]">
+          <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-muted-foreground">
             <kbd className="border border-gray-300 dark:border-gray-600 rounded-sm px-1.5 py-0.5">Esc</kbd>
             {' '}to close
           </span>
@@ -290,7 +290,7 @@ export function CommandPalette({
           className="max-h-[60vh] overflow-y-auto p-2"
         >
           {results.length === 0 ? (
-            <div className="text-center py-8 text-[rgb(var(--muted))] text-sm">
+            <div className="text-center py-8 text-muted-foreground text-sm">
               No results found.
             </div>
           ) : (
@@ -300,7 +300,7 @@ export function CommandPalette({
                   <div
                     key={item.__section}
                     role="presentation"
-                    className="px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-[rgb(var(--muted))]"
+                    className="px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground"
                   >
                     {item.__section}
                   </div>
@@ -324,7 +324,7 @@ export function CommandPalette({
                     <span className="text-lg" aria-hidden="true">📦</span>
                     <div className="flex-1 min-w-0">
                       <div className="font-medium truncate">{item.name}</div>
-                      <div className="text-xs text-[rgb(var(--muted))] truncate">
+                      <div className="text-xs text-muted-foreground truncate">
                         {item.loader} {item.loader_version} · MC {item.minecraft_version}
                       </div>
                     </div>

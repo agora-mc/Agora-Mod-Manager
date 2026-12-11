@@ -467,7 +467,7 @@ impl std::fmt::Display for LauncherError {
             LauncherError::RegistryMissing => {
                 write!(
                     f,
-                    "The cached catalog is missing. Please connect to the internet and restart."
+                    "The catalog has not been downloaded to this device. Connect to the internet and try again."
                 )
             }
             LauncherError::UnsupportedLoader => {
