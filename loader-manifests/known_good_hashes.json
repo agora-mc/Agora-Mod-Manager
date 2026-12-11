@@ -517,7 +517,17 @@
       "neoforge-26.4.0.2-beta-installer.jar": "sha256:1d4dc2474177bf70f93c42ae1c3acf72b12d59b7c86faa5b4510f2c580970e4f",
       "neoforge-26.4.0.3-beta-installer.jar": "sha256:3a194221dbb36c739bf38c43fc678903858b1917b92f5f06d0479d8c9a3aaedb",
       "neoforge-26.4.0.4-beta-installer.jar": "sha256:5ec74c1f832eed24de5baba6eb9b925dc2bbb77664c76e28f912fbfe04f31b15",
-      "neoforge-26.4.0.5-beta-installer.jar": "sha256:a933566518a9d786c4022180a3225ef29500c18570e95b42eb2ba75a4895241d"
+      "neoforge-26.4.0.5-beta-installer.jar": "sha256:a933566518a9d786c4022180a3225ef29500c18570e95b42eb2ba75a4895241d",
+      "neoforge-26.4.0.7-beta-installer.jar": "sha256:311ed8dc32b54ec6af4f17820f867686c0d25006f6cee5965a96d17f312f2c18",
+      "neoforge-26.4.0.8-beta-installer.jar": "sha256:99ced83c2abf5e4b1a62176e1851b860f22c42a539cf8cff00185d6cadf626b5",
+      "neoforge-26.4.0.9-beta-installer.jar": "sha256:ca3c398d9fe6633ecccdd71dc7904c5cf9fc6d5e4779cc1af5b1db6bb906528a",
+      "neoforge-26.4.0.10-beta-installer.jar": "sha256:1e7dd2baee9beda45212996683af595d6e9595a1675925dbd11617a8e5723aea",
+      "neoforge-26.4.0.11-beta-installer.jar": "sha256:41234be1f47ac9c656ff9b1af404cfb782bc65dbc5a7e5a63f25d1091c57dd05",
+      "neoforge-26.4.0.12-beta-installer.jar": "sha256:1b2078e62aeb6da6018600074cc1af828d83e489bbae352d018874ff67c251fc",
+      "neoforge-26.4.0.13-beta-installer.jar": "sha256:eb9ece744c8563cfaad188ee106a048dc8101c29521f322a5e01a88b8832b4dc",
+      "neoforge-26.4.0.14-beta-installer.jar": "sha256:505d63117240aa88dbd553fc1df908af7543a1d0b6b1e8e23a8a5bed509a6b0a",
+      "neoforge-26.4.0.15-beta-installer.jar": "sha256:5c72d0418bf4fde4c90a70f38278f54aa753791b9f1c536e9bde1f71eb7af1a1",
+      "neoforge-26.4.0.16-beta-installer.jar": "sha256:e228564e3c676124bfe480d925dc6e6cede4dcc2c6663c64b070cf6aea73ebdd"
     },
     "forge": {
       "forge-1.5.2-7.8.0.729-installer.jar": "sha256:6f40354f8155787dab70c117f144efe616796ce286e33f2822d60b012ce4f51b",
@@ -1337,7 +1347,9 @@
       "forge-26.3-66.1.9-installer.jar": "sha256:8e86798a64454c6254edfe7c5d6707249a9e4b89190b5e40d59a93ca90143b31",
       "forge-26.3-66.1.10-installer.jar": "sha256:fb7b5152fcf67a83053c55bd6266ef2cff8a2f7978883009245ae65ff3e4c926",
       "forge-26.3-66.1.11-installer.jar": "sha256:dd1f6f3f3f17f3aa2e4dafcca0c05e2844ad80ce62825f7a9c6dfdf4828acfc9",
-      "forge-26.4-67.0.0-installer.jar": "sha256:082f912cd03c43dac8ac39d2c1d27468e1496b5b96161fea5b95bb7e06f4c8fb"
+      "forge-26.4-67.0.0-installer.jar": "sha256:082f912cd03c43dac8ac39d2c1d27468e1496b5b96161fea5b95bb7e06f4c8fb",
+      "forge-26.4-67.0.1-installer.jar": "sha256:31948505079d2ca720814db71322f49cd305e546695bd6678d911d011a9f980a",
+      "forge-26.4-67.0.2-installer.jar": "sha256:31984b4c0c38f6ed5f2519e43312bf066f65aba421996f8b271588d0f0005cb2"
     }
   },
   "_source": "Generated from loader_manifests.json by scripts/fetch_loader_manifests.py. Do not edit manually."
