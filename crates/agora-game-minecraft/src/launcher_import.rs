@@ -834,14 +834,23 @@ fn parse_prism_pack(pack_path: &Path) -> (Option<LoaderTuple>, Vec<String>) {
 
 /// Parse instance settings from a Prism instance.cfg INI map.
 fn parse_prism_settings(cfg: &HashMap<String, HashMap<String, String>>) -> LaunchSettingsPreview {
+    // Prism writes instance.cfg under `[General]`; older files have no section.
     let mut settings = cfg.get("").cloned().unwrap_or_default();
-    if let Some(section) = cfg.get("Settings") {
-        settings.extend(section.clone());
+    for name in ["General", "Settings"] {
+        if let Some(section) = cfg.get(name) {
+            settings.extend(section.clone());
+        }
     }
+    // With OverrideMemory=false the instance uses Prism's global memory, and
+    // MaxMemAlloc in this file is a leftover, not the instance's setting.
+    let memory_overridden = settings
+        .get("overridememory")
+        .is_none_or(|value| !value.eq_ignore_ascii_case("false"));
 
     let memory_mb = settings
         .get("maxmem")
         .or_else(|| settings.get("maxmemalloc"))
+        .filter(|_| memory_overridden)
         .and_then(|v| v.parse::<i64>().ok())
         .or_else(|| {
             settings
@@ -2525,6 +2534,22 @@ mod tests {
         assert_eq!(settings.memory_mb, Some(6144));
         assert_eq!(settings.java_path.as_deref(), Some("C:/Java/bin/java.exe"));
         assert_eq!(settings.jvm_args, vec!["-XX:+UseG1GC"]);
+    }
+
+    #[test]
+    fn test_prism_settings_read_the_general_section_prism_writes() {
+        let parsed = parse_ini(
+            "[General]\nInstanceType=OneSix\nOverrideMemory=true\nMaxMemAlloc=4096\nJavaPath=/opt/java/bin/java\n",
+        );
+        let settings = parse_prism_settings(&parsed);
+        assert_eq!(settings.memory_mb, Some(4096));
+        assert_eq!(settings.java_path.as_deref(), Some("/opt/java/bin/java"));
+    }
+
+    #[test]
+    fn test_prism_memory_not_overridden_is_not_the_instances() {
+        let parsed = parse_ini("[General]\nOverrideMemory=false\nMaxMemAlloc=4096\n");
+        assert_eq!(parse_prism_settings(&parsed).memory_mb, None);
     }
 
     #[test]
