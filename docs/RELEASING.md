@@ -347,7 +347,7 @@ A release build can override the compiled list at compile time:
 
 | Variable | Meaning |
 | --- | --- |
-| `AGORA_REGISTRY_PUBKEY` | One primary public key, hex (the older single-key variable) |
+| `AGORA_REGISTRY_PUBKEY` | One primary public key, hex (the older single-key variable); it replaces only the primary, and the compiled recovery keys are kept |
 | `AGORA_REGISTRY_PUBKEYS` | Comma-separated public keys, hex; the first is primary, the rest recovery (takes precedence) |
 
 The compiler derives the key id from `ED25519_PRIVATE_KEY`; operators never keep

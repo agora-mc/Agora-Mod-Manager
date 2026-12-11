@@ -10,7 +10,8 @@ build-time overrides:
 
     AGORA_REGISTRY_PUBKEYS   comma-separated keys; the first is primary, the rest
                              are recovery keys (takes precedence)
-    AGORA_REGISTRY_PUBKEY    one primary key (legacy single-key builds)
+    AGORA_REGISTRY_PUBKEY    one primary key (legacy single-key builds); the
+                             compiled recovery keys are kept
 
 Run this before a release build. It exits non-zero for a placeholder, a short
 list, an invalid key, or a list with no primary or no recovery role.
@@ -30,7 +31,7 @@ PLACEHOLDER = "REPLACE_WITH_OFFLINE_RECOVERY_PUBLIC_KEY"
 ROLES = ("primary", "recovery")
 
 
-def _from_env() -> list[dict[str, str]] | None:
+def _from_env(path: Path) -> list[dict[str, str]] | None:
     many = os.environ.get("AGORA_REGISTRY_PUBKEYS", "").strip()
     if many:
         return [
@@ -40,7 +41,14 @@ def _from_env() -> list[dict[str, str]] | None:
         ]
     one = os.environ.get("AGORA_REGISTRY_PUBKEY", "").strip()
     if one:
-        return [{"role": "primary", "public_key_hex": one}]
+        # The single key replaces the primary only; the compiled recovery keys
+        # stay, as in agora-core's compiled_public_keys.
+        recovery = [
+            key
+            for key in _from_source(path)
+            if key["role"] == "recovery" and key["public_key_hex"].lower() != one.lower()
+        ]
+        return [{"role": "primary", "public_key_hex": one}, *recovery]
     return None
 
 
@@ -97,7 +105,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        keys = _from_env()
+        keys = _from_env(args.path)
         source = "the environment"
         if keys is None:
             keys = _from_source(args.path)

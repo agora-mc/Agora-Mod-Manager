@@ -288,12 +288,26 @@ fn compiled_public_keys() -> Vec<(RegistryKeyRole, String)> {
             return split(raw);
         }
     }
+    // The older single-key variable names the primary key only. The compiled
+    // recovery keys stay trusted, so a build that still sets it keeps a way to
+    // rotate or revoke that key.
     if let Some(raw) = option_env!("AGORA_REGISTRY_PUBKEY") {
         if !raw.trim().is_empty() {
-            return split(raw);
+            return with_primary(raw.trim(), default_public_keys());
         }
     }
     default_public_keys()
+}
+
+fn with_primary(
+    primary: &str,
+    compiled: Vec<(RegistryKeyRole, String)>,
+) -> Vec<(RegistryKeyRole, String)> {
+    let mut keys = vec![(RegistryKeyRole::Primary, primary.to_string())];
+    keys.extend(compiled.into_iter().filter(|(role, key)| {
+        *role == RegistryKeyRole::Recovery && !key.eq_ignore_ascii_case(primary)
+    }));
+    keys
 }
 
 fn default_public_keys() -> Vec<(RegistryKeyRole, String)> {
@@ -916,6 +930,22 @@ mod tests {
 
     fn public(key: &SigningKey) -> String {
         hex::encode(key.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn single_key_override_keeps_compiled_recovery_keys() {
+        let compiled = vec![
+            (RegistryKeyRole::Primary, "aa".to_string()),
+            (RegistryKeyRole::Recovery, "bb".to_string()),
+            (RegistryKeyRole::Recovery, "CC".to_string()),
+        ];
+        assert_eq!(
+            with_primary("cc", compiled),
+            vec![
+                (RegistryKeyRole::Primary, "cc".to_string()),
+                (RegistryKeyRole::Recovery, "bb".to_string()),
+            ]
+        );
     }
 
     fn header_for(key: &SigningKey, payload: &[u8]) -> CatalogHeader {
