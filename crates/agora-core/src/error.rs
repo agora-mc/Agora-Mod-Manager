@@ -66,6 +66,12 @@ pub enum LauncherError {
     /// with what was being attempted, e.g. "download the catalog". Build it with
     /// [`LauncherError::while_attempting`] so the message says what failed.
     NetworkUnavailable { action: String },
+    /// ERR_NETWORK_CERTIFICATE_UNTRUSTED — a connection was made, but the server's
+    /// certificate was not issued by an authority this computer trusts. Usually a
+    /// proxy or security product whose certificate is not installed, so it is
+    /// reported apart from "no internet connection". `action` says what was being
+    /// attempted, as for [`LauncherError::NetworkUnavailable`].
+    NetworkCertificateUntrusted { action: Option<String> },
     /// ERR_REGISTRY_DOWNLOAD_FAILED — Could not download the latest registry.
     RegistryDownloadFailed,
     /// ERR_REGISTRY_SIGNATURE_INVALID — Registry signature check failed.
@@ -237,6 +243,13 @@ impl LauncherError {
             LauncherError::NetworkOffline if !action.trim().is_empty() => {
                 LauncherError::NetworkUnavailable { action }
             }
+            LauncherError::NetworkCertificateUntrusted { action: None }
+                if !action.trim().is_empty() =>
+            {
+                LauncherError::NetworkCertificateUntrusted {
+                    action: Some(action),
+                }
+            }
             other => other,
         }
     }
@@ -290,6 +303,9 @@ impl LauncherError {
             LauncherError::NetworkMsaDisabled => ErrorCode::NetworkMsaDisabled,
             LauncherError::NetworkOffline | LauncherError::NetworkUnavailable { .. } => {
                 ErrorCode::NetworkOffline
+            }
+            LauncherError::NetworkCertificateUntrusted { .. } => {
+                ErrorCode::NetworkCertificateUntrusted
             }
             LauncherError::OverrideSecurityViolation => ErrorCode::OverrideSecurityViolation,
             LauncherError::ProcessCaptureFailed { .. } => ErrorCode::ProcessCaptureFailed,
@@ -347,6 +363,16 @@ impl std::fmt::Display for LauncherError {
             }
             LauncherError::NetworkUnavailable { action } => {
                 write!(f, "Couldn't {action}: no internet connection.")
+            }
+            LauncherError::NetworkCertificateUntrusted { action } => {
+                match action {
+                    Some(action) => write!(f, "Couldn't {action}: ")?,
+                    None => write!(f, "Agora reached the server, but ")?,
+                }
+                write!(
+                    f,
+                    "the connection's security certificate isn't trusted by this computer."
+                )
             }
             LauncherError::RegistryDownloadFailed => {
                 write!(
@@ -613,6 +639,9 @@ impl serde::Serialize for LauncherError {
             LauncherError::NetworkOffline | LauncherError::NetworkUnavailable { .. } => {
                 Some("Check your internet connection or proxy settings, then try again.")
             }
+            LauncherError::NetworkCertificateUntrusted { .. } => Some(
+                "If your network uses a proxy or security software that inspects HTTPS, install its certificate in this computer's certificate store, then try again.",
+            ),
             LauncherError::AuthExpired => Some("Sign in again via Settings to continue."),
             LauncherError::AuthRequired => Some("Sign in via Settings to use this feature."),
             LauncherError::MsaAuthRequired => {
@@ -983,6 +1012,12 @@ mod tests {
                     action: "download the catalog".into(),
                 },
                 "ERR_NETWORK_OFFLINE",
+            ),
+            LauncherError::NetworkCertificateUntrusted { .. } => (
+                LauncherError::NetworkCertificateUntrusted {
+                    action: Some("download the catalog".into()),
+                },
+                "ERR_NETWORK_CERTIFICATE_UNTRUSTED",
             ),
             LauncherError::ItemFailed { .. } => (
                 LauncherError::ItemFailed {

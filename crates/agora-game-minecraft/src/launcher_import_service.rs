@@ -6424,6 +6424,10 @@ fn import_failure_message(name: &str, error: &LauncherError) -> String {
         LauncherError::NetworkUnavailable { .. } => format!(
             "{error} Nothing was changed for this instance; retry the import once you're online."
         ),
+        LauncherError::NetworkCertificateUntrusted { .. } => format!(
+            "{} Nothing was changed for this instance.",
+            error.clone().while_attempting(format!("import \"{name}\""))
+        ),
         other => other.to_string(),
     }
 }

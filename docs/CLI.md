@@ -1528,7 +1528,7 @@ The CLI maps many core failures to stable semantic ranges.
 | `11` | Instance locked or profile missing/corrupt |
 | `12` | Instance creation failure |
 | `13` | Catalog missing, invalid, or unsupported |
-| `20` | Offline |
+| `20` | Offline, or the server's certificate isn't trusted (`ERR_NETWORK_CERTIFICATE_UNTRUSTED`) |
 | `21` | Download or catalog-download failure |
 | `30–34` | Integrity, trust, archive, or disk failure |
 | `40` | Authentication required or expired |
