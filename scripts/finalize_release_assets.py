@@ -238,19 +238,59 @@ def run_gh(*args: str) -> str:
     return result.stdout
 
 
+# The REST asset endpoints (delete, rename, detail) take an asset's numeric
+# database id. `gh release view --json assets` reports each asset's GraphQL node
+# id (`RA_...`) under `id` instead, which those endpoints answer with 404, so the
+# asset list comes from the REST API.
+ASSETS_PAGE_SIZE = 100
+
+
+def release_database_id(repo: str, tag: str) -> int:
+    """The numeric id of the release for `tag`; drafts included, unlike /releases/tags/."""
+    payload = json.loads(run_gh("release", "view", tag, "--repo", repo, "--json", "databaseId"))
+    release_id = payload.get("databaseId")
+    if not isinstance(release_id, int) or isinstance(release_id, bool):
+        raise ReleaseAssetError(f"gh release view returned no numeric release id for {tag}: {release_id!r}")
+    return release_id
+
+
 def fetch_assets(repo: str, tag: str) -> list[dict]:
-    payload = json.loads(run_gh("release", "view", tag, "--repo", repo, "--json", "assets"))
-    assets = payload.get("assets")
-    if not isinstance(assets, list):
-        raise ReleaseAssetError(f"gh release view returned no asset list for {tag}.")
+    release_id = release_database_id(repo, tag)
+    assets: list[dict] = []
+    page = 1
+    while True:
+        batch = json.loads(
+            run_gh("api", f"/repos/{repo}/releases/{release_id}/assets?per_page={ASSETS_PAGE_SIZE}&page={page}")
+        )
+        if not isinstance(batch, list):
+            raise ReleaseAssetError(f"The release asset API returned no asset list for {tag}.")
+        assets.extend(batch)
+        if len(batch) < ASSETS_PAGE_SIZE:
+            break
+        page += 1
     for asset in assets:
-        if not isinstance(asset, dict) or "id" not in asset or not isinstance(asset.get("name"), str):
-            raise ReleaseAssetError(f"Release {tag} has an asset without an id/name: {asset!r}")
+        if (
+            not isinstance(asset, dict)
+            or not isinstance(asset.get("id"), int)
+            or isinstance(asset.get("id"), bool)
+            or not isinstance(asset.get("name"), str)
+        ):
+            raise ReleaseAssetError(f"Release {tag} has an asset without a numeric id and a name: {asset!r}")
     return assets
 
 
+def _is_not_found(error: ReleaseAssetError) -> bool:
+    return "HTTP 404" in str(error)
+
+
 def delete_asset(repo: str, asset: dict) -> None:
-    run_gh("api", "--method", "DELETE", f"/repos/{repo}/releases/assets/{asset['id']}")
+    try:
+        run_gh("api", "--method", "DELETE", f"/repos/{repo}/releases/assets/{asset['id']}")
+    except ReleaseAssetError as error:
+        # Already gone (an earlier, interrupted pass deleted it): the goal is met.
+        if not _is_not_found(error):
+            raise
+        print(f"{asset['name']} was already deleted")
 
 
 def rename_asset(repo: str, asset: dict, new_name: str) -> None:
