@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { type RegistryState, type RegistryActions } from '../lib/useRegistryState';
 import type { RegistryStatus } from '../lib/tauri';
 
@@ -33,6 +35,9 @@ interface FullscreenProps extends BaseProps {
 }
 
 type Props = CardProps | BannerProps | FullscreenProps;
+
+/** Shortest time the fullscreen view shows a retry as in progress. */
+const MIN_RETRY_FEEDBACK_MS = 600;
 
 function DefaultCard({
   title,
@@ -122,13 +127,25 @@ function FullscreenView({
   allowMissingContinue,
   missingWarning,
 }: FullscreenProps) {
-  const isSyncing = state === 'loading';
+  // A retry that fails at once (offline, DNS) left `loading` for a few
+  // milliseconds, so the page never visibly changed and Retry looked dead.
+  // Hold the in-progress view for a moment so every attempt is seen.
+  const [retrying, setRetrying] = useState(false);
+  const retry = () => {
+    setRetrying(true);
+    void Promise.all([
+      actions.sync(),
+      new Promise((resolve) => setTimeout(resolve, MIN_RETRY_FEEDBACK_MS)),
+    ]).finally(() => setRetrying(false));
+  };
+  const isSyncing = state === 'loading' || retrying;
 
   return (
     <div className="rounded-xl border border-border bg-card p-4">
       {isSyncing && (
-        <p className="text-sm">
-          {state === 'loading' && status?.has_cached_db
+        <p role="status" className="flex items-center gap-2 text-sm">
+          <Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin" />
+          {status?.has_cached_db
             ? 'Checking for updates…'
             : 'Downloading the latest catalog…'}
         </p>
@@ -173,7 +190,7 @@ function FullscreenView({
               </button>
             )}
             <button
-              onClick={actions.sync}
+              onClick={retry}
               disabled={isSyncing}
               className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
@@ -207,7 +224,7 @@ function FullscreenView({
               </button>
             )}
             <button
-              onClick={actions.sync}
+              onClick={retry}
               disabled={isSyncing}
               className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
@@ -223,7 +240,7 @@ function FullscreenView({
           {error && <p className="text-xs text-destructive mt-1">{error}</p>}
           <div className="mt-4 flex justify-end">
             <button
-              onClick={actions.sync}
+              onClick={retry}
               className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
             >
               Download Catalog
