@@ -16,7 +16,19 @@
           "asset": "SkyUI_5_2_SE",
           "downloadHint": "Pick the file named SkyUI_5_2_SE."
         }
-      ]
+      ],
+      "contentType": "mod",
+      "upvotes": 12,
+      "downvotes": 3,
+      "netScore": 9,
+      "isImmune": false,
+      "voteIssueNumber": 47,
+      "curatorNote": "Requires SKSE.",
+      "categories": [
+        { "id": "interface", "community": false },
+        { "id": "essentials", "community": true }
+      ],
+      "dateAdded": "2026-01-01T00:00:00+00:00"
     }
   ],
   "instances": [{ "instanceId": "sky-1", "name": "Skyrim One" }]

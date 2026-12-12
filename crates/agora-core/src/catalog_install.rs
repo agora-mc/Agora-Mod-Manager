@@ -2517,6 +2517,13 @@ mod tests {
             icon_url: None,
             status: "active".into(),
             date_added: None,
+            upvotes: 0,
+            downvotes: 0,
+            net_score: 0,
+            is_immune: false,
+            curator_note: None,
+            categories: Vec::new(),
+            vote_issue_number: None,
         };
         let entries = vec![
             entry("script-extender", "The Script Extender", Some("skse")),

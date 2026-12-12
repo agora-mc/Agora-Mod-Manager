@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import sqlite3
@@ -28,6 +29,7 @@ from unittest import mock
 # Ensure we can import the compiler module from the repo root.
 sys.path.insert(0, os.path.dirname(__file__))
 import compile as _compile  # noqa: E402
+import governance as _governance  # noqa: E402
 
 
 def write_empty_known_conflicts(registry: Path) -> None:
@@ -1786,6 +1788,231 @@ class ManualLinkEntryTests(OtherGameEntryTests):
         bad["provides_framework"] = "nvse"
         self.skyrim_entry_at(bad)
         self.assertRefused("bad-provider.json", "provides_framework", "'nvse'")
+
+    # -- categories, the curator note and immunity ---------------------------
+
+    def _table_rows(self, out, sql):
+        conn = sqlite3.connect(str(out))
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(row) for row in conn.execute(sql)]
+        finally:
+            conn.close()
+
+    def test_categories_curator_note_and_immunity_are_written(self):
+        entry = _skyrim_manual_entry()
+        entry["base_categories"] = ["interface", "utility"]
+        entry["community_categories"] = ["essentials", "interface", "menus"]
+        entry["curator_note"] = "Requires SKSE. Supports all Steam and GOG versions."
+        entry["governance"] = {"immune": True}
+        self.skyrim_entry_at(entry)
+        row = self.game_rows(self.compile())["address-library"]
+
+        # Base categories first, then community; the repeated `interface` keeps
+        # its vetted marking and is not listed twice.
+        self.assertEqual(
+            json.loads(row["categories_json"]),
+            [
+                {"id": "interface", "community": False},
+                {"id": "utility", "community": False},
+                {"id": "essentials", "community": True},
+                {"id": "menus", "community": True},
+            ],
+        )
+        self.assertEqual(
+            row["curator_note"], "Requires SKSE. Supports all Steam and GOG versions."
+        )
+        self.assertEqual(row["is_immune"], 1)
+        self.assertEqual((row["upvotes"], row["downvotes"], row["net_score"]), (0, 0, 0))
+        self.assertEqual(row["status"], "active")
+
+    def test_an_entry_without_categories_or_a_note_keeps_the_defaults(self):
+        self.skyrim_entry_at(_skyrim_manual_entry())
+        row = self.game_rows(self.compile())["address-library"]
+        self.assertEqual(json.loads(row["categories_json"]), [])
+        self.assertIsNone(row["curator_note"])
+        self.assertEqual(row["is_immune"], 0)
+
+    def test_another_games_categories_stay_out_of_minecrafts_categories(self):
+        """Minecraft's Browse lists every row of `categories` / `item_categories`,
+        so another game's categories would arrive as Minecraft chips."""
+        minecraft = _minecraft_direct_entry()
+        minecraft["base_categories"] = ["performance"]
+        minecraft["community_categories"] = ["fabric"]
+        self.write("mods/minecraft-entry.json", minecraft)
+        entry = _skyrim_manual_entry()
+        entry["base_categories"] = ["interface"]
+        entry["community_categories"] = ["essentials"]
+        self.skyrim_entry_at(entry)
+        out = self.compile()
+
+        categories = {row["id"] for row in self._table_rows(out, "SELECT id FROM categories")}
+        self.assertEqual(categories, {"performance", "fabric"})
+        links = {
+            row["category_id"]
+            for row in self._table_rows(out, "SELECT category_id FROM item_categories")
+        }
+        self.assertEqual(links, {"performance", "fabric"})
+        # The entry still carries them, in its own column.
+        self.assertEqual(
+            json.loads(self.game_rows(out)["address-library"]["categories_json"]),
+            [
+                {"id": "interface", "community": False},
+                {"id": "essentials", "community": True},
+            ],
+        )
+
+
+class OtherGameGovernanceTests(unittest.TestCase):
+    """Governance governs another game's entries exactly as it governs
+    Minecraft's: the pipeline sees them, their counts and status land in
+    game_catalog_items, and governance_summary carries their vote issue
+    (MASTER_SPEC §26.8). Every GitHub read is a fake; nothing goes online."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.registry = self.tmp / "registry"
+        self.registry.mkdir()
+        write_empty_known_conflicts(self.registry)
+        (self.registry / "governance" / "vote_issues.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "items": {
+                        "sodium": {"issue_number": 4},
+                        "skse": {"issue_number": 45},
+                        "skyui": {"issue_number": 47},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.registry / "governance" / "quarantine_decisions.json").write_text(
+            json.dumps({"schema_version": 1, "decisions": []}),
+            encoding="utf-8",
+        )
+        self.package = self.tmp / "package.json"
+        self.package.write_text(json.dumps(FIXTURE_PACKAGE), encoding="utf-8")
+        patches = [
+            mock.patch.object(_compile, "REGISTRY_DIR", self.registry),
+            mock.patch.object(_compile, "game_package_paths", lambda: [self.package]),
+            mock.patch.object(_compile, "_hydrate_modrinth_metadata", lambda items: None),
+            mock.patch.object(_compile, "_hydrate_modrinth_versions", lambda items: None),
+            mock.patch.object(_compile, "_hydrate_version_changelogs", lambda items: []),
+            mock.patch.object(_compile, "_load_github_token", lambda: "token"),
+            mock.patch.object(_compile, "_load_poll_blacklist", lambda **kwargs: set()),
+            mock.patch.object(
+                _compile, "manifest_date_added", lambda path: "2026-01-01T00:00:00+00:00"
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+        created = datetime.now(timezone.utc).isoformat()
+
+        def issue(number):
+            return {
+                "number": number,
+                "user": {"login": "reporter"},
+                "body": "",
+                "labels": [{"name": "registry-vote"}],
+                "created_at": created,
+            }
+
+        def reaction(reaction_id, login, content):
+            return {
+                "id": reaction_id,
+                "user": {"login": login},
+                "content": content,
+                "created_at": created,
+            }
+
+        voters = [f"voter{i}" for i in range(5)]
+        _governance.INJECTED_FETCH_ISSUES = lambda owner, repo, token: [
+            issue(4),
+            issue(45),
+            issue(47),
+        ]
+        _governance.INJECTED_FETCH_REACTIONS = lambda owner, repo, number, token: {
+            4: [reaction(1, "upvoter", "+1")],
+            45: [
+                reaction(20, "upvoter", "+1"),
+                reaction(21, "upvoter2", "+1"),
+                reaction(22, "voter0", "-1"),
+            ],
+            # Sandbox policy flags this raid, and a flagged raid holds its
+            # reactions back and puts the entry under review.
+            47: [reaction(100 + i, login, "-1") for i, login in enumerate(voters)],
+        }[number]
+        _governance.INJECTED_USER_PROFILES = {
+            login: {
+                "login": login,
+                "created_at": (
+                    datetime.now(timezone.utc) - timedelta(days=100)
+                ).isoformat(),
+            }
+            for login in voters + ["upvoter", "upvoter2"]
+        }
+        self.addCleanup(self._clear_seams)
+
+    def _clear_seams(self):
+        _governance.INJECTED_FETCH_ISSUES = None
+        _governance.INJECTED_FETCH_REACTIONS = None
+        _governance.INJECTED_USER_PROFILES = None
+
+    def write(self, rel, data):
+        path = self.registry / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def compile(self):
+        out = self.tmp / "out" / "registry.db"
+        _compile.compile_registry(
+            out,
+            skip_sign=True,
+            no_governance_write=True,
+            governance_mode_str="read-only",
+            governance_policy_str="sandbox",
+            governance_repo_cli="owner/repo",
+        )
+        return out
+
+    def rows(self, out, table):
+        conn = sqlite3.connect(str(out))
+        conn.row_factory = sqlite3.Row
+        try:
+            return {row["item_id" if table == "governance_summary" else "id"]: dict(row)
+                    for row in conn.execute(f"SELECT * FROM {table}")}
+        finally:
+            conn.close()
+
+    def test_a_governed_entry_of_another_game_gets_its_counts_and_status(self):
+        minecraft = _minecraft_direct_entry("sodium")
+        minecraft["base_categories"] = ["performance"]
+        self.write("mods/sodium.json", minecraft)
+        self.write("games/skyrim-se/mods/skse.json", _skyrim_manual_entry("skse"))
+        self.write("games/skyrim-se/mods/skyui.json", _skyrim_manual_entry("skyui"))
+        out = self.compile()
+
+        counts = self.rows(out, "game_catalog_items")["skse"]
+        self.assertEqual((counts["upvotes"], counts["downvotes"]), (2, 1))
+        self.assertEqual(counts["net_score"], 1)
+        self.assertEqual(counts["status"], "active")
+        raided = self.rows(out, "game_catalog_items")["skyui"]
+        self.assertEqual(raided["status"], "under_review")
+        # The vote issue is on the summary row, which is where voting reads it.
+        summaries = self.rows(out, "governance_summary")
+        self.assertEqual(summaries["skse"]["vote_issue_number"], 45)
+        self.assertEqual(summaries["skyui"]["vote_issue_number"], 47)
+
+        # Minecraft's entry is governed as it always was.
+        sodium = self.rows(out, "registry_items")["sodium"]
+        self.assertEqual(sodium["upvotes"], 1)
+        self.assertEqual(sodium["status"], "active")
+        self.assertEqual(summaries["sodium"]["vote_issue_number"], 4)
 
 
 class RealSkyrimPackageEntryTests(unittest.TestCase):

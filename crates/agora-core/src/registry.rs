@@ -753,10 +753,20 @@ pub struct FrameworkRequirement {
     pub min_version: Option<String>,
 }
 
+/// One category an entry of another game is filed under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameCatalogCategory {
+    /// The category slug, such as `ui-tweaks`.
+    pub id: String,
+    /// A community (unvetted) category rather than a curator's base one.
+    pub community: bool,
+}
+
 /// An entry for another game, read from `game_catalog_items`.
 ///
-/// Only what an installer needs is carried. Votes, governance, categories and
-/// curator notes are not stored for other games yet.
+/// What an installer needs, plus what its mod page shows: the published votes,
+/// whether a curator protects it from voting, the curator's note, its
+/// categories and the GitHub issue votes are cast on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameCatalogItem {
     pub id: String,
@@ -782,6 +792,19 @@ pub struct GameCatalogItem {
     pub icon_url: Option<String>,
     pub status: String,
     pub date_added: Option<String>,
+    /// Votes governance counted for this entry, as of the catalog build. Zero
+    /// on a registry compiled before votes were written for other games.
+    pub upvotes: i64,
+    pub downvotes: i64,
+    pub net_score: i64,
+    /// Curator-protected: the entry takes no votes.
+    pub is_immune: bool,
+    /// The curator's note, shown on the entry's page.
+    pub curator_note: Option<String>,
+    /// Base (curator-vetted) categories first, then community ones.
+    pub categories: Vec<GameCatalogCategory>,
+    /// The GitHub issue votes are cast on, or `None` when the entry has none.
+    pub vote_issue_number: Option<i64>,
 }
 
 /// Whether the registry has the `game_catalog_items` table. A registry without
@@ -861,19 +884,44 @@ fn query_game_items(
     } else {
         ""
     };
+    // Votes, immunity, the curator note and categories arrive together in one
+    // compile, so the first of them stands for all: a registry compiled before
+    // them lists its entries with no votes and no categories rather than
+    // failing to list them at all.
+    let has_votes = has_column(conn, "game_catalog_items", "upvotes")?;
+    let vote_columns = if has_votes {
+        ", upvotes, downvotes, net_score, is_immune, curator_note, categories_json"
+    } else {
+        ""
+    };
+    // A registry from schema 6 or earlier has no `governance_summary` at all, and
+    // a LEFT JOIN onto a missing table fails the whole query.
+    let has_summary = table_exists(conn, "governance_summary")?;
+    let (from, issue_column) = if has_summary {
+        (
+            "game_catalog_items LEFT JOIN governance_summary \
+             ON governance_summary.item_id = game_catalog_items.id",
+            ", governance_summary.vote_issue_number",
+        )
+    } else {
+        ("game_catalog_items", "")
+    };
     let mut stmt = conn
         .prepare(&format!(
             "SELECT id, game, name, author, content_type, download_strategy,
                     source_identifier, sha256, download_sources_json,
                     game_compatibility_json, {provides_column}description, license_id,
-                    page_url, icon_url, status, date_added
-             FROM game_catalog_items WHERE {filter} ORDER BY name ASC, id ASC"
+                    page_url, icon_url, status, date_added{vote_columns}{issue_column}
+             FROM {from} WHERE {filter} ORDER BY name ASC, id ASC"
         ))
         .map_err(|e| LauncherError::Generic {
             code: "ERR_INVALID_QUERY".to_string(),
             message: e.to_string(),
         })?;
     let description_index = if has_provides { 11 } else { 10 };
+    // These trail `date_added`, in the order the select list adds them.
+    let votes_index = description_index + 6;
+    let issue_index = votes_index + 6;
     let rows = stmt
         .query_map([param], |row| {
             Ok((
@@ -895,9 +943,41 @@ fn query_game_items(
                     icon_url: row.get(description_index + 3)?,
                     status: row.get(description_index + 4)?,
                     date_added: row.get(description_index + 5)?,
+                    upvotes: if has_votes { row.get(votes_index)? } else { 0 },
+                    downvotes: if has_votes {
+                        row.get(votes_index + 1)?
+                    } else {
+                        0
+                    },
+                    net_score: if has_votes {
+                        row.get(votes_index + 2)?
+                    } else {
+                        0
+                    },
+                    is_immune: if has_votes {
+                        row.get(votes_index + 3)?
+                    } else {
+                        false
+                    },
+                    curator_note: if has_votes {
+                        row.get(votes_index + 4)?
+                    } else {
+                        None
+                    },
+                    categories: Vec::new(),
+                    vote_issue_number: if has_summary {
+                        row.get(issue_index)?
+                    } else {
+                        None
+                    },
                 },
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
+                if has_votes {
+                    row.get::<_, Option<String>>(votes_index + 5)?
+                } else {
+                    None
+                },
             ))
         })
         .map_err(|e| LauncherError::Generic {
@@ -907,7 +987,7 @@ fn query_game_items(
 
     let mut out = Vec::new();
     for row in rows {
-        let (mut item, sources_json, compatibility_json) =
+        let (mut item, sources_json, compatibility_json, categories_json) =
             row.map_err(|e| LauncherError::Generic {
                 code: "ERR_INVALID_QUERY".to_string(),
                 message: e.to_string(),
@@ -920,6 +1000,10 @@ fn query_game_items(
             serde_json::from_str(&sources_json).map_err(|e| invalid("download_sources_json", e))?;
         item.game_compatibility = serde_json::from_str(&compatibility_json)
             .map_err(|e| invalid("game_compatibility_json", e))?;
+        if let Some(categories_json) = categories_json {
+            item.categories = serde_json::from_str(&categories_json)
+                .map_err(|e| invalid("categories_json", e))?;
+        }
         out.push(item);
     }
     Ok(out)
@@ -4607,6 +4691,176 @@ mod game_catalog_tests {
         insert_other(&conn, "crash-logger", "skyrim-se", SKYRIM_COMPAT);
         insert_other(&conn, "skyrim-archive", "skyrim-se", SKYRIM_DIRECT_COMPAT);
         conn
+    }
+
+    /// A catalog compiled after votes, categories and curator notes were written
+    /// for other games: the columns, and the `governance_summary` table voting
+    /// reads its issue number from.
+    fn registry_with_votes(with_summary: bool) -> Connection {
+        let conn = registry_with_catalog(false);
+        conn.execute_batch(
+            "CREATE TABLE game_catalog_items (
+                id TEXT PRIMARY KEY, game TEXT NOT NULL, name TEXT NOT NULL,
+                author TEXT, content_type TEXT NOT NULL, download_strategy TEXT NOT NULL,
+                source_identifier TEXT NOT NULL, sha256 TEXT,
+                download_sources_json TEXT NOT NULL DEFAULT '[]',
+                game_compatibility_json TEXT NOT NULL, provides_framework TEXT,
+                description TEXT, license_id TEXT, page_url TEXT, icon_url TEXT,
+                status TEXT NOT NULL DEFAULT 'active', date_added TEXT,
+                upvotes INTEGER NOT NULL DEFAULT 0, downvotes INTEGER NOT NULL DEFAULT 0,
+                net_score INTEGER NOT NULL DEFAULT 0, is_immune INTEGER NOT NULL DEFAULT 0,
+                curator_note TEXT, categories_json TEXT NOT NULL DEFAULT '[]'
+            );",
+        )
+        .unwrap();
+        if with_summary {
+            conn.execute_batch(
+                "CREATE TABLE governance_summary (
+                    item_id TEXT PRIMARY KEY, vote_issue_number INTEGER,
+                    vote_issue_url TEXT, raw_upvotes INTEGER NOT NULL DEFAULT 0,
+                    raw_downvotes INTEGER NOT NULL DEFAULT 0,
+                    counted_upvotes INTEGER NOT NULL DEFAULT 0,
+                    counted_downvotes INTEGER NOT NULL DEFAULT 0,
+                    quarantined_upvotes INTEGER NOT NULL DEFAULT 0,
+                    quarantined_downvotes INTEGER NOT NULL DEFAULT 0,
+                    conflicted_users INTEGER NOT NULL DEFAULT 0,
+                    status_reason TEXT, compiled_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_voted(
+        conn: &Connection,
+        id: &str,
+        upvotes: i64,
+        downvotes: i64,
+        net: i64,
+        is_immune: i64,
+        curator_note: Option<&str>,
+        categories_json: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO game_catalog_items (id, game, name, content_type, download_strategy,
+                source_identifier, sha256, download_sources_json, game_compatibility_json,
+                license_id, upvotes, downvotes, net_score, is_immune, curator_note,
+                categories_json)
+             VALUES (?1, 'skyrim-se', ?1, 'mod', 'github_release', 'owner/repo', NULL,
+                '[{\"strategy\":\"github_release\",\"identifier\":\"owner/repo\"}]', ?2, 'MIT',
+                ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                id,
+                SKYRIM_COMPAT,
+                upvotes,
+                downvotes,
+                net,
+                is_immune,
+                curator_note,
+                categories_json
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_summary(conn: &Connection, id: &str, issue_number: Option<i64>) {
+        conn.execute(
+            "INSERT INTO governance_summary (item_id, vote_issue_number, compiled_at)
+             VALUES (?1, ?2, '2026-01-01T00:00:00+00:00')",
+            rusqlite::params![id, issue_number],
+        )
+        .unwrap();
+    }
+
+    /// A registry compiled before votes were written for other games still lists
+    /// its entries: nothing is a vote, a protection, a note or a category.
+    #[test]
+    fn an_old_registry_lists_its_entries_with_no_votes_or_categories() {
+        let conn = seeded();
+        let items = list_game_items(&conn, "skyrim-se").unwrap();
+        assert_eq!(items.len(), 2);
+        let entry = &items[0];
+        assert_eq!((entry.upvotes, entry.downvotes, entry.net_score), (0, 0, 0));
+        assert!(!entry.is_immune);
+        assert_eq!(entry.curator_note, None);
+        assert!(entry.categories.is_empty());
+        assert_eq!(entry.vote_issue_number, None);
+    }
+
+    #[test]
+    fn a_compiled_registry_lists_the_votes_categories_and_note() {
+        let conn = registry_with_votes(true);
+        insert_voted(
+            &conn,
+            "skyui",
+            3,
+            1,
+            2,
+            0,
+            Some("Requires SKSE."),
+            r#"[{"id":"interface","community":false},{"id":"essentials","community":true}]"#,
+        );
+        insert_voted(&conn, "skse", 5, 0, 5, 1, None, "[]");
+        insert_summary(&conn, "skyui", Some(47));
+        insert_summary(&conn, "skse", None);
+
+        let items = list_game_items(&conn, "skyrim-se").unwrap();
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["skse", "skyui"]);
+
+        let skyui = items.iter().find(|item| item.id == "skyui").unwrap();
+        assert_eq!((skyui.upvotes, skyui.downvotes, skyui.net_score), (3, 1, 2));
+        assert!(!skyui.is_immune);
+        assert_eq!(skyui.curator_note.as_deref(), Some("Requires SKSE."));
+        assert_eq!(
+            skyui.categories,
+            vec![
+                GameCatalogCategory {
+                    id: "interface".into(),
+                    community: false,
+                },
+                GameCatalogCategory {
+                    id: "essentials".into(),
+                    community: true,
+                },
+            ]
+        );
+        assert_eq!(skyui.vote_issue_number, Some(47));
+
+        let skse = items.iter().find(|item| item.id == "skse").unwrap();
+        assert!(skse.is_immune, "a curator-protected entry says so");
+        assert_eq!(skse.upvotes, 5);
+        assert_eq!(skse.vote_issue_number, None, "no issue on its summary row");
+    }
+
+    /// Schema 6 or earlier has no `governance_summary`; a join onto it would fail
+    /// the whole listing rather than leaving the issue number unknown.
+    #[test]
+    fn listing_without_a_governance_summary_table_still_reads_the_votes() {
+        let conn = registry_with_votes(false);
+        insert_voted(&conn, "skyui", 2, 0, 2, 0, None, "[]");
+        let items = list_game_items(&conn, "skyrim-se").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].upvotes, 2);
+        assert_eq!(items[0].vote_issue_number, None);
+    }
+
+    /// A category list the entry cannot read is an error, never a silently
+    /// untagged entry.
+    #[test]
+    fn unreadable_categories_are_a_named_error() {
+        let conn = registry_with_votes(true);
+        insert_voted(&conn, "broken", 0, 0, 0, 0, None, "{not json");
+        match list_game_items(&conn, "skyrim-se") {
+            Err(LauncherError::Generic { code, message }) => {
+                assert_eq!(code, "ERR_REGISTRY_GAME_CATALOG");
+                assert!(message.starts_with("broken:"), "{message}");
+                assert!(message.contains("categories_json"), "{message}");
+            }
+            other => panic!("expected a named error, got {other:?}"),
+        }
     }
 
     fn every_strategy() -> Vec<String> {

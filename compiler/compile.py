@@ -526,7 +526,10 @@ def create_tables(conn: sqlite3.Connection) -> None:
         )
     """)
 
-    # Schema 7: governance_summary per-mod governance overview.
+    # Schema 7: governance_summary per-item governance overview. `item_id`
+    # names an entry of any game, because governance governs the entries in
+    # game_catalog_items as well as Minecraft's, so it cannot be a foreign key
+    # to registry_items (§26.8).
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS governance_summary (
             item_id TEXT PRIMARY KEY,
@@ -540,12 +543,12 @@ def create_tables(conn: sqlite3.Connection) -> None:
             quarantined_downvotes INTEGER NOT NULL DEFAULT 0,
             conflicted_users INTEGER NOT NULL DEFAULT 0,
             status_reason TEXT,
-            compiled_at TEXT NOT NULL,
-            FOREIGN KEY (item_id) REFERENCES registry_items(id)
+            compiled_at TEXT NOT NULL
         )
     """)
 
-    # Schema 7: governance_events ordered event log per mod.
+    # Schema 7: governance_events ordered event log per item, for the same
+    # reason: an event can name an entry of another game.
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS governance_events (
             event_id TEXT PRIMARY KEY,
@@ -554,8 +557,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL,
             detected_at TEXT NOT NULL,
             affected_reactions INTEGER NOT NULL,
-            details_json TEXT,
-            FOREIGN KEY (item_id) REFERENCES registry_items(id)
+            details_json TEXT
         )
     """)
 
@@ -627,6 +629,9 @@ def create_tables(conn: sqlite3.Connection) -> None:
     # Entries for games other than Minecraft (MASTER_SPEC §26.8). A separate
     # table, so registry_items keeps its Minecraft-only shape and an older
     # client, which never reads this table, cannot list them in Minecraft's browse.
+    # Votes, immunity, the curator note and categories are additive columns on
+    # the same terms as this table itself: an older client never reads them, so
+    # the schema version stays where it is.
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS game_catalog_items (
             id TEXT PRIMARY KEY,
@@ -645,7 +650,13 @@ def create_tables(conn: sqlite3.Connection) -> None:
             page_url TEXT,
             icon_url TEXT,
             status TEXT NOT NULL DEFAULT 'active',
-            date_added TEXT
+            date_added TEXT,
+            upvotes INTEGER NOT NULL DEFAULT 0,
+            downvotes INTEGER NOT NULL DEFAULT 0,
+            net_score INTEGER NOT NULL DEFAULT 0,
+            is_immune INTEGER NOT NULL DEFAULT 0,
+            curator_note TEXT,
+            categories_json TEXT NOT NULL DEFAULT '[]'
         )
     """)
     cursor.execute(
@@ -2027,24 +2038,93 @@ def insert_official_plugins(
             )
 
 
+def _is_immune(item: dict[str, Any]) -> bool:
+    """Whether a manifest marks its entry curator-protected (§6.5)."""
+    return bool((item.get("governance") or {}).get("immune", False))
+
+
+def governance_row_scores(item: dict[str, Any]) -> tuple[int, int, int, float, str]:
+    """The votes, score, velocity and status one compiled row carries.
+
+    Governance-enriched scores take precedence over social metrics: the
+    governance module provides upvotes/downvotes/net_score via
+    enrich_registry_item_scores (called before insertion). Minecraft's
+    registry_items row and another game's game_catalog_items row read them
+    here, so a governed entry of either kind shows what governance counted.
+    """
+    _gov_upvotes = item.get("_governance_counted_upvotes")
+    _gov_downvotes = item.get("_governance_counted_downvotes")
+    _gov_net_score = item.get("_governance_net_score")
+    _gov_registry_status = item.get("_governance_registry_status")
+    _gov_velocity = item.get("_governance_velocity")
+    social = item.get("_social_metrics")
+
+    if _gov_upvotes is not None:
+        return (
+            _gov_upvotes,
+            _gov_downvotes or 0,
+            _gov_net_score or 0,
+            _gov_velocity if _gov_velocity is not None else 0.0,
+            _gov_registry_status or "active",
+        )
+    if _is_immune(item):
+        return (0, 0, 0, 0.0, "active")
+    if social is not None:
+        return (
+            social.upvotes,
+            social.downvotes,
+            social.net_score,
+            social.velocity,
+            social.status,
+        )
+    return (0, 0, 0, 0.0, "active")
+
+
+def game_catalog_categories(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """An entry's categories as `categories_json`: base first, then community.
+
+    Duplicates are dropped, the first occurrence winning, so a slug a curator
+    lists in both keeps its vetted (base) marking. Order is otherwise the
+    manifest's.
+    """
+    categories: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for field_name, community in (
+        ("base_categories", False),
+        ("community_categories", True),
+    ):
+        for category_id in item.get(field_name) or []:
+            if category_id in seen:
+                continue
+            seen.add(category_id)
+            categories.append({"id": category_id, "community": community})
+    return categories
+
+
 def insert_game_catalog_item(conn: sqlite3.Connection, item: dict[str, Any], path: Path) -> None:
     """Insert one entry for another game into game_catalog_items.
 
-    Only what an installer needs is stored. Votes, governance, categories,
-    curator notes and changelogs are Minecraft catalog features and are not
-    written for other games yet.
+    Votes, immunity, the curator note and categories are written the way they
+    are for Minecraft: governance fills the counts and the status, the
+    manifest's ``governance.immune`` marks a curator-protected entry, and the
+    note is the curator's own. Categories are kept in ``categories_json`` only,
+    never in the shared ``categories``/``item_categories`` tables, because
+    Minecraft's Browse lists every row of those. Changelogs, reviews and the
+    rest of Minecraft's catalog are not written for other games yet.
     """
     download_sources = normalize_download_sources(item)
     sha256 = validate_optional_sha256(item.get("sha256"), item["id"])
     require_manifest_sha256(item["id"], download_sources, item.get("sha256"))
+    upvotes, downvotes, net_score, _velocity, status = governance_row_scores(item)
     cursor = conn.cursor()
     cursor.execute(
         """
         INSERT INTO game_catalog_items (
             id, game, name, author, content_type, download_strategy, source_identifier,
             sha256, download_sources_json, game_compatibility_json, provides_framework,
-            description, license_id, page_url, icon_url, status, date_added
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+            description, license_id, page_url, icon_url, status, date_added,
+            upvotes, downvotes, net_score, is_immune, curator_note, categories_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             item["id"],
@@ -2062,7 +2142,14 @@ def insert_game_catalog_item(conn: sqlite3.Connection, item: dict[str, Any], pat
             item.get("license"),
             item.get("page_url"),
             item.get("icon_url"),
+            status,
             manifest_date_added(path),
+            upvotes,
+            downvotes,
+            net_score,
+            int(_is_immune(item)),
+            item.get("curator_note"),
+            json.dumps(game_catalog_categories(item), separators=(",", ":")),
         ),
     )
 
@@ -2091,41 +2178,10 @@ def insert_registry_item(conn: sqlite3.Connection, item: dict[str, Any], path: P
         or default_compatible_versions(item)
     )
 
-    # Governance-enriched scores take precedence over social metrics.
-    # Governance module provides upvotes/downvotes/net_score via
-    # enrich_registry_item_scores (called before insertion).
-    _gov_upvotes = item.get("_governance_counted_upvotes")
-    _gov_downvotes = item.get("_governance_counted_downvotes")
-    _gov_net_score = item.get("_governance_net_score")
-    _gov_registry_status = item.get("_governance_registry_status")
-    _gov_velocity = item.get("_governance_velocity")
+    # Governance-enriched scores take precedence over social metrics, the same
+    # way for Minecraft and for another game's entries.
+    _upvotes, _downvotes, _net_score, _velocity, _status = governance_row_scores(item)
     social = item.get("_social_metrics")
-
-    if _gov_upvotes is not None:
-        _upvotes = _gov_upvotes
-        _downvotes = _gov_downvotes or 0
-        _net_score = _gov_net_score or 0
-        _velocity = _gov_velocity if _gov_velocity is not None else 0.0
-        _status = _gov_registry_status or "active"
-    elif is_immune:
-        _upvotes = 0
-        _downvotes = 0
-        _net_score = 0
-        _velocity = 0.0
-        _status = "active"
-    else:
-        if social is not None:
-            _upvotes = social.upvotes
-            _downvotes = social.downvotes
-            _net_score = social.net_score
-            _velocity = social.velocity
-            _status = social.status
-        else:
-            _upvotes = 0
-            _downvotes = 0
-            _net_score = 0
-            _velocity = 0.0
-            _status = "active"
 
     # Supplementary metadata (description, body, etc.) is resolved by the
     # Modrinth hydrator with manifest/override precedence; read the final
@@ -2173,7 +2229,6 @@ def insert_registry_item(conn: sqlite3.Connection, item: dict[str, Any], path: P
     )
 
     # Curator note with governance top reviews enrichment.
-    social = item.get("_social_metrics")
     gov_top = item.get("_governance_top_reviews")
     scrubbed_reviews: list[dict[str, Any]] = []
     if gov_top is not None:
@@ -4016,6 +4071,12 @@ def compile_registry(
     _quarantine_path = _registry_root_for_gov / "governance" / "quarantine_decisions.json"
     _discord_url = os.environ.get("DISCORD_WEBHOOK_URL")
 
+    # Governance governs every catalog entry, whichever game it is for: ids are
+    # unique across games, so one list serves the pipeline and the scores below.
+    _governance_items = [item for _, item in all_items] + [
+        item for _, item in game_items
+    ]
+
     _governance_results: dict[str, Any] = {}
     if _governance_mode == GovernanceMode.OFF:
         logger.info("Governance mode=off; zero governance reads.")
@@ -4024,7 +4085,7 @@ def compile_registry(
             allow_partial=allow_partial_governance,
         )
         _governance_results = run_governance_pipeline(
-            [item for _, item in all_items],
+            _governance_items,
             mode=_governance_mode,
             policy=_governance_policy,
             governance_repo=_governance_repo,
@@ -4050,7 +4111,7 @@ def compile_registry(
         )
 
     # Enrich items with governance scores before insertion.
-    for _path, data in all_items:
+    for data in _governance_items:
         enrich_registry_item_scores(data, _governance_results)
 
     # Insert items, handling pack-specific fields. Packs go last: a pack's
