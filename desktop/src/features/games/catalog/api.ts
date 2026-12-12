@@ -35,6 +35,28 @@ export interface CatalogEntry {
   status: string;
   pageUrl: string | null;
   compatibility: CatalogCompatibility[];
+  /** `mod` today; the manifest's `content_type`. */
+  contentType: string;
+  /** Published vote counts from the signed registry build (0 when the registry predates them). */
+  upvotes: number;
+  downvotes: number;
+  netScore: number;
+  /** Curator-protected: takes no votes. */
+  isImmune: boolean;
+  /** The GitHub issue votes are cast on, or null when the entry has none yet. */
+  voteIssueNumber: number | null;
+  /** The curator's note, shown on the mod page. */
+  curatorNote: string | null;
+  /** Base (curator-vetted) categories first, then community ones; ids are slugs like `ui-tweaks`. */
+  categories: CatalogCategory[];
+  /** When the entry was added to the catalog (ISO date), if known. */
+  dateAdded: string | null;
+}
+
+export interface CatalogCategory {
+  id: string;
+  /** A community (unvetted) category rather than a curator's base one. */
+  community: boolean;
 }
 
 export interface InstanceChoice {
