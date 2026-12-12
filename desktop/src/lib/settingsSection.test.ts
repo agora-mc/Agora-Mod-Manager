@@ -32,8 +32,14 @@ describe('matchSettingsSections', () => {
   });
 
   it('an empty or whitespace-only query finds every section', () => {
-    expect(labels('')).toEqual(['Appearance', 'Text size']);
-    expect(labels('   ')).toEqual(['Appearance', 'Text size']);
+    expect(labels('')).toEqual(['Appearance', 'Text size', 'Game support', 'Plugins']);
+    expect(labels('   ')).toEqual(['Appearance', 'Text size', 'Game support', 'Plugins']);
+  });
+
+  it('finds plugins, and where other games are added, by the words people try', () => {
+    expect(labels('plugin')).toEqual(['Game support', 'Plugins']);
+    expect(labels('skyrim')).toEqual(['Game support']);
+    expect(labels('more games')).toEqual(['Game support']);
   });
 
   it('finds nothing for a query that matches no section', () => {
@@ -43,6 +49,7 @@ describe('matchSettingsSections', () => {
   it("adds the selected game's own Settings pages, found by the game or the page", () => {
     const forGame = (query: string) => matchSettingsSections(query, 'Skyrim SE').map((entry) => entry.label);
     expect(forGame('Skyrim')).toEqual([
+      'Game support',
       'Skyrim SE settings: Instances',
       'Skyrim SE settings: Installs',
       'Skyrim SE settings: Bases',
@@ -50,7 +57,7 @@ describe('matchSettingsSections', () => {
     ]);
     expect(forGame('bases')).toEqual(['Skyrim SE settings: Bases']);
     expect(forGame('repair')).toEqual(['Skyrim SE settings: Recovery']);
-    expect(matchSettingsSections('', 'Skyrim SE').slice(2).map((entry) => entry.target)).toEqual([
+    expect(matchSettingsSections('', 'Skyrim SE').slice(4).map((entry) => entry.target)).toEqual([
       { tab: 'game', page: 'new-instances' },
       { tab: 'game', page: 'installs' },
       { tab: 'game', page: 'bases' },
@@ -65,6 +72,8 @@ describe('matchSettingsSections', () => {
     expect(targets).toEqual([
       { tab: 'appearance', page: 'theme' },
       { tab: 'appearance', page: 'interface' },
+      { tab: 'general', page: 'games' },
+      { tab: 'services', page: 'plugins' },
     ]);
   });
 });

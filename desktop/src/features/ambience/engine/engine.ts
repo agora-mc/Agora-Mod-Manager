@@ -78,6 +78,9 @@ const INTERACTIVE_SELECTOR = [
   'button', 'a', 'input', 'select', 'textarea',
   '[role="button"]', '[role="link"]', '[role="menuitem"]', '[role="tab"]', '[role="checkbox"]',
   '[role="switch"]', '[role="option"]', '[role="radio"]', '[contenteditable]', '[data-radix-dialog-content]',
+  // A dialog drawn inside the app shell sits below the fx canvas (the shell is
+  // its own stacking context), so the companion stays off the whole dialog.
+  '[role="dialog"]', '[role="alertdialog"]',
 ].join(',');
 
 /** Whether the element carries readable text of its own (a label, a heading). */

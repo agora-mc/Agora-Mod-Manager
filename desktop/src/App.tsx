@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+﻿import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { isTextEntryTarget } from '@/lib/keyboardTargets';
 import { listen } from '@tauri-apps/api/event';
 import { Sidebar } from './components/Sidebar';
@@ -31,8 +31,7 @@ import {
   type HealthReport,
   type QuickPlay,
 } from './lib/tauri';
-import { OfflineBanner } from './components/offline-banner';
-import { SandboxBanner } from './components/sandbox-banner';
+import { TopBanners } from './components/top-banners';
 import { HealthDialog } from './components/HealthDialog';
 import { ControlifyOfferDialog } from './components/controller/ControlifyOfferDialog';
 import { InstallFlow } from './components/InstallFlow';
@@ -450,6 +449,20 @@ function AppContent() {
 
     previousDestinationRef.current = destination;
   }, [destination]);
+
+  // Every page shares `main` as its scroll container, so a page opened at the
+  // offset the previous one was left at (Settings and Help & Guide often
+  // opened partway down). A new page starts at the top. A layout effect, so it
+  // runs before a page's own effects that scroll to a target and before the
+  // Browse / instance-editor restores above, which wait a frame. Keyed on the
+  // destination's value: history hands back a new object for the same page.
+  const scrollResetKey = JSON.stringify(destination);
+  const lastScrollResetKeyRef = useRef(scrollResetKey);
+  useLayoutEffect(() => {
+    if (lastScrollResetKeyRef.current === scrollResetKey) return;
+    lastScrollResetKeyRef.current = scrollResetKey;
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [scrollResetKey]);
 
   // After a page change, focus moves to the new page's heading so the next Tab
   // starts inside the page (see lib/routeFocus). The first render is not a
@@ -999,7 +1012,12 @@ function AppContent() {
       <AmbienceProvider>
       <AmbienceEnabledBridge onChange={setAmbienceEnabled} />
       <QueuedTourStarter />
-      <div ref={appShellRef} className="app-shell flex h-screen w-full overflow-hidden gap-3 p-3">
+      <div
+        ref={appShellRef}
+        className="app-shell flex h-screen w-full overflow-hidden gap-3 p-3"
+        // Starts below the offline/sandbox banners rather than under them.
+        style={{ paddingTop: 'calc(0.75rem + var(--top-banners-height, 0px))' }}
+      >
         {/* First in the Tab order: skips past the sidebar straight to the page. */}
         <button
           type="button"
@@ -1021,8 +1039,7 @@ function AppContent() {
           // Cancel at the root is a no-op rather than an exit.
           onBack={goBack}
         />
-        <OfflineBanner />
-        <SandboxBanner />
+        <TopBanners />
         <Sidebar
           pluginPages={pluginContributions('page').map((page) => ({ id: page.id, label: page.title }))}
           activePluginPage={destination.type === 'plugin-page' ? destination.contributionId : null}

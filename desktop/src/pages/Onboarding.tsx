@@ -50,8 +50,12 @@ import { loadAmbienceMusicOn, saveAmbienceMusicOn } from '../features/ambience/a
  * Every step's Back/Continue row. Sticky inside the card's scroll area: at
  * large text sizes a step's content is taller than the window, and a footer in
  * normal flow starts below the visible area.
+ *
+ * Opaque and layered above the step: `bg-card` follows the block-opacity
+ * setting (92% by default), so content scrolling under the footer showed
+ * through it and over the Back button.
  */
-const STEP_FOOTER = 'sticky bottom-0 -mx-6 sm:-mx-8 -mb-6 sm:-mb-8 mt-8 flex justify-between border-t border-border bg-card px-6 sm:px-8 py-4';
+const STEP_FOOTER = 'sticky bottom-0 z-10 -mx-6 sm:-mx-8 -mb-6 sm:-mb-8 mt-8 flex justify-between border-t border-border bg-[hsl(var(--card))] px-6 sm:px-8 py-4';
 
 type Step = 'welcome' | 'appearance' | 'services' | 'launch' | 'java' | 'github' | 'registry' | 'import';
 
@@ -1015,7 +1019,7 @@ function LaunchStep({
           <div className="mt-4 ml-4 pl-4 border-l-2 border-primary/30">
             <div className="rounded-lg border border-border bg-muted/30 p-4">
               <p className="font-medium text-sm">Microsoft Account</p>
-              <p className="mt-1 text-[11px] text-muted-foreground">Part of launch mode — required for direct launch, not needed for delegated launch.</p>
+              <p className="mt-1 text-[length:calc(11px*var(--font-scale))] text-muted-foreground">Part of launch mode — required for direct launch, not needed for delegated launch.</p>
               {msaLoading ? (
                 <p className="mt-2 text-xs text-muted-foreground">Checking connection…</p>
               ) : msa && !msa.needs_reauth ? (

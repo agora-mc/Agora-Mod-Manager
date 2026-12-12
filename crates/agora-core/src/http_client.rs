@@ -1279,9 +1279,32 @@ pub fn transport_failure() -> LauncherError {
 /// [`transport_failure`] for a request that failed in reqwest: the user still
 /// sees "offline", but the log keeps why (DNS, TLS, refused, timeout). The URL
 /// is stripped first, since a query string can carry a token.
+///
+/// The one exception is a certificate the TLS handshake rejected: the network
+/// works, so calling it "offline" sends people looking for the wrong problem.
+/// That is [`LauncherError::NetworkCertificateUntrusted`], and connectivity is
+/// left as it was.
 pub fn transport_failure_from(error: reqwest::Error) -> LauncherError {
+    let untrusted = is_certificate_rejection(&error);
     eprintln!("[http] request failed: {}", describe_transport_error(error));
+    if untrusted {
+        return LauncherError::NetworkCertificateUntrusted { action: None };
+    }
     transport_failure()
+}
+
+/// True when the TLS handshake failed because the server's certificate did not
+/// verify (rustls reports these as "invalid peer certificate: ...", e.g.
+/// `UnknownIssuer` behind an HTTPS-inspecting proxy).
+fn is_certificate_rejection(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if current.to_string().contains("invalid peer certificate") {
+            return true;
+        }
+        source = current.source();
+    }
+    false
 }
 
 /// The refusal a failed request carries when the gate refused one of its redirect hops.
@@ -2080,6 +2103,28 @@ pub fn log_response_error(response: &reqwest::Response, context: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn certificate_rejection_is_found_anywhere_in_the_source_chain() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let rejected = Outer(std::io::Error::other(
+            "invalid peer certificate: UnknownIssuer",
+        ));
+        assert!(super::is_certificate_rejection(&rejected));
+        let refused = Outer(std::io::Error::other("connection refused"));
+        assert!(!super::is_certificate_rejection(&refused));
+    }
+
     use super::*;
 
     #[test]

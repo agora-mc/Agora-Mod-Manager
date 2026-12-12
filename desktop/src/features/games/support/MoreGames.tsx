@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Gamepad2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { formatError, getSetting, parseLauncherError, restartApp, setSetting } from '@/lib/tauri';
+import { formatError, getSetting, parseLauncherError, pickOpenFile, restartApp, setSetting } from '@/lib/tauri';
 import {
   installOfficialPlugin,
+  installPluginPackage,
   listOfficialPlugins,
+  previewPluginPackage,
 } from '@/features/plugins/api';
 import { InstallPrompt } from '@/features/plugins/InstallPrompt';
 import type { InstallPreview, OfficialPluginInfo } from '@/features/plugins/types';
@@ -31,11 +33,17 @@ export const MORE_GAMES_COPY = {
   dismiss: 'Dismiss',
   empty: 'Nothing else is available to install right now.',
   unavailable: 'Agora could not load the list of more games.',
+  retry: 'Retry',
+  installFromFile: 'Install from file…',
+  chooseFile: 'Choose a game plugin package',
   hashMismatch: 'The download did not match what Agora expected, so nothing was installed.',
   restart: (name: string) => `Restart Agora to finish adding ${name}.`,
   notFound: (name: string) => `Agora did not find ${name} on this computer. Add the folder it is in.`,
   restartNow: 'Restart now',
 } as const;
+
+/** `installingId` while a package chosen from a file is being installed. */
+const FILE_INSTALL_ID = ':file';
 
 /** Remembered on Home after the player dismisses the card. */
 export const MORE_GAMES_DISMISSED_SETTING = 'more_games_dismissed';
@@ -82,6 +90,8 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
   const [dismissedRead, setDismissedRead] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [consent, setConsent] = useState<{ info: OfficialPluginInfo; preview: InstallPreview } | null>(null);
+  // A plugin package the player picked from disk, waiting on the same consent prompt.
+  const [filePackage, setFilePackage] = useState<{ path: string; preview: InstallPreview } | null>(null);
   const [added, setAdded] = useState<{ name: string; gameIds: string[]; found: boolean | null } | null>(null);
   const [addNotice, setAddNotice] = useState<string | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
@@ -209,6 +219,53 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
     }
   }, [consent, installed]);
 
+  // The same install path as Settings > Plugins > Install from file: a package
+  // on disk (a community game plugin, or a downloaded official one) goes through
+  // the package preview and the shared consent prompt.
+  const chooseFile = useCallback(async () => {
+    setError(null);
+    try {
+      const path = await pickOpenFile(MORE_GAMES_COPY.chooseFile, ['zip']);
+      if (!path) return;
+      const preview = await previewPluginPackage(path);
+      if (!isRecord(preview) || !isRecord(preview.manifest) || typeof preview.manifest.name !== 'string') {
+        setError('Agora did not return a usable plugin preview.');
+        return;
+      }
+      setFilePackage({ path, preview });
+    } catch (failure) {
+      setError(formatError(failure));
+    }
+  }, []);
+
+  const confirmFileInstall = useCallback(async (allowCode: boolean) => {
+    if (!filePackage) return;
+    setError(null);
+    setInstallingId(FILE_INSTALL_ID);
+    try {
+      const summary = await installPluginPackage(
+        filePackage.path,
+        true,
+        allowCode,
+        filePackage.preview.packageDigest,
+      );
+      if (!isRecord(summary) || typeof summary.name !== 'string') {
+        setError('Agora did not return a usable installed plugin.');
+        return;
+      }
+      setFilePackage(null);
+      setAddNotice(null);
+      setAddError(null);
+      // Which games a package adds is not known here, so there is no folder check: the
+      // restart note is what the player needs.
+      setAdded({ name: summary.name, gameIds: [], found: null });
+    } catch (failure) {
+      setError(installFailure(failure));
+    } finally {
+      setInstallingId(null);
+    }
+  }, [filePackage]);
+
   // Home stays quiet while loading, after a failed read, and when there is
   // nothing new. Settings always shows the card and says what happened.
   if (surface === 'home') {
@@ -269,9 +326,14 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
       ) : null}
 
       {load.status === 'failed' && surface === 'settings' ? (
-        <p role="alert" className="mt-3 text-xs text-destructive">
-          {MORE_GAMES_COPY.unavailable}
-        </p>
+        <div className="mt-3 flex items-center gap-3">
+          <p role="alert" className="text-xs text-destructive">
+            {MORE_GAMES_COPY.unavailable}
+          </p>
+          <Button size="sm" variant="outline" onClick={reload}>
+            {MORE_GAMES_COPY.retry}
+          </Button>
+        </div>
       ) : null}
 
       {load.status === 'loaded' && load.plugins.length === 0 && added === null ? (
@@ -293,7 +355,7 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
               </div>
               <Button
                 size="sm"
-                disabled={installingId !== null || consent !== null || Boolean(info.problem)}
+                disabled={installingId !== null || consent !== null || filePackage !== null || Boolean(info.problem)}
                 onClick={() => void startInstall(info)}
                 aria-label={`${MORE_GAMES_COPY.install} ${info.name}`}
               >
@@ -313,6 +375,29 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
             onCancel={() => setConsent(null)}
             onConfirm={(allowCode) => void confirmInstall(allowCode)}
           />
+        </div>
+      ) : null}
+
+      {filePackage ? (
+        <div className="mt-3">
+          <InstallPrompt
+            preview={filePackage.preview}
+            development={false}
+            busy={installingId !== null}
+            onCancel={() => setFilePackage(null)}
+            onConfirm={(allowCode) => void confirmFileInstall(allowCode)}
+          />
+        </div>
+      ) : consent === null ? (
+        <div className="mt-3">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={installingId !== null}
+            onClick={() => void chooseFile()}
+          >
+            {MORE_GAMES_COPY.installFromFile}
+          </Button>
         </div>
       ) : null}
 

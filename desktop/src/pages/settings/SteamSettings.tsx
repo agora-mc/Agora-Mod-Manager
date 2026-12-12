@@ -84,6 +84,9 @@ export function SteamSettings({ onChange }: { onChange?: () => void }) {
   const [busy, setBusy] = useState(true);
   const [checked, setChecked] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Said when the folder picker came back without a folder, so the button is
+  // never silent: a cancelled picker and one that could not open look the same here.
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -102,9 +105,13 @@ export function SteamSettings({ onChange }: { onChange?: () => void }) {
   async function change(connection?: SteamRoot) {
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
       const path = connection?.path ?? await pickDirectory('Choose your Steam folder');
-      if (!path) return;
+      if (!path) {
+        setNotice('No folder was chosen, so nothing changed. Connect Steam opens a folder picker: choose the folder Steam is installed in.');
+        return;
+      }
       const status = connection
         ? await invoke<unknown>('games_steam_disconnect', { path })
         : await invoke<unknown>('games_steam_connect', { path });
@@ -138,6 +145,7 @@ export function SteamSettings({ onChange }: { onChange?: () => void }) {
             {root.sandbox_warning && <p className="basis-full text-foreground">{root.sandbox_warning}</p>}
           </div>
         ))}
+        {notice && <p>{notice}</p>}
       </div>
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void change()}>

@@ -1521,6 +1521,61 @@ impl LauncherImportService {
     }
 
     /// Execute a single planned item.
+    /// Fetch the Minecraft version metadata and install the loader an imported
+    /// instance plays with. A failure to reach the server does not fail the
+    /// import: the files are local and already copied, so the note says what is
+    /// missing and the launch fetches the metadata (and offers the loader repair)
+    /// once Agora is online. Any other failure still fails the import.
+    async fn prepare_runtime_or_defer(
+        &self,
+        mc_version: &str,
+        loader_name: &str,
+        loader_version: &str,
+        policy: &NetworkPolicy,
+        notes: &mut Vec<String>,
+    ) -> LauncherResult<()> {
+        if mc_version.is_empty() {
+            return Ok(());
+        }
+        let minecraft_root = self.ctx.paths.minecraft_runtime_root();
+        if let Err(error) = crate::minecraft_metadata::ensure_base_version_metadata(
+            &minecraft_root,
+            mc_version,
+            policy,
+            self.ctx.outbound_gate(),
+        )
+        .await
+        {
+            if !is_unreachable(&error) {
+                return Err(error);
+            }
+            notes.push(deferred_download_note(
+                mc_version,
+                loader_name,
+                loader_version,
+                &error,
+            ));
+            return Ok(());
+        }
+        if !loader_name.is_empty() && loader_name != "vanilla" {
+            if let Err(error) = LoaderService::new(self.ctx.clone())
+                .ensure_installed(loader_name, mc_version, loader_version, false)
+                .await
+            {
+                if !is_unreachable(&error) {
+                    return Err(error);
+                }
+                notes.push(deferred_download_note(
+                    "",
+                    loader_name,
+                    loader_version,
+                    &error,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn execute_item(
         &self,
         item: &PerItemPlan,
@@ -1938,31 +1993,21 @@ impl LauncherImportService {
         // ── Handle new vs update ─────────────────────────────────────────
         match item.action {
             ItemAction::New => {
-                // ── Bootstrap Mojang metadata ────────────────────────────
-                if !mc_version.is_empty() {
-                    let minecraft_root = self.ctx.paths.minecraft_runtime_root();
-                    if let Err(e) = crate::minecraft_metadata::ensure_base_version_metadata(
-                        &minecraft_root,
+                // ── Bootstrap Mojang metadata and install loader ─────────
+                // Offline, the local files are still imported: what could not be
+                // downloaded is fetched when the instance is next played.
+                if let Err(e) = self
+                    .prepare_runtime_or_defer(
                         &mc_version,
+                        &loader_name,
+                        &loader_version,
                         policy,
-                        self.ctx.outbound_gate(),
+                        &mut health_warnings,
                     )
                     .await
-                    {
-                        let _ = rollback_staging();
-                        return Err(e);
-                    }
-                }
-
-                // ── Install loader ───────────────────────────────────────
-                if !loader_name.is_empty() && loader_name != "vanilla" {
-                    if let Err(e) = LoaderService::new(self.ctx.clone())
-                        .ensure_installed(&loader_name, &mc_version, &loader_version, false)
-                        .await
-                    {
-                        let _ = rollback_staging();
-                        return Err(e);
-                    }
+                {
+                    let _ = rollback_staging();
+                    return Err(e);
                 }
                 if let Err(error) = check_cancelled(cancellation) {
                     let _ = rollback_staging();
@@ -2151,31 +2196,21 @@ impl LauncherImportService {
                     })?;
                 }
 
-                // ── Bootstrap Mojang metadata (same as New) ──────────────
-                if !mc_version.is_empty() {
-                    let minecraft_root = self.ctx.paths.minecraft_runtime_root();
-                    if let Err(e) = crate::minecraft_metadata::ensure_base_version_metadata(
-                        &minecraft_root,
+                // ── Bootstrap Mojang metadata and loader (same as New) ───
+                // Offline, the local files are still imported: what could not be
+                // downloaded is fetched when the instance is next played.
+                if let Err(e) = self
+                    .prepare_runtime_or_defer(
                         &mc_version,
+                        &loader_name,
+                        &loader_version,
                         policy,
-                        self.ctx.outbound_gate(),
+                        &mut health_warnings,
                     )
                     .await
-                    {
-                        let _ = rollback_staging();
-                        return Err(e);
-                    }
-                }
-
-                // ── Install loader ───────────────────────────────────────
-                if !loader_name.is_empty() && loader_name != "vanilla" {
-                    if let Err(e) = LoaderService::new(self.ctx.clone())
-                        .ensure_installed(&loader_name, &mc_version, &loader_version, false)
-                        .await
-                    {
-                        let _ = rollback_staging();
-                        return Err(e);
-                    }
+                {
+                    let _ = rollback_staging();
+                    return Err(e);
                 }
                 if let Err(error) = check_cancelled(cancellation) {
                     let _ = rollback_staging();
@@ -6409,6 +6444,46 @@ name=Dup Instance
     }
 }
 
+/// The server could not be reached (offline, or a certificate this computer
+/// does not trust): something to retry later, not a reason to undo an import.
+fn is_unreachable(error: &LauncherError) -> bool {
+    matches!(
+        error,
+        LauncherError::NetworkOffline
+            | LauncherError::NetworkUnavailable { .. }
+            | LauncherError::NetworkCertificateUntrusted { .. }
+    )
+}
+
+/// The import note for downloads left for later. `mc_version` is empty when
+/// only the loader is missing.
+fn deferred_download_note(
+    mc_version: &str,
+    loader_name: &str,
+    loader_version: &str,
+    error: &LauncherError,
+) -> String {
+    let mut missing = Vec::new();
+    if !mc_version.is_empty() {
+        missing.push(format!("Minecraft {mc_version}"));
+    }
+    if !loader_name.is_empty() && loader_name != "vanilla" {
+        let loader = crate::instance_service::loader_display_name(loader_name);
+        missing.push(format!("{loader} {loader_version}").trim().to_string());
+    }
+    let reason = match error {
+        LauncherError::NetworkCertificateUntrusted { .. } => {
+            "the connection's security certificate isn't trusted by this computer"
+        }
+        _ => "Agora couldn't reach the server",
+    };
+    format!(
+        "Imported without downloading {} because {reason}. Agora downloads {} the next time you play while online.",
+        missing.join(" and "),
+        if missing.len() == 1 { "it" } else { "them" },
+    )
+}
+
 /// What the user reads when one instance in a batch import fails.
 ///
 /// A network failure says what could not be reached and that nothing was
@@ -6424,7 +6499,52 @@ fn import_failure_message(name: &str, error: &LauncherError) -> String {
         LauncherError::NetworkUnavailable { .. } => format!(
             "{error} Nothing was changed for this instance; retry the import once you're online."
         ),
+        LauncherError::NetworkCertificateUntrusted { .. } => format!(
+            "{} Nothing was changed for this instance.",
+            error.clone().while_attempting(format!("import \"{name}\""))
+        ),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod deferred_download_tests {
+    use super::{deferred_download_note, is_unreachable, LauncherError};
+
+    #[test]
+    fn only_a_failure_to_reach_the_server_is_deferred() {
+        assert!(is_unreachable(&LauncherError::NetworkOffline));
+        assert!(is_unreachable(
+            &LauncherError::NetworkOffline.while_attempting("download Fabric")
+        ));
+        assert!(is_unreachable(
+            &LauncherError::NetworkCertificateUntrusted { action: None }
+        ));
+        assert!(!is_unreachable(&LauncherError::HashMismatch));
+        assert!(!is_unreachable(
+            &LauncherError::NetworkMojangMetadataDisabled
+        ));
+    }
+
+    #[test]
+    fn the_note_names_what_is_left_to_download() {
+        let both =
+            deferred_download_note("1.21.1", "fabric", "0.16.5", &LauncherError::NetworkOffline);
+        assert_eq!(
+            both,
+            "Imported without downloading Minecraft 1.21.1 and Fabric 0.16.5 because Agora couldn't reach the server. Agora downloads them the next time you play while online."
+        );
+        let loader_only = deferred_download_note(
+            "",
+            "fabric",
+            "0.16.5",
+            &LauncherError::NetworkCertificateUntrusted { action: None },
+        );
+        assert!(loader_only.starts_with("Imported without downloading Fabric 0.16.5 because the connection's security certificate"), "{loader_only}");
+        assert!(
+            loader_only.contains("downloads it the next time"),
+            "{loader_only}"
+        );
     }
 }
 

@@ -1092,6 +1092,11 @@ mod tests {
                 20,
             ),
             (
+                "NetworkCertificateUntrusted",
+                LauncherError::NetworkCertificateUntrusted { action: None },
+                20,
+            ),
+            (
                 "RegistryDownloadFailed",
                 LauncherError::RegistryDownloadFailed,
                 21,
@@ -1348,6 +1353,8 @@ mod tests {
             // Declared after the registry (MASTER_SPEC 32.3); frozen here like the rest.
             "ERR_ZIP_UNSAFE_NAMES" => 30,
             "ERR_STEAM_SANDBOXED" => 71,
+            // A rejected certificate is a failure to reach the server, like offline.
+            "ERR_NETWORK_CERTIFICATE_UNTRUSTED" => 20,
             _ => 1,
         }
     }
@@ -1367,15 +1374,15 @@ mod tests {
             );
         }
 
-        // The old table classified 51 codes, plus two declared since. If the registry stops
+        // The old table classified 51 codes, plus three declared since. If the registry stops
         // declaring one of them the loop above cannot notice, so the count is pinned too.
         let classified = agora_core::error_code::ALL
             .iter()
             .filter(|code| pre_registry_exit_table(code.as_str()) != 1)
             .count();
         assert_eq!(
-            classified, 53,
-            "the table classifies 53 codes; the registry declares {classified} of them"
+            classified, 54,
+            "the table classifies 54 codes; the registry declares {classified} of them"
         );
 
         // A string no declaration holds is still unclassified, not a new code.

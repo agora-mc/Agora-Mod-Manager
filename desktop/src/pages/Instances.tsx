@@ -1176,6 +1176,8 @@ function loaderLabel(loader: string): string {
   return LOADER_LABELS.get(loader) ?? loader;
 }
 
+const INVALID_INSTANCE_NAME = 'Enter a valid instance name.';
+
 function CreateInstanceDialog({
   onClose,
   onCreated,
@@ -1329,7 +1331,7 @@ function CreateInstanceDialog({
         .toLowerCase()
         .replace(/[^a-z0-9-_]+/g, '-')
         .replace(/^-+|-+$/g, '');
-      if (!instanceId) throw new Error('Enter a valid instance name.');
+      if (!instanceId) throw new Error(INVALID_INSTANCE_NAME);
       if (!loaderVersion && loader !== 'vanilla') throw new Error('No pinned loader version selected.');
 
       const request: CreateInstanceRequest = {
@@ -1353,6 +1355,8 @@ function CreateInstanceDialog({
       onCreated();
     } catch (e) {
       setError(formatError(e));
+      // The last progress line ("Downloading…") is stale once creation has failed.
+      setProgressMessage(null);
       setBusy(false);
     }
   };
@@ -1375,7 +1379,11 @@ function CreateInstanceDialog({
             <span className="text-sm font-medium">Instance name</span>
             <input
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                // The name check is re-run on Create; a stale one would contradict the new name.
+                if (error === INVALID_INSTANCE_NAME) setError(null);
+              }}
               placeholder="e.g. Optimized Survival"
               aria-describedby={name.trim() ? undefined : "create-instance-name-hint"}
               className="mt-1 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm placeholder:italic placeholder:text-muted-foreground/70"
@@ -1537,7 +1545,7 @@ function CreateInstanceDialog({
           </button>
           <button
             onClick={submit}
-            disabled={busy}
+            disabled={busy || !name.trim()}
             data-tour="create-instance-submit"
             className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
