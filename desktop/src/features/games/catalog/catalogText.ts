@@ -19,10 +19,16 @@ export function bylineText(entry: CatalogEntry): string {
   return entry.author ? `by ${entry.author} · ${from}` : from;
 }
 
+/** A version pattern as a player reads it: `1.6.*` is "1.6.x", a lone `*` is "any version". */
+export function versionText(pattern: string): string {
+  if (pattern === '*') return 'any version';
+  return pattern.replace(/\*/g, 'x');
+}
+
 /** The game versions an entry is for: "Steam 1.6.1170", one per store. */
 export function fitsText(entry: CatalogEntry): string[] {
   const fits = entry.compatibility.flatMap((compat) => {
-    const versions = compat.gameVersions.join(', ') || 'any version';
+    const versions = compat.gameVersions.map(versionText).join(', ') || 'any version';
     const stores = compat.stores.length > 0 ? compat.stores : [null];
     return stores.map((store) => runtimeText(store, versions) ?? versions);
   });

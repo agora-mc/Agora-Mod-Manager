@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { compareVersionsDescending, formatDateTime, formatPlayTime, sortLoaderVersionsLatestFirst } from './utils';
+import { compareVersionsDescending, formatDate, formatDateTime, formatPlayTime, sortLoaderVersionsLatestFirst } from './utils';
 
 describe('compareVersionsDescending', () => {
   it('orders plain dotted versions newest-first', () => {
@@ -47,6 +47,28 @@ describe('sortLoaderVersionsLatestFirst', () => {
     const sorted = sortLoaderVersionsLatestFirst(input);
     expect(sorted.map((entry) => entry.loader_version)).toEqual(['0.16.10', '0.16.9', '0.15.11']);
     expect(input.map((entry) => entry.loader_version)).toEqual(['0.15.11', '0.16.9', '0.16.10']);
+  });
+});
+
+describe('formatDate', () => {
+  it('shows a bare date as that calendar day, in any time zone', () => {
+    // West of Greenwich, where UTC midnight is still the day before.
+    const zone = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    try {
+      const text = formatDate('2026-01-01');
+      expect(text).toContain('2026');
+      expect(text).toMatch(/\b1\b/);
+      expect(text).not.toContain('2025');
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+
+  it('says Unknown for nothing or nonsense', () => {
+    expect(formatDate(null)).toBe('Unknown');
+    expect(formatDate('not a date')).toBe('Unknown');
   });
 });
 

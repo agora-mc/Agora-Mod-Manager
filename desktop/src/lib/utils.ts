@@ -7,7 +7,10 @@ export function cn(...inputs: ClassValue[]) {
 
 export function formatDate(value: string | null | undefined): string {
   if (!value) return 'Unknown';
-  const date = new Date(value);
+  // A bare date (`2026-01-01`, how the catalog stores "date added") is a calendar day, not UTC
+  // midnight: read as UTC it showed the day before anywhere west of Greenwich.
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  const date = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])) : new Date(value);
   if (Number.isNaN(date.getTime())) return 'Unknown';
   return new Intl.DateTimeFormat(undefined, {
     month: 'short',

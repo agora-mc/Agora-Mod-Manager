@@ -16,6 +16,7 @@ import '@/components/browse/browse-cards.css';
 import { VoteArrows } from '@/components/governance/VoteBox';
 import { useItemVote } from '@/components/governance/useItemVote';
 import { formatError, getAuthStatus, openExternalUrl } from '@/lib/tauri';
+import { formatDate } from '@/lib/utils';
 import { listCatalogEntries, type CatalogEntry, type CatalogListing } from './api';
 import { categoryLabel, frameworkEntry } from './browseControls';
 import { bylineText, fitsText, getLabel, requirementText, requirementsOf } from './catalogText';
@@ -58,11 +59,6 @@ function sourceChip(entry: CatalogEntry): string {
   if (entry.downloadStrategy === 'github_release') return 'GitHub';
   if (entry.downloadStrategy === 'manual_link') return entry.pageUrl ? pageHost(entry.pageUrl) : 'Manual download';
   return 'Direct download';
-}
-
-function formatDate(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
 }
 
 export function GameModPage({ gameId, gameName, entryId, onBack, onOpenEntry, onOpenInstances }: GameModPageProps) {
