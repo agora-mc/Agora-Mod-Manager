@@ -799,6 +799,36 @@ class TestPipelineMocked(unittest.TestCase):
         self.assertIn("sodium", r)
         self.assertEqual(r["sodium"]["review_count"], 0)
 
+    def test_vote_issue_key_matching_no_catalog_item_is_logged_by_name(self):
+        """A key that names no item is a curation mistake, so it says so
+        instead of being skipped in silence."""
+        _clear()
+        gov.INJECTED_USER_PROFILES = {"alice": _profile("alice", 100)}
+        self.vi.write_text(json.dumps({
+            "schema_version": 1,
+            "items": {"sodium": {"issue_number": 1}, "gone-mod": {"issue_number": 9}},
+        }), encoding="utf-8")
+        gov.INJECTED_FETCH_ISSUES = lambda o, r, token: [
+            _make_issue(1, "alice", "sodium", "x" * 100, labels=["registry-vote"])
+        ]
+        gov.INJECTED_FETCH_REACTIONS = lambda o, r, i, token: [_reaction(1, "alice", "+1")]
+        with self.assertLogs("compiler.governance", level="WARNING") as logs:
+            r = gov.run_governance_pipeline(
+                [{"id": "sodium", "name": "Sodium"}],
+                mode=gov.GovernanceMode.READ_ONLY,
+                policy=gov.GovernancePolicy.PRODUCTION,
+                governance_repo="o/r", token="t", blacklist=set(),
+                vote_issues_path=self.vi, governance_state_in_path=self.gs,
+                governance_state_out_path=self.gs, quarantine_decisions_path=self.qd,
+                discord_webhook_url=None,
+            )
+        self.assertTrue(
+            any("gone-mod" in line and "#9" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertNotIn("gone-mod", r)
+        self.assertEqual(r["sodium"]["counted_upvotes"], 1)
+
 # ===================================================================
 # Pagination and fail-closed inputs
 # ===================================================================

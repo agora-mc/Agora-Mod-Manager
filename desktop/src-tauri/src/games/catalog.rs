@@ -50,6 +50,32 @@ pub struct CatalogEntryDto {
     /// source URL even when the manifest left `page_url` out.
     pub page_url: Option<String>,
     pub compatibility: Vec<CompatibilityDto>,
+    /// `mod` today; the manifest's `content_type`.
+    pub content_type: String,
+    /// Published vote counts from the signed registry build (0 when the registry
+    /// predates them).
+    pub upvotes: i64,
+    pub downvotes: i64,
+    pub net_score: i64,
+    /// Curator-protected: takes no votes.
+    pub is_immune: bool,
+    /// The GitHub issue votes are cast on, or `None` when the entry has none yet.
+    pub vote_issue_number: Option<i64>,
+    /// The curator's note, shown on the mod page.
+    pub curator_note: Option<String>,
+    /// Base (curator-vetted) categories first, then community ones.
+    pub categories: Vec<CatalogCategoryDto>,
+    /// When the entry was added to the catalog, if known.
+    pub date_added: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogCategoryDto {
+    /// A slug such as `ui-tweaks`.
+    pub id: String,
+    /// A community (unvetted) category rather than a curator's base one.
+    pub community: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -98,6 +124,22 @@ impl CatalogEntryDto {
                 .iter()
                 .map(|compat| CompatibilityDto::new(games, &item.game, compat))
                 .collect(),
+            content_type: item.content_type.clone(),
+            upvotes: item.upvotes,
+            downvotes: item.downvotes,
+            net_score: item.net_score,
+            is_immune: item.is_immune,
+            vote_issue_number: item.vote_issue_number,
+            curator_note: item.curator_note.clone(),
+            categories: item
+                .categories
+                .iter()
+                .map(|category| CatalogCategoryDto {
+                    id: category.id.clone(),
+                    community: category.community,
+                })
+                .collect(),
+            date_added: item.date_added.clone(),
         }
     }
 }
@@ -935,6 +977,24 @@ mod tests {
                     asset: Some("SkyUI_5_2_SE".to_string()),
                     download_hint: Some("Pick the file named SkyUI_5_2_SE.".to_string()),
                 }],
+                content_type: "mod".to_string(),
+                upvotes: 12,
+                downvotes: 3,
+                net_score: 9,
+                is_immune: false,
+                vote_issue_number: Some(47),
+                curator_note: Some("Requires SKSE.".to_string()),
+                categories: vec![
+                    CatalogCategoryDto {
+                        id: "interface".to_string(),
+                        community: false,
+                    },
+                    CatalogCategoryDto {
+                        id: "essentials".to_string(),
+                        community: true,
+                    },
+                ],
+                date_added: Some("2026-01-01T00:00:00+00:00".to_string()),
             }],
             instances: vec![InstanceChoiceDto {
                 instance_id: "sky-1".to_string(),

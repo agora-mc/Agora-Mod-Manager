@@ -86,13 +86,23 @@ static VOTE_MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 
 fn resolve_vote_target(ctx: Ctx, item_id: &str) -> LauncherResult<VoteTarget> {
     let registry = RegistryService::new(ctx);
-    let item = registry
-        .get_item_by_id(item_id)?
-        .ok_or_else(|| LauncherError::Generic {
-            code: "ERR_GOVERNANCE_ITEM_NOT_FOUND".to_string(),
-            message: "This curated item is no longer available in the registry.".to_string(),
-        })?;
-    if item.is_immune {
+    // Minecraft's items and another game's entries vote under the same rules;
+    // only the table they are read from differs, because Minecraft's Browse
+    // queries never see the other one (MASTER_SPEC §26.8).
+    let is_immune = match registry.get_item_by_id(item_id)? {
+        Some(item) => item.is_immune,
+        None => match registry.get_game_item(item_id)? {
+            Some(entry) => entry.is_immune,
+            None => {
+                return Err(LauncherError::Generic {
+                    code: "ERR_GOVERNANCE_ITEM_NOT_FOUND".to_string(),
+                    message: "This curated item is no longer available in the registry."
+                        .to_string(),
+                })
+            }
+        },
+    };
+    if is_immune {
         return Err(LauncherError::Generic {
             code: "ERR_GOVERNANCE_VOTE_IMMUNE".to_string(),
             message: "This curator-protected item does not accept votes.".to_string(),
@@ -400,6 +410,124 @@ pub async fn set_item_vote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minecraft's items and another game's entries both vote; this is the
+    /// smallest catalog that carries both, plus the summary rows that name
+    /// their vote issues.
+    const VOTING_CATALOG: &str = r#"
+        CREATE TABLE registry_items (
+            id TEXT PRIMARY KEY, name TEXT, content_type TEXT,
+            download_strategy TEXT, source_identifier TEXT, sha256 TEXT,
+            upvotes INTEGER, downvotes INTEGER, net_score INTEGER,
+            velocity REAL, status TEXT, is_immune INTEGER,
+            immunity_reason TEXT, allow_comments INTEGER, icon_url TEXT,
+            gallery_urls_json TEXT, date_added TEXT, compatible_versions_json TEXT,
+            description TEXT, body_markdown TEXT, page_url TEXT, license_id TEXT,
+            source_updated_at TEXT, modrinth_id TEXT, download_sources_json TEXT
+        );
+        CREATE TABLE game_catalog_items (
+            id TEXT PRIMARY KEY, game TEXT NOT NULL, name TEXT NOT NULL,
+            author TEXT, content_type TEXT NOT NULL, download_strategy TEXT NOT NULL,
+            source_identifier TEXT NOT NULL, sha256 TEXT,
+            download_sources_json TEXT NOT NULL DEFAULT '[]',
+            game_compatibility_json TEXT NOT NULL, provides_framework TEXT,
+            description TEXT, license_id TEXT, page_url TEXT, icon_url TEXT,
+            status TEXT NOT NULL DEFAULT 'active', date_added TEXT,
+            upvotes INTEGER NOT NULL DEFAULT 0, downvotes INTEGER NOT NULL DEFAULT 0,
+            net_score INTEGER NOT NULL DEFAULT 0, is_immune INTEGER NOT NULL DEFAULT 0,
+            curator_note TEXT, categories_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE governance_summary (
+            item_id TEXT PRIMARY KEY, vote_issue_number INTEGER, vote_issue_url TEXT,
+            raw_upvotes INTEGER NOT NULL DEFAULT 0, raw_downvotes INTEGER NOT NULL DEFAULT 0,
+            counted_upvotes INTEGER NOT NULL DEFAULT 0,
+            counted_downvotes INTEGER NOT NULL DEFAULT 0,
+            quarantined_upvotes INTEGER NOT NULL DEFAULT 0,
+            quarantined_downvotes INTEGER NOT NULL DEFAULT 0,
+            conflicted_users INTEGER NOT NULL DEFAULT 0, status_reason TEXT,
+            compiled_at TEXT NOT NULL
+        );
+        INSERT INTO registry_items (id, name, content_type, download_strategy,
+            source_identifier, upvotes, downvotes, net_score, velocity, status,
+            is_immune, allow_comments, compatible_versions_json, download_sources_json)
+        VALUES ('sodium', 'Sodium', 'mod', 'github_release', 'owner/repo',
+            0, 0, 0, 0.0, 'active', 0, 1, '[]', '[]'),
+            ('protected-mod', 'Protected Mod', 'mod', 'github_release', 'owner/repo',
+            0, 0, 0, 0.0, 'active', 1, 1, '[]', '[]');
+        INSERT INTO game_catalog_items (id, game, name, content_type, download_strategy,
+            source_identifier, game_compatibility_json, is_immune)
+        VALUES ('skyui', 'skyrim-se', 'SkyUI', 'mod', 'manual_link',
+            'https://example.invalid/skyui', '[]', 0),
+            ('quiet-skyrim', 'skyrim-se', 'Quiet', 'mod', 'manual_link',
+            'https://example.invalid/quiet', '[]', 0),
+            ('protected-skyrim', 'skyrim-se', 'Protected', 'mod', 'manual_link',
+            'https://example.invalid/protected', '[]', 1);
+        INSERT INTO governance_summary (item_id, vote_issue_number, compiled_at)
+        VALUES ('sodium', 4, '2026-01-01T00:00:00+00:00'),
+            ('protected-mod', 5, '2026-01-01T00:00:00+00:00'),
+            ('skyui', 47, '2026-01-01T00:00:00+00:00'),
+            ('quiet-skyrim', NULL, '2026-01-01T00:00:00+00:00'),
+            ('protected-skyrim', 48, '2026-01-01T00:00:00+00:00');
+    "#;
+
+    fn catalog_ctx() -> (tempfile::TempDir, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("registry.db")).unwrap();
+        conn.execute_batch(VOTING_CATALOG).unwrap();
+        drop(conn);
+        let ctx = Ctx::for_testing(dir.path().to_owned());
+        (dir, ctx)
+    }
+
+    fn error_code(result: LauncherResult<VoteTarget>) -> String {
+        match result {
+            Err(LauncherError::Generic { code, .. }) => code,
+            Err(other) => panic!("expected a named error, got {other:?}"),
+            Ok(target) => panic!("expected a refusal, got {target:?}"),
+        }
+    }
+
+    #[test]
+    fn an_other_games_entry_with_a_vote_issue_resolves_like_minecrafts() {
+        let (_dir, ctx) = catalog_ctx();
+        let game = resolve_vote_target(ctx.clone(), "skyui").expect("the reply's entry votes");
+        assert_eq!(game.issue_number, 47);
+        assert!(!game.owner.is_empty() && !game.repository.is_empty());
+
+        let minecraft = resolve_vote_target(ctx, "sodium").expect("Minecraft still votes");
+        assert_eq!(minecraft.issue_number, 4);
+    }
+
+    #[test]
+    fn a_curator_protected_entry_of_another_game_refuses_votes() {
+        let (_dir, ctx) = catalog_ctx();
+        assert_eq!(
+            error_code(resolve_vote_target(ctx.clone(), "protected-skyrim")),
+            "ERR_GOVERNANCE_VOTE_IMMUNE"
+        );
+        assert_eq!(
+            error_code(resolve_vote_target(ctx, "protected-mod")),
+            "ERR_GOVERNANCE_VOTE_IMMUNE"
+        );
+    }
+
+    #[test]
+    fn an_other_games_entry_without_a_vote_issue_says_so() {
+        let (_dir, ctx) = catalog_ctx();
+        assert_eq!(
+            error_code(resolve_vote_target(ctx, "quiet-skyrim")),
+            "ERR_GOVERNANCE_NO_VOTE_ISSUE"
+        );
+    }
+
+    #[test]
+    fn an_unknown_id_is_still_not_found() {
+        let (_dir, ctx) = catalog_ctx();
+        assert_eq!(
+            error_code(resolve_vote_target(ctx, "no-such-entry")),
+            "ERR_GOVERNANCE_ITEM_NOT_FOUND"
+        );
+    }
 
     fn snapshot(upvote: bool, downvote: bool) -> VoteSnapshot {
         VoteSnapshot {
