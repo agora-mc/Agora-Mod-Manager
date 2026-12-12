@@ -1014,6 +1014,46 @@ mod tests {
         );
     }
 
+    /// An entry `vote_issues.json` does not map carries `0` in the compiled governance summary, which
+    /// is no issue at all. Core reads that as `None`, and the reply says `null`: a screen that saw
+    /// `0` would offer a vote button for issue #0, which the vote command refuses.
+    #[test]
+    fn an_entry_with_no_vote_issue_replies_with_a_null_issue_number() {
+        let item = GameCatalogItem {
+            id: "skyui".into(),
+            game: "skyrim-se".into(),
+            name: "SkyUI".into(),
+            author: None,
+            content_type: "mod".into(),
+            download_strategy: "manual_link".into(),
+            source_identifier: "https://example.invalid/skyui".into(),
+            sha256: None,
+            download_sources: Vec::new(),
+            game_compatibility: Vec::new(),
+            provides_framework: None,
+            description: None,
+            license_id: None,
+            page_url: None,
+            icon_url: None,
+            status: "active".into(),
+            date_added: None,
+            upvotes: 0,
+            downvotes: 0,
+            net_score: 0,
+            is_immune: false,
+            curator_note: None,
+            categories: Vec::new(),
+            vote_issue_number: None,
+        };
+        let value = serde_json::to_value(CatalogEntryDto::new(&registry(), &item))
+            .expect("the entry serializes");
+        assert_eq!(value["voteIssueNumber"], serde_json::Value::Null);
+        assert!(
+            value.get("voteIssueNumber").is_some(),
+            "the field is there and null, not dropped"
+        );
+    }
+
     /// A folder Agora cannot read is "nothing found" on the screen and never "the file is not on its
     /// way"; the reason is logged once, however many polls follow.
     #[test]
