@@ -1233,7 +1233,7 @@ function AppContent() {
                     onRefreshHealth={healthMonitor.refresh}
                   />
                 )}
-                {effectiveTab === 'governance' && <Governance />}
+                {effectiveTab === 'governance' && <Governance gameNames={gameNames} />}
                 {effectiveTab === 'guide' && (
                   <Guide
                     key={guideTopic ?? 'default'}
