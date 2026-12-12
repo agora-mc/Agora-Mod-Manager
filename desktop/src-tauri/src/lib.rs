@@ -36,6 +36,7 @@ pub mod registry_sync;
 pub mod snapshots;
 pub use agora_game_minecraft::state;
 pub mod technic;
+pub mod user_files_watcher;
 pub mod version_cache;
 
 use state::LauncherState;
@@ -74,8 +75,9 @@ pub fn core_context<R: tauri::Runtime>(
         }
     })?;
     let games = build_game_registry();
-    agora_core::ctx::CoreContext::initialize(paths, games)
-        .map(|(ctx, _)| plugins::with_events(app, ctx))
+    agora_core::ctx::CoreContext::initialize(paths, games).map(|(ctx, _)| {
+        plugins::with_events(app, ctx.with_user_files_watcher(user_files_watcher::start))
+    })
 }
 
 /// Pull the instance id out of a `--launch <id>` / `--launch=<id>` argv.
@@ -156,7 +158,13 @@ fn initialize_core_with_choices(
             agora_core::plugins::official::RegistryTrust::production(),
             &options,
         ) {
-            Ok(result) => return Ok(result),
+            Ok((ctx, warnings, report)) => {
+                return Ok((
+                    ctx.with_user_files_watcher(user_files_watcher::start),
+                    warnings,
+                    report,
+                ));
+            }
             Err(error) => {
                 let code = error.code();
                 if code == agora_core::db::ERR_LOCAL_STATE_NEWER {
@@ -286,6 +294,12 @@ fn show_fatal_startup_error(message: &str) {
 
 pub fn run() {
     agora_core::lock_manager::set_program_name("Agora app");
+    if let Some(success) = user_files_watcher::run_if_requested() {
+        if !success {
+            std::process::exit(1);
+        }
+        return;
+    }
     // Minecraft is a game package; register it with core before any context
     // is built (idempotent, so the helper below may repeat it).
     // Log startup so the user can verify from the log file that they are

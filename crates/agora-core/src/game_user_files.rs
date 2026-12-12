@@ -23,6 +23,8 @@ use crate::ctx::Ctx;
 use crate::lock_manager::LockResource;
 use crate::process_identity::{self, ProcessIdentity};
 
+pub mod watcher;
+
 /// Stable code for a both-changed conflict. The desktop's restore command gives an explicit
 /// override only for this failure, matched by code rather than by message text.
 pub const ERR_USER_FILES_CONFLICT: &str = "ERR_USER_FILES_CONFLICT";
@@ -271,6 +273,41 @@ pub struct SwapOutcome {
     /// The launch that swapped the files in. Its own spawn failure may clear its start with this;
     /// any other restore must wait for the launch to finish.
     pub launch_id: String,
+}
+
+/// Swap for a direct launch and start one watcher for the journal this call created.
+/// The Steam wrapper uses `swap_in` and restores when its own wait ends.
+pub fn swap_in_for_launch(
+    ctx: &Ctx,
+    instance_id: &str,
+    definition: &GameDefinition,
+    store: &StoreId,
+    running_from: &Path,
+) -> Result<(SwapOutcome, Option<String>), UserFilesError> {
+    let swapped = swap_in(ctx, instance_id, definition, store, running_from)?;
+    if swapped.swapped_files == 0 {
+        return Ok((swapped, None));
+    }
+    let session = watcher::Session {
+        game: definition.id.clone(),
+        store: store.clone(),
+        instance_id: instance_id.to_owned(),
+        launch_id: swapped.launch_id.clone(),
+    };
+    let started = match &ctx.user_files_watcher {
+        Some(start) => start(&ctx.paths, &session),
+        None => Err(std::io::Error::other(
+            "no user-files watcher executable configured",
+        )),
+    };
+    let notice = started.err().map(|error| {
+        let line = format!("Could not start the user-files watcher: {error}");
+        if let Err(error) = crate::game_instance::append_launch_log(ctx, instance_id, &line) {
+            eprintln!("{line}. Could not write the launch log: {error}");
+        }
+        "Agora could not start watching for the game to close. If you close Agora first, your files will be put back the next time Agora runs.".to_owned()
+    });
+    Ok((swapped, notice))
 }
 
 // ---------------------------------------------------------------------------
@@ -1796,9 +1833,8 @@ pub fn restore_locked_forced(
 }
 
 /// [`restore`] as automatic crash recovery, under the caller's game-user-files lock: the same
-/// put-back, but strict — it never acts on a file whose content changed since the swap (see
-/// [`restore_journal_internal`]). The explicit [`restore`] command is the human override that
-/// may do the full put-back after checking nothing of that game is running.
+/// put-back, with extra checks before deleting a file the swap created. Edits to a file with
+/// a verified original are still carried into the instance (see [`restore_journal_internal`]).
 pub fn restore_locked_recovery(
     ctx: &Ctx,
     lock: &crate::lock_manager::LockGuard,
@@ -2054,6 +2090,66 @@ fn unreadable_root_catch_up(ctx: &Ctx, instance_id: &str, error: String) -> Fini
     }
 }
 
+// Both the instance catch-up and the detached watcher restore only the journal
+// they checked. The lock-protected restore checks its identity and liveness again.
+fn restore_finished_journal(
+    ctx: &Ctx,
+    journal: &Journal,
+    error: Option<String>,
+) -> Option<FinishedRestore> {
+    let mut report = FinishedRestore {
+        game: journal.game.clone(),
+        store: journal.store.clone(),
+        instance_id: journal.instance_id.clone(),
+        restored: 0,
+        changed: 0,
+        error,
+        kept: Vec::new(),
+    };
+    if report.error.is_some() {
+        return Some(report);
+    }
+    let Some(definition) = ctx.games.game(&journal.game) else {
+        report.error = Some(format!(
+            "the game '{}' is not registered, so its user files could not be restored",
+            journal.game
+        ));
+        return Some(report);
+    };
+    ctx.test_seams.user_files_recovery_checked();
+    match restore_checked_for_recovery(
+        ctx,
+        definition,
+        &journal.store,
+        &journal.envelope.operation_id,
+        &journal.instance_id,
+    ) {
+        Ok(Some(found)) => {
+            report.restored = found.files.len();
+            report.changed = found.files.iter().filter(|file| file.changed).count();
+            report.kept = found.kept;
+        }
+        Ok(None) => return None,
+        Err(error) => report.error = Some(error.to_string()),
+    }
+    Some(report)
+}
+
+fn needs_hand_for_run(
+    path: &Path,
+    journal: &Journal,
+    view: &dyn process_identity::ProcessView,
+    why: &str,
+) -> String {
+    if liveness_unknown(journal) {
+        needs_hand_message(path, journal)
+    } else if spawning_without_dead_process_with(journal, view) {
+        spawning_needs_hand_message(path, journal)
+    } else {
+        uncertain_liveness_message(path, journal, why)
+    }
+}
+
 pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<FinishedRestore> {
     let root = ctx.paths.user_files_root();
     let entries = match std::fs::read_dir(&root) {
@@ -2196,64 +2292,19 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             }
             continue;
         }
-        let report = |error: Option<String>, restored: usize, changed: usize| FinishedRestore {
-            game: journal.game.clone(),
-            store: journal.store.clone(),
-            instance_id: journal.instance_id.clone(),
-            restored,
-            changed,
-            error,
-            kept: Vec::new(),
-        };
         let view = ctx.process_view();
-        match run_check(&journal, &*view) {
-            process_identity::RunLiveness::Over => {}
+        let error = match run_check(&journal, &*view) {
+            process_identity::RunLiveness::Over => None,
             process_identity::RunLiveness::Running(_)
             | process_identity::RunLiveness::IndeterminateRunning(_) => {
                 return unusable;
             }
             process_identity::RunLiveness::NeedsHand(why) => {
-                let msg = if liveness_unknown(&journal) {
-                    needs_hand_message(&journal_path, &journal)
-                } else if spawning_without_dead_process_with(&journal, &*view) {
-                    spawning_needs_hand_message(&journal_path, &journal)
-                } else {
-                    uncertain_liveness_message(&journal_path, &journal, &why)
-                };
-                return Some(report(Some(msg), 0, 0));
+                Some(needs_hand_for_run(&journal_path, &journal, &*view, &why))
             }
-        }
-        let Some(definition) = ctx.games.game(&journal.game) else {
-            return Some(report(
-                Some(format!(
-                    "the game '{}' is not registered, so its user files could not be restored",
-                    journal.game
-                )),
-                0,
-                0,
-            ));
         };
-        // Restore the session checked above, and only that one: under the lock the journal is
-        // read again, and a different session by then is left to its own checks.
-        ctx.test_seams.user_files_recovery_checked();
-        match restore_checked_for_recovery(
-            ctx,
-            definition,
-            &journal.store,
-            &journal.envelope.operation_id,
-            &journal.instance_id,
-        ) {
-            Ok(Some(found)) => {
-                let mut done = report(
-                    None,
-                    found.files.len(),
-                    found.files.iter().filter(|file| file.changed).count(),
-                );
-                done.kept = found.kept;
-                return Some(done);
-            }
-            Ok(None) => continue,
-            Err(error) => return Some(report(Some(error.to_string()), 0, 0)),
+        if let Some(report) = restore_finished_journal(ctx, &journal, error) {
+            return Some(report);
         }
     }
     unusable
@@ -3485,6 +3536,35 @@ pub fn record_process(
     record_process_locked(ctx, game, store, identity)
 }
 
+/// A direct launch's process and, on Unix, the group its children may still run in.
+pub(crate) fn record_launched_process(
+    ctx: &Ctx,
+    instance_id: &str,
+    game: &GameId,
+    store: &StoreId,
+    launched: &crate::game_launch::LaunchedGame,
+) {
+    let record = || -> Result<(), UserFilesError> {
+        let _lock = ctx.lock_manager.acquire(
+            LockResource::GameUserFiles(game.clone(), store.clone()),
+            "record-process",
+        )?;
+        record_process_with_group_locked(
+            ctx,
+            game,
+            store,
+            launched.identity.clone(),
+            launched.own_group,
+        )
+    };
+    if let Err(error) = record() {
+        let line = format!("Could not record the game in the user-files journal: {error}");
+        if let Err(error) = crate::game_instance::append_launch_log(ctx, instance_id, &line) {
+            eprintln!("{line}. Could not write the launch log: {error}");
+        }
+    }
+}
+
 /// [`record_process`] for a caller that already holds the game/store user-files lock.
 pub fn record_process_locked(
     ctx: &Ctx,
@@ -3563,6 +3643,10 @@ pub fn mark_spawning_for_launch(
     }
     if !journal.spawning {
         journal.spawning = true;
+        // A VFS fallback cleared the previous intent before re-deploying.
+        if journal.starting_launcher.is_none() {
+            journal.starting_launcher = process_identity::capture_self();
+        }
         write_journal(&ctx.test_seams, &journal_path, &journal)?;
     }
     Ok(true)
@@ -3690,12 +3774,20 @@ fn read_journal(path: &Path) -> Result<Option<String>, UserFilesError> {
 fn journal_text(probe_answer: Probe, path: &Path) -> Result<Option<String>, UserFilesError> {
     match probe_answer {
         Probe::Absent => Ok(None),
-        Probe::Present(_) => std::fs::read_to_string(path).map(Some).map_err(|error| {
-            UserFilesError::Other(format!(
+        Probe::Present(_) => match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            // A competing restore can remove the journal between the probe and the read.
+            // Check again so a dangling link still reports a read error.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && probe(path).is_absent() =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(UserFilesError::Other(format!(
                 "the user-files journal {} cannot be read: {error}",
                 path.display()
-            ))
-        }),
+            ))),
+        },
         Probe::CantTell(error) => Err(UserFilesError::Other(format!(
             "the user-files journal {} cannot be examined ({error}), so whether a session is \
              running cannot be told",

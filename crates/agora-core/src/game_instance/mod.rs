@@ -870,8 +870,14 @@ pub fn get_manifest(ctx: &Ctx, id: &str) -> Result<GameInstanceManifest, Instanc
 
 /// The launch log an instance's launches append plain-word notes to.
 pub fn launch_log_path(ctx: &Ctx, id: &str) -> Result<PathBuf, InstanceError> {
-    let dir = ctx
-        .paths
+    launch_log_path_for(&ctx.paths, id)
+}
+
+pub(crate) fn launch_log_path_for(
+    paths: &crate::app_paths::AppPaths,
+    id: &str,
+) -> Result<PathBuf, InstanceError> {
+    let dir = paths
         .instance_dir(id)
         .map_err(|e| InstanceError::InvalidId(id.to_string(), e.to_string()))?;
     Ok(dir.join("logs").join("launch.log"))
@@ -2687,6 +2693,7 @@ fn prepare_deployed(
 /// `options.on_vfs_failure` decides: `Ask` returns [`InstanceError::VfsUnavailable`] (nothing is
 /// running; the caller restores whatever it swapped in and may ask the user), `FallBack` deploys
 /// the next rung and launches from it, and the returned launch says so.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_prepared(
     ctx: &Ctx,
     id: &str,
@@ -2694,6 +2701,7 @@ pub fn spawn_prepared(
     prepared: PreparedLaunch,
     options: LaunchOptions,
     launcher: &dyn Launcher,
+    user_files: Option<(&StoreId, &str)>,
 ) -> Result<(crate::game_launch::LaunchedGame, PreparedLaunch), InstanceError> {
     let spawn = |prepared: &PreparedLaunch| {
         use crate::instance_runtime::{clear_failed_start, publish_running, publish_starting};
@@ -2707,10 +2715,31 @@ pub fn spawn_prepared(
             .map_err(|error| InstanceError::Other(error.to_string()))?;
         let generation = publish_starting(&ctx.paths, id)
             .map_err(|error| InstanceError::Other(error.to_string()))?;
+        if let Some((store, launch_id)) = user_files {
+            if let Err(error) = crate::game_user_files::mark_spawning_for_launch(
+                ctx,
+                &definition.id,
+                store,
+                launch_id,
+            ) {
+                clear_failed_start(&ctx.paths, id, &generation, &lock)
+                    .map_err(|cleanup| InstanceError::Other(format!("{error}; {cleanup}")))?;
+                return Err(error.into());
+            }
+        }
         match launcher.launch(prepared) {
             Ok(launched) => {
                 // If this update fails, the Starting lease still prevents unsafe operations.
                 let _ = publish_running(&ctx.paths, id, &generation, launched.identity.clone());
+                if let Some((store, _)) = user_files {
+                    crate::game_user_files::record_launched_process(
+                        ctx,
+                        id,
+                        &definition.id,
+                        store,
+                        &launched,
+                    );
+                }
                 Ok(launched)
             }
             Err(error @ LaunchError::ProcessCapture(_)) => Err(error.into()),
@@ -2729,6 +2758,14 @@ pub fn spawn_prepared(
             let BaseReference::Pinned { id: base_id, .. } = record.base else {
                 return Err(LaunchError::VfsUnavailable { reason }.into());
             };
+            if let Some((store, launch_id)) = user_files {
+                crate::game_user_files::finish_starting_launch(
+                    ctx,
+                    &definition.id,
+                    store,
+                    launch_id,
+                )?;
+            }
             let fallback = prepare_deployed(
                 ctx,
                 id,
@@ -2910,7 +2947,8 @@ pub fn launch_with_answer(
     let _admission = crate::instance_runtime::lock_game_activity(ctx, &definition.id, "launch")
         .map_err(|error| InstanceError::Other(error.to_string()))?;
     check_no_other_instance_running(ctx, id, definition, alongside)?;
-    let swapped = crate::game_user_files::swap_in(ctx, id, definition, &store, &running_from)?;
+    let (swapped, watcher_notice) =
+        crate::game_user_files::swap_in_for_launch(ctx, id, definition, &store, &running_from)?;
     let undo_user_files = || {
         let _ = crate::game_user_files::finish_starting_launch(
             ctx,
@@ -2947,7 +2985,7 @@ pub fn launch_with_answer(
     // 4. Spawn game process. VFS fallback re-deploys through `prepare_deployed`, which takes
     //    `InstanceGuard::for_mutation`, so clear the unspawned Starting intent first and re-publish
     //    a fresh one before launching the fallback rung.
-    let (launched, prepared, lease_generation) = {
+    let (launched, mut prepared, lease_generation) = {
         let mut current_prepared = prepared;
         let mut current_gen = lease_generation;
         loop {
@@ -3098,12 +3136,10 @@ pub fn launch_with_answer(
         &lease_generation,
         launched.identity.clone(),
     );
-    let _ = crate::game_user_files::record_process(
-        ctx,
-        &definition.id,
-        &store,
-        launched.identity.clone(),
-    );
+    if swapped.swapped_files > 0 {
+        crate::game_user_files::record_launched_process(ctx, id, &definition.id, &store, &launched);
+    }
+    prepared.add_notice(watcher_notice);
 
     // 6. Record launch
     let _ = record_launch(ctx, id);

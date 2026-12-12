@@ -377,6 +377,12 @@ Every `agora games ...` command accepts `--while-running`. It is the explicit ov
 | `agora games import vortex --game <id> --profiles <a,b,...\|all> --as merged\|separate [--store DIR] [--name N] [--copy-saves] [--all-mods] [--dry-run] [--json]` | Import several Vortex profiles. In merged mode each loadout restores its own layer order, plugin list, INIs, LOOT `after` rules and save choice. The preflight counts each shared staging mod once per batch, includes disabled mods with `--all-mods`, and includes profile INIs and any saves requested with `--copy-saves`. Separate mode reports each profile's instance ID or error and any saves written outside the instance. If any profile fails, the command prints the report and exits with an error |
 | `agora games import vortex --game <id> --suggest [--store DIR] [--json]` | Print Agora's grouping of the game's Vortex profiles and the overlap numbers, and stop |
 
+Direct instance launches that swap per-user files start a background watcher. It puts the
+player's files back after the game closes, even when the launch didn't use `--wait`. Its messages
+go to the instance's `logs/launch.log`. If the watcher cannot start, Agora reports that the next
+run will check for files to put back. The hidden `watch-user-files` command is for Agora to invoke.
+Steam's Linux wrapper waits for the game and puts the files back itself.
+
 **Imported saves.** For MO2 and Vortex, `--copy-saves` copies local saves into the folder the
 instance uses, including Documents inside its Proton prefix. Separate imports report the save
 folder for each profile and give manual-copy paths when `--copy-saves` is omitted. MO2 checks

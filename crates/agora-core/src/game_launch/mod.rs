@@ -117,6 +117,19 @@ pub struct PreparedLaunch {
 }
 
 impl PreparedLaunch {
+    /// Add a launch notice without losing the deployment notice.
+    pub fn add_notice(&mut self, notice: Option<String>) {
+        if let Some(notice) = notice {
+            match &mut self.notice {
+                Some(existing) => {
+                    existing.push(' ');
+                    existing.push_str(&notice);
+                }
+                None => self.notice = Some(notice),
+            }
+        }
+    }
+
     /// A launch with no deployment: the game runs from the folder the recipe names.
     pub fn undeployed(
         resolved: ResolvedLaunch,

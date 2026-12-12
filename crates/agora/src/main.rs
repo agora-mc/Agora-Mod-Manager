@@ -37,6 +37,7 @@ mod cli_official;
 mod cli_plugins;
 mod cli_tools;
 mod cli_updates;
+mod cli_user_files_watcher;
 mod cli_worlds;
 
 /// The guide `agora skill` prints for an AI agent driving this CLI.
@@ -146,6 +147,9 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
+    /// Internal helper for a direct game's user-files session.
+    #[command(hide = true)]
+    WatchUserFiles { session: String },
     /// List every local instance.
     ListInstances,
     /// Print resolved Agora data, database, cache, runtime, and instance paths.
@@ -482,12 +486,21 @@ fn main() {
         .name("agora-cli".into())
         .stack_size(CLI_STACK_BYTES)
         .spawn(|| {
+            agora_core::lock_manager::set_program_name("Agora CLI");
+            let cli = Cli::parse();
+            // This worker only needs the matching journal until the game exits.
+            if let Commands::WatchUserFiles { session } = &cli.command {
+                if !cli_user_files_watcher::run(cli.data_dir, session) {
+                    std::process::exit(1);
+                }
+                return;
+            }
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(CLI_STACK_BYTES)
                 .build()
                 .expect("start the async runtime")
-                .block_on(async_main())
+                .block_on(async_main(cli))
         })
         .expect("start the CLI thread");
     if worker.join().is_err() {
@@ -495,9 +508,15 @@ fn main() {
     }
 }
 
-async fn async_main() {
-    agora_core::lock_manager::set_program_name("Agora CLI");
-    let cli = Cli::parse();
+fn build_game_registry() -> agora_core::game_registry::GameRegistryBuilder {
+    // A refused compiled package is a build bug. Skyrim is loaded from its official plugin.
+    let mut builder = agora_core::game_registry::GameRegistry::builder();
+    agora_game_minecraft::register_into(&mut builder)
+        .expect("build bug: the Minecraft package was refused");
+    builder
+}
+
+async fn async_main(cli: Cli) {
     let output_fmt = match cli.output {
         Some(f) => f,
         None if cli.json => OutputFormat::Json,
@@ -639,16 +658,10 @@ async fn async_main() {
         }
         return;
     }
-    // A refused compiled package is a build bug, not user input. Skyrim is not
-    // compiled in: it arrives through the installed official plugin.
-    let mut registry_builder = agora_core::game_registry::GameRegistry::builder();
-    agora_game_minecraft::register_into(&mut registry_builder)
-        .expect("build bug: the Minecraft package was refused");
-
     let (ctx, warnings, _startup_report) =
         match agora_core::ctx::CoreContext::initialize_with_local_state_options(
             paths.clone(),
-            registry_builder,
+            build_game_registry(),
             agora_core::plugins::official::RegistryTrust::production(),
             &local_state_options,
         ) {
@@ -659,7 +672,9 @@ async fn async_main() {
                 std::process::exit(1);
             }
         };
-    let ctx = ctx.with_progress_sink(progress.clone());
+    let ctx = ctx
+        .with_progress_sink(progress.clone())
+        .with_user_files_watcher(cli_user_files_watcher::start);
     for warning in warnings {
         progress.log("warning", &warning);
         eprintln!("Warning: {warning}");
@@ -733,6 +748,7 @@ async fn run_command(
         // Handled before core initialization so it can report on a database
         // that core would repair or refuse.
         Commands::Doctor => unreachable!("doctor runs before core initialization"),
+        Commands::WatchUserFiles { .. } => unreachable!("the watcher runs before the CLI runtime"),
         Commands::Paths => cli_data::run_paths_command(paths, json)?,
         Commands::ListInstances => cli_instances::run_list_instances(ctx, output_fmt)?,
         Commands::GetInstance { id } => cli_instances::run_get_instance(&id, ctx, output_fmt)?,

@@ -111,13 +111,18 @@ pub struct BundledCli {
 #[tauri::command]
 pub fn bundled_cli_path() -> Option<BundledCli> {
     let exe = std::env::current_exe().ok()?;
-    let cli = exe
-        .parent()?
-        .join(format!("agora{}", std::env::consts::EXE_SUFFIX));
-    cli.is_file().then(|| BundledCli {
+    let cli = bundled_cli_executable(&exe)?;
+    Some(BundledCli {
         path: cli.display().to_string(),
         temporary: std::env::var_os("APPIMAGE").is_some(),
     })
+}
+
+pub(crate) fn bundled_cli_executable(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let cli = exe
+        .parent()?
+        .join(format!("agora{}", std::env::consts::EXE_SUFFIX));
+    cli.is_file().then_some(cli)
 }
 
 #[tauri::command]

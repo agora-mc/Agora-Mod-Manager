@@ -520,7 +520,7 @@ pub(crate) fn run_instance_launch_command(
         let admission =
             agora_core::instance_runtime::lock_game_activity(ctx, &game_def.id, "launch")?;
         refuse_another_instance_running(ctx, &instance_id, alongside, json)?;
-        let swapped = match agora_core::game_user_files::swap_in(
+        let (swapped, watcher_notice) = match agora_core::game_user_files::swap_in_for_launch(
             ctx,
             &instance_id,
             game_def,
@@ -551,13 +551,14 @@ pub(crate) fn run_instance_launch_command(
             .map(|v| (v.log.clone(), agora_core::game_launch::log_len(&v.log)));
         // With `--fall-back` the launch may step down from the virtual file system,
         // which replaces `prepared` with the one that actually ran.
-        let (mut launched, prepared) = match agora_core::game_instance::spawn_prepared(
+        let (mut launched, mut prepared) = match agora_core::game_instance::spawn_prepared(
             ctx,
             &instance_id,
             game_def,
             prepared,
             launch_options.clone(),
             &agora_core::game_launch::SystemLauncher,
+            (swapped.swapped_files > 0).then_some((&store, swapped.launch_id.as_str())),
         ) {
             Ok(l) => l,
             Err(
@@ -630,6 +631,7 @@ pub(crate) fn run_instance_launch_command(
                 std::process::exit(1);
             }
         };
+        prepared.add_notice(watcher_notice);
         // Only a session that really ran under the VFS has anything in its log.
         let vfs_log_before = vfs_log_before.filter(|_| prepared.vfs.is_some());
         if !json {
@@ -644,16 +646,9 @@ pub(crate) fn run_instance_launch_command(
             }
         }
 
-        let _ = agora_core::game_user_files::record_process(
-            ctx,
-            &record.game,
-            &store,
-            launched.identity.clone(),
-        );
-
         let _ = agora_core::game_instance::record_launch(ctx, &instance_id);
-        // What this launch ran with. Without `--wait` nothing watches the game to
-        // its end, so the session stays open and is closed as unknown later.
+        // What this launch ran with. The detached watcher only puts back the
+        // user files. Without `--wait` the ledger closes the session as unknown later.
         let session_id = agora_core::session_ledger::record_launch(
             ctx,
             &instance_id,

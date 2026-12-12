@@ -272,6 +272,8 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "skin",
 ];
 
+const HIDDEN_COMMANDS: &[&str] = &["watch-user-files"];
+
 const NESTED_COMMANDS: &[&[&str]] = &[
     &["instance", "create"],
     &["instance", "clone"],
@@ -533,6 +535,9 @@ fn top_level_help_lists_public_commands_and_global_flags() {
             "missing command {command} in:\n{stdout}"
         );
     }
+    for command in HIDDEN_COMMANDS {
+        assert!(!stdout.contains(command), "{command} must stay hidden");
+    }
     for flag in [
         "--data-dir",
         "--json",
@@ -566,7 +571,7 @@ fn skill_prints_the_agent_guide_without_touching_the_data_root() {
 #[test]
 fn every_command_help_exits_zero() {
     let (_tmp, data_dir) = temp_data_dir();
-    for command in TOP_LEVEL_COMMANDS {
+    for command in TOP_LEVEL_COMMANDS.iter().chain(HIDDEN_COMMANDS) {
         let output = run_agora(&data_dir, &[*command, "--help"]);
         assert!(
             output.status.success(),
@@ -585,6 +590,20 @@ fn every_command_help_exits_zero() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn watcher_for_a_gone_session_skips_startup_recovery() {
+    let (_tmp, data_dir) = temp_data_dir();
+    let session = r#"{"game":"skyrim-se","store":"steam","instance_id":"gone","launch_id":"old"}"#;
+    let output = run_agora(&data_dir, &["watch-user-files", session]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!data_dir.join("local_state.db").exists());
 }
 
 #[test]
@@ -6468,6 +6487,61 @@ fn a_json_launch_prints_only_one_json_object_on_stdout_with_or_without_wait() {
     assert!(value["user_files_restored"]["restored"].is_u64(), "{value}");
     assert!(value["deploy_summary"]["status"].is_string(), "{value}");
     assert!(value["session_ended_quickly"].is_boolean(), "{value}");
+}
+
+#[cfg(windows)]
+#[test]
+fn watcher_restores_the_cli_fixture_after_launch_without_wait() {
+    let fixture = vfs_fixture();
+    let player_ini = fixture
+        .user_data
+        .join("documents/My Games/Skyrim Special Edition/Skyrim.ini");
+    let instance_ini = fixture
+        .ctx
+        .paths
+        .instance_dir(&fixture.instance_id)
+        .unwrap()
+        .join("user/Skyrim.ini");
+    let original = b"[General]\r\nsLanguage=ENGLISH\r\n";
+    let modded = b"[General]\r\nsLanguage=FRENCH\r\n";
+    for (path, bytes) in [
+        (&player_ini, original.as_slice()),
+        (&instance_ini, modded.as_slice()),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let output = run_fixture(
+        &fixture,
+        &[
+            "--json",
+            "games",
+            "instance",
+            "launch",
+            &fixture.instance_id,
+            "--deployment",
+            "links",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(assert_json_stdout(&output)["status"], "launched");
+    let log =
+        agora_core::game_instance::launch_log_path(&fixture.ctx, &fixture.instance_id).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap();
+        if text.contains("User-files watcher put back") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read(&player_ini).unwrap(), original);
+    assert_eq!(std::fs::read(&instance_ini).unwrap(), modded);
 }
 
 #[test]
