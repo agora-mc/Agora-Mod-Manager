@@ -8122,6 +8122,18 @@ fn registry_review_queries_read_the_seeded_registry() {
         .filter_map(|item| item["id"].as_str())
         .collect();
     assert_eq!(ids, vec!["flagged-mod"]);
+    // The table says which game each item is for, now that other games' entries can be listed.
+    let table = run_seeded(&data_dir, &["registry", "under-review"]);
+    assert!(table.status.success());
+    let table = String::from_utf8_lossy(&table.stdout);
+    let header = table.lines().next().unwrap_or_default();
+    assert!(header.contains("Game"), "{table}");
+    assert!(
+        table
+            .lines()
+            .any(|line| line.contains("flagged-mod") && line.contains("minecraft")),
+        "{table}"
+    );
 
     let reviews = json_of(&run_seeded(
         &data_dir,
