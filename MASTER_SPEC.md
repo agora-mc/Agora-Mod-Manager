@@ -2336,7 +2336,6 @@ D:/Agora/
 +-- web/                       # Static Next.js public directory (static export)
 +-- scripts/                   # verify_db.py, deploy_release_assets.py, refresh_loader_manifests.py
 +-- .github/                   # workflows (compile, release-desktop, web-build, e2e), ISSUE_TEMPLATE
-+-- .kilo/                     # Kilo agent config, commands, agent profiles, skills, MASTER_SPEC.md
 +-- AGENTS.md                  # Agent guide
 +-- README.md                  # Project overview + setup + release cutting
 +-- BACKLOG.md                 # Phase-by-phase task tracker
@@ -4023,7 +4022,7 @@ bind how Agora works.** That covers Nexus Mods and CurseForge today. It is not a
 (Nexus's registration is an email, not an agreement) but a principle: Agora stays decentralized and
 community-run, and does not make itself answerable to a commercial platform's API terms. Reconsider if
 players ask for it in numbers.
-What follows from it, measured on 2026-11-01 (research in `NEXUS-RESEARCH-2026-11-01.md`):
+What follows from it, measured on 2026-11-01:
 - An `nxm://` link is a hand-off, not a download URL. Turning it into a file needs an API call with a
   credential, and Nexus's API Acceptable Use Policy lists "using personal API keys for a public-facing
   application" as unacceptable (https://help.nexusmods.com/article/114-api-acceptable-use-policy).
@@ -4034,6 +4033,35 @@ What follows from it, measured on 2026-11-01 (research in `NEXUS-RESEARCH-2026-1
   download, and Agora takes the archive from there (Add an archive…, and an opt-in Downloads-folder
   watch that recognises mod archives by their contents, not their file names).
 - The game itself is never the reason: none of this depends on which game the mods are for.
+
+**Nexus facts, for a community plugin author or a future rethink** (researched 2026-11-01 from
+Nexus's help centre, API spec, OAuth guide and its own open-source Vortex; read-only, no key used):
+- **Personal API keys** are tolerated for testing and personal use only. A public app that ships one,
+  or asks users to paste theirs, is on the Acceptable Use Policy's unacceptable list
+  (https://help.nexusmods.com/article/114-api-acceptable-use-policy). Other projects have pulled
+  personal-key support for exactly this reason.
+- **Registration** is an email to Nexus (name, description, logo, source link, callback URI), not
+  an agreement. It leads to OAuth 2.0 with PKCE against `users.nexusmods.com`, with a loopback
+  callback for desktop apps. Nexus can decline it, and says all apps acting for a user will need
+  OAuth (https://modding.wiki/en/api/oauth2-guide). Vortex and MO2 already use OAuth.
+- **Free users cannot get a file from the API alone.** `download_link.json` needs the `key` and
+  `expires` from an `nxm://` link minted when the user clicks Download on the website, by design.
+  Premium users, and mods whose author enabled `directDownloadEnabled`, need no key. Vortex's
+  free-user flow: park the download, open the file page in the system browser, wait for the `nxm://`
+  link, then call the API before it expires (errors: 400 wrong key, 403 needs the site, 410 expired).
+- **Never:** store or proxy users' keys or tokens on a server; call the API without a user action
+  (such as background auto-downloads); automate the website (auto-clicks, skipping the countdown,
+  scraping; Terms of Service §11); mirror Nexus mod metadata into a public catalog (store ids and
+  hashes and link back); send a blank or borrowed `Application-Name`.
+- **Rate limits are per user and shared with all their tools,** and Nexus's own pages disagree
+  (2,500 a day per the API spec, 20,000 per the help centre). Read the `X-RL-*` response headers
+  rather than hard-coding a number. A chatty client can lock a user out of Vortex for the day.
+- **Useful calls:** v1 `mods/updated.json?period=1d|1w|1m` (one call per game for update checks),
+  `mods/md5_search/{md5}.json` (identify a file), and v2 GraphQL `fileHashes(md5s)` for bulk lookup
+  (v2 is still changing).
+- **Embedding nexusmods.com in a webview** is neither forbidden nor permitted in writing; it gains
+  nothing over the system browser and invites script injection, so it is not the path.
+- Nexus archive file names (name-modid-version-timestamp) are a hint, never identity.
 
 ### 26.8 The Curated Catalog for Other Games
 
@@ -5239,6 +5267,7 @@ Launch record, then verdict (crashed, failed to start, froze, stopped, normal, c
 - **Rule keys survive updates.** Skyrim rules match Address Library IDs, not raw addresses. Function names are not shipped: the name database has no licence.
 - **Minidumps:** error, modules and stack scan only. Full analysis isn't worth the cost.
 - **Learning locally.** Agora may rank a suspect higher if a past fix on this PC confirms it, but memory alone never accuses a mod.
+- **Removing a mod can damage a save** *(owner, 2026-11-10; built: `crash_engine::save_risk`)*. Users are told so in plain words wherever an answer suggests disabling, removing or bisecting. A pack declares, as data, which files make a mod a risk to an existing save (Creation Engine: plugins, compiled scripts, script-extender DLLs; safe: textures, meshes, sounds). A file the pack says nothing about is `unknown`, never `safe`. Risky mods are suggested only with a save backup, a new game or a copy of the world. Any experiment Agora runs snapshots the saves and the instance first and restores both afterwards. Evidence that needs no experiment comes first: pre-launch checks, crash history, and what changed since the last good launch.
 
 ### 30.5 How answers speak
 
@@ -5263,6 +5292,9 @@ The old tool is replaced by **comparison, not matching**: both run over real log
 - **Bar:** top-1 at least 55% and 10 points above Phostwood, top-3 at least 75%, plus false alarms and silence measured. 100 cases can prove only a 15-point lead; 10 points needs about 235.
 - **Expected** (a judgement, not a measurement): top-1 45-60%, top-3 65-80%. Roughly 20-30% of crashes can't be diagnosed from any log, so those go to bisect.
 - **Phostwood button:** a fallback, always started by the user, sending only the crash log and saying so. It goes away once our tool makes it unnecessary.
+- **The benchmark is a measuring stick, not the target** (owner): the goal is diagnosing as many crashes correctly as possible, including the ones that are not a mod's fault. The key grades the cause kind as well as the name.
+- **Dev and test sets stay apart.** Rules are written from the pack's `FACTS.md` and the dev set only: run, read the misses, adjust, rerun. The test set is scored only at milestones and nobody reads its misses. New labelled cases are split by the same deterministic rule, and rows already in the test set stay there.
+- **Report honestly:** correct, wrong, abstained and errored, never a bare hit rate. A confident wrong name is worse than "not sure", and the scoring keeps punishing it. How Phostwood's prose becomes a ranked list (the names in the order its report lists them) is fixed before anyone sees its test results.
 
 ### 30.9 Licences
 
@@ -5415,6 +5447,21 @@ A plugin script can run a WebAssembly module it ships, for work too slow or too 
 - **A plain list read never runs the sorter.** Core caches the last notes per list, keyed by the order, the active set, each item's file size and modification time, and the sorter's `dataVersion` from its status hook. A matching read returns the cached notes; otherwise it returns none and an out-of-date flag. The desktop shows the list at once and fetches the notes in the background through a separate call; a newer read ignores a stale result. Sort and Update refresh the cache.
 - **A list can have a plugin-provided sorter.** `rules.sorter` names a hook that returns a whole order plus notes. Core checks that the order is a permutation of the list, and keeps locked and always-loaded items where they are. `rules.sorter.update` optionally names a hook behind an update button (LOOT's masterlist). With that, `rules.loot` and libloot leave core.
 - **Vendored patches** to a third-party library carry a comment saying they might be worth offering upstream, and are not offered without the owner's say.
+
+### 30.14 How the crash doctor weighs evidence
+
+*(From the 2026-11-09 design, after the first end-to-end run. The consensus rules are built in `crash_engine::consensus`; the rest is guidance for anyone writing a pack.)*
+
+- **One analyze function.** A loose file and a live session go through the same pipeline; the session only adds the instance's resolver, engine facts and real inspectors. Anything a session can check that a loose file cannot comes out "could not check" on the loose file, so the two paths never disagree, they only differ in how much they know.
+- **Families are independent lines of evidence** (where it crashed, what it was touching, version mismatch, load-time problems, the machine, the save). Consensus rewards agreement *between* families, never repetition inside one: within a family the strongest signal wins. `very_likely` needs independent families agreeing with a clear lead, or one decisive family such as an inspector that checked a real file. One family alone tops out at `likely`.
+- **Some evidence only boosts.** What changed since the last good launch (`core.change`), and a fix confirmed on this PC, can raise an existing suspect but never create one.
+- **Roles do the demoting.** The game executable, system modules, the script extender and crash loggers are never accused just for appearing in the stack.
+- **Lessons for rule writers, measured on real logs:**
+  - Don't ship tables of mod versions: they rot. Where a file declares what it supports (an SKSE plugin declares its game versions inside the DLL), an inspector reads the declaration and compares it with the running game.
+  - Memory in use near the total is **not** evidence. The fullest dev logs (92-98% RAM) all had a mod as the confirmed cause. Only decisive signals (an out-of-memory exception, `std::bad_alloc`) produce a `memory` finding, and only those cap a mod accusation at `possible`.
+  - A crash in save-loading code names a subsystem, not a mod: it yields a `save` finding and a "test on a new game" step, never a mod on that evidence alone.
+  - About a fifth of real crashes have their cause nowhere in the log (wrong profile, a tool run badly). There the right answer is "not sure" plus bisect.
+- **The answer screen** is a variant of the Minecraft crash screen, never a new page. From the top: one sentence with the level in plain words and the main next step as a button; ranked suspects, each with the evidence that put it there; other findings grouped by cause kind, each naming its source plugin; "could not check" collapsed, each with its reason; then the second opinions ("Check a crash log" and the Phostwood button).
 
 ---
 
