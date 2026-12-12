@@ -9,6 +9,8 @@
   "source_identifier": "Monitor221hz/Pandora-Behaviour-Engine-Plus",
   "page_url": "https://github.com/Monitor221hz/Pandora-Behaviour-Engine-Plus/releases",
   "description": "Builds Skyrim's animation behaviour files for animation mods, in place of Nemesis. Run it from the instance's Tools after adding or removing animation mods.",
+  "base_categories": ["animation", "tools"],
+  "community_categories": ["behavior-engine", "patcher"],
   "game_compatibility": [
     {
       "stores": ["steam", "gog"],

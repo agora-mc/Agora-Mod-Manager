@@ -1,6 +1,15 @@
 {
   "schema_version": 1,
   "items": {
+    "address-library": {
+      "issue_number": 41
+    },
+    "community-shaders": {
+      "issue_number": 42
+    },
+    "controlify": {
+      "issue_number": 40
+    },
     "fabric-api": {
       "issue_number": 1
     },
@@ -12,6 +21,21 @@
     },
     "optimized-survival": {
       "issue_number": 6
+    },
+    "pandora": {
+      "issue_number": 43
+    },
+    "pgpatcher": {
+      "issue_number": 44
+    },
+    "skse": {
+      "issue_number": 45
+    },
+    "skyrim-together": {
+      "issue_number": 46
+    },
+    "skyui": {
+      "issue_number": 47
     },
     "sodium": {
       "issue_number": 4

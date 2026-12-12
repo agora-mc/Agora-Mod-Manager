@@ -10,6 +10,8 @@
   "provides_framework": "address-library",
   "page_url": "https://www.nexusmods.com/skyrimspecialedition/mods/32444",
   "description": "Version files that let SKSE plugins work across Skyrim versions.",
+  "base_categories": ["library", "framework"],
+  "community_categories": ["required-by-many", "skse-plugin"],
   "game_compatibility": [
     {
       "stores": ["steam", "gog"],

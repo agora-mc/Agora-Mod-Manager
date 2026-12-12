@@ -9,6 +9,8 @@
   "source_identifier": "community-shaders/skyrim-community-shaders",
   "page_url": "https://github.com/community-shaders/skyrim-community-shaders/releases",
   "description": "An open source shader framework with a growing set of graphics features.",
+  "base_categories": ["rendering", "graphics"],
+  "community_categories": ["visuals", "lighting", "skse-plugin"],
   "game_compatibility": [
     {
       "stores": ["steam", "gog"],

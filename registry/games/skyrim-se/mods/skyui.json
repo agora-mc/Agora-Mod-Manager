@@ -9,6 +9,8 @@
   "source_identifier": "https://www.nexusmods.com/skyrimspecialedition/mods/12604",
   "page_url": "https://www.nexusmods.com/skyrimspecialedition/mods/12604",
   "description": "A PC-friendly interface, including the Mod Configuration Menu that many mods use.",
+  "base_categories": ["interface", "utility"],
+  "community_categories": ["essentials", "menus", "mcm"],
   "game_compatibility": [
     {
       "stores": ["steam", "gog"],
