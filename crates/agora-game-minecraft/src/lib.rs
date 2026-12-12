@@ -44,6 +44,7 @@ pub mod loader_manifests;
 pub mod loader_service;
 pub mod loadout_service;
 pub mod lockfile;
+pub mod lockfile_service;
 pub mod log_share;
 pub mod maintenance;
 pub mod mcp_dispatcher;
