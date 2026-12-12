@@ -39,8 +39,6 @@ This file is the one instruction file for every coding agent, Claude Code includ
 | CLI, releases, support | [`docs/CLI.md`](docs/CLI.md), [`docs/RELEASING.md`](docs/RELEASING.md), [`docs/SUPPORT.md`](docs/SUPPORT.md) |
 | What is planned | `BACKLOG.md` |
 
-Kilo agent profiles, commands and skills live in `.kilo/`.
-
 ## Before calling work done
 
 Run the gates for what you touched. They are listed, with their gotchas, in
