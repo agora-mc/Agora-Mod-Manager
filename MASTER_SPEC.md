@@ -2154,7 +2154,7 @@ This section gives a concrete build order so a coding agent (or human developer)
 4. Instance deletion to OS trash.
 5. Pack export to `.mrpack` / custom JSON.
 6. Telemetry opt-in flow.
-7. Localization (i18n) framework.
+7. Localization (deferred until needed; see §18).
 
 ### MVP Definition (End of Phase 5)
 
@@ -2185,7 +2185,7 @@ This section is an honest disclosure of what the spec does not yet cover, what a
 
 - **No code signing requirements are defined in the spec.** Windows SmartScreen and macOS Gatekeeper will block unsigned binaries with scary warnings. The spec mentions this in the decisions log but does not specify the signing infrastructure (HSM? cert provider? cost budget?).
 
-- **No i18n/localization framework.** All UI text is English. Adding localization would require restructuring all strings into a resource bundle.
+- **English only, by decision (owner, 2026-12-11).** Localization will be added when it's needed. It is a big architectural and text rewrite rather than an add-on: core produces finished English sentences (errors, warnings, crash answers), so it would have to send message codes with details that the UI turns into sentences, and every UI string moves into resource files. An unverified translation of a security warning is a hazard of its own (§22). It gets its own section before any code. Plugin and crash-pack text already carries per-language maps (`{"en": ...}`), so community content won't need reworking. An earlier, never-enabled i18next scaffold was deleted.
 
 - **No accessibility (a11y) requirements.** WCAG compliance, screen reader support, and keyboard navigation are not specified.
 
@@ -2422,7 +2422,7 @@ Cross-referenced against section 17 phase definitions:
 | 7 (Dev Mode sandboxed builds) | Not started | Spec section 11. |
 | 8 (Web directory) | Done | Static Next.js, registry.db fetched at CI build via scripts/fetch_registry_db.py (since deleted; the web build compiles the catalog itself), react-markdown with tightened sanitize schema, CSP header in 
 ext.config.js. |
-| 9 (Polish & Hardening) | Partial | Auto-update done, i18n engine present but ~99 percent of UI strings still hard-coded English (separate cleanup session), code signing not started, telemetry removed (E5), disk pre-check fixed (cross-platform now), atomic writes fixed for instance manifest (A8). |
+| 9 (Polish & Hardening) | Partial | Auto-update done, localization deferred until needed (§18), code signing not started, telemetry removed (E5), disk pre-check fixed (cross-platform now), atomic writes fixed for instance manifest (A8). |
 
 ### 19.12 Future Cleanup Backlog (low-priority)
 

@@ -331,12 +331,6 @@
   - **Spec:** §12
   - **Acceptance:** User is prompted once; saying no disables all telemetry.
 
-- [ ] **Localization (i18n)** (§17 Phase 9)
-  - **Short:** Extract all UI strings into a resource bundle; add language selector.
-  - **Detail:** Deferred post-v1. `desktop/src/i18n/index.ts` and the language selector are currently commented out.
-  - **Spec:** §17
-  - **Acceptance:** App renders in at least one non-English language.
-
 - [x] **Automated test suite** (§18.1)
   - **Short:** Add unit tests, integration tests, and end-to-end tests.
   - **Detail:** Rust workspace tests, compiler tests, script tests, desktop unit tests, and a Playwright browser suite all run in CI; `docs/RELEASING.md` names the workflows that must pass. (Counts are deliberately not recorded here — they went stale the moment they were written. Run the suites for the current numbers.) The browser suite covers instance creation through full launch/exit, install planning/execution, batch updates, Home/Browse context, settings, LKG snapshots/restore/diff, Crash Doctor, lockfile export/verify/repair/clone, recovery states, and request-race handling. Real Minecraft process/platform smoke checks and the packaged-release smoke test remain outside deterministic CI.
@@ -386,11 +380,11 @@
   - **Spec:** §12
   - **Acceptance:** Opt-in user's crash matrix data is compressed and submitted weekly.
 
-- [ ] **Localization (i18n)** (§17 Phase 9)
-  - **Short:** Extract all UI strings into a resource bundle; add language selector.
-  - **Detail:** Deferred post-v1. `desktop/src/i18n/index.ts` and the language selector are currently commented out.
-  - **Spec:** §17
-  - **Acceptance:** App renders in at least one non-English language.
+- [ ] **Localization: added when it's needed** (MASTER_SPEC §18). Agora is English-only, and the unused
+  i18n scaffold was deleted (2026-12-11). Doing it properly is a big architectural and text rewrite, not
+  string extraction: core sends finished English sentences, so it would have to send message codes the UI
+  translates, and every UI string would be rewritten into resource files. It gets its own spec section
+  before any code.
 
 ---
 
@@ -687,10 +681,3 @@ plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike 
   Skyrim SE package changed while staying 0.1.0, which only works because nothing is published yet.
   Before release, every content change needs a new version, so installed copies see an update
   instead of being blocked by a hash mismatch.
-
-## Dependencies
-
-- [ ] **i18next 23 -> 26+ (Dependabot alert #95, medium).** `deepExtend` via `addResourceBundle` can corrupt
-  shared built-ins; Agora never calls `addResourceBundle`/`addResources` (checked 2026-12-10), so it is not
-  reachable today. Needs `react-i18next` 13 -> current too (its latest peer-requires i18next >= 27): a small
-  migration with a full desktop test run, not a lockfile bump.
