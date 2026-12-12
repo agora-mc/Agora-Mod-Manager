@@ -368,7 +368,14 @@
   - **The pack review should know what the health check knows about incompatibilities.** The planner evaluates declared "breaks" ranges like the health check (2026-12-04), but not the curated compatibility overrides (ManifestDeps, `known_conflicts`) or bridge mods (`compatibility_bridge_present`, e.g. the NeoForge Iris/Embeddium bridge), because it has no registry connection. A pack that ships Iris + Embeddium with the bridge shows as broken in the review while the pre-launch check stays silent.
   - **A catalog provider pack's later updates should follow the curator's pin.** After a `provider_pack` catalog entry is merged, the member records its provider as its source, so Update takes the provider's newest release rather than the version the curators reviewed. Record the catalog id and re-run the curator check (`install::resolve_catalog_provider_pack`) on update.
 
-- [ ] **Catalog `provides` field:** let a game catalog entry say which framework it provides, so the link from an unmet framework stops relying on the narrow id and name match in `framework_catalog_entry` (`crates/agora-core/src/catalog_install.rs`).
+- [ ] **Catalog `provides` field:** let a game catalog entry say which framework it provides, so the link from an unmet framework stops relying on the narrow id and name match in `framework_catalog_entry` (`crates/agora-core/src/catalog_install.rs`). The manifest field `provides_framework` exists now; the desktop listing (`CatalogEntryDto`) doesn't carry it yet, so the Skyrim mod page's "Needs" links use the same fallback.
+- [ ] **Follow-ups from Skyrim browse parity (2026-12-12, branch `feat/skyrim-browse-parity`):**
+  - **"What Install will do" can't say "verified" ahead of time.** The dry-run reply doesn't say whether the source publishes a checksum or a curator pin exists, so the box states the rule instead. Add that to the install reply DTO.
+  - **Grid (tile) view for other games' Browse.** Minecraft has list and tiles; Skyrim has the list only.
+  - **A visible checkbox for selecting cards, on both games.** Cards are `role=button` with buttons inside them (inherited from Minecraft's cards), which is awkward for screen readers and controllers.
+  - **Define how long governance events for a removed item are kept.** `governance_summary` and `governance_events` no longer reference `registry_items` (another game's entries live in `game_catalog_items`), so an event carried over for an id that has since left the catalog now reaches the event reader. Decide whether retired ids are deliberate history, and validate summaries against both catalog tables (Codex review, 2026-12-12). SQLite won't take a foreign key to a union view; a shared identity table would.
+  - **Other test temp folders named `<pid>-<counter>` can still be reused.** Fixed for the four `crates/agora/tests` helpers (a leftover folder handed one test another's instance, 1 in 8 runs). The same naming appears in test helpers of `agora-core` (`catalog_install.rs`, `content_store/rar.rs`, `instance_runtime.rs`), `agora-game-api/src/probe.rs` and `agora-plugin-host/src/wasm.rs`: check each, and claim the folder with `create_dir` rather than `create_dir_all`.
+  - **An entry with no vote issue or an immune one shows "x up · y down" as text on the mod page** (same as Minecraft's ModDetail); the vote box could show it greyed out with the reason instead.
 
 - [x] **Cross-cutting Pack Overrides: mrpack `overrides/` extraction + non-mod file round-trip**
    - **Short:** When importing or exporting `.mrpack` packs, honor Modrinth's `overrides/` (and `client-overrides/` / `server-overrides/`) directory convention and broaden the agora-pack JSON to round-trip non-mod files.
@@ -694,3 +701,31 @@ plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike 
   shared built-ins; Agora never calls `addResourceBundle`/`addResources` (checked 2026-12-10), so it is not
   reachable today. Needs `react-i18next` 13 -> current too (its latest peer-requires i18next >= 27): a small
   migration with a full desktop test run, not a lockfile bump.
+
+---
+
+## From the 0.9.9 blind UX test (2026-12-12)
+
+Full write-up: https://claude.ai/artifact/VPnype5HYrZpqXKJwCnLn1 (IDs S1, S2, W1 below match it).
+
+- [ ] **MO2 import fails on a mod folder that holds `fomod/`** (High, S2)
+  - A real MO2 setup stopped on `BodySlide and Outfit Studio` after all 84 GB had been stored: `archive contains a FOMOD installer (fomod/)`. No instance was created. The dry run did not warn. Reproduced twice.
+  - An MO2 mod folder is already installed output, so a leftover `fomod/` folder should be carried over or skipped, not treated as an installer.
+  - Accept: that setup imports unmodified; anything that would stop an import is reported by the dry run.
+- [ ] **Deployed Skyrim crashes when file paths pass 260 characters** (High, S1)
+  - The deployment folder (data folder + `bases\deployments\<instance id>\game`) pushed 808 animation files past the limit; the game died in `strcpy_s` while scanning `Data\Meshes`. A one-letter instance name fixed it.
+  - Accept: short deployment folder names, or a pre-launch check that refuses with the reason.
+- [ ] **`lockfile import` installs nothing and exits 0** (High, W1)
+  - Into a fresh instance it only lists the locked mods as `Removed`. Reproduced three times from the CLI.
+  - Accept: the instance matches the lockfile afterwards, or the command fails and says why.
+- [ ] **Real Skyrim user files stay swapped when no Agora process outlives the game** (High, B1)
+  - `Skyrim*.ini` and `Plugins.txt` stay as the instance's after the game closes if the desktop app was closed while playing (no warning on close), the CLI launched without `--wait` (even with the app open), or Agora was killed mid-launch. The next app start or CLI command restored them every time. Starting the game from Steam in between would use the modded load order.
+  - Accept: the files are restored when the game exits however it was launched (e.g. a small watcher that outlives the app), or the user is warned on close.
+- [ ] **Plugins from newly added content are not listed until a deploy** (Medium, B2)
+  - They cannot be reordered or disabled beforehand. Accept: they appear in the plugin list as soon as the content is added.
+- [ ] **A killed launch leaves the instance locked with a Minecraft message** (Low, B6)
+  - The next `games instance launch` says it cannot tell "whether Minecraft is running" for a Skyrim instance and points to `agora instance clear-launch` (which works).
+  - Accept: the message names the right game, and a launch record with no live process is cleared automatically.
+- [ ] **A portable Agora folder cannot simply be deleted** (Low, B7)
+  - Stored content files carry a "deny delete" permission for the current user, so deleting the folder stops with "Access is denied". `icacls <folder> /remove:d <user> /T` clears it.
+  - Accept: there is a supported way to remove Agora's data, or the docs say how.
