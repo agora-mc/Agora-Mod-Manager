@@ -1274,6 +1274,9 @@ pub struct PlannedMod {
     pub plugin_files: Vec<String>,
     /// Vortex's raw mod type id, when it records one.
     pub mod_type: Option<String>,
+    /// Files below a `fomod` folder, left out of `paths`: the installer's paperwork, which the game
+    /// never reads. A staging folder is already installed output.
+    pub installer_files: usize,
     /// The ordering rules this mod states. Only `before` and `after` are used.
     #[serde(skip)]
     pub rules: Vec<VortexRule>,
@@ -1459,6 +1462,11 @@ fn plan_state(
             ));
         }
     }
+    let installer_files: usize = mods.iter().map(|m| m.installer_files).sum();
+    let installer_mods = mods.iter().filter(|m| m.installer_files > 0).count();
+    if installer_mods > 0 {
+        warnings.push(super::installer_files_note(installer_mods, installer_files));
+    }
     let enabled = mods.iter().filter(|m| m.enabled).count();
     // A game's staging folder is shared by every profile. Unless asked, only this profile's
     // enabled mods are imported; the disabled ones are named for --verbose and counted.
@@ -1502,7 +1510,20 @@ fn plan_state(
         ));
     }
 
-    let mounted = mounted_files(&definition, &mods);
+    let MountedFiles {
+        files: mounted,
+        refused,
+    } = mounted_files(&definition, &mods);
+    for (name, refusal) in refused {
+        match refusal {
+            super::ImportRefusal::Refused(reason) => {
+                return Err(ImportError::Other(format!(
+                    "could not place imported mod '{name}': {reason}"
+                )))
+            }
+            super::ImportRefusal::Unjudged(reason) => warnings.push(reason),
+        }
+    }
     let ManifestMatches {
         winners: manifest_winners,
         mut owners,
@@ -1752,8 +1773,8 @@ fn plan_mods(
                 }
             }
         }
-        let paths = match content_store::collect_folder_files(&path) {
-            Ok(files) => files,
+        let (paths, installer_files) = match content_store::collect_folder_files(&path) {
+            Ok(files) => super::leave_out_installer_folders(files),
             Err(error) => {
                 problems.push(Problem {
                     line: None,
@@ -1797,6 +1818,7 @@ fn plan_mods(
             provenance: provenance(entry),
             plugin_files: sized.plugin_files,
             mod_type: entry.mod_type.clone(),
+            installer_files,
             rules: entry.rules.clone(),
             paths,
         });
@@ -1928,41 +1950,47 @@ fn read_manifest(path: &Path, deploy_root: &Path) -> ManifestRead {
     }
 }
 
-/// Predict installed paths using the same declarative placement as import execution.
-fn mounted_files(
-    definition: &GameDefinition,
-    mods: &[PlannedMod],
-) -> HashMap<String, BTreeSet<String>> {
-    let layout = definition.content_layout.clone().unwrap_or_default();
-    mods.iter()
-        .filter_map(|item| {
-            let files: Vec<_> = item.paths.iter().map(|(path, _)| path.clone()).collect();
-            let decision = game_deploy::decide_placement_for_files(
-                &item.name,
-                &files,
-                &layout,
-                &definition.content_rules,
-                None,
-                None,
-            );
-            let (mount, source) = super::imported_mod_destination(definition, decision).ok()?;
-            let prefix = if source.is_empty() {
-                source
-            } else {
-                format!("{source}/")
+/// The files each imported mod is expected to deploy, and the mods placement refuses.
+struct MountedFiles {
+    files: HashMap<String, BTreeSet<String>>,
+    refused: Vec<(String, super::ImportRefusal)>,
+}
+
+/// Predict installed paths using the same declarative placement as import execution, and name every
+/// mod that placement refuses (the run stops at one, so the plan must say so before it copies).
+fn mounted_files(definition: &GameDefinition, mods: &[PlannedMod]) -> MountedFiles {
+    let mut mounted = HashMap::new();
+    let mut refused = Vec::new();
+    for item in mods {
+        let (mount, source) =
+            match super::imported_mod_placement(definition, &item.name, &item.paths) {
+                Ok(destination) => destination,
+                Err(refusal) => {
+                    refused.push((item.name.clone(), refusal));
+                    continue;
+                }
             };
-            let prefix = fold_path_case(&prefix);
-            let mounted = files
-                .iter()
-                .filter_map(|path| {
-                    let path = fold_path_case(path.as_str());
-                    path.strip_prefix(&prefix)
-                        .map(|rel| fold_path_case(&join_target(Some(&mount), rel)))
-                })
-                .collect();
-            Some((item.mod_id.clone(), mounted))
-        })
-        .collect()
+        let prefix = if source.is_empty() {
+            source
+        } else {
+            format!("{source}/")
+        };
+        let prefix = fold_path_case(&prefix);
+        let files = item
+            .paths
+            .iter()
+            .filter_map(|(path, _)| {
+                let path = fold_path_case(path.as_str());
+                path.strip_prefix(&prefix)
+                    .map(|rel| fold_path_case(&join_target(Some(&mount), rel)))
+            })
+            .collect();
+        mounted.insert(item.mod_id.clone(), files);
+    }
+    MountedFiles {
+        files: mounted,
+        refused,
+    }
 }
 
 struct ManifestWinner {
