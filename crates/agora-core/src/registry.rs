@@ -870,30 +870,95 @@ pub fn get_game_item(conn: &Connection, item_id: &str) -> LauncherResult<Option<
         .next())
 }
 
+/// Positions in [`game_item_projection`]'s select list. They are fixed: the
+/// projection gives every column a slot, whether the database has it or not.
+const GAME_ITEM_PROVIDES: usize = 10;
+const GAME_ITEM_DESCRIPTION: usize = 11;
+const GAME_ITEM_STATUS: usize = 15;
+const GAME_ITEM_DATE_ADDED: usize = 16;
+const GAME_ITEM_UPVOTES: usize = 17;
+const GAME_ITEM_IS_IMMUNE: usize = 20;
+const GAME_ITEM_CURATOR_NOTE: usize = 21;
+const GAME_ITEM_CATEGORIES: usize = 22;
+const GAME_ITEM_VOTE_ISSUE: usize = 23;
+
+/// The `game_catalog_items` columns a reader decodes, in a fixed order.
+///
+/// The column count and order never depend on what the database has. A column
+/// added after a catalog was compiled is selected as a SQL default in its place
+/// (`0`, `NULL`, `'[]'`), so [`row_to_game_item`] reads the same indexes from an
+/// old catalog and a new one. Without that, an older catalog fails to list at
+/// all — the decoder would ask for a column index the query never selected.
+fn game_item_projection(conn: &Connection, issue_column: &str) -> LauncherResult<String> {
+    let has_provides = has_column(conn, "game_catalog_items", "provides_framework")?;
+    let provides = if has_provides {
+        "provides_framework"
+    } else {
+        "NULL AS provides_framework"
+    };
+    // Votes, immunity, the curator note and categories arrived in one compile.
+    let has_votes = has_column(conn, "game_catalog_items", "upvotes")?;
+    let votes = if has_votes {
+        "upvotes, downvotes, net_score, is_immune, curator_note, categories_json"
+    } else {
+        "0 AS upvotes, 0 AS downvotes, 0 AS net_score, 0 AS is_immune, \
+         NULL AS curator_note, '[]' AS categories_json"
+    };
+    Ok(format!(
+        "id, game, name, author, content_type, download_strategy,
+         source_identifier, sha256, download_sources_json, game_compatibility_json,
+         {provides}, description, license_id, page_url, icon_url, status, date_added,
+         {votes}, {issue_column}"
+    ))
+}
+
+/// One row of [`game_item_projection`], with the JSON columns still to parse.
+fn row_to_game_item(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(GameCatalogItem, String, String, Option<String>)> {
+    Ok((
+        GameCatalogItem {
+            id: row.get(0)?,
+            game: row.get(1)?,
+            name: row.get(2)?,
+            author: row.get(3)?,
+            content_type: row.get(4)?,
+            download_strategy: row.get(5)?,
+            source_identifier: row.get(6)?,
+            sha256: row.get(7)?,
+            download_sources: Vec::new(),
+            game_compatibility: Vec::new(),
+            provides_framework: row.get(GAME_ITEM_PROVIDES)?,
+            description: row.get(GAME_ITEM_DESCRIPTION)?,
+            license_id: row.get(GAME_ITEM_DESCRIPTION + 1)?,
+            page_url: row.get(GAME_ITEM_DESCRIPTION + 2)?,
+            icon_url: row.get(GAME_ITEM_DESCRIPTION + 3)?,
+            status: row.get(GAME_ITEM_STATUS)?,
+            date_added: row.get(GAME_ITEM_DATE_ADDED)?,
+            upvotes: row.get(GAME_ITEM_UPVOTES)?,
+            downvotes: row.get(GAME_ITEM_UPVOTES + 1)?,
+            net_score: row.get(GAME_ITEM_UPVOTES + 2)?,
+            is_immune: row.get(GAME_ITEM_IS_IMMUNE)?,
+            curator_note: row.get(GAME_ITEM_CURATOR_NOTE)?,
+            categories: Vec::new(),
+            // Issue #0 is what the compiler writes for an entry no vote issue is
+            // mapped to; it is no issue, and no vote command can use it.
+            vote_issue_number: row
+                .get::<_, Option<i64>>(GAME_ITEM_VOTE_ISSUE)?
+                .filter(|number| *number > 0),
+        },
+        row.get::<_, String>(8)?,
+        row.get::<_, String>(9)?,
+        row.get::<_, Option<String>>(GAME_ITEM_CATEGORIES)?,
+    ))
+}
+
 /// The catalog entries whose `filter` (a `WHERE` clause over one `?1` parameter) matches `param`.
 fn query_game_items(
     conn: &Connection,
     filter: &str,
     param: &str,
 ) -> LauncherResult<Vec<GameCatalogItem>> {
-    // A registry compiled before `provides_framework` existed is still readable:
-    // the column is optional data, and the name/id fallback still finds entries.
-    let has_provides = has_column(conn, "game_catalog_items", "provides_framework")?;
-    let provides_column = if has_provides {
-        "provides_framework, "
-    } else {
-        ""
-    };
-    // Votes, immunity, the curator note and categories arrive together in one
-    // compile, so the first of them stands for all: a registry compiled before
-    // them lists its entries with no votes and no categories rather than
-    // failing to list them at all.
-    let has_votes = has_column(conn, "game_catalog_items", "upvotes")?;
-    let vote_columns = if has_votes {
-        ", upvotes, downvotes, net_score, is_immune, curator_note, categories_json"
-    } else {
-        ""
-    };
     // A registry from schema 6 or earlier has no `governance_summary` at all, and
     // a LEFT JOIN onto a missing table fails the whole query.
     let has_summary = table_exists(conn, "governance_summary")?;
@@ -901,85 +966,22 @@ fn query_game_items(
         (
             "game_catalog_items LEFT JOIN governance_summary \
              ON governance_summary.item_id = game_catalog_items.id",
-            ", governance_summary.vote_issue_number",
+            "governance_summary.vote_issue_number",
         )
     } else {
-        ("game_catalog_items", "")
+        ("game_catalog_items", "NULL AS vote_issue_number")
     };
+    let projection = game_item_projection(conn, issue_column)?;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id, game, name, author, content_type, download_strategy,
-                    source_identifier, sha256, download_sources_json,
-                    game_compatibility_json, {provides_column}description, license_id,
-                    page_url, icon_url, status, date_added{vote_columns}{issue_column}
-             FROM {from} WHERE {filter} ORDER BY name ASC, id ASC"
+            "SELECT {projection} FROM {from} WHERE {filter} ORDER BY name ASC, id ASC"
         ))
         .map_err(|e| LauncherError::Generic {
             code: "ERR_INVALID_QUERY".to_string(),
             message: e.to_string(),
         })?;
-    let description_index = if has_provides { 11 } else { 10 };
-    // These trail `date_added`, in the order the select list adds them.
-    let votes_index = description_index + 6;
-    let issue_index = votes_index + 6;
     let rows = stmt
-        .query_map([param], |row| {
-            Ok((
-                GameCatalogItem {
-                    id: row.get(0)?,
-                    game: row.get(1)?,
-                    name: row.get(2)?,
-                    author: row.get(3)?,
-                    content_type: row.get(4)?,
-                    download_strategy: row.get(5)?,
-                    source_identifier: row.get(6)?,
-                    sha256: row.get(7)?,
-                    download_sources: Vec::new(),
-                    game_compatibility: Vec::new(),
-                    provides_framework: if has_provides { row.get(10)? } else { None },
-                    description: row.get(description_index)?,
-                    license_id: row.get(description_index + 1)?,
-                    page_url: row.get(description_index + 2)?,
-                    icon_url: row.get(description_index + 3)?,
-                    status: row.get(description_index + 4)?,
-                    date_added: row.get(description_index + 5)?,
-                    upvotes: if has_votes { row.get(votes_index)? } else { 0 },
-                    downvotes: if has_votes {
-                        row.get(votes_index + 1)?
-                    } else {
-                        0
-                    },
-                    net_score: if has_votes {
-                        row.get(votes_index + 2)?
-                    } else {
-                        0
-                    },
-                    is_immune: if has_votes {
-                        row.get(votes_index + 3)?
-                    } else {
-                        false
-                    },
-                    curator_note: if has_votes {
-                        row.get(votes_index + 4)?
-                    } else {
-                        None
-                    },
-                    categories: Vec::new(),
-                    vote_issue_number: if has_summary {
-                        row.get(issue_index)?
-                    } else {
-                        None
-                    },
-                },
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
-                if has_votes {
-                    row.get::<_, Option<String>>(votes_index + 5)?
-                } else {
-                    None
-                },
-            ))
-        })
+        .query_map([param], row_to_game_item)
         .map_err(|e| LauncherError::Generic {
             code: "ERR_INVALID_QUERY".to_string(),
             message: e.to_string(),
@@ -1670,10 +1672,17 @@ pub struct UnderReviewItem {
     pub content_type: String,
     pub icon_url: Option<String>,
     pub net_score: i64,
+    /// The game it is for; `None` for a Minecraft item, whose catalog is
+    /// `registry_items` itself (MASTER_SPEC §26.8).
+    pub game: Option<String>,
 }
 
-/// List registry items whose status is `under_review`, ordered by net_score
-/// ascending (lowest scores first for triage).
+/// List the catalog items whose status is `under_review`, Minecraft's and every
+/// other game's, ordered by net_score ascending (lowest scores first for triage).
+///
+/// The compiler marks one of another game's entries under review the same way it
+/// marks a Minecraft item, so the triage list has to show both; a catalog
+/// compiled before other games' entries could be marked lists only Minecraft's.
 pub fn list_under_review_items(conn: &Connection) -> LauncherResult<Vec<UnderReviewItem>> {
     let mut stmt = conn
         .prepare(
@@ -1694,6 +1703,58 @@ pub fn list_under_review_items(conn: &Connection) -> LauncherResult<Vec<UnderRev
                 content_type: row.get(2)?,
                 icon_url: row.get(3)?,
                 net_score: row.get(4)?,
+                game: None,
+            })
+        })
+        .map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?);
+    }
+    if has_game_catalog(conn)? {
+        out.extend(under_review_game_items(conn)?);
+    }
+    // One list for triage, lowest score first. A stable sort keeps each table's
+    // own order among equal scores.
+    out.sort_by_key(|item| item.net_score);
+    Ok(out)
+}
+
+/// The other games' entries whose status is `under_review`.
+fn under_review_game_items(conn: &Connection) -> LauncherResult<Vec<UnderReviewItem>> {
+    // The same fixed projection as the listing: an old catalog has no
+    // `net_score`, and its entries still show up with nothing scored yet.
+    let net_score = if has_column(conn, "game_catalog_items", "net_score")? {
+        "net_score"
+    } else {
+        "0 AS net_score"
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT id, name, content_type, icon_url, {net_score}, game \
+             FROM game_catalog_items WHERE status = 'under_review'"
+        ))
+        .map_err(|e| LauncherError::Generic {
+            code: "ERR_INVALID_QUERY".to_string(),
+            message: e.to_string(),
+        })?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(UnderReviewItem {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                content_type: row.get(2)?,
+                icon_url: row.get(3)?,
+                net_score: row.get(4)?,
+                game: row.get(5)?,
             })
         })
         .map_err(|e| LauncherError::Generic {
@@ -4776,17 +4837,154 @@ mod game_catalog_tests {
 
     /// A registry compiled before votes were written for other games still lists
     /// its entries: nothing is a vote, a protection, a note or a category.
+    /// A catalog compiled before votes, categories and curator notes were written
+    /// for other games: no vote columns, and a `governance_summary` that still
+    /// carries its foreign key to Minecraft's table. `provides_framework` arrived
+    /// in a compile of its own, so it is asked for both ways.
+    fn old_registry(with_provides: bool) -> Connection {
+        let conn = registry_with_catalog(false);
+        let provides = if with_provides {
+            "provides_framework TEXT,"
+        } else {
+            ""
+        };
+        conn.execute_batch(&format!(
+            "CREATE TABLE game_catalog_items (
+                id TEXT PRIMARY KEY, game TEXT NOT NULL, name TEXT NOT NULL,
+                author TEXT, content_type TEXT NOT NULL, download_strategy TEXT NOT NULL,
+                source_identifier TEXT NOT NULL, sha256 TEXT NOT NULL,
+                download_sources_json TEXT NOT NULL DEFAULT '[]',
+                game_compatibility_json TEXT NOT NULL, {provides}
+                description TEXT, license_id TEXT, page_url TEXT, icon_url TEXT,
+                status TEXT NOT NULL DEFAULT 'active', date_added TEXT
+            );
+            CREATE TABLE governance_summary (
+                item_id TEXT PRIMARY KEY, vote_issue_number INTEGER, vote_issue_url TEXT,
+                raw_upvotes INTEGER NOT NULL DEFAULT 0,
+                raw_downvotes INTEGER NOT NULL DEFAULT 0,
+                counted_upvotes INTEGER NOT NULL DEFAULT 0,
+                counted_downvotes INTEGER NOT NULL DEFAULT 0,
+                quarantined_upvotes INTEGER NOT NULL DEFAULT 0,
+                quarantined_downvotes INTEGER NOT NULL DEFAULT 0,
+                conflicted_users INTEGER NOT NULL DEFAULT 0, status_reason TEXT,
+                compiled_at TEXT NOT NULL,
+                FOREIGN KEY (item_id) REFERENCES registry_items(id)
+            );"
+        ))
+        .unwrap();
+        conn
+    }
+
+    /// An old catalog still lists its entries: the projection selects a default
+    /// in place of every column the database lacks, so the decoder's indexes are
+    /// the same on any catalog. Its `governance_summary` has no row for a game
+    /// entry — before this table's foreign key went, it could not — so the entry
+    /// simply has no vote issue.
     #[test]
     fn an_old_registry_lists_its_entries_with_no_votes_or_categories() {
-        let conn = seeded();
+        for with_provides in [false, true] {
+            let conn = old_registry(with_provides);
+            insert_other(&conn, "skyui", "skyrim-se", SKYRIM_COMPAT);
+
+            let items = list_game_items(&conn, "skyrim-se").unwrap();
+            assert_eq!(items.len(), 1, "provides_framework: {with_provides}");
+            let entry = &items[0];
+            assert_eq!((entry.upvotes, entry.downvotes, entry.net_score), (0, 0, 0));
+            assert!(!entry.is_immune);
+            assert_eq!(entry.curator_note, None);
+            assert!(entry.categories.is_empty());
+            assert_eq!(entry.provides_framework, None);
+            assert_eq!(entry.vote_issue_number, None);
+        }
+    }
+
+    /// The install by id (`get_game_item`, which `get_game_item_for_install`
+    /// reads through) decodes the same projection and must work on an old
+    /// catalog too.
+    #[test]
+    fn an_old_registry_looks_up_an_entry_by_id_for_an_install() {
+        for with_provides in [false, true] {
+            let conn = old_registry(with_provides);
+            insert_other(&conn, "skyui", "skyrim-se", SKYRIM_COMPAT);
+
+            let entry = get_game_item(&conn, "skyui")
+                .unwrap()
+                .expect("the entry is there");
+            assert_eq!(entry.id, "skyui");
+            assert_eq!((entry.upvotes, entry.categories.len()), (0, 0));
+            assert_eq!(entry.vote_issue_number, None);
+            assert!(
+                get_game_item(&conn, "no-such-entry").unwrap().is_none(),
+                "a missing id is 'no entry', not a failed read"
+            );
+        }
+    }
+
+    /// The compiler writes `0` for an entry `vote_issues.json` does not map to.
+    /// That is no issue, not issue #0, which no vote command can use.
+    #[test]
+    fn a_zero_vote_issue_is_no_vote_issue() {
+        let conn = registry_with_votes(true);
+        for (id, issue) in [
+            ("unmapped", Some(0)),
+            ("negative", Some(-3)),
+            ("mapped", Some(47)),
+            ("null", None),
+        ] {
+            insert_voted(&conn, id, 0, 0, 0, 0, None, "[]");
+            insert_summary(&conn, id, issue);
+        }
+
         let items = list_game_items(&conn, "skyrim-se").unwrap();
-        assert_eq!(items.len(), 2);
-        let entry = &items[0];
-        assert_eq!((entry.upvotes, entry.downvotes, entry.net_score), (0, 0, 0));
-        assert!(!entry.is_immune);
-        assert_eq!(entry.curator_note, None);
-        assert!(entry.categories.is_empty());
-        assert_eq!(entry.vote_issue_number, None);
+        let issue = |id: &str| {
+            items
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap()
+                .vote_issue_number
+        };
+        assert_eq!(issue("unmapped"), None);
+        assert_eq!(issue("negative"), None);
+        assert_eq!(issue("null"), None);
+        assert_eq!(issue("mapped"), Some(47));
+    }
+
+    /// The compiler can mark an entry of another game `under_review`, so the list
+    /// the desktop's Under review tab shows has to carry it, with the game it is
+    /// for. Minecraft's own entries stay, and say no game: the list is theirs
+    /// unless an entry names another.
+    #[test]
+    fn the_under_review_list_includes_other_games_entries() {
+        let conn = registry_with_votes(true);
+        insert_minecraft(&conn, "sodium", 9);
+        insert_minecraft(&conn, "quiet-mod", 3);
+        insert_voted(&conn, "skyui", 0, 5, -5, 0, None, "[]");
+        conn.execute(
+            "UPDATE registry_items SET status = 'under_review' WHERE id = 'sodium'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE game_catalog_items SET status = 'under_review' WHERE id = 'skyui'",
+            [],
+        )
+        .unwrap();
+
+        let items = list_under_review_items(&conn).unwrap();
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["skyui", "sodium"], "lowest score first");
+        let skyrim = &items[0];
+        assert_eq!(skyrim.name, "skyui");
+        assert_eq!(skyrim.content_type, "mod");
+        assert_eq!(skyrim.net_score, -5);
+        // The game id is checked through the wire shape, which is what the
+        // desktop parses: `None` for a Minecraft item.
+        let wire: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| serde_json::to_value(item).unwrap())
+            .collect();
+        assert_eq!(wire[0]["game"], serde_json::json!("skyrim-se"));
+        assert_eq!(wire[1]["game"], serde_json::Value::Null);
     }
 
     #[test]

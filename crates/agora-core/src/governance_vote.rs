@@ -479,6 +479,62 @@ mod tests {
         (dir, ctx)
     }
 
+    /// A catalog compiled before votes were written for other games: an entry
+    /// presents no vote issue there (the summary table's foreign key kept game
+    /// entries out of it), and voting must say that rather than fail the read.
+    const OLD_VOTING_CATALOG: &str = r#"
+        CREATE TABLE registry_items (
+            id TEXT PRIMARY KEY, name TEXT, content_type TEXT,
+            download_strategy TEXT, source_identifier TEXT, sha256 TEXT,
+            upvotes INTEGER, downvotes INTEGER, net_score INTEGER,
+            velocity REAL, status TEXT, is_immune INTEGER,
+            immunity_reason TEXT, allow_comments INTEGER, icon_url TEXT,
+            gallery_urls_json TEXT, date_added TEXT, compatible_versions_json TEXT,
+            description TEXT, body_markdown TEXT, page_url TEXT, license_id TEXT,
+            source_updated_at TEXT, modrinth_id TEXT, download_sources_json TEXT
+        );
+        CREATE TABLE game_catalog_items (
+            id TEXT PRIMARY KEY, game TEXT NOT NULL, name TEXT NOT NULL,
+            author TEXT, content_type TEXT NOT NULL, download_strategy TEXT NOT NULL,
+            source_identifier TEXT NOT NULL, sha256 TEXT NOT NULL,
+            download_sources_json TEXT NOT NULL DEFAULT '[]',
+            game_compatibility_json TEXT NOT NULL, description TEXT,
+            license_id TEXT, page_url TEXT, icon_url TEXT,
+            status TEXT NOT NULL DEFAULT 'active', date_added TEXT
+        );
+        CREATE TABLE governance_summary (
+            item_id TEXT PRIMARY KEY, vote_issue_number INTEGER, vote_issue_url TEXT,
+            raw_upvotes INTEGER NOT NULL DEFAULT 0, raw_downvotes INTEGER NOT NULL DEFAULT 0,
+            counted_upvotes INTEGER NOT NULL DEFAULT 0,
+            counted_downvotes INTEGER NOT NULL DEFAULT 0,
+            quarantined_upvotes INTEGER NOT NULL DEFAULT 0,
+            quarantined_downvotes INTEGER NOT NULL DEFAULT 0,
+            conflicted_users INTEGER NOT NULL DEFAULT 0, status_reason TEXT,
+            compiled_at TEXT NOT NULL,
+            FOREIGN KEY (item_id) REFERENCES registry_items(id)
+        );
+        INSERT INTO registry_items (id, name, content_type, download_strategy,
+            source_identifier, upvotes, downvotes, net_score, velocity, status,
+            is_immune, allow_comments, compatible_versions_json, download_sources_json)
+        VALUES ('sodium', 'Sodium', 'mod', 'github_release', 'owner/repo',
+            0, 0, 0, 0.0, 'active', 0, 1, '[]', '[]');
+        INSERT INTO game_catalog_items (id, game, name, content_type, download_strategy,
+            source_identifier, sha256, game_compatibility_json)
+        VALUES ('skyui', 'skyrim-se', 'SkyUI', 'mod', 'manual_link',
+            'https://example.invalid/skyui', 'b', '[]');
+        INSERT INTO governance_summary (item_id, vote_issue_number, compiled_at)
+        VALUES ('sodium', 4, '2026-01-01T00:00:00+00:00');
+    "#;
+
+    fn old_catalog_ctx() -> (tempfile::TempDir, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("registry.db")).unwrap();
+        conn.execute_batch(OLD_VOTING_CATALOG).unwrap();
+        drop(conn);
+        let ctx = Ctx::for_testing(dir.path().to_owned());
+        (dir, ctx)
+    }
+
     fn error_code(result: LauncherResult<VoteTarget>) -> String {
         match result {
             Err(LauncherError::Generic { code, .. }) => code,
@@ -527,6 +583,20 @@ mod tests {
             error_code(resolve_vote_target(ctx, "no-such-entry")),
             "ERR_GOVERNANCE_ITEM_NOT_FOUND"
         );
+    }
+
+    /// A catalog compiled before votes were written for other games still
+    /// answers a vote lookup: an entry there has no issue, which is the answer,
+    /// not a failed read. Minecraft's own item is unchanged.
+    #[test]
+    fn an_old_catalog_says_no_vote_issue_rather_than_failing_the_read() {
+        let (_dir, ctx) = old_catalog_ctx();
+        assert_eq!(
+            error_code(resolve_vote_target(ctx.clone(), "skyui")),
+            "ERR_GOVERNANCE_NO_VOTE_ISSUE"
+        );
+        let minecraft = resolve_vote_target(ctx, "sodium").expect("Minecraft still votes");
+        assert_eq!(minecraft.issue_number, 4);
     }
 
     fn snapshot(upvote: bool, downvote: bool) -> VoteSnapshot {

@@ -3996,10 +3996,17 @@ def compile_registry(
     for path, item in game_items:
         check_game_scope(path, item, game_declarations)
 
-    # Item ids are global across games: one id, one entry.
+    # Item ids are global across games: one id, one entry. They are lowercase
+    # slugs (REGISTRY_CURATION_REFERENCE.md), and governance folds them to
+    # lowercase, so `Sodium` would share its votes with `sodium`.
     seen_ids: dict[str, Path] = {}
     for path, item in all_items + game_items:
         item_id = str(item.get("id", ""))
+        if item_id != item_id.lower():
+            raise SystemExit(
+                f"{path}: id {item_id!r} is not lowercase; a catalog id is a "
+                f"lowercase slug ({item_id.lower()!r})"
+            )
         if item_id in seen_ids:
             raise SystemExit(f"Duplicate catalog id {item_id!r}: {seen_ids[item_id]} and {path}")
         seen_ids[item_id] = path

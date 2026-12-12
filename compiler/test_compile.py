@@ -1660,6 +1660,21 @@ class OtherGameEntryTests(unittest.TestCase):
         message = self.assertRefused("Duplicate catalog id 'shared-id'", "shared-id.json")
         self.assertEqual(message.count("shared-id.json"), 2)
 
+    def test_an_id_that_is_not_lowercase_is_refused(self):
+        """Governance folds ids to lowercase, so Minecraft's `sodium` and a
+        Skyrim `Sodium` would share votes. A catalog id is a lowercase slug
+        (REGISTRY_CURATION_REFERENCE.md), and the refusal names the file."""
+        for entry, where in (
+            (_minecraft_direct_entry("Sodium"), "mods/Sodium.json"),
+            (_skyrim_manual_entry("SkyUI"), "games/skyrim-se/mods/SkyUI.json"),
+        ):
+            with self.subTest(item_id=entry["id"]):
+                self.reset_registry()
+                self.write(where, entry)
+                self.assertRefused(
+                    where.rsplit("/", 1)[-1], repr(entry["id"]), "lowercase"
+                )
+
 
 class ManualLinkEntryTests(OtherGameEntryTests):
     """Entries whose file the player downloads themselves. Minecraft keeps its
@@ -2013,6 +2028,27 @@ class OtherGameGovernanceTests(unittest.TestCase):
         self.assertEqual(sodium["upvotes"], 1)
         self.assertEqual(sodium["status"], "active")
         self.assertEqual(summaries["sodium"]["vote_issue_number"], 4)
+
+    def test_an_entry_no_vote_issue_is_mapped_to_carries_issue_zero(self):
+        """The compiler writes 0 for an entry `vote_issues.json` does not map
+        to, and core reads that as no issue at all. Pinned here because it is
+        the input to that normalization."""
+        (self.registry / "governance" / "vote_issues.json").write_text(
+            json.dumps(
+                {"schema_version": 1, "items": {"sodium": {"issue_number": 4}}}
+            ),
+            encoding="utf-8",
+        )
+        self.write("mods/sodium.json", _minecraft_direct_entry("sodium"))
+        self.write("games/skyrim-se/mods/skyui.json", _skyrim_manual_entry("skyui"))
+        out = self.compile()
+
+        self.assertEqual(
+            self.rows(out, "governance_summary")["skyui"]["vote_issue_number"], 0
+        )
+        skyui = self.rows(out, "game_catalog_items")["skyui"]
+        self.assertEqual(skyui["status"], "active")
+        self.assertEqual((skyui["upvotes"], skyui["downvotes"]), (0, 0))
 
 
 class RealSkyrimPackageEntryTests(unittest.TestCase):
