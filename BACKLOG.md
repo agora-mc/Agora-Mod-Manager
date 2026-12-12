@@ -687,3 +687,10 @@ plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike 
   Skyrim SE package changed while staying 0.1.0, which only works because nothing is published yet.
   Before release, every content change needs a new version, so installed copies see an update
   instead of being blocked by a hash mismatch.
+
+## Dependencies
+
+- [ ] **i18next 23 -> 26+ (Dependabot alert #95, medium).** `deepExtend` via `addResourceBundle` can corrupt
+  shared built-ins; Agora never calls `addResourceBundle`/`addResources` (checked 2026-12-10), so it is not
+  reachable today. Needs `react-i18next` 13 -> current too (its latest peer-requires i18next >= 27): a small
+  migration with a full desktop test run, not a lockfile bump.
