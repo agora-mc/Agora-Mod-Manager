@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { Check, ExternalLink } from 'lucide-react';
 import { cacheCatalogIcon } from '../../features/library/api';
 import { BrowseIcon } from './BrowseIcon';
-import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge, KitBadge } from './BrowseContextLabels';
+import { BrowseContextLabels, BrowseStats, BrowseVersions, BrowseVotes, CuratedBadge, KitBadge } from './BrowseContextLabels';
 import type { BrowseCardProps } from './types';
 import { sourceLabel } from './sourceLabel';
 import { downloadSourceLabel, downloadSourcesOf, openExternalUrl } from '../../lib/tauri';
@@ -77,6 +77,8 @@ export function BrowseListCard({ item, context, onSelectMod, selected = false, o
         </div>
         <aside className="browse-list-card__side">
           <BrowseStats item={item} />
+          {/* Once, here: at every width (unlike the stats line, which moves between columns). */}
+          <BrowseVotes item={item} />
           <div className="browse-list-card__actions">
             <BrowseContextLabels context={context} />
             <div className="browse-card-action-row">

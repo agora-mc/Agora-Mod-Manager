@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { Check, ExternalLink } from 'lucide-react';
 import { cacheCatalogIcon } from '../../features/library/api';
 import { BrowseHeroMedia } from './BrowseHeroMedia';
-import { BrowseContextLabels, BrowseStats, BrowseVersions, CuratedBadge, KitBadge } from './BrowseContextLabels';
+import { BrowseContextLabels, BrowseStats, BrowseVersions, BrowseVotes, CuratedBadge, KitBadge } from './BrowseContextLabels';
 import type { BrowseCardProps } from './types';
 import { sourceLabel } from './sourceLabel';
 import { openExternalUrl } from '../../lib/tauri';
@@ -56,6 +56,7 @@ export function BrowseTileCard({ item, context, onSelectMod, selected = false, o
           <p className="browse-tile-card__description browse-tile-card__description--empty">No description available.</p>
         )}
         <BrowseStats item={item} />
+        <BrowseVotes item={item} />
         <BrowseVersions item={item} />
         {item.categories.length > 0 && (
           <div className="browse-category-list">

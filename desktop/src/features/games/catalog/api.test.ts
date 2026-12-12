@@ -19,7 +19,27 @@ describe('listCatalogEntries', () => {
   it('accepts the listing the desktop command really sends (fixtures/catalog-listing.json, pinned by a Rust test)', async () => {
     const reply = fixture('catalog-listing.json');
     invokeMock.mockResolvedValueOnce(reply);
-    await expect(listCatalogEntries('skyrim-se')).resolves.toEqual(reply);
+    // Every field the command sends is kept; fields an older build leaves out get defaults.
+    await expect(listCatalogEntries('skyrim-se')).resolves.toMatchObject(reply as object);
+  });
+
+  it('fills in the vote, category and date fields when the reply leaves them out', async () => {
+    invokeMock.mockResolvedValueOnce({
+      entries: [{ id: 'skyui', name: 'SkyUI', compatibility: [], upvotes: 4, downvotes: 1, categories: [{ id: 'ui' }, 7] }],
+      instances: [],
+    });
+    const listing = await listCatalogEntries('skyrim-se');
+    expect(listing.entries[0]).toMatchObject({
+      upvotes: 4,
+      downvotes: 1,
+      netScore: 3,
+      isImmune: false,
+      voteIssueNumber: null,
+      curatorNote: null,
+      categories: [{ id: 'ui', community: false }],
+      dateAdded: null,
+      contentType: 'mod',
+    });
   });
 
   it('rejects a listing whose entries carry no compatibility list rather than showing them', async () => {

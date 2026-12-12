@@ -65,6 +65,11 @@ interface ManualDownloadDialogProps {
   installAnyway: boolean;
   /** Called after an install so the Library can reload. */
   onInstalled: () => void;
+  /**
+   * Where this dialog is in a run of several (a bulk install opens one per entry, in turn). The
+   * header says "2 of 3", and Cancel on any but the last says Skip, because closing opens the next.
+   */
+  queuePosition?: { index: number; total: number };
 }
 
 export function ManualDownloadDialog({
@@ -75,6 +80,7 @@ export function ManualDownloadDialog({
   instanceId,
   installAnyway,
   onInstalled,
+  queuePosition,
 }: ManualDownloadDialogProps) {
   const [step, setStep] = useState<Step>({ kind: 'choose' });
   // The look for the file in the Downloads folder, which "Open page" starts, and the file it found.
@@ -171,11 +177,17 @@ export function ManualDownloadDialog({
   };
 
   const busy = step.kind === 'installing';
+  const cancelLabel = queuePosition && queuePosition.index < queuePosition.total ? 'Skip' : 'Cancel';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent data-testid="manual-download-dialog">
         <DialogHeader>
+          {queuePosition && (
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground" data-testid="manual-queue-position">
+              {queuePosition.index} of {queuePosition.total} to download yourself
+            </p>
+          )}
           <DialogTitle>Download {entry.name} yourself</DialogTitle>
           <DialogDescription>
             {entry.name} is on {host}, which Agora doesn&apos;t download from. Open the page, download
@@ -266,7 +278,7 @@ export function ManualDownloadDialog({
           {step.kind === 'checksum' ? (
             <div className="ml-auto flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                Cancel
+                {cancelLabel}
               </Button>
               <Button
                 type="button"
@@ -279,7 +291,7 @@ export function ManualDownloadDialog({
           ) : step.kind === 'wrong-name' ? (
             <div className="ml-auto flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                Cancel
+                {cancelLabel}
               </Button>
               <Button
                 type="button"
@@ -306,7 +318,7 @@ export function ManualDownloadDialog({
           ) : (
             <div className="ml-auto flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
-                Cancel
+                {cancelLabel}
               </Button>
               <Button
                 type="button"

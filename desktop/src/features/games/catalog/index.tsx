@@ -1,57 +1,49 @@
 /**
  * Browse for a game other than Minecraft: Minecraft's Browse page (`pages/Browse.tsx`) with this
  * game's catalog in its results list. The same header, the same "for an instance" card, the same
- * search box and the same result cards (`components/browse/browse-cards.css`).
+ * search, sort and category chips, the same result cards (`components/browse/browse-cards.css`)
+ * with the same vote box, and the same selection bar for installing several at once.
  *
- * The results are the game's curated catalog. A game has no content sources (providers) yet, so
- * a game with no catalog entries says so and points to Settings, where plugins that add sources
- * are installed. Preview shows the file Agora would fetch and the checks it would make; Install
- * fetches, checks, stores and places it in the chosen instance. An archive with an installer
- * opens the FOMOD wizard (the content slice's component, imported from its folder).
+ * The results are the game's curated catalog, loaded whole, so sorting and filtering happen here
+ * (`browseControls.ts`). A game has no content sources (providers) yet, so a game with no catalog
+ * entries says so and points to Settings, where plugins that add sources are installed.
  *
- * A required framework that is unmet stops an install the way a missing dependency stops
- * Minecraft's (`components/InstallFlow.tsx`): Agora plans again, names what is unmet before anything
- * is written, and goes on only if the user presses "Install anyway".
+ * Install fetches, checks, stores and places an entry in the chosen instance (`useCatalogInstall`,
+ * shared with the mod page); an archive with an installer opens the FOMOD wizard. An entry on a
+ * page Agora does not download from opens the "download it yourself" dialog. View Details (or the
+ * card's title) opens the entry's own page, which also says what Install will do.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Boxes, Compass, ExternalLink, Library as LibraryGlyph, Puzzle, ShieldCheck } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { Boxes, Check, Compass, Download, ExternalLink, Library as LibraryGlyph, Puzzle } from 'lucide-react';
 import { EmptyState, PageHero, PageHeroAction } from '@/components/instance-kit';
 import { BrowseIcon } from '@/components/browse/BrowseIcon';
 import { CuratedBadge } from '@/components/browse/BrowseContextLabels';
+import { CategoryChips } from '@/components/browse/CategoryChips';
+import { VoteBox } from '@/components/governance/VoteBox';
 import '@/components/browse/browse-cards.css';
-import { formatBytes } from '@/components/installed-content/contentTableState';
 import { Switch } from '@/components/ui/switch';
 import { formatError, openExternalUrl } from '@/lib/tauri';
 import { openSettingsSection } from '@/lib/settingsSection';
-import { isGamesError } from '../shared/types';
-import { runtimeText } from '../instances/instanceIdentity';
-import { FomodWizard } from '../fomod';
+import { listCatalogEntries, type CatalogEntry, type CatalogListing } from './api';
 import {
-  COMPATIBILITY_REFUSAL,
-  COMPATIBILITY_WARNING,
-  installCatalogEntry,
-  listCatalogEntries,
-  type CatalogEntry,
-  type CatalogInstallReply,
-  type CatalogInstallRequest,
-  type CatalogListing,
-  type CatalogUnmetFramework,
-} from './api';
-import { hashOutcome } from './hashOutcome';
-import { ManualDownloadDialog, pageHost } from './ManualDownloadDialog';
-
-/** The core's code for a file that differs from the curator's pin or an earlier install. */
-const NEEDS_INSTALL_ANYWAY = 'ERR_HASH_CONFIRMATION_REQUIRED';
-
-/** The core's codes for a required framework that is unmet (`is_framework_refusal`). */
-const FRAMEWORK_REFUSALS: ReadonlySet<string> = new Set([
-  'ERR_CATALOG_FRAMEWORK_MISSING',
-  'ERR_CATALOG_FRAMEWORK_TOO_OLD',
-  'ERR_CATALOG_FRAMEWORK_UNDETECTABLE',
-  'ERR_CATALOG_UNKNOWN_FRAMEWORK',
-  'ERR_CATALOG_BAD_REQUIREMENT',
-]);
+  CATALOG_SORTS,
+  categoryChips,
+  categoryLabel,
+  fitsInstance,
+  inCategory,
+  loadSort,
+  matchesQuery,
+  saveSort,
+  sortEntries,
+  type CatalogSort,
+} from './browseControls';
+import { bylineText, fitsText, getLabel, requirementText, requirementsOf } from './catalogText';
+import { EntryOutcome } from './CatalogResult';
+import { initialInstallTarget, rememberInstallTarget, useInstanceRuntimes } from './installTarget';
+import { ManualDownloadDialog } from './ManualDownloadDialog';
+import { useBulkInstallQueue } from './useBulkInstallQueue';
+import { useCatalogInstall, type EntryState } from './useCatalogInstall';
 
 /**
  * The "Allow changed files" switch. What it does (agora-core `catalog_install`, `InstallRequest`):
@@ -72,22 +64,6 @@ type ListState =
   | { status: 'error'; message: string }
   | { status: 'loaded'; listing: CatalogListing };
 
-interface InstallOverrides {
-  anyway?: boolean;
-  allowMissingFrameworks?: boolean;
-  ignoreCompatibility?: boolean;
-}
-
-type EntryState =
-  | { status: 'busy'; dryRun: boolean }
-  | {
-      status: 'error';
-      message: string;
-      retry: 'changed-file' | 'compatibility' | null;
-      overrides: InstallOverrides;
-    }
-  | { status: 'done'; reply: CatalogInstallReply; overrides: InstallOverrides };
-
 /** Scroll to a card and put focus on it: the link from a mod to the framework it needs. */
 interface RevealedEntry {
   id: string;
@@ -103,29 +79,32 @@ interface GameBrowsePageProps {
   onOpenLibrary?: () => void;
   /** Open this game's My Instances, to make the first instance. */
   onOpenInstances?: () => void;
+  /** Open an entry's own page (View Details, or the card's title). */
+  onOpenEntry?: (entryId: string) => void;
 }
 
-/** True when an entry matches every word of the search, in its name, author or description. */
-function matches(entry: CatalogEntry, query: string): boolean {
-  const words = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return true;
-  const text = [entry.name, entry.author ?? '', entry.description ?? ''].join(' ').toLocaleLowerCase();
-  return words.every((word) => text.includes(word));
-}
-
-export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstances }: GameBrowsePageProps) {
+export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstances, onOpenEntry }: GameBrowsePageProps) {
   const [list, setList] = useState<ListState>({ status: 'loading' });
-  const [instanceId, setInstanceId] = useState('');
+  const [instanceId, setInstanceIdState] = useState('');
   const [installAnyway, setInstallAnyway] = useState(false);
-  // By instance and entry: what one instance has says nothing about another, so the warning and
-  // the "Install anyway" under it must not follow the "Install into" choice to a different one.
-  const [results, setResults] = useState<Record<string, EntryState>>({});
   const [revealed, setRevealed] = useState<RevealedEntry | null>(null);
   const [query, setQuery] = useState('');
-  // The manual_link entry whose "download it yourself" dialog is open.
+  const [sort, setSort] = useState<CatalogSort>(() => loadSort(gameId));
+  const [category, setCategory] = useState<string | null>(null);
+  const [fitsOnly, setFitsOnly] = useState(false);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  // The manual_link entry whose "download it yourself" dialog was opened from its card.
   const [manualEntry, setManualEntry] = useState<CatalogEntry | null>(null);
+  const runtimes = useInstanceRuntimes(gameId);
+  const installer = useCatalogInstall({ gameId, instanceId, installAnyway });
+  const queue = useBulkInstallQueue((entry) => installer.act(entry, false));
   // Only the newest list request may answer: a slow reply for the previous game must not land.
   const latest = useRef(0);
+
+  const setInstanceId = (next: string) => {
+    setInstanceIdState(next);
+    rememberInstallTarget(gameId, next);
+  };
 
   const load = () => {
     const request = ++latest.current;
@@ -134,7 +113,7 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
       .then((listing) => {
         if (request !== latest.current) return;
         setList({ status: 'loaded', listing });
-        setInstanceId((current) => current || listing.instances[0]?.instanceId || '');
+        setInstanceIdState((current) => current || initialInstallTarget(gameId, listing.instances));
       })
       .catch((error: unknown) => {
         if (request === latest.current) setList({ status: 'error', message: formatError(error) });
@@ -143,77 +122,71 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
 
   useEffect(() => {
     // The selection belongs to the game: a game switch must not keep the previous game's instance.
-    setInstanceId('');
-    setResults({});
+    setInstanceIdState('');
+    installer.reset();
     setManualEntry(null);
+    setSelected(new Set());
+    setCategory(null);
+    setSort(loadSort(gameId));
     load();
     // Loaded again only when the game changes; "Retry" calls load().
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId]);
 
-
-  const act = (
-    entry: CatalogEntry,
-    dryRun: boolean,
-    { anyway = installAnyway, allowMissingFrameworks = false, ignoreCompatibility = false }: InstallOverrides = {},
-  ) => {
-    const key = resultKey(instanceId, entry.id);
-    const settle = (state: EntryState) => setResults((current) => ({ ...current, [key]: state }));
-    const request: CatalogInstallRequest = {
-      gameId,
-      instanceId,
-      entryId: entry.id,
-      installAnyway: anyway,
-      allowMissingFrameworks,
-      ignoreCompatibility,
-      dryRun,
-    };
-    const overrides = { anyway, allowMissingFrameworks, ignoreCompatibility };
-    const done = (reply: CatalogInstallReply) => settle({ status: 'done', reply, overrides });
-    const fail = (error: unknown, message = formatError(error)) => {
-      const code = isGamesError(error) ? error.coreCode : null;
-      settle({
-        status: 'error',
-        message,
-        retry: code === COMPATIBILITY_REFUSAL && !ignoreCompatibility
-          ? 'compatibility'
-          : code === NEEDS_INSTALL_ANYWAY && !anyway ? 'changed-file' : null,
-        overrides,
-      });
-    };
-    settle({ status: 'busy', dryRun });
-    installCatalogEntry(request)
-      .then(done)
-      .catch((error: unknown) => {
-        if (!(isGamesError(error) && error.coreCode && FRAMEWORK_REFUSALS.has(error.coreCode))) {
-          fail(error);
-          return;
-        }
-        // Plan again without stopping at the framework, as Minecraft's review does. That names
-        // everything unmet, and shows whether anything else stands in the way: only a plan that
-        // comes back may offer "Install anyway".
-        installCatalogEntry({ ...request, dryRun: true })
-          .then(done)
-          .catch((second: unknown) => fail(second, `${formatError(error)} ${formatError(second)}`));
-      });
-  };
-
-  const dismiss = (entry: CatalogEntry) =>
-    setResults((current) => {
-      const rest = { ...current };
-      delete rest[resultKey(instanceId, entry.id)];
-      return rest;
-    });
-
   const reveal = (id: string) => {
     setQuery('');
+    setCategory(null);
+    setFitsOnly(false);
     setRevealed((current) => ({ id, request: (current?.request ?? 0) + 1 }));
   };
 
+  const changeSort = (next: CatalogSort) => {
+    setSort(next);
+    saveSort(gameId, next);
+  };
+
+  const toggleSelected = (entryId: string) =>
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(entryId)) next.delete(entryId);
+      else next.add(entryId);
+      return next;
+    });
+
   const entries = useMemo(() => (list.status === 'loaded' ? list.listing.entries : []), [list]);
   const instances = list.status === 'loaded' ? list.listing.instances : [];
-  const shown = useMemo(() => entries.filter((entry) => matches(entry, query)), [entries, query]);
+  const instanceName = instances.find((instance) => instance.instanceId === instanceId)?.name ?? '';
+  const runtime = runtimes.status === 'loaded' ? runtimes.runtimes.get(instanceId) : undefined;
+  const runtimeKnown = Boolean(runtime?.store && runtime?.version);
+  const chips = useMemo(() => categoryChips(entries), [entries]);
+  const shown = useMemo(
+    () => sortEntries(
+      entries.filter((entry) =>
+        matchesQuery(entry, query)
+        && inCategory(entry, category)
+        && (!fitsOnly || (runtime !== undefined && fitsInstance(entry, runtime)))),
+      sort,
+    ),
+    [entries, query, category, fitsOnly, runtime, sort],
+  );
+  const filtered = query !== '' || category !== null || fitsOnly;
+  const onlySearch = query !== '' && category === null && !fitsOnly;
+  // In the order the list shows them, so they install top to bottom.
+  const selectedEntries = sortEntries(entries.filter((entry) => selected.has(entry.id)), sort);
   const openPlugins = () => openSettingsSection({ tab: 'services', page: 'plugins' });
+
+  const clearFilters = () => {
+    setQuery('');
+    setCategory(null);
+    setFitsOnly(false);
+  };
+
+  const installSelected = () => {
+    if (queue.start(selectedEntries)) setSelected(new Set());
+  };
+
+  // The dialog open now: the next one of a bulk run, or the one a card's "Get from" opened.
+  const dialogEntry = queue.manual ?? manualEntry;
 
   return (
     <div className="space-y-6" data-testid="game-browse-page">
@@ -250,7 +223,7 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
                 Install into
               </label>
               <p className="mt-1 text-xs text-muted-foreground">
-                Install and Preview use this instance. Agora checks that each mod fits its game version first.
+                Install uses this instance. Agora checks that each mod fits its game version first.
               </p>
               <select
                 id="catalog-install-into"
@@ -287,14 +260,62 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
       )}
 
       {list.status === 'loaded' && entries.length > 0 && (
-        <input
-          type="text"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder={`Search ${gameName} mods…`}
-          aria-label="Search mods"
-          className="w-full rounded-lg border border-input bg-background px-4 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring"
-        />
+        <div className="flex flex-col gap-4 lg:flex-row lg:flex-wrap lg:items-center" data-testid="catalog-controls">
+          <input
+            type="text"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={`Search ${gameName} mods…`}
+            aria-label="Search mods"
+            className="flex-1 rounded-lg border border-input bg-background px-4 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring"
+          />
+          <select
+            aria-label="Sort"
+            value={sort}
+            onChange={(event) => changeSort(event.target.value as CatalogSort)}
+            className="rounded-lg border border-input bg-background px-3 py-2 text-sm"
+          >
+            {CATALOG_SORTS.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+          {instances.length > 0 && (
+            <div
+              className="flex items-center gap-2 text-sm"
+              title={runtimeKnown
+                ? `Leave out mods that list no build for ${instanceName}'s store and game version`
+                : `Agora doesn't know ${instanceName || 'this instance'}'s game version, so it can't tell which mods fit.`}
+            >
+              <Switch
+                id="catalog-fits-only"
+                aria-label={`Only mods that fit ${instanceName || 'this instance'}`}
+                checked={fitsOnly && runtimeKnown}
+                onCheckedChange={setFitsOnly}
+                disabled={!runtimeKnown}
+              />
+              <label htmlFor="catalog-fits-only" className={runtimeKnown ? undefined : 'text-muted-foreground'}>
+                Only mods that fit {instanceName || 'this instance'}
+              </label>
+            </div>
+          )}
+        </div>
+      )}
+
+      {list.status === 'loaded' && chips.length > 0 && (
+        <section className="space-y-3 rounded-xl border border-border bg-card p-4" data-testid="catalog-categories">
+          <div>
+            <p className="text-sm font-semibold">Categories</p>
+            <p className="text-xs text-muted-foreground">
+              The Agora team&apos;s categories first, then ones the community suggested.
+            </p>
+          </div>
+          <CategoryChips
+            label="Categories"
+            chips={chips.map((chip) => ({ ...chip, label: capitalise(chip.label) }))}
+            selected={category}
+            onSelect={setCategory}
+          />
+        </section>
       )}
 
       {list.status === 'error' && (
@@ -343,72 +364,136 @@ export function GameBrowsePage({ gameId, gameName, onOpenLibrary, onOpenInstance
         />
       ) : list.status === 'loaded' && shown.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border bg-card p-6 text-center">
-          <p className="text-muted-foreground">No mods match this search.</p>
+          <p className="text-muted-foreground">{onlySearch ? 'No mods match this search.' : 'No mods match these filters.'}</p>
           <button
             type="button"
-            onClick={() => setQuery('')}
+            onClick={clearFilters}
             className="mt-2 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
           >
-            Clear search
+            {onlySearch ? 'Clear search' : 'Clear filters'}
           </button>
         </div>
       ) : list.status === 'loaded' ? (
         <div className="browse-list-results-shell">
           <ul className="browse-list-results" aria-label={`${gameName} mods`}>
-            {shown.map((entry) => {
-              const result = results[resultKey(instanceId, entry.id)];
-              return (
-                <CatalogCard
-                  key={entry.id}
-                  entry={entry}
-                  canInstall={instanceId !== ''}
-                  result={result}
-                  revealRequest={revealed?.id === entry.id ? revealed.request : null}
-                  onPreview={() => act(entry, true)}
-                  onInstall={() => act(entry, false)}
-                  onGet={() => setManualEntry(entry)}
-                  onInstallAnyway={() => {
-                    if (result?.status !== 'error') return;
-                    const retry = result.retry === 'compatibility'
-                      ? { ignoreCompatibility: true }
-                      : { anyway: true };
-                    act(entry, false, { ...result.overrides, ...retry });
-                  }}
-                  onInstallWithoutFrameworks={() => act(entry, false, {
-                    ...(result?.status === 'done' ? result.overrides : {}),
-                    allowMissingFrameworks: true,
-                  })}
-                  onDismiss={() => dismiss(entry)}
-                  onOpenEntry={reveal}
-                />
-              );
-            })}
+            {shown.map((entry) => (
+              <CatalogCard
+                key={entry.id}
+                entry={entry}
+                canInstall={instanceId !== ''}
+                result={installer.resultFor(entry.id)}
+                selected={selected.has(entry.id)}
+                onToggleSelect={() => toggleSelected(entry.id)}
+                revealRequest={revealed?.id === entry.id ? revealed.request : null}
+                onOpenDetails={onOpenEntry ? () => onOpenEntry(entry.id) : undefined}
+                onInstall={() => void installer.act(entry, false)}
+                onGet={() => setManualEntry(entry)}
+                onInstallAnyway={() => void installer.installAnyway(entry)}
+                onInstallWithoutFrameworks={() => void installer.installWithoutFrameworks(entry)}
+                onDismiss={() => installer.dismiss(entry)}
+                onOpenEntry={reveal}
+              />
+            ))}
           </ul>
+          {filtered && shown.length < entries.length && (
+            <p className="py-4 text-center text-xs text-muted-foreground">
+              Showing {shown.length} of {entries.length} mods.{' '}
+              <button type="button" onClick={clearFilters} className="font-medium text-primary hover:underline">
+                Show all
+              </button>
+            </p>
+          )}
         </div>
       ) : null}
 
-      {manualEntry && (
+      {/* Minecraft's bulk-selection bar: the selection, or the run it started. */}
+      {(selected.size > 0 || queue.direct) && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-5 z-50 flex justify-center px-4">
+          <div
+            className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-full border border-border bg-card px-4 py-2 shadow-xl"
+            data-testid="catalog-selection-bar"
+          >
+            {queue.direct && (
+              <span className="text-sm text-muted-foreground" role="status" data-testid="catalog-bulk-progress">
+                Installing {queue.direct.position} of {queue.direct.total}: {queue.direct.current.name}…
+              </span>
+            )}
+            {selected.size > 0 && (
+              <>
+                <span className="text-sm font-medium" data-testid="catalog-selection-count">
+                  {selected.size} selected
+                </span>
+                <button
+                  type="button"
+                  onClick={installSelected}
+                  disabled={instanceId === '' || queue.running}
+                  title={instanceId === ''
+                    ? `Create a ${gameName} instance first.`
+                    : queue.running ? 'Wait for the current installs to finish.' : undefined}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Download aria-hidden size={14} />
+                  Install {selected.size}
+                  {instanceName ? ` to ${instanceName}` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelected(new Set())}
+                  className="rounded-full border border-border px-3 py-1.5 text-sm font-medium text-muted-foreground hover:bg-accent"
+                >
+                  Clear
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {dialogEntry && (
         <ManualDownloadDialog
-          entry={manualEntry}
+          key={dialogEntry.id}
+          entry={dialogEntry}
           open
           onOpenChange={(open) => {
-            if (!open) setManualEntry(null);
+            if (open) return;
+            if (queue.manual) queue.closeManual();
+            else setManualEntry(null);
           }}
           gameId={gameId}
           instanceId={instanceId}
           installAnyway={installAnyway}
           onInstalled={load}
+          queuePosition={queue.manual && queue.manualPosition && queue.manualPosition.total > 1 ? queue.manualPosition : undefined}
         />
       )}
     </div>
   );
 }
 
+function capitalise(text: string): string {
+  return text.charAt(0).toLocaleUpperCase() + text.slice(1);
+}
+
+/**
+ * Whether a click on a card is a click on the card itself (select it), not on one of its controls
+ * or its install result. A click inside a dialog opened from the card (the FOMOD wizard) reaches
+ * the card through React's tree but is not inside it on the page.
+ */
+function isCardClick(event: MouseEvent<HTMLElement>): boolean {
+  const target = event.target as Element | null;
+  if (!target || !event.currentTarget.contains(target)) return false;
+  const control = target.closest('button, a, input, select, textarea, label, [data-no-card-select]');
+  return control === null || !event.currentTarget.contains(control);
+}
+
 interface CatalogCardProps {
   entry: CatalogEntry;
   canInstall: boolean;
   result: EntryState | undefined;
-  onPreview: () => void;
+  selected: boolean;
+  onToggleSelect: () => void;
+  /** Open the entry's own page. */
+  onOpenDetails?: () => void;
   onInstall: () => void;
   /** Open the "download it yourself" dialog for a manual_link entry. */
   onGet: () => void;
@@ -424,37 +509,15 @@ interface CatalogCardProps {
   onOpenEntry: (id: string) => void;
 }
 
-function resultKey(instanceId: string, entryId: string): string {
-  return `${instanceId}\n${entryId}`;
-}
-
-/** Where an entry's file comes from, in a player's words. */
-function sourceText(entry: CatalogEntry): string {
-  const from = entry.downloadStrategy === 'github_release'
-    ? 'Downloads from GitHub'
-    : entry.downloadStrategy === 'manual_link'
-      ? `You download it from ${entry.pageUrl ? pageHost(entry.pageUrl) : 'its page'}`
-      : 'Direct download';
-  return entry.author ? `by ${entry.author} · ${from}` : from;
-}
-
-/** The game versions an entry is for: "Steam 1.6.1170", one per store. */
-function fitsText(entry: CatalogEntry): string[] {
-  const fits = entry.compatibility.flatMap((compat) => {
-    const versions = compat.gameVersions.join(', ') || 'any version';
-    const stores = compat.stores.length > 0 ? compat.stores : [null];
-    return stores.map((store) => runtimeText(store, versions) ?? versions);
-  });
-  return [...new Set(fits)];
-}
-
-/** One catalog entry, on Minecraft's Browse list card. */
+/** One catalog entry, on Minecraft's Browse list card. Clicking the card selects it, as on Minecraft's. */
 function CatalogCard({
   entry,
   canInstall,
   result,
+  selected,
+  onToggleSelect,
+  onOpenDetails,
   revealRequest,
-  onPreview,
   onInstall,
   onGet,
   onInstallAnyway,
@@ -472,37 +535,75 @@ function CatalogCard({
   }, [revealRequest]);
   const hasResult = result?.status === 'error' || result?.status === 'done';
   const busy = result?.status === 'busy';
-  const previewing = result?.status === 'busy' && result.dryRun;
   const installing = result?.status === 'busy' && !result.dryRun;
-  const needs = entry.compatibility
-    .flatMap((compat) => compat.requires)
-    .map((req) => (req.minVersion ? `${req.name} ${req.minVersion} or newer` : req.name));
+  const needs = requirementsOf(entry).map(requirementText);
   const fits = fitsText(entry);
+  const categories = entry.categories ?? [];
   return (
     <li
       ref={card}
-      // The card this page just sent the user to, until they act on it.
-      className={revealRequest !== null && !result ? 'browse-list-card ring-2 ring-primary' : 'browse-list-card'}
+      className={[
+        'browse-list-card browse-card--selectable',
+        selected ? 'browse-card--selected' : '',
+        // The card this page just sent the user to, until they act on it.
+        revealRequest !== null && !result ? 'ring-2 ring-primary' : '',
+      ].join(' ')}
       data-testid="catalog-entry"
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      aria-label={`Select ${entry.name}`}
+      onClick={(event) => {
+        if (isCardClick(event)) onToggleSelect();
+      }}
+      onKeyDown={(event: KeyboardEvent<HTMLLIElement>) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onToggleSelect();
+        }
+      }}
     >
+      {selected && (
+        <span className="browse-card-check" aria-hidden>
+          <Check size={14} />
+        </span>
+      )}
       {/* The shared layout fills its card, which would push a result below the card's edge. */}
       <div className="browse-list-card__layout" style={hasResult ? { height: 'auto' } : undefined}>
         <BrowseIcon iconUrl={null} name={entry.name} className="browse-list-card__icon" />
         <div className="browse-list-card__main">
           <div className="browse-card-title-row">
-            <h3 className="browse-card-title">{entry.name}</h3>
+            <h3 className="browse-card-title">
+              {onOpenDetails ? (
+                <button type="button" className="browse-card-title-link" onClick={onOpenDetails}>
+                  {entry.name}
+                </button>
+              ) : entry.name}
+            </h3>
             <CuratedBadge />
           </div>
-          <p className="browse-card-source">{sourceText(entry)}</p>
+          <p className="browse-card-source">{bylineText(entry)}</p>
           {entry.description && <p className="browse-list-card__description">{entry.description}</p>}
-          {fits.length > 0 && (
-            <div className="browse-category-list mt-1.5" aria-label="Works with">
-              {fits.map((fit) => <span key={fit}>{fit}</span>)}
+          {categories.length > 0 && (
+            <div className="browse-category-list mt-1.5" aria-label="Categories">
+              {categories.slice(0, 4).map((each) => <span key={each.id}>{categoryLabel(each.id)}</span>)}
             </div>
           )}
-          {needs.length > 0 && <p className="browse-versions mt-1">Needs {[...new Set(needs)].join(', ')}</p>}
+          {fits.length > 0 && <p className="browse-versions mt-1">Works with {fits.join(' · ')}</p>}
+          {needs.length > 0 && <p className="browse-versions">Needs {needs.join(', ')}</p>}
         </div>
         <aside className="browse-list-card__side">
+          <VoteBox
+            subject={{
+              itemId: entry.id,
+              name: entry.name,
+              upvotes: entry.upvotes ?? 0,
+              downvotes: entry.downvotes ?? 0,
+              immune: entry.isImmune ?? false,
+              voteIssueNumber: entry.voteIssueNumber ?? null,
+            }}
+          />
           <div className="browse-list-card__actions">
             <div className="browse-card-action-row browse-card-action-row--pair">
               {entry.downloadStrategy === 'manual_link' ? (
@@ -513,16 +614,18 @@ function CatalogCard({
                   onClick={onGet}
                   disabled={!canInstall || busy || !entry.pageUrl}
                 >
-                  Get from {entry.pageUrl ? pageHost(entry.pageUrl) : 'the page'}
+                  {getLabel(entry)}
                 </button>
               ) : (
                 <button ref={primary} type="button" className="browse-primary-action" onClick={onInstall} disabled={!canInstall || busy}>
                   {installing ? 'Installing…' : 'Install'}
                 </button>
               )}
-              <button type="button" className="browse-secondary-action" onClick={onPreview} disabled={!canInstall || busy}>
-                {previewing ? 'Checking…' : 'Preview'}
-              </button>
+              {onOpenDetails && (
+                <button type="button" className="browse-secondary-action" onClick={onOpenDetails}>
+                  View Details
+                </button>
+              )}
             </div>
             {entry.pageUrl && (
               <button
@@ -538,234 +641,15 @@ function CatalogCard({
         </aside>
       </div>
 
-      {result?.status === 'error' && (
-        <div role="alert" className="mt-3 space-y-2 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-sm">
-          <p className="text-destructive">Not installed: {result.message}</p>
-          {result.retry && (
-            <>
-              <p className="text-muted-foreground">
-                {result.retry === 'compatibility' ? COMPATIBILITY_WARNING
-                  : 'The file has changed since the Agora team checked it, or since you last installed it. Install it only if you trust where it came from.'}
-              </p>
-              <button
-                type="button"
-                onClick={onInstallAnyway}
-                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-accent"
-              >
-                Install anyway
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      {result?.status === 'done' && (
-        <div className="mt-3 border-t border-border pt-3">
-          <CatalogResult
-            reply={result.reply}
-            onInstallWithoutFrameworks={onInstallWithoutFrameworks}
-            onDismiss={onDismiss}
-            onOpenEntry={onOpenEntry}
-          />
-        </div>
-      )}
-    </li>
-  );
-}
-
-interface UnmetFrameworksProps {
-  unmet: CatalogUnmetFramework[];
-  /** Offer to install past them. Absent once the mod is in the instance, when there is nothing to go past. */
-  onInstallAnyway?: () => void;
-  onDismiss?: () => void;
-  onOpenEntry: (id: string) => void;
-  /** Says the mod is already installed without them, which only the install outcomes may claim. */
-  installedAnyway?: boolean;
-}
-
-/**
- * The named warning for required frameworks that are unmet, like the amber "Install anyway" box of
- * Minecraft's install review. Nothing proceeds on its own: going on takes this one explicit button.
- */
-function UnmetFrameworks({ unmet, onInstallAnyway, onDismiss, onOpenEntry, installedAnyway = false }: UnmetFrameworksProps) {
-  if (unmet.length === 0) return null;
-  const links = unmet.flatMap((framework) => (framework.catalogEntry ? [framework.catalogEntry] : []));
-  const uniqueLinks = links.filter((link, index) => links.findIndex((other) => other.id === link.id) === index);
-  return (
-    <div role="alert" className="mt-2 space-y-2 rounded-lg border border-amber-500/50 p-3" data-testid="catalog-unmet-frameworks">
-      {installedAnyway && <p className="font-medium">Installed anyway, as you chose.</p>}
-      <ul className="space-y-1">
-        {unmet.map((framework) => (
-          <li key={framework.framework + (framework.minVersion ?? '')}>
-            {framework.message}
-          </li>
-        ))}
-      </ul>
-      <div className="flex flex-wrap items-center gap-2">
-        {uniqueLinks.map((link) => (
-          <button
-            key={link.id}
-            type="button"
-            onClick={() => onOpenEntry(link.id)}
-            className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
-          >
-            Get {link.name}
-          </button>
-        ))}
-        {onInstallAnyway && (
-          <button
-            type="button"
-            onClick={onInstallAnyway}
-            className="rounded-lg border border-amber-500/60 px-3 py-1.5 text-xs font-medium hover:bg-amber-500/10"
-          >
-            Install anyway
-          </button>
-        )}
-        {onDismiss && (
-          <button
-            type="button"
-            onClick={onDismiss}
-            className="rounded-lg border border-input px-3 py-1.5 text-xs font-medium hover:bg-accent"
-          >
-            Not now
-          </button>
-        )}
+      <div data-no-card-select>
+        <EntryOutcome
+          result={result}
+          onInstallAnyway={onInstallAnyway}
+          onInstallWithoutFrameworks={onInstallWithoutFrameworks}
+          onDismiss={onDismiss}
+          onOpenEntry={onOpenEntry}
+        />
       </div>
-    </div>
-  );
-}
-
-interface CatalogResultProps {
-  reply: CatalogInstallReply;
-  onInstallWithoutFrameworks: () => void;
-  onDismiss: () => void;
-  onOpenEntry: (id: string) => void;
-}
-
-function CatalogResult({ reply, onInstallWithoutFrameworks, onDismiss, onOpenEntry }: CatalogResultProps) {
-  // The wizard's state. This component only renders once the install is done, and a new install
-  // unmounts it first, so each run starts with the wizard open.
-  const [wizard, setWizard] = useState<'open' | 'closed' | 'installed'>('open');
-  // A verified file's basis and hash are collapsed: "Verified" already said the rest.
-  const [hashDetails, setHashDetails] = useState(false);
-  // A manual-link question is answered in its own dialog; a card never gets one.
-  if (
-    reply.state === 'manual_download'
-    || reply.state === 'wrong_file_name'
-    || reply.state === 'needs_checksum'
-  ) {
-    return (
-      <p className="text-sm text-muted-foreground">
-        Choose the downloaded file in the download dialog.
-      </p>
-    );
-  }
-  const size = reply.size !== null ? ` (${formatBytes(reply.size)})` : '';
-  const frameworkNotes = reply.frameworks.map((framework) =>
-    framework.foundVersion
-      ? `${framework.name} ${framework.foundVersion}`
-      : `${framework.name} is installed, but its version cannot be read`,
-  );
-  const warnings = reply.warnings.map((warning) => (
-    <li key={warning} className="text-amber-700 dark:text-amber-300">
-      {warning}
     </li>
-  ));
-
-  switch (reply.state) {
-    case 'dry_run':
-      return (
-        <div className="space-y-1 text-sm" data-testid="catalog-preview">
-          <p>
-            Would download {reply.fileName}{size} from {reply.source}. Nothing has been downloaded.
-          </p>
-          {frameworkNotes.length > 0 && <p className="text-muted-foreground">Found: {frameworkNotes.join('; ')}.</p>}
-          {warnings.length > 0 && <ul className="space-y-1">{warnings}</ul>}
-          <UnmetFrameworks
-            unmet={reply.unmetFrameworks}
-            onInstallAnyway={onInstallWithoutFrameworks}
-            onDismiss={onDismiss}
-            onOpenEntry={onOpenEntry}
-          />
-        </div>
-      );
-    case 'already_installed':
-      return (
-        <div className="text-sm">
-          <p data-testid="catalog-already">
-            {reply.sameRelease
-              ? `Already in this instance${reply.installedRelease ? ` (version ${reply.installedRelease})` : ''}. Nothing changed.`
-              : `This instance has version ${reply.installedRelease ?? 'an earlier one'}; the catalog offers ${reply.release ?? 'another version'}. Nothing changed.`}
-          </p>
-          {warnings.length > 0 && <ul className="space-y-1">{warnings}</ul>}
-          <UnmetFrameworks unmet={reply.unmetFrameworks} onOpenEntry={onOpenEntry} />
-        </div>
-      );
-    case 'placed': {
-      const outcome = hashOutcome(reply.hash);
-      return (
-        <div className="space-y-2 text-sm" data-testid="catalog-placed">
-          <p>
-            Installed {reply.itemName} into {reply.mountPath}.
-          </p>
-          <div className="rounded-lg border border-border p-3" data-testid="catalog-hash">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <p
-                className={outcome.tone === 'verified' ? 'flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300' : 'font-medium'}
-                data-testid="catalog-hash-headline"
-              >
-                {outcome.tone === 'verified' && <ShieldCheck className="size-4 shrink-0" aria-hidden="true" />}
-                {outcome.headline}
-              </p>
-              {outcome.tone === 'verified' && (
-                <button
-                  type="button"
-                  aria-expanded={hashDetails}
-                  onClick={() => setHashDetails((shown) => !shown)}
-                  className="text-xs font-medium text-muted-foreground underline-offset-4 hover:underline"
-                >
-                  Details
-                </button>
-              )}
-            </div>
-            {(outcome.tone !== 'verified' || hashDetails) && (
-              <p className="text-muted-foreground">{outcome.basis}</p>
-            )}
-            {outcome.acceptedPast && <p className="text-amber-700 dark:text-amber-300">{outcome.acceptedPast}</p>}
-            {(outcome.tone !== 'verified' || hashDetails) && (
-              <p className="font-mono text-xs text-muted-foreground">sha-256 {reply.hash.sha256.slice(0, 16)}…</p>
-            )}
-          </div>
-          {warnings.length > 0 && <ul className="space-y-1">{warnings}</ul>}
-          <UnmetFrameworks unmet={reply.unmetFrameworks} onOpenEntry={onOpenEntry} installedAnyway />
-        </div>
-      );
-    }
-    case 'needs_installer':
-      return (
-        <div className="space-y-3 text-sm" data-testid="catalog-needs-installer">
-          <p>
-            {reply.itemName} has an installer with questions. Answer them to finish the install. {reply.reason}
-          </p>
-          {warnings.length > 0 && <ul className="space-y-1">{warnings}</ul>}
-          <UnmetFrameworks unmet={reply.unmetFrameworks} onOpenEntry={onOpenEntry} />
-          {wizard === 'open' && (
-            <FomodWizard
-              contentId={reply.contentItemId}
-              instanceId={reply.instanceId}
-              onClose={() => setWizard('closed')}
-              onInstalled={() => setWizard('installed')}
-            />
-          )}
-          {wizard === 'closed' && (
-            <p data-testid="catalog-installer-closed">
-              The installer was closed. The mod stays in your Library, and nothing has been added to the instance yet.
-            </p>
-          )}
-          {wizard === 'installed' && (
-            <p data-testid="catalog-installer-done">The installer finished. The wizard says what was added.</p>
-          )}
-        </div>
-      );
-  }
+  );
 }

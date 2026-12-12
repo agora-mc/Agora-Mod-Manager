@@ -45,7 +45,7 @@ describe('GameBrowsePage: stale selection when the game changes', () => {
     await screen.findByText('Entry game-a-entry');
     rerender(<GameBrowsePage gameId="game-b" gameName="Game B" />);
     await screen.findByText('Entry game-b-entry');
-    expect(screen.getByRole('combobox')).toHaveDisplayValue('Instance of game-b');
+    expect(screen.getByRole('combobox', { name: 'Install into' })).toHaveDisplayValue('Instance of game-b');
 
     fireEvent.click(screen.getByRole('button', { name: 'Install' }));
     await waitFor(() =>

@@ -129,9 +129,10 @@ describe('GameBrowsePage', () => {
     expect(sent()[0]).toMatchObject({ instanceId: 'inst-1', entryId: 'skse', installAnyway: false, dryRun: false });
 
     fireEvent.click(toggle);
-    fireEvent.click(within(first).getByRole('button', { name: 'Preview' }));
+    const second = screen.getAllByTestId('catalog-entry')[1];
+    fireEvent.click(within(second).getByRole('button', { name: 'Install' }));
     await waitFor(() => expect(sent()).toHaveLength(2));
-    expect(sent()[1]).toMatchObject({ installAnyway: true, dryRun: true });
+    expect(sent()[1]).toMatchObject({ entryId: 'ussep', installAnyway: true, dryRun: false });
   });
 
   it('offers Install anyway on a file that changed since it was checked, and only then', async () => {
@@ -338,23 +339,31 @@ describe('GameBrowsePage', () => {
       expect(within(card).queryByTestId('catalog-placed')).not.toBeInTheDocument();
     });
 
-    it('Preview names it too, and can be dismissed', async () => {
+    it('the warning can be dismissed, and Not now installs nothing', async () => {
       core();
       render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
       const card = await patchCard();
-      fireEvent.click(within(card).getByRole('button', { name: 'Preview' }));
+      fireEvent.click(within(card).getByRole('button', { name: 'Install' }));
       const warning = await within(card).findByTestId('catalog-unmet-frameworks');
-      expect(requests()).toHaveLength(1);
+      expect(requests()).toHaveLength(2);
       fireEvent.click(within(warning).getByRole('button', { name: 'Not now' }));
       expect(within(card).queryByTestId('catalog-unmet-frameworks')).not.toBeInTheDocument();
-      expect(requests()).toHaveLength(1);
+      expect(requests()).toHaveLength(2);
+    });
+
+    it('has no Preview button on the card: the mod page says what Install will do', async () => {
+      core();
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" onOpenEntry={() => {}} />);
+      const card = await patchCard();
+      expect(within(card).queryByRole('button', { name: 'Preview' })).not.toBeInTheDocument();
+      expect(within(card).getByRole('button', { name: 'View Details' })).toBeInTheDocument();
     });
 
     it('names both of two unmet frameworks, with a link only for the one the catalog has', async () => {
       core([skseUnmet, addressUnmet]);
       render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
       const card = await patchCard();
-      fireEvent.click(within(card).getByRole('button', { name: 'Preview' }));
+      fireEvent.click(within(card).getByRole('button', { name: 'Install' }));
       const warning = await within(card).findByTestId('catalog-unmet-frameworks');
       expect(warning).toHaveTextContent('Skyrim Script Extender');
       expect(warning).toHaveTextContent('Address Library');
@@ -365,7 +374,7 @@ describe('GameBrowsePage', () => {
       core();
       render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
       const card = await patchCard();
-      fireEvent.click(within(card).getByRole('button', { name: 'Preview' }));
+      fireEvent.click(within(card).getByRole('button', { name: 'Install' }));
       await within(card).findByTestId('catalog-unmet-frameworks');
       const search = screen.getByRole('textbox', { name: 'Search mods' });
       fireEvent.change(search, { target: { value: 'unofficial' } });
@@ -426,12 +435,13 @@ describe('GameBrowsePage', () => {
       });
       render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
       const card = await patchCard();
-      fireEvent.click(within(card).getByRole('button', { name: 'Preview' }));
+      fireEvent.click(within(card).getByRole('button', { name: 'Install' }));
       await within(card).findByTestId('catalog-unmet-frameworks');
 
-      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'inst-2' } });
+      const target = screen.getByRole('combobox', { name: 'Install into' });
+      fireEvent.change(target, { target: { value: 'inst-2' } });
       expect(within(card).queryByTestId('catalog-unmet-frameworks')).not.toBeInTheDocument();
-      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'inst-1' } });
+      fireEvent.change(target, { target: { value: 'inst-1' } });
       expect(within(card).getByTestId('catalog-unmet-frameworks')).toBeInTheDocument();
     });
   });
@@ -517,9 +527,136 @@ describe('GameBrowsePage', () => {
     });
   });
 
+  describe('sort, categories, fit and the bulk selection', () => {
+    const nexus = 'https://www.nexusmods.com/skyrimspecialedition/mods/12604';
+    const catalog = {
+      entries: [
+        entry('skse', 'SKSE64', { netScore: 4, dateAdded: '2026-02-01', categories: [{ id: 'frameworks', community: false }] }),
+        entry('ussep', 'Unofficial Patch', { netScore: 9, dateAdded: '2026-10-01', categories: [{ id: 'bug-fixes', community: false }] }),
+        entry('skyui', 'SkyUI', {
+          netScore: 1,
+          dateAdded: null,
+          downloadStrategy: 'manual_link',
+          pageUrl: nexus,
+          categories: [{ id: 'user-interface', community: false }, { id: 'menus', community: true }],
+          compatibility: [{ stores: ['gog'], gameVersions: ['1.6.*'], requires: [], asset: '*-12604-*.7z' }],
+        }),
+        entry('mcm', 'MCM Helper', { netScore: 2, downloadStrategy: 'manual_link', pageUrl: nexus, compatibility: [] }),
+      ],
+      instances: [{ instanceId: 'inst-1', name: 'Grounded' }],
+    };
+    const names = () => screen.getAllByTestId('catalog-entry').map((card) => within(card).getByRole('heading').textContent);
+    let failInstall: string | null;
+
+    beforeEach(() => {
+      localStorage.clear();
+      failInstall = null;
+      invokeMock.mockImplementation(async (command: string, args: { request?: { entryId: string } }) => {
+        if (command === 'games_catalog_list') return catalog;
+        if (command === 'games_instance_list') {
+          return { instances: [{ instanceId: 'inst-1', gameId: 'skyrim-se', name: 'Grounded', store: 'steam', version: '1.6.1170', pinned: true, deployment: null, lastLaunchedAt: null, lastPlayedAt: null, playTimeMs: 0, running: false, capabilities: { launch: true, stop: true, rename: true, clone: true, trash: true, openFolder: true, playTime: true } }] };
+        }
+        if (command === 'games_catalog_install') {
+          if (args.request?.entryId === failInstall) {
+            throw { code: 'core_failed', message: 'The download does not match its published hash.', coreCode: 'ERR_HASH_MISMATCH' };
+          }
+          return {
+            state: 'placed', itemId: args.request?.entryId, itemName: args.request?.entryId, instanceId: 'inst-1',
+            source: 'GitHub a/b release 1', fileName: 'x.7z', release: '1', size: 1, frameworks: [], unmetFrameworks: [], warnings: [],
+            contentItemId: 'c', mountPath: 'Data', storedSize: 1,
+            hash: { sha256: 'ab'.repeat(32), verified: true, basis: 'GitHub published it.', confirmedPast: null },
+          };
+        }
+        if (command === 'games_catalog_manual_download_lookup') return null;
+        return null;
+      });
+    });
+
+    it('sorts by Best first, and remembers another choice for this game', async () => {
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
+      await screen.findAllByTestId('catalog-entry');
+      expect(names()).toEqual(['Unofficial Patch', 'SKSE64', 'MCM Helper', 'SkyUI']);
+      fireEvent.change(screen.getByRole('combobox', { name: 'Sort' }), { target: { value: 'newest' } });
+      expect(names().slice(0, 2)).toEqual(['Unofficial Patch', 'SKSE64']);
+      fireEvent.change(screen.getByRole('combobox', { name: 'Sort' }), { target: { value: 'name' } });
+      expect(names()).toEqual(['MCM Helper', 'SKSE64', 'SkyUI', 'Unofficial Patch']);
+      expect(localStorage.getItem('browse_sort:skyrim-se')).toBe('name');
+    });
+
+    it('filters by category chip', async () => {
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
+      await screen.findAllByTestId('catalog-entry');
+      const chips = within(screen.getByRole('radiogroup', { name: 'Categories' }));
+      expect(chips.getAllByRole('radio').map((chip) => chip.textContent)).toEqual(['All', 'Bug fixes', 'Frameworks', 'User interface', 'Menus']);
+      fireEvent.click(chips.getByRole('radio', { name: 'Menus' }));
+      expect(names()).toEqual(['SkyUI']);
+      fireEvent.click(chips.getByRole('radio', { name: 'All' }));
+      expect(names()).toHaveLength(4);
+    });
+
+    it('"Only mods that fit" leaves out mods with no build for the instance', async () => {
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
+      await screen.findAllByTestId('catalog-entry');
+      const fit = await screen.findByRole('switch', { name: 'Only mods that fit Grounded' });
+      await waitFor(() => expect(fit).toBeEnabled());
+      fireEvent.click(fit);
+      expect(names()).toEqual(['Unofficial Patch', 'SKSE64']);
+      expect(screen.getByText(/Showing 2 of 4 mods/)).toBeInTheDocument();
+    });
+
+    it('clicking a card selects it; the vote box and buttons do not', async () => {
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" onOpenEntry={() => {}} />);
+      const [first] = await screen.findAllByTestId('catalog-entry');
+      fireEvent.click(within(first).getByRole('button', { name: /^Upvote/ }));
+      fireEvent.click(within(first).getByRole('button', { name: 'View Details' }));
+      expect(first).toHaveAttribute('aria-pressed', 'false');
+      expect(screen.queryByTestId('catalog-selection-bar')).not.toBeInTheDocument();
+      fireEvent.click(first);
+      expect(first).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByTestId('catalog-selection-count')).toHaveTextContent('1 selected');
+    });
+
+    it('installs the selection: direct ones in order on their own, one failure shown on its card', async () => {
+      failInstall = 'ussep';
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
+      const cards = await screen.findAllByTestId('catalog-entry');
+      fireEvent.click(cards[0]);
+      fireEvent.click(cards[1]);
+      fireEvent.click(screen.getByRole('button', { name: 'Install 2 to Grounded' }));
+      await waitFor(() => expect(within(screen.getAllByTestId('catalog-entry')[1]).getByTestId('catalog-placed')).toBeInTheDocument());
+      const order = invokeMock.mock.calls.filter(([command]) => command === 'games_catalog_install').map(([, args]) => args.request.entryId);
+      expect(order).toEqual(['ussep', 'skse']);
+      expect(within(screen.getAllByTestId('catalog-entry')[0]).getByRole('alert')).toHaveTextContent('does not match its published hash');
+      expect(screen.queryByTestId('manual-download-dialog')).not.toBeInTheDocument();
+    });
+
+    it('opens the download-it-yourself dialogs one at a time, "1 of 2", and closing one opens the next', async () => {
+      render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
+      const cards = await screen.findAllByTestId('catalog-entry');
+      fireEvent.click(cards[2]);
+      fireEvent.click(cards[3]);
+      fireEvent.click(screen.getByRole('button', { name: 'Install 2 to Grounded' }));
+      const first = await screen.findByTestId('manual-download-dialog');
+      expect(within(first).getByTestId('manual-queue-position')).toHaveTextContent('1 of 2');
+      expect(first).toHaveTextContent('Download MCM Helper yourself');
+      fireEvent.click(within(first).getByRole('button', { name: 'Skip' }));
+      const second = await screen.findByTestId('manual-download-dialog');
+      await waitFor(() => expect(second).toHaveTextContent('Download SkyUI yourself'));
+      expect(within(second).getByTestId('manual-queue-position')).toHaveTextContent('2 of 2');
+      fireEvent.click(within(second).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByTestId('manual-download-dialog')).not.toBeInTheDocument());
+      expect(invokeMock.mock.calls.filter(([command]) => command === 'games_catalog_install')).toHaveLength(0);
+    });
+  });
+
   it('says so when the catalog cannot be read, and tries again', async () => {
-    invokeMock.mockRejectedValueOnce({ code: 'bad_game', message: 'Agora does not support that game.' });
-    invokeMock.mockResolvedValue({ entries: [], instances: [] });
+    let listCalls = 0;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command !== 'games_catalog_list') return null;
+      listCalls += 1;
+      if (listCalls === 1) throw { code: 'bad_game', message: 'Agora does not support that game.' };
+      return { entries: [], instances: [] };
+    });
     render(<GameBrowsePage gameId="skyrim-se" gameName="Skyrim SE" />);
 
     const alert = await screen.findByRole('alert');
