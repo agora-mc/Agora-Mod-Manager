@@ -527,7 +527,12 @@
       "neoforge-26.4.0.13-beta-installer.jar": "sha256:eb9ece744c8563cfaad188ee106a048dc8101c29521f322a5e01a88b8832b4dc",
       "neoforge-26.4.0.14-beta-installer.jar": "sha256:505d63117240aa88dbd553fc1df908af7543a1d0b6b1e8e23a8a5bed509a6b0a",
       "neoforge-26.4.0.15-beta-installer.jar": "sha256:5c72d0418bf4fde4c90a70f38278f54aa753791b9f1c536e9bde1f71eb7af1a1",
-      "neoforge-26.4.0.16-beta-installer.jar": "sha256:e228564e3c676124bfe480d925dc6e6cede4dcc2c6663c64b070cf6aea73ebdd"
+      "neoforge-26.4.0.16-beta-installer.jar": "sha256:e228564e3c676124bfe480d925dc6e6cede4dcc2c6663c64b070cf6aea73ebdd",
+      "neoforge-26.4.0.17-beta-installer.jar": "sha256:e98e1ad043abc18604a962ad600db9f31282528c83f9fa3f1532ee0ad03ddc61",
+      "neoforge-26.4.0.18-beta-installer.jar": "sha256:68d71662207fb6a3ca006ea143eaf04a00e3058d996a6bf16651abccd42afab5",
+      "neoforge-26.4.0.19-beta-installer.jar": "sha256:0f18bf5931ef14764c7a1cbd46fb2be89a4a63ace00b10f5e132f43117bfc3a1",
+      "neoforge-26.4.0.20-beta-installer.jar": "sha256:ffb0ef638ff1bac38ef91d9c9c3da1b6a4d987bfb90f2ec522893350d7f88f88",
+      "neoforge-26.4.0.21-beta-installer.jar": "sha256:0ee9204ada8b23e658b2f81e7801bf9807709c970309d570f6b6e3072d9631fd"
     },
     "forge": {
       "forge-1.5.2-7.8.0.729-installer.jar": "sha256:6f40354f8155787dab70c117f144efe616796ce286e33f2822d60b012ce4f51b",
@@ -1349,7 +1354,9 @@
       "forge-26.3-66.1.11-installer.jar": "sha256:dd1f6f3f3f17f3aa2e4dafcca0c05e2844ad80ce62825f7a9c6dfdf4828acfc9",
       "forge-26.4-67.0.0-installer.jar": "sha256:082f912cd03c43dac8ac39d2c1d27468e1496b5b96161fea5b95bb7e06f4c8fb",
       "forge-26.4-67.0.1-installer.jar": "sha256:31948505079d2ca720814db71322f49cd305e546695bd6678d911d011a9f980a",
-      "forge-26.4-67.0.2-installer.jar": "sha256:31984b4c0c38f6ed5f2519e43312bf066f65aba421996f8b271588d0f0005cb2"
+      "forge-26.4-67.0.2-installer.jar": "sha256:31984b4c0c38f6ed5f2519e43312bf066f65aba421996f8b271588d0f0005cb2",
+      "forge-26.4-67.0.3-installer.jar": "sha256:bd4df8828187fd8ef9dd3a65c6724ef332b34aa5094ed0b1ee61554331574217",
+      "forge-26.4-67.0.4-installer.jar": "sha256:387d30ecd0eeb452d983081972f029478e095f597c5b3b2770a7991eec7e65a2"
     }
   },
   "_source": "Generated from loader_manifests.json by scripts/fetch_loader_manifests.py. Do not edit manually."

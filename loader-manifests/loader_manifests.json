@@ -40587,6 +40587,91 @@
           "lowcodefml": "13.0.0"
         },
         "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.17-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.17-beta/neoforge-26.4.0.17-beta-installer.jar",
+        "sha256": "e98e1ad043abc18604a962ad600db9f31282528c83f9fa3f1532ee0ad03ddc61",
+        "file_name": "neoforge-26.4.0.17-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "6000ff909b7a185e0ff2053a5d33d1ff380ff342b40cae9bdd4e8d0a01188b22",
+        "content_sha256": "36bbeb1aec05cbffda63f44e6663fd6c140e69a3e5cbeb3e9cde8bc0c5a8141c",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.17-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.18-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.18-beta/neoforge-26.4.0.18-beta-installer.jar",
+        "sha256": "68d71662207fb6a3ca006ea143eaf04a00e3058d996a6bf16651abccd42afab5",
+        "file_name": "neoforge-26.4.0.18-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "4faf0dda9b75f491ddc27e363db43bec95c22ede9f70dfc280ed69291577896a",
+        "content_sha256": "118234e0a1a0d0f13ba2896fbcd55e07bcd8b3838bebc01301b6ee3793edddcf",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.18-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.19-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.19-beta/neoforge-26.4.0.19-beta-installer.jar",
+        "sha256": "0f18bf5931ef14764c7a1cbd46fb2be89a4a63ace00b10f5e132f43117bfc3a1",
+        "file_name": "neoforge-26.4.0.19-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "615f970a38103dc50a79671ea3ac318b40c09dbbc7247732f2ead0c7800015f6",
+        "content_sha256": "723a3826b381bcac8c5fc9a542bc748100aeb1be07b5e96061262953192557b9",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.19-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.20-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.20-beta/neoforge-26.4.0.20-beta-installer.jar",
+        "sha256": "ffb0ef638ff1bac38ef91d9c9c3da1b6a4d987bfb90f2ec522893350d7f88f88",
+        "file_name": "neoforge-26.4.0.20-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "c0a345b36d5cd88f58ed8d06f1f9b30a3507e8fc55cc78c2efe5fa875368a21d",
+        "content_sha256": "1876192cfbd6c1c911b03652bc29fa4eb9b5701b58209ed1a2464e15368936af",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.20-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.21-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.21-beta/neoforge-26.4.0.21-beta-installer.jar",
+        "sha256": "0ee9204ada8b23e658b2f81e7801bf9807709c970309d570f6b6e3072d9631fd",
+        "file_name": "neoforge-26.4.0.21-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "6019218180110d4aa8a4f645ab1dbccf593bc19448cf487485d9c2ea83a3c8f6",
+        "content_sha256": "a3353ec6b8e584d751c3dea119493929e1aa7cacfea16bccad9f2989fc14b390",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.21-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
       }
     ],
     "forge": [
@@ -54122,6 +54207,40 @@
         "installer_spec": 1,
         "provided_versions": {
           "forge": "67.0.2",
+          "javafml": "67",
+          "lowcodefml": "67"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "67.0.3",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4-67.0.3/forge-26.4-67.0.3-installer.jar",
+        "sha256": "bd4df8828187fd8ef9dd3a65c6724ef332b34aa5094ed0b1ee61554331574217",
+        "file_name": "forge-26.4-67.0.3-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "43cff242aa4e87d13225de1cb62017a3c86a6a0ccaabe1db26794bb50ff7845e",
+        "content_sha256": "81befe34c639457092e59586d625e8bfb93dd91b84e7f25c355cfdda5e9d568c",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "67.0.3",
+          "javafml": "67",
+          "lowcodefml": "67"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "67.0.4",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4-67.0.4/forge-26.4-67.0.4-installer.jar",
+        "sha256": "387d30ecd0eeb452d983081972f029478e095f597c5b3b2770a7991eec7e65a2",
+        "file_name": "forge-26.4-67.0.4-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "0c66fa7d5020b438aaaabce3d0f7289a45a0682aca2a5b43383ae37fa3dda562",
+        "content_sha256": "83a920ad326a9ce6b51f3ccc1261fd34f0cf0d1d6192d25146b9a5e70273b736",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "67.0.4",
           "javafml": "67",
           "lowcodefml": "67"
         },
