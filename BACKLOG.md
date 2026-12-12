@@ -681,3 +681,99 @@ plan for after v1 is MASTER_SPEC §26 (multi-game support), backed by the spike 
   Skyrim SE package changed while staying 0.1.0, which only works because nothing is published yet.
   Before release, every content change needs a new version, so installed copies see an update
   instead of being blocked by a hash mismatch.
+
+---
+
+## From the 0.9.9 blind UX test (2026-12-12)
+
+Full write-up: https://claude.ai/artifact/VPnype5HYrZpqXKJwCnLn1 (the IDs below match it: L = Linux,
+W = Windows CLI modpacks, A = Windows app window, S = Skyrim MO2 import, B = trying to break Skyrim).
+Items marked **(fix/0.9.9-ux)** are being fixed on that branch for a 0.9.10 patch.
+
+### High
+
+- [ ] **S1: deployed Skyrim crashes when file paths pass 260 characters** (fix/0.9.9-ux)
+  - The deployment folder (data folder + `bases\deployments\<instance id>\game`, the id up to 47
+    characters) pushed 808 animation files past the limit; the game died in `strcpy_s` while scanning
+    `Data\Meshes`, 4 of 4 launches. A one-letter instance name fixed it.
+  - Accept: short deployment folder names, and a pre-launch check that names the longest path when
+    one would still pass the limit. The crash doctor (A1) should list path length as a cause.
+- [ ] **S2: MO2 import fails on a mod folder that holds `fomod/`** (fix/0.9.9-ux)
+  - A real MO2 setup stopped on `BodySlide and Outfit Studio` after all 84 GB had been stored:
+    `archive contains a FOMOD installer (fomod/)`. No instance was created. The dry run did not warn.
+  - An MO2 mod folder is already installed output, so a leftover `fomod/` folder should be carried
+    over or skipped, not treated as an installer.
+  - Accept: that setup imports unmodified; anything that would stop an import is reported by the dry run.
+- [ ] **B1: real Skyrim user files stay swapped when no Agora process outlives the game** (fix/0.9.9-ux)
+  - `Skyrim*.ini` and `Plugins.txt` stay as the instance's after the game closes if the desktop app
+    was closed while playing (no warning on close), the CLI launched without `--wait`, or Agora was
+    killed mid-launch. Starting the game from Steam in between would use the modded load order.
+  - Accept: the files are restored when the game exits however it was launched, and the user is
+    warned when closing the app mid-game.
+- [ ] **W1: `lockfile import` installs nothing and exits 0** (fix/0.9.9-ux)
+  - The CLI command only prints the drift; the real import lives in the desktop adapter
+    (`desktop/src-tauri/src/instance_lockfile.rs`), so the CLI cannot reach it.
+  - Accept: the import logic lives in the Minecraft package, both adapters call it, and the CLI
+    leaves the instance matching the lockfile or fails and says why.
+- [ ] **L2: Prism import drops memory and Java arguments** even with "Preserve compatible settings"
+  on; a 6 GB instance arrived on Auto. (fix/0.9.9-ux)
+- [ ] **L3: opening an imported modded instance, without saving, marks it modified**, so re-import
+  offers a second copy instead of an update. (fix/0.9.9-ux)
+- [ ] **L5: the Skyrim add-on consent card is too wide; Cancel is off-screen** (Linux, 1280×800).
+  (fix/0.9.9-ux)
+- [ ] **L1: Play in the Minecraft instance editor does nothing visible when no launcher is found**;
+  the error shows only on the instance card. (fix/0.9.9-ux)
+- [ ] **L4: "Add game folder" is offered before the restart it needs** and fails with a garbled message.
+- [ ] **L6: after switching Skyrim -> Minecraft -> Skyrim, launch checks say the engine add-on may not
+  run code**, although Settings shows it allowed; "Check again" fixes it.
+
+### Medium
+
+- [ ] **A1: the crash screen blames mods for the path-length crash** (suggests testing halves of the
+  mod list). See S1.
+- [ ] **A2: Content tab's Source column is squeezed behind the action buttons**; the Source filter
+  spills past its panel.
+- [ ] **A3 / L9: launch warnings tell users to run CLI commands and change settings by internal name**
+  (`network_plugins_enabled`, `agora games wrap`, internal IDs). (fix/0.9.9-ux)
+- [ ] **L7: the default theme ships with custom colour overrides**, so Light mode leaves the app dark.
+- [ ] **L8: a non-Steam Skyrim folder shows developer errors** ("its files are: .") and a "Try again"
+  that cannot help. (fix/0.9.9-ux)
+- [ ] **L10: about 140 category buttons push Browse results off screen**, so search seems to do nothing.
+- [ ] **L11: at 1280×800 and 150% text size, dialog buttons and a table column are cut off.**
+- [ ] **S3: the plugin overlap check never finishes**; it stops at a time limit on every check and
+  launch (one took 147 s).
+- [ ] **B2: plugins from newly added content are not listed until a deploy**, so they cannot be
+  reordered or disabled beforehand.
+- [ ] **B3: refusing to launch a broken load order takes about three minutes.**
+
+### Low
+
+- [ ] **S4: launching the 374-mod setup takes 3 to 6 minutes**; the CLI shows no progress. Check
+  against the 11.5 s launch measured 2026-11-01 (first deploy, or a regression?).
+- [ ] **S5: the MO2 import report runs to hundreds of lines, one per mod.**
+- [ ] **B4: removing a mod leaves its plugins listed as missing.**
+- [ ] **B5: a mod zip's top-level `readme.txt` lands in the game folder** after unwrapping.
+- [ ] **B6: a killed launch leaves the instance locked with a Minecraft message** for a Skyrim
+  instance. Accept: the message names the right game, and a launch record with no live process is
+  cleared automatically. (message: fix/0.9.9-ux)
+- [ ] **B7: a portable Agora folder cannot simply be deleted**: stored content files carry a "deny
+  delete" permission. `icacls <folder> /remove:d <user> /T` clears it. Accept: a supported way to
+  remove Agora's data, or the docs say how. (docs: fix/0.9.9-ux)
+- [ ] **W2: `mod remove` takes mod then instance, `mod disable` takes instance then file.**
+- [ ] **W3: `--loader-version latest` fails with "not yet verified by the curation team"**, which
+  does not say "latest" is unsupported.
+- [ ] **W4: internal timing lines ("launch-timing", "cache miss") print in normal CLI output.**
+  (fix/0.9.9-ux)
+- [ ] **A4: after Play on Minecraft, "Running via Mojang" returns to Play after ~30 s** with the
+  launcher still open, and the page does not say what to press there. Seen once.
+- [ ] **A5: four old Agora profiles with missing folders vanished from the Minecraft Launcher** around
+  a Play, without notice. Seen once; the launcher itself may have done it.
+- [ ] **A6: the crash message is set in very large, cramped text** and repeats across banner and dialog.
+- [ ] **L12: "N things to review" only switches to the Overview tab**; it does not scroll to the list.
+- [ ] **L13: after importing during onboarding, the only exits are "Skip for now" and "Finish and
+  start the tour".**
+- [ ] **L14: the import list does not say what is already imported**, and shows Mods and Saves badges
+  on empty instances.
+- [ ] **L15: Skyrim Home's "Create an instance" only leads to another create button.**
+- [ ] **L16: wording: "1 enabled mods", raw download counts and licence codes, internal file and
+  snapshot names.** (fix/0.9.9-ux)
