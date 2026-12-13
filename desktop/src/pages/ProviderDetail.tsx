@@ -27,6 +27,7 @@ import { showToast } from '../components/Toast';
 import { useConfirm } from '@/components/ui/confirm';
 import { choosePackInstanceName } from '@/lib/packInstanceName';
 import { askUnverifiedInstall, withUnverifiedConsent } from '@/lib/unverifiedConsent';
+import { formatCompactNumber, licenseLabel, plural } from '@/features/library/format';
 
 /**
  * Detail page for a project from any content provider that is not one of the
@@ -330,7 +331,7 @@ export function ProviderDetail({
       : await confirm({
       title: `Create a new instance from ${detail.project.title}?`,
       body: preview
-        ? `${preview.fileCount} files from ${title}. ${
+        ? `${plural(preview.fileCount, 'file')} from ${title}. ${
             warningBody(preview)
               ? `Reduced security:\n${warningBody(preview)}`
               : 'Each is checked against the digest the provider published.'
@@ -394,8 +395,10 @@ export function ProviderDetail({
             </p>
             {summary.description && <p className="text-sm">{summary.description}</p>}
             <div className="flex flex-wrap gap-2 pt-1 text-xs text-muted-foreground">
-              {summary.downloads != null && <span>{summary.downloads.toLocaleString()} downloads</span>}
-              {detail?.license && <span>License: {detail.license}</span>}
+              {summary.downloads != null && (
+                <span>{formatCompactNumber(summary.downloads)} downloads</span>
+              )}
+              {detail?.license && <span>License: {licenseLabel(detail.license)}</span>}
               {summary.categories.slice(0, 6).map((category) => (
                 <span key={category} className="rounded-sm bg-muted px-1.5 py-0.5">{category}</span>
               ))}

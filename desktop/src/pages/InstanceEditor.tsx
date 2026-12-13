@@ -16,6 +16,7 @@ import { focusSkipTarget } from '../lib/skipLink';
 import { InstallFlow } from '../components/InstallFlow';
 import { LaunchFailedBanner } from '../components/LaunchFailedBanner';
 import { LaunchFailureNotice } from '../components/LaunchFailureNotice';
+import { snapshotLabel } from '../features/library/format';
 import { InstanceRecoveryBanner } from '../components/InstanceRecoveryBanner';
 import { LauncherImportWizard } from '../components/LauncherImportWizard';
 import { DependencyPrompt } from '../components/DependencyPrompt';
@@ -2499,7 +2500,7 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
                 <div key={snap.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2 text-sm">
                   <div className="min-w-0 flex-1">
                     <span className="font-medium flex items-center gap-2">
-                      <span>{snap.unreadable ? 'Unreadable snapshot' : snap.label}</span>
+                      <span>{snap.unreadable ? 'Unreadable snapshot' : snapshotLabel(snap)}</span>
                       {snap.unreadable && (
                         <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-xs text-destructive" title={snap.unreadable}>Unreadable</span>
                       )}

@@ -139,7 +139,7 @@ export function PlanView({ plan, blockReason, busy, onImport }: PlanViewProps) {
         <div>
           <dt className="text-muted-foreground">Files to store</dt>
           <dd>
-            {plan.files} files, {formatBytes(plan.bytes)}
+            {plural(plan.files, 'file')}, {formatBytes(plan.bytes)}
           </dd>
         </div>
         <div>

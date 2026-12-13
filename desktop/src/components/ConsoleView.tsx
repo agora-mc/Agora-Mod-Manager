@@ -12,6 +12,7 @@ import {
   type LevelFilter,
   type RawConsoleLine,
 } from '@/lib/consoleLog';
+import { plural } from '@/features/library/format';
 
 interface GameLogBatchEvent {
   lines: { line: string; stream: 'stdout' | 'stderr' }[];
@@ -213,7 +214,7 @@ export function ConsoleView({ instanceId, className, logBuffer }: Props) {
           className="h-6 w-36 rounded-sm border border-border bg-transparent px-2 text-xs"
         />
         <div className="flex-1" />
-        <span className="text-xs text-muted-foreground">{visible.length} entries</span>
+        <span className="text-xs text-muted-foreground">{plural(visible.length, 'entry', 'entries')}</span>
         <Button variant="ghost" size="sm" onClick={() => setRaw((v) => !v)} className="h-6 text-xs" aria-pressed={raw}>
           {raw ? 'Readable' : 'Raw'}
         </Button>

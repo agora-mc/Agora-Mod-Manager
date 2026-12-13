@@ -6,6 +6,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useConfirm } from '@/components/ui/confirm';
+import { snapshotLabel } from '@/features/library/format';
 import {
   createSnapshot,
   deleteSnapshot,
@@ -301,7 +302,7 @@ export function InstanceRecoveryTab({ instanceId }: InstanceRecoveryTabProps) {
             >
               <div className="min-w-0">
                 <span className="flex flex-wrap items-center gap-2 font-medium">
-                  <span>{snapshot.unreadable ? 'Unreadable snapshot' : snapshot.label ?? snapshot.id}</span>
+                  <span>{snapshot.unreadable ? 'Unreadable snapshot' : snapshotLabel(snapshot)}</span>
                   {snapshot.is_current_lkg && (
                     <span className="rounded-full bg-green-500/10 px-2 py-0.5 text-xs text-green-700 dark:text-green-300">
                       Last setup that launched fine

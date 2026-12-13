@@ -19,6 +19,7 @@ import {
   offlineUnverifiedNote,
   verifySummary,
 } from './basesText';
+import { plural } from '@/features/library/format';
 
 interface BaseCardProps {
   base: BaseSummary;
@@ -70,7 +71,7 @@ export function BaseCard({ base, onRemove }: BaseCardProps) {
         <dd>{diskText(base)}</dd>
         <dt className="text-muted-foreground">Files</dt>
         <dd>
-          {base.fileCount} files
+          {plural(base.fileCount, 'file')}
           {base.skippedCount > 0 ? `, ${base.skippedCount} left out (links and tool backups)` : ''}
         </dd>
         <dt className="text-muted-foreground">Folder</dt>

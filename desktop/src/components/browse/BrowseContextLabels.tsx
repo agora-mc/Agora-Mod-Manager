@@ -1,3 +1,4 @@
+import { formatCompactNumber } from '@/features/library/format';
 import type { BrowseItem, BrowseItemContext } from './types';
 
 export function CuratedBadge() {
@@ -55,13 +56,13 @@ export function BrowseStats({ item }: { item: BrowseItem }) {
   if (item.downloads !== null) {
     // Technic reports installs, not downloads.
     const noun = item.source === 'technic' ? 'installs' : 'downloads';
-    values.push(`${item.downloads.toLocaleString()} ${noun}`);
+    values.push(`${formatCompactNumber(item.downloads)} ${noun}`);
   }
   if (item.follows !== null) {
     // For Technic this field carries the platform's like counter (`ratings`),
     // not a follower count, so it must not be labelled "followers".
     const noun = item.source === 'technic' ? 'likes' : 'followers';
-    values.push(`${item.follows.toLocaleString()} ${noun}`);
+    values.push(`${formatCompactNumber(item.follows)} ${noun}`);
   }
   return values.length > 0 ? <p className="browse-stats">{values.join(' · ')}</p> : null;
 }
