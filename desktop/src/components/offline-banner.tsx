@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { WifiOff } from 'lucide-react';
 import { useConnectivity } from '@/hooks/use-connectivity';
+import { openSettingsSection } from '@/lib/settingsSection';
 
 const DISMISSED_KEY = 'offline_banner_dismissed';
 
@@ -8,7 +9,8 @@ const DISMISSED_KEY = 'offline_banner_dismissed';
  * Offline banner — a slim amber top-of-viewport bar shown when the app's own
  * recent requests could not reach their servers. Driven by the same backend
  * status as the Privacy badge, so the two cannot disagree. Dismissible for the
- * session (persisted in sessionStorage).
+ * session (persisted in sessionStorage). Rendered inside `TopBanners`, which
+ * places it and pushes the app shell down by its height.
  */
 export function OfflineBanner() {
   const [dismissed, setDismissed] = useState(false);
@@ -36,11 +38,13 @@ export function OfflineBanner() {
 
   return (
     <div
-      className="fixed left-0 right-0 top-0 z-30 flex items-center justify-between gap-3 border-b px-4 py-2 text-sm shadow-lg"
+      className="flex items-center justify-between gap-3 border-b px-4 py-2 text-sm shadow-lg"
       style={{
-        backgroundColor: 'rgb(var(--amber-900))',
-        borderColor: 'rgb(var(--amber-700))',
-        color: 'rgb(var(--amber-100))',
+        // The amber tokens are HSL triplets; read through rgb() they came out
+        // neon green with teal text.
+        backgroundColor: 'hsl(var(--amber-900))',
+        borderColor: 'hsl(var(--amber-700))',
+        color: 'hsl(var(--amber-100))',
       }}
       role="status"
       aria-live="polite"
@@ -55,9 +59,7 @@ export function OfflineBanner() {
 
       <div className="flex items-center gap-2">
         <button
-          onClick={() => {
-            window.dispatchEvent(new CustomEvent('agora-navigate', { detail: 'settings' }));
-          }}
+          onClick={() => openSettingsSection({ tab: 'privacy', page: 'privacy' })}
           className="rounded-md bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500 transition-colors"
         >
           View Privacy settings

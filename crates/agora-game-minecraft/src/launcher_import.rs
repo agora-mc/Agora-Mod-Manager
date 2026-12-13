@@ -854,7 +854,6 @@ fn parse_prism_settings(cfg: &HashMap<String, HashMap<String, String>>) -> Launc
             );
         }
     }
-
     // Prism applies an instance's own memory, JVM arguments and Java path only while that
     // instance's override switch is on: `MinecraftInstance::init` in Prism registers
     // `MaxMemAlloc`/`MinMemAlloc` as overrides of the global settings gated by
@@ -2627,6 +2626,22 @@ OverrideJavaLocation=true
         let settings = parse_prism_settings(&parsed);
         assert_eq!(settings.jvm_args, Vec::<String>::new());
         assert_eq!(settings.java_path, None);
+    }
+
+    #[test]
+    fn test_prism_settings_read_the_general_section_prism_writes() {
+        let parsed = parse_ini(
+            "[General]\nInstanceType=OneSix\nOverrideMemory=true\nMaxMemAlloc=4096\nJavaPath=/opt/java/bin/java\n",
+        );
+        let settings = parse_prism_settings(&parsed);
+        assert_eq!(settings.memory_mb, Some(4096));
+        assert_eq!(settings.java_path.as_deref(), Some("/opt/java/bin/java"));
+    }
+
+    #[test]
+    fn test_prism_memory_not_overridden_is_not_the_instances() {
+        let parsed = parse_ini("[General]\nOverrideMemory=false\nMaxMemAlloc=4096\n");
+        assert_eq!(parse_prism_settings(&parsed).memory_mb, None);
     }
 
     #[test]

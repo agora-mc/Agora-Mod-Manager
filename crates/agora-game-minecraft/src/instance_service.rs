@@ -4774,7 +4774,7 @@ fn clone_into(src: &Path, staging: &Path, prefs: &crate::clone::ClonePrefs) -> R
     new_instance::take_built_contents(staging, &built).map_err(|error| error.to_string())
 }
 
-fn loader_display_name(loader: &str) -> &str {
+pub(crate) fn loader_display_name(loader: &str) -> &str {
     match loader {
         "fabric" => "Fabric",
         "quilt" => "Quilt",

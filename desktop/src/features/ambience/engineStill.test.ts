@@ -221,6 +221,20 @@ describe('coversContent', () => {
     caption.remove();
   });
 
+  it('is true anywhere inside a dialog, its empty padding included', () => {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const padding = document.createElement('div');
+    dialog.appendChild(padding);
+    const alert = document.createElement('div');
+    alert.setAttribute('role', 'alertdialog');
+    document.body.append(dialog, alert);
+    expect(coversContent(padding)).toBe(true);
+    expect(coversContent(alert)).toBe(true);
+    dialog.remove();
+    alert.remove();
+  });
+
   it('is false for empty or whitespace-only text, plain containers, the canvas and nothing at all', () => {
     const blank = document.createElement('div');
     blank.textContent = '   \n\t ';
