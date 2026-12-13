@@ -380,7 +380,7 @@ Every `agora games ...` command accepts `--while-running`. It is the explicit ov
 Direct instance launches that swap per-user files start a background watcher. It puts the
 player's files back after the game closes, even when the launch didn't use `--wait`. Its messages
 go to the instance's `logs/launch.log`. If the watcher cannot start, Agora reports that the next
-run will check for files to put back. The hidden `watch-user-files` command is for Agora to invoke.
+run will check for files to put back. The hidden `agora watch-user-files` command is for Agora to invoke.
 Steam's Linux wrapper waits for the game and puts the files back itself.
 
 **Imported saves.** For MO2 and Vortex, `--copy-saves` copies local saves into the folder the
