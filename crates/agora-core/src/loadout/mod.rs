@@ -803,9 +803,10 @@ fn set_entry_enabled(
 ///
 /// All or nothing. If any rename or the manifest write fails, the renames
 /// already made are undone in reverse, and `manifest` is left as it was, so the
-/// files and the manifest still agree. Both the loadout and the bisect go
-/// through here.
-fn apply_enabled_flags(
+/// files and the manifest still agree. The loadout, the bisect and a lockfile
+/// restore go through here; a caller that also changed other manifest fields
+/// first gets them written by the same write.
+pub fn apply_enabled_flags(
     instance_dir: &Path,
     manifest: &mut InstanceManifest,
     decide: impl Fn(&InstalledMod) -> Option<bool>,

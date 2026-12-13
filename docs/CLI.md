@@ -1096,10 +1096,14 @@ Bisect finds the mod that breaks a launch by turning half of the enabled mods of
 agora lockfile export <INSTANCE> --out instance.lock.json
 agora lockfile verify instance.lock.json
 agora lockfile repair <INSTANCE> --out repaired.lock.json
-agora lockfile import instance.lock.json <INSTANCE>
+agora lockfile import instance.lock.json <INSTANCE> [--skip-health-scan]
 ```
 
 A lockfile describes reproducible artifact state. It is not a backup of private world or configuration contents.
+
+`lockfile import` makes `<INSTANCE>` match the lockfile. It installs every artifact the instance is missing or has at a different version, removes content the lockfile does not list, and switches off the files the lockfile keeps off. It takes a recovery snapshot first, so the previous state can be restored with `agora snapshots restore <INSTANCE> <SNAPSHOT_ID>`; it prints that id. It installs and removes nothing when the instance already matches, and says so.
+
+The instance must be the lockfile's own Minecraft and loader versions; a lockfile never substitutes versions. The instance must be unlocked. The command exits non-zero and changes nothing when it cannot restore the instance: an artifact with no reproducible source, content that no longer matches the hash the lockfile pins, a download that fails, a locked instance, or a health problem after the restore (in which case the snapshot is put back). `--skip-health-scan` skips that last check, for a restore you are going to test yourself. `--json` prints the outcome, including what was installed, removed and switched off.
 
 Review a lockfile's source before importing it. Hashes prove byte identity, not safety or licensing.
 

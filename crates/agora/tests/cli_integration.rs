@@ -4074,7 +4074,7 @@ fn lockfile_repair_json_output() {
 }
 
 #[test]
-fn lockfile_import_detects_drift() {
+fn lockfile_import_removes_content_the_lockfile_does_not_list() {
     let (_tmp, data_dir) = temp_data_dir();
     create_loader_instance(&data_dir, "lf-import", &["sodium.jar"]);
 
@@ -4091,7 +4091,7 @@ fn lockfile_import_detects_drift() {
         ],
     );
 
-    // Add a new mod after export (creates drift)
+    // A file added after the export is not the lockfile's, so a restore drops it.
     std::fs::write(
         data_dir.join("instances/lf-import/mods/extra.jar"),
         b"extra",
@@ -4109,13 +4109,23 @@ fn lockfile_import_detects_drift() {
     );
     assert!(
         output.status.success(),
-        "lockfile import should succeed (drift is informational):\n{}",
+        "lockfile import should succeed:\n{}",
         String::from_utf8_lossy(&output.stderr),
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("Drift") || stdout.contains("differences"),
-        "stdout should mention drift:\n{stdout}"
+        stdout.contains("Removed") && stdout.contains("extra.jar"),
+        "stdout should say it removed extra.jar:\n{stdout}"
+    );
+    assert!(
+        !data_dir.join("instances/lf-import/mods/extra.jar").exists(),
+        "extra.jar must be gone"
+    );
+    assert!(
+        data_dir
+            .join("instances/lf-import/mods/sodium.jar")
+            .is_file(),
+        "the file the lockfile lists must stay"
     );
 }
 
@@ -4147,8 +4157,8 @@ fn lockfile_import_without_drift_reports_in_sync() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("already in sync"),
-        "stdout should mention 'already in sync':\n{stdout}"
+        stdout.contains("already matches the lockfile"),
+        "stdout should say the instance already matches:\n{stdout}"
     );
 }
 

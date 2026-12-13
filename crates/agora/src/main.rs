@@ -896,7 +896,10 @@ async fn run_command(
             Box::pin(cli_bisect::run_bisect_command(action, ctx, output_fmt)).await?
         }
         Commands::Lockfile { action } => {
-            cli_packs::run_lockfile_command(action, data_dir, output_fmt)?
+            Box::pin(cli_packs::run_lockfile_command(
+                action, data_dir, ctx, output_fmt,
+            ))
+            .await?
         }
         Commands::Downloads { action } => {
             cli_misc_parity::run_downloads_command(action, ctx, output_fmt)?
