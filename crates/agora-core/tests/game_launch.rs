@@ -385,8 +385,8 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
                 "{message}"
             );
             assert!(
-                message.contains("start the game through another launcher that Agora can reach"),
-                "the refusal names the way out in words, not in flags: {message}"
+                message.contains("steam-installer package from apt, not the Snap"),
+                "the refusal names the concrete package, for both frontends: {message}"
             );
             assert!(
                 !message.contains("--without-mods") && !message.contains("agora "),

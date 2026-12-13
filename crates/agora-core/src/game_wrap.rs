@@ -629,7 +629,9 @@ fn start_steam_launch(
 
 fn sandbox_refusal(sandbox: SandboxedSteam) -> WrapError {
     WrapError::SandboxedSteam(format!(
-        "Your mods won't load: this Steam is the {} version, which runs games in a sandbox Agora can't reach, so the game would start without your mods or SKSE. Install Steam from Valve's package (on Ubuntu, Ubuntu's own package instead of the Flatpak), or start the game through another launcher that Agora can reach.",
+        "Your mods won't load: this Steam is the {} version, which runs games in a sandbox Agora \
+         can't reach, so the game would start without your mods or SKSE. Install Steam from \
+         Valve's package (on Ubuntu, the steam-installer package from apt, not the Snap).",
         sandbox.package()
     ))
 }
