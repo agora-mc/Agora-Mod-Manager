@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { Fragment, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   Dialog,
@@ -110,6 +110,24 @@ function formatTimestamp(iso: string | null): string {
   } catch {
     return 'Unknown';
   }
+}
+
+/**
+ * A folder path that wraps after a `/` or `\` rather than mid-name. Pair with
+ * `wrap-break-word` so a single segment too long for the line still breaks.
+ */
+function WrappablePath({ path }: { path: string }) {
+  const segments = path.match(/[^\\/]*[\\/]?/g)?.filter(Boolean) ?? [path];
+  return (
+    <>
+      {segments.map((segment, i) => (
+        <Fragment key={i}>
+          {i > 0 && <wbr />}
+          {segment}
+        </Fragment>
+      ))}
+    </>
+  );
 }
 
 function isSelectable(status: CandidateStatus): boolean {
@@ -483,7 +501,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
         {items.map(item => item.active && (
           <span
             key={item.label}
-            className="inline-flex items-center gap-0.5 rounded-sm bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+            className="inline-flex items-center gap-0.5 rounded-sm bg-muted px-1.5 py-0.5 text-[length:calc(10px*var(--font-scale))] font-medium text-muted-foreground"
           >
             {item.icon}
             {item.label}
@@ -515,7 +533,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
       <div className="space-y-0.5">
         <span className="text-xs text-destructive font-medium">Unsupported</span>
         {reasons.map((r, i) => (
-          <p key={i} className="text-[10px] text-muted-foreground leading-tight">{r}</p>
+          <p key={i} className="text-[length:calc(10px*var(--font-scale))] text-muted-foreground leading-tight">{r}</p>
         ))}
       </div>
     );
@@ -605,12 +623,12 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                   <span className="text-muted-foreground shrink-0">{group.icon}</span>
                   <span className="text-sm font-semibold truncate">{group.label}</span>
                   {group.detection.launcher && (
-                    <span className="text-[10px] text-muted-foreground shrink-0">
+                    <span className="text-[length:calc(10px*var(--font-scale))] text-muted-foreground shrink-0">
                       ({group.detection.launcher.instance_count} instance{group.detection.launcher.instance_count !== 1 ? 's' : ''})
                     </span>
                   )}
                   {group.detection.launcher && group.detection.launcher.detection_warnings.length > 0 && (
-                    <span className="inline-flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400" title={group.detection.launcher.detection_warnings.join('\n')}>
+                    <span className="inline-flex items-center gap-1 text-[length:calc(10px*var(--font-scale))] text-amber-600 dark:text-amber-400" title={group.detection.launcher.detection_warnings.join('\n')}>
                       <AlertTriangle className="h-3 w-3" />
                     </span>
                   )}
@@ -620,15 +638,15 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                     <button
                       type="button"
                       onClick={() => handleSelectAll(selectableInGroup)}
-                      className="text-[11px] font-medium text-primary hover:underline px-1.5 py-0.5 rounded-sm hover:bg-accent"
+                      className="text-[length:calc(11px*var(--font-scale))] font-medium text-primary hover:underline px-1.5 py-0.5 rounded-sm hover:bg-accent"
                     >
                       Select all
                     </button>
-                    <span className="text-[10px] text-muted-foreground">&middot;</span>
+                    <span className="text-[length:calc(10px*var(--font-scale))] text-muted-foreground">&middot;</span>
                     <button
                       type="button"
                       onClick={() => handleClearGroup(selectableInGroup)}
-                      className="text-[11px] font-medium text-muted-foreground hover:text-foreground hover:underline px-1.5 py-0.5 rounded-sm hover:bg-accent"
+                      className="text-[length:calc(11px*var(--font-scale))] font-medium text-muted-foreground hover:text-foreground hover:underline px-1.5 py-0.5 rounded-sm hover:bg-accent"
                     >
                       Clear
                     </button>
@@ -672,14 +690,14 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                         {renderContentIndicators(candidate.inventory)}
 
                         {/* Size + files + last played */}
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[length:calc(11px*var(--font-scale))] text-muted-foreground">
                           <span>{formatBytes(candidate.inventory.total_bytes)}</span>
                           <span>{candidate.inventory.total_files} file{candidate.inventory.total_files !== 1 ? 's' : ''}</span>
                           <span>Last played: {formatTimestamp(candidate.last_played)}</span>
                         </div>
 
                         {/* Source label */}
-                        <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1 text-[length:calc(10px*var(--font-scale))] text-muted-foreground">
                           {group.icon}
                           {group.label}
                           {candidate.payload_root && (
@@ -693,7 +711,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                         {candidate.warnings.length > 0 && (
                           <div className="space-y-0.5">
                             {candidate.warnings.map((w, i) => (
-                              <p key={i} className="flex items-start gap-1 text-[11px] text-amber-600 dark:text-amber-400">
+                              <p key={i} className="flex items-start gap-1 text-[length:calc(11px*var(--font-scale))] text-amber-600 dark:text-amber-400">
                                 <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
                                 {w}
                               </p>
@@ -704,7 +722,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                         {/* Editable destination name (only when selected) */}
                         {checked && (
                           <div className="flex items-center gap-2 pt-1">
-                            <span className="text-[11px] text-muted-foreground shrink-0">Import as:</span>
+                            <span className="text-[length:calc(11px*var(--font-scale))] text-muted-foreground shrink-0">Import as:</span>
                             <Input
                               value={destinationNames[key] ?? candidate.display_name}
                               onChange={e => handleDestinationNameChange(key, e.target.value)}
@@ -784,7 +802,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
               {discovery?.instances_root && (
                 <>
                   {' '}Copies go to{' '}
-                  <span className="font-mono break-all text-foreground">{discovery.instances_root}</span>.
+                  <span className="font-mono wrap-break-word text-foreground"><WrappablePath path={discovery.instances_root} /></span>.
                 </>
               )}
             </p>
@@ -816,7 +834,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                 {/* Action badge + name */}
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className={cn(
-                    'inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider',
+                    'inline-flex items-center rounded-sm px-1.5 py-0.5 text-[length:calc(10px*var(--font-scale))] font-semibold uppercase tracking-wider',
                     item.action === 'new'
                       ? 'bg-green-500/10 text-green-700 dark:text-green-400'
                       : 'bg-blue-500/10 text-blue-700 dark:text-blue-400',
@@ -841,14 +859,14 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                     source_key: item.source_key,
                   }));
                   return source ? (
-                    <p className="text-[11px] text-muted-foreground">
+                    <p className="text-[length:calc(11px*var(--font-scale))] text-muted-foreground">
                       {contentCountsLabel(source.inventory)}
                     </p>
                   ) : null;
                 })()}
 
                 {/* Settings preview */}
-                <div className="text-[11px] text-muted-foreground space-y-0.5">
+                <div className="text-[length:calc(11px*var(--font-scale))] text-muted-foreground space-y-0.5">
                   {item.preserve_settings && item.sanitized_settings.memory_mb != null ? (
                     <p>
                       Memory: {formatMemoryMb(item.sanitized_settings.memory_mb)}, copied from{' '}
@@ -861,7 +879,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                   )}
                 </div>
                 {item.preserve_settings && (
-                  <div className="text-[11px] text-muted-foreground space-y-0.5">
+                  <div className="text-[length:calc(11px*var(--font-scale))] text-muted-foreground space-y-0.5">
                     {item.sanitized_settings.java_path && (
                       <p className="truncate" title={item.sanitized_settings.java_path}>Java: {item.sanitized_settings.java_path}</p>
                     )}
@@ -875,7 +893,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                 {item.blockers.length > 0 && (
                   <div className="space-y-0.5">
                     {item.blockers.map((b, i) => (
-                      <p key={i} className="flex items-start gap-1 text-[11px] text-destructive">
+                      <p key={i} className="flex items-start gap-1 text-[length:calc(11px*var(--font-scale))] text-destructive">
                         <XCircle className="h-3 w-3 mt-0.5 shrink-0" />
                         {b}
                       </p>
@@ -887,7 +905,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                 {item.warnings.length > 0 && (
                   <div className="space-y-0.5">
                     {item.warnings.map((w, i) => (
-                      <p key={i} className="flex items-start gap-1 text-[11px] text-amber-600 dark:text-amber-400">
+                      <p key={i} className="flex items-start gap-1 text-[length:calc(11px*var(--font-scale))] text-amber-600 dark:text-amber-400">
                         <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
                         {w}
                       </p>
@@ -896,7 +914,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                 )}
 
                 {/* Size */}
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-[length:calc(11px*var(--font-scale))] text-muted-foreground">
                   {formatBytes(item.total_bytes)} &middot; {item.total_files} file{item.total_files !== 1 ? 's' : ''}
                 </p>
               </div>
@@ -965,7 +983,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                 style={{ width: `${pct}%` }}
               />
             </div>
-            <div className="flex justify-between text-[10px] text-muted-foreground">
+            <div className="flex justify-between text-[length:calc(10px*var(--font-scale))] text-muted-foreground">
               <span>{pct}%</span>
               <span>{formatBytes(p?.bytesDownloaded ?? 0)} of {formatBytes(p?.bytesTotal ?? 0)}</span>
             </div>
@@ -1043,7 +1061,7 @@ export function LauncherImportWizard({ open, onClose, onComplete }: LauncherImpo
                 {'warnings' in outcome && outcome.warnings && outcome.warnings.length > 0 && (
                   <div className="space-y-0.5 pt-1">
                     {outcome.warnings.map((w, j) => (
-                      <p key={j} className="flex items-start gap-1 text-[11px] text-amber-600 dark:text-amber-400">
+                      <p key={j} className="flex items-start gap-1 text-[length:calc(11px*var(--font-scale))] text-amber-600 dark:text-amber-400">
                         <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
                         {w}
                       </p>

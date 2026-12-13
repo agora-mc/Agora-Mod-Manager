@@ -709,7 +709,12 @@ select:disabled {
   top: 0;
   width: 100%;
   height: 100vh;
-  z-index: 65;
+  /* Above the shell (z-index 2) but below every overlay portalled to <body>
+     (Radix dialogs, menus and tooltips start at 50), so the buddy never
+     draws over a dialog. Modals rendered inside the shell share its stacking
+     context and stay below this layer; the buddy steps aside over those
+     instead (`coversContent` in the engine). */
+  z-index: 45;
   pointer-events: none;
 }
 

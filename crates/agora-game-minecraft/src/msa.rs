@@ -2196,6 +2196,8 @@ pub const OFFLINE_PLAY_NOTE: &str =
 pub fn is_offline_refresh_failure(error: &LauncherError) -> bool {
     match error {
         LauncherError::NetworkOffline | LauncherError::NetworkUnavailable { .. } => true,
+        // The certificate check is ours, not Microsoft's verdict on the session.
+        LauncherError::NetworkCertificateUntrusted { .. } => true,
         LauncherError::NetworkMsaDisabled => true,
         LauncherError::Generic { code, .. } => matches!(
             code.as_str(),
@@ -2215,6 +2217,9 @@ pub fn offline_play_note(error: &LauncherError) -> String {
     let reason = match error {
         LauncherError::NetworkOffline | LauncherError::NetworkUnavailable { .. } => {
             "Agora could not reach Microsoft."
+        }
+        LauncherError::NetworkCertificateUntrusted { .. } => {
+            "Agora couldn't verify Microsoft's security certificate on this network."
         }
         LauncherError::NetworkMsaDisabled => "Microsoft sign-in is turned off in Settings.",
         LauncherError::Generic { code, .. } => match code.as_str() {

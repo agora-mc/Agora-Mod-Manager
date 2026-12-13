@@ -179,6 +179,17 @@ describe('Settings for Minecraft', () => {
     expect(screen.queryByTestId('settings-game-chip')).toBeNull();
   });
 
+  it('opens Privacy from a deep link with Advanced mode off, and hides it again on leaving', async () => {
+    const { requestSettingsSection } = await import('../lib/settingsSection');
+    requestSettingsSection({ tab: 'privacy', page: 'privacy' });
+    renderSettings('minecraft');
+
+    expect(within(sections()).getByRole('tab', { name: 'Privacy' })).toHaveAttribute('aria-selected', 'true');
+
+    fireEvent.click(within(sections()).getByRole('tab', { name: 'General' }));
+    expect(within(sections()).queryByRole('tab', { name: 'Privacy' })).toBeNull();
+  });
+
   it('shows today\'s page while the active game has not loaded', async () => {
     renderSettings(undefined);
 

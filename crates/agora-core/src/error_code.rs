@@ -453,6 +453,7 @@ error_codes! {
     MsaXstsHttp = "ERR_MSA_XSTS_HTTP", Network, 1;
     MsaXstsParse = "ERR_MSA_XSTS_PARSE", Network, 1;
     Network = "ERR_NETWORK", Network, 1;
+    NetworkCertificateUntrusted = "ERR_NETWORK_CERTIFICATE_UNTRUSTED", Network, 20;
     NetworkDisabled = "ERR_NETWORK_DISABLED", Network, 1;
     NetworkEndpointDisabled = "ERR_NETWORK_ENDPOINT_DISABLED", Network, 1;
     NetworkGateMissing = "ERR_NETWORK_GATE_MISSING", Network, 1;

@@ -76,6 +76,19 @@ export const SETTINGS_SECTION_ENTRIES: SettingsSectionEntry[] = [
     keywords: ['text scale', 'font size', 'font', 'zoom', 'larger text'],
     target: { tab: 'appearance', page: 'interface' },
   },
+  {
+    label: 'Game support',
+    icon: '🎮',
+    // Other games arrive as official game plugins from the More games card, which lives here.
+    keywords: ['more games', 'add a game', 'other games', 'game plugin', 'skyrim', 'creation engine', 'steam'],
+    target: { tab: 'general', page: 'games' },
+  },
+  {
+    label: 'Plugins',
+    icon: '🧩',
+    keywords: ['plugin manager', 'add-on', 'addon', 'extension'],
+    target: { tab: 'services', page: 'plugins' },
+  },
 ];
 
 /**

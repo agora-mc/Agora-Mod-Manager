@@ -588,11 +588,23 @@ pub async fn run_import(
             let mut failed = 0;
             for outcome in &result.outcomes {
                 match outcome {
-                    PerItemOutcome::Imported { instance_id, .. } if !json => {
-                        println!("Imported: {instance_id}")
+                    PerItemOutcome::Imported {
+                        instance_id,
+                        warnings,
+                    } if !json => {
+                        println!("Imported: {instance_id}");
+                        for warning in warnings {
+                            println!("  Note: {warning}");
+                        }
                     }
-                    PerItemOutcome::Updated { instance_id, .. } if !json => {
-                        println!("Updated: {instance_id}")
+                    PerItemOutcome::Updated {
+                        instance_id,
+                        warnings,
+                    } if !json => {
+                        println!("Updated: {instance_id}");
+                        for warning in warnings {
+                            println!("  Note: {warning}");
+                        }
                     }
                     PerItemOutcome::Skipped { reason } if !json => println!("Skipped: {reason}"),
                     PerItemOutcome::Cancelled { reason } if !json => {

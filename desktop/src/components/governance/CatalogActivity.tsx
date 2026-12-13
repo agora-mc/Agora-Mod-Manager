@@ -33,6 +33,8 @@ export function CatalogActivity() {
   const [resolutions, setResolutions] = useState<AuditLogEntry[] | null>(null);
   const [log, setLog] = useState<AuditLogEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Bumped by Retry to read the current tab again.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -44,7 +46,7 @@ export function CatalogActivity() {
         : registryAuditLog(50).then((value) => { if (live) setLog(value); });
     load.catch((failure: unknown) => { if (live) setError(formatError(failure)); });
     return () => { live = false; };
-  }, [tab]);
+  }, [tab, attempt]);
 
   const entries = tab === 'resolutions' ? resolutions : log;
 
@@ -73,7 +75,18 @@ export function CatalogActivity() {
           ))}
         </div>
       </div>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {error && (
+        <div className="flex flex-wrap items-center gap-3">
+          <p role="alert" className="text-sm text-destructive">{error}</p>
+          <button
+            type="button"
+            onClick={() => setAttempt((count) => count + 1)}
+            className="rounded-lg border border-border px-3 py-1 text-xs font-medium hover:bg-accent"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {!error && tab === 'review' && (
         review === null ? <p className="text-sm text-muted-foreground">Loading…</p>
           : review.length === 0 ? <p className="text-sm text-muted-foreground">Nothing in the catalog is under review right now.</p>

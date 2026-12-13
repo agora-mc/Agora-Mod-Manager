@@ -2647,7 +2647,9 @@ export function Settings({
         { id: 'plugins', label: 'Plugins', cards: ['plugins'], content: <PluginManager /> },
       ],
     },
-    ...(advancedMode
+    // Privacy lives behind Advanced mode, but a link that opens it directly (the
+    // offline banner's) shows it anyway while it is the open section.
+    ...(advancedMode || activeTabId === 'privacy'
       ? [{
         id: 'privacy',
         label: 'Privacy',

@@ -2848,6 +2848,48 @@ class TestFinalizeReleaseAssetsApply(unittest.TestCase):
         covered = sorted(line.split("  ", 1)[1] for line in uploads["SHA256SUMS"].splitlines())
         self.assertEqual(covered, sorted(expected))
 
+    def test_fetch_assets_uses_numeric_rest_ids_across_pages(self):
+        # `gh release view --json assets` reports GraphQL node ids, which the
+        # REST delete/rename endpoints answer with 404 (the v0.9.9 failure).
+        first_page = [{"id": 1000 + index, "name": f"a{index}"} for index in range(fra.ASSETS_PAGE_SIZE)]
+        second_page = [{"id": 5, "name": "latest.json"}]
+        calls: list[tuple[str, ...]] = []
+
+        def fake_gh(*args):
+            calls.append(args)
+            if args[:2] == ("release", "view"):
+                self.assertEqual(args[-2:], ("--json", "databaseId"))
+                return json.dumps({"databaseId": 477944551})
+            if args[-1].endswith("&page=1"):
+                return json.dumps(first_page)
+            return json.dumps(second_page)
+
+        with mock.patch.object(fra, "run_gh", side_effect=fake_gh):
+            assets = fra.fetch_assets("o/r", self.TAG)
+
+        self.assertEqual(len(assets), fra.ASSETS_PAGE_SIZE + 1)
+        self.assertEqual(assets[-1], {"id": 5, "name": "latest.json"})
+        self.assertTrue(all(call[-1].startswith("/repos/o/r/releases/477944551/assets?") for call in calls[1:]))
+
+    def test_fetch_assets_refuses_node_ids(self):
+        def fake_gh(*args):
+            if args[:2] == ("release", "view"):
+                return json.dumps({"databaseId": 7})
+            return json.dumps([{"id": "RA_kwDOS9wI584zkJcj", "name": "x.rpm.sig"}])
+
+        with mock.patch.object(fra, "run_gh", side_effect=fake_gh):
+            with self.assertRaisesRegex(fra.ReleaseAssetError, "numeric id"):
+                fra.fetch_assets("o/r", self.TAG)
+
+    def test_delete_asset_tolerates_an_asset_that_is_already_gone(self):
+        asset = {"id": 9, "name": "x.rpm.sig"}
+        missing = fra.ReleaseAssetError("gh api ... failed: gh: Not Found (HTTP 404)")
+        with mock.patch.object(fra, "run_gh", side_effect=missing), mock.patch("sys.stdout"):
+            fra.delete_asset("o/r", asset)
+        with mock.patch.object(fra, "run_gh", side_effect=fra.ReleaseAssetError("HTTP 403")):
+            with self.assertRaises(fra.ReleaseAssetError):
+                fra.delete_asset("o/r", asset)
+
     def test_main_reports_asset_errors(self):
         with (
             mock.patch.object(fra, "plan_and_apply", side_effect=fra.ReleaseAssetError("boom")),

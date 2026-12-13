@@ -55,6 +55,26 @@ test('keeps an unavailable connection visible when a new folder is refused', asy
   expect(screen.getByRole('button', { name: /Disconnect.*\/gone/ })).toBeVisible();
 });
 
+test('says so when the folder picker comes back without a folder', async () => {
+  const mock = vi.mocked(invoke);
+  mock.mockReset();
+  mock.mockImplementation(async (command) => {
+    switch (command) {
+      case 'games_steam_status':
+        return [];
+      case 'pick_directory':
+        return null;
+      default:
+        throw new Error(`Unexpected command ${command}`);
+    }
+  });
+  render(<SteamSettings />);
+  await screen.findByText('Steam: not found');
+  fireEvent.click(screen.getByRole('button', { name: 'Connect Steam…' }));
+  await screen.findByText(/No folder was chosen, so nothing changed/);
+  expect(mock).not.toHaveBeenCalledWith('games_steam_connect', expect.anything());
+});
+
 test('parseSteamRoots refuses a reply that is not a list of Steam folders, rather than reading it as no Steam', () => {
     expect(() => parseSteamRoots(null)).toThrow(/not a list/);
     expect(() => parseSteamRoots([{ path: '/x', source: 'elsewhere', valid: true }])).toThrow(/entry 1/);

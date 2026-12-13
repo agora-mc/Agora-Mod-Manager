@@ -871,7 +871,15 @@ function BrowseContent({
     generationRef.current += 1;
   }, [activeInstance]);
 
-  const hasActiveFilters = category !== null || contentType !== null || kitsOnly || mcVersion !== null || loader !== null || query.trim() !== '';
+  // Measured against what Clear Filters restores, so the button is only offered
+  // when pressing it would change something (an instance's own version and
+  // loader are its context, not a filter the user set).
+  const hasActiveFilters = category !== null
+    || contentType !== null
+    || kitsOnly
+    || mcVersion !== (activeInstance?.row.minecraft_version ?? null)
+    || loader !== (activeInstance?.row.loader ?? null)
+    || query.trim() !== '';
   const hiddenSentence = hiddenByFilters
     ? hiddenResultsSentence(hiddenByFilters, mcVersion, loader)
     : null;
@@ -880,6 +888,12 @@ function BrowseContent({
   const showHiddenResults = () => {
     setMcVersion(null);
     setLoader(null);
+  };
+  // Re-run the current query through the search effect.
+  const retrySearch = () => {
+    clearBrowseSnapshot();
+    setSearchError(null);
+    setSearchRun((run) => run + 1);
   };
 
   const contextFor = (item: BrowseItem): ItemContext | null => {
@@ -1202,6 +1216,8 @@ function BrowseContent({
           setResultsKey(queryKey);
           setItems([]);
           setHasMore(false);
+          // The error box speaks for this query; an earlier query's failures do not.
+          setProviderFailures([]);
         }
       } finally {
         if (!cancelled && inFlightSearchRef.current === generation) {
@@ -1754,7 +1770,7 @@ function BrowseContent({
             {providerFailures.length === 1
               ? `${providerFailures[0].title} could not be searched.`
               : `${providerFailures.length} sources could not be searched.`}{' '}
-            Showing results from everywhere else.
+            {items.length > 0 && 'Showing results from everywhere else.'}
           </p>
           <ul className="mt-1 space-y-0.5 text-xs text-muted-foreground">
             {providerFailures.map((failure) => (
@@ -1772,12 +1788,7 @@ function BrowseContent({
           <p>{searchError}</p>
           <div className="mt-2 flex gap-2">
             <button
-              onClick={() => {
-                // Re-run the current query through the search effect.
-                clearBrowseSnapshot();
-                setSearchError(null);
-                setSearchRun((run) => run + 1);
-              }}
+              onClick={retrySearch}
               className="rounded-lg bg-primary px-3 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90"
             >
               Retry
@@ -1811,6 +1822,19 @@ function BrowseContent({
                 className="mt-2 rounded-lg border border-border px-3 py-1.5 text-sm font-medium hover:bg-accent"
               >
                 Show them
+              </button>
+            </>
+          ) : providerFailures.length > 0 ? (
+            <>
+              <p className="text-muted-foreground" data-testid="browse-sources-failed">
+                Nothing could be shown because {providerFailures.length === 1 ? 'a source' : 'some sources'} could not be searched. Check your internet connection, then retry.
+              </p>
+              <button
+                type="button"
+                onClick={retrySearch}
+                className="mt-2 rounded-lg border border-border px-3 py-1.5 text-sm font-medium hover:bg-accent"
+              >
+                Retry
               </button>
             </>
           ) : (

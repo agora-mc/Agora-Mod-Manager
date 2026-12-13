@@ -307,4 +307,49 @@ describe('More games card', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('plugins_enabled');
     expect(invokeMock).not.toHaveBeenCalledWith('plugins_emergency_stop');
   });
+
+  it('retries a list that failed to load', async () => {
+    let fail = true;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'list_official_plugins') {
+        if (fail) throw new Error('offline');
+        return { plugins: [info()], unavailableReason: null };
+      }
+      return null;
+    });
+    render(<MoreGamesCard surface="settings" />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(MORE_GAMES_COPY.unavailable);
+    fail = false;
+    fireEvent.click(screen.getByRole('button', { name: MORE_GAMES_COPY.retry }));
+
+    expect(await screen.findByText('Skyrim Special Edition')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('installs a game plugin package chosen from a file, after consent', async () => {
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'list_official_plugins') throw new Error('offline');
+      if (command === 'pick_open_file') return '/home/me/skyrim.zip';
+      if (command === 'preview_plugin_package') return { ...consentPreview, packageDigest: 'abc' };
+      if (command === 'install_plugin_package') {
+        expect(args).toEqual({
+          path: '/home/me/skyrim.zip',
+          acceptCapabilities: true,
+          allowScripts: false,
+          packageDigest: 'abc',
+        });
+        return { id: 'agora.skyrim', name: 'Skyrim Special Edition', version: '1.0.0' };
+      }
+      return null;
+    });
+    render(<MoreGamesCard surface="settings" />);
+
+    fireEvent.click(await screen.findByRole('button', { name: MORE_GAMES_COPY.installFromFile }));
+    expect(await screen.findByText('It needs permission to:')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }));
+
+    expect(await screen.findByText('Restart Agora to finish adding Skyrim Special Edition.')).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith('install_plugin_package', expect.anything());
+  });
 });
