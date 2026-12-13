@@ -870,8 +870,16 @@ fn batch_fingerprint(item_fingerprints: &[String]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Check whether a file path is in a baseline-ignored directory (logs, crash-reports).
+/// Check whether a file path holds nothing the user authored: a log folder, or a cache Agora
+/// itself writes when it reads the instance.
 fn is_baseline_ignored(rel: &str) -> bool {
+    // A dependency cache from a version that kept it beside the game's own files. Reading an
+    // instance writes it, so counting it made an untouched import look edited and the wizard
+    // offer a second copy. The file now lives in `.agora/`, which is already excluded from the
+    // copy and the inventory; this keeps the instances that already have the old one updatable.
+    if rel.trim_end_matches('/') == "dependency_cache.json" {
+        return true;
+    }
     // Use Path to check prefixes like "logs/", "crash-reports/".
     let p = Path::new(rel);
     for component in p.components() {
@@ -6587,7 +6595,107 @@ name=Dup Instance
         assert_eq!(row.jvm_custom_args, "-XX:+UseG1GC");
     }
 
+    /// Names in an instance's folder, for comparing what a read wrote.
+    fn instance_root_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
 
+    /// Everything the desktop instance editor asks for when it opens a page. Each is a read of
+    /// the instance, and none of them may count as the user having changed it.
+    fn open_the_instance_editor(ctx: &Ctx, instance_id: &str) {
+        let service = crate::instance_service::InstanceService::new(ctx.clone());
+        let detail = service
+            .get(instance_id)
+            .unwrap()
+            .expect("the instance is there");
+        let manifest = detail.manifest.expect("the instance has a manifest");
+        let instance_dir = ctx.paths.instance_dir(instance_id).unwrap();
+        crate::installed_content::list_installed_content(
+            &instance_dir,
+            &manifest,
+            None,
+            None,
+            Some(&ctx.paths.content_objects_dir()),
+        );
+        service.memory_recommendation(instance_id).unwrap();
+        let _ = crate::dependency_service::DependencyService::new(ctx.clone()).graph(instance_id);
+    }
+
+    #[tokio::test]
+    async fn opening_an_imported_instance_does_not_make_it_modified() {
+        let ctx = test_ctx();
+        let prism = prism_fixture(&ctx, "open-unmodified", PRISM_INSTANCE_CFG);
+        let (selection, row) = import_modded_prism_instance(&ctx, &prism, true).await;
+        let instance_dir = ctx.paths.instance_dir(&row.instance_id).unwrap();
+        let before = instance_root_entries(&instance_dir);
+
+        open_the_instance_editor(&ctx, &row.instance_id);
+
+        // The read cached what it parsed, in Agora's own folder rather than beside the game's
+        // files: an instance folder otherwise gains a file every time it is looked at.
+        assert!(
+            instance_dir
+                .join(".agora")
+                .join("dependency-cache.json")
+                .is_file(),
+            "the dependency read should have cached its answer"
+        );
+        let after: Vec<String> = instance_root_entries(&instance_dir)
+            .into_iter()
+            .filter(|name| name != ".agora")
+            .collect();
+        assert_eq!(before, after);
+
+        let replanned = LauncherImportService::new(ctx.clone())
+            .plan(vec![selection])
+            .unwrap();
+        assert!(
+            !replanned.items[0]
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Agora copy was modified")),
+            "{:?}",
+            replanned.items[0].warnings
+        );
+        assert!(
+            matches!(replanned.items[0].action, ItemAction::Unchanged),
+            "{:?}",
+            replanned.items[0].action
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dependency_cache_from_an_older_agora_does_not_count_as_an_edit() {
+        let ctx = test_ctx();
+        let prism = prism_fixture(&ctx, "open-legacy-cache", PRISM_INSTANCE_CFG);
+        let (selection, row) = import_modded_prism_instance(&ctx, &prism, true).await;
+        let instance_dir = ctx.paths.instance_dir(&row.instance_id).unwrap();
+        // What an older Agora left beside the game's files after a read.
+        std::fs::write(instance_dir.join("dependency_cache.json"), b"{}").unwrap();
+
+        let replanned = LauncherImportService::new(ctx.clone())
+            .plan(vec![selection])
+            .unwrap();
+        assert!(
+            !replanned.items[0]
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Agora copy was modified")),
+            "{:?}",
+            replanned.items[0].warnings
+        );
+        assert!(
+            matches!(replanned.items[0].action, ItemAction::Unchanged),
+            "{:?}",
+            replanned.items[0].action
+        );
+    }
 }
 
 /// What the user reads when one instance in a batch import fails.
