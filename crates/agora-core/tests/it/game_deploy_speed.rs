@@ -33,6 +33,7 @@ impl GamePackage for TestPackage {
 
 fn definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -381,12 +382,8 @@ fn a_deploy_that_fails_midway_returns_the_error_and_leaves_no_deployment() {
     };
     let base_text = std::fs::read_to_string(f.ctx.paths.base_manifest_path(&base_id)).unwrap();
     let base: BaseManifest = serde_json::from_str(&base_text).unwrap();
-    let deployments = base
-        .location
-        .parent()
-        .unwrap()
-        .join("deployments")
-        .join(&id);
+    let deployments =
+        agora_core::game_deploy::deployment_folder(base.location.parent().unwrap(), &id);
     if deployments.exists() {
         for entry in std::fs::read_dir(&deployments).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();

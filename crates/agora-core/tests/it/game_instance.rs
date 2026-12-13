@@ -25,6 +25,7 @@ use tempfile::TempDir;
 
 fn make_test_definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -387,12 +388,18 @@ fn deleting_an_instance_with_an_unreadable_base_record_needs_the_force_answer() 
     let base_record = std::fs::read(&base_manifest_path).unwrap();
     let base: serde_json::Value = serde_json::from_slice(&base_record).unwrap();
     let base_folder = PathBuf::from(base["location"].as_str().unwrap());
-    // The farm the instance deployed, which the unreadable record can no longer locate.
-    let deployment = base_folder
-        .parent()
-        .unwrap()
-        .join("deployments")
-        .join(&rec.instance_id);
+    // The farm the instance deployed, which the unreadable record can no longer locate. It has the
+    // short name a deploy gives it, not the instance id.
+    let deployment =
+        agora_core::game_deploy::deployment_folder(base_folder.parent().unwrap(), &rec.instance_id);
+    assert_eq!(
+        deployment
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::len),
+        Some(16),
+        "the folder is named with the short form of the id"
+    );
     std::fs::create_dir_all(deployment.join("game")).unwrap();
     std::fs::write(deployment.join("game").join("save.txt"), b"the game's save").unwrap();
     std::fs::write(deployment.join("deployment.json"), b"{}").unwrap();

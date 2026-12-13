@@ -1938,7 +1938,7 @@ fn run_step_down(
         definition,
         mode,
         request.redirects,
-        |_| Ok(()),
+        |_, _| Ok(()),
     );
     let (outcome, _) = match outcome? {
         Ok(deployed) => deployed,
@@ -2823,6 +2823,7 @@ mod tests {
 
     fn loader_definition() -> GameDefinition {
         GameDefinition {
+            long_path_aware: false,
             snapshot: None,
             mo2_game_name: None,
             session: Default::default(),
@@ -3338,6 +3339,7 @@ exit 0
         report.chosen_because("one", &PendingRoute::Steam, "a pending launch from 1s ago");
 
         let outcome = crate::game_deploy::DeployOutcome::UpToDate {
+            note: None,
             plugins: Some(crate::game_plugins::PluginSyncReport {
                 added: Vec::new(),
                 removed: Vec::new(),

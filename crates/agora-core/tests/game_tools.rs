@@ -262,6 +262,7 @@ fn definition(tools: &[ToolDefinition], user_files: bool, plugins: bool) -> Game
         );
     }
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -537,11 +538,7 @@ impl Fixture {
         )
         .unwrap();
         let location = PathBuf::from(base["location"].as_str().unwrap());
-        location
-            .parent()
-            .unwrap()
-            .join("deployments")
-            .join(self.id())
+        agora_core::game_deploy::deployment_folder(location.parent().unwrap(), self.id())
             .join("game")
     }
 

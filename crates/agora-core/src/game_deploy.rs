@@ -5,13 +5,14 @@
 //! and tracks deployed file state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agora_game_api::{
-    fold_path_case, join_under, BaseReference, CompiledGlob, GameDefinition, GameError, Layer,
-    LayerId, LayerSource, LayerStack, LoadOrderDestination, RelPath, Suggestion, ToolId,
-    DEFAULT_COPY_PATTERNS,
+    fold_path_case, join_under, BaseReference, CompiledGlob, Diagnostic, DiagnosticSeverity,
+    GameDefinition, GameError, Layer, LayerId, LayerSource, LayerStack, LoadOrderDestination,
+    RelPath, Suggestion, ToolId, DEFAULT_COPY_PATTERNS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -178,6 +179,10 @@ pub enum DeployOutcome {
         /// What changed in the plugin list; `None` when the game keeps none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plugins: Option<crate::game_plugins::PluginSyncReport>,
+        /// Why the deployment folder still has its old, longer name, when a rename could not be
+        /// made. `None` for the ordinary case.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Built {
         linked: usize,
@@ -199,6 +204,10 @@ pub enum DeployOutcome {
         /// What changed in the plugin list; `None` when the game keeps none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plugins: Option<crate::game_plugins::PluginSyncReport>,
+        /// Why the deployment folder still has its old, longer name, when a rename could not be
+        /// made. `None` for the ordinary case.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
 }
 
@@ -206,10 +215,31 @@ impl DeployOutcome {
     /// What this deploy changed in the instance's plugin list, if the game keeps one.
     pub fn plugins(&self) -> Option<&crate::game_plugins::PluginSyncReport> {
         match self {
-            DeployOutcome::UpToDate { plugins } | DeployOutcome::Built { plugins, .. } => {
+            DeployOutcome::UpToDate { plugins, .. } | DeployOutcome::Built { plugins, .. } => {
                 plugins.as_ref()
             }
         }
+    }
+
+    /// What to tell the user about the deployment folder, when it kept its old name.
+    pub fn note(&self) -> Option<&str> {
+        match self {
+            DeployOutcome::UpToDate { note, .. } | DeployOutcome::Built { note, .. } => {
+                note.as_deref()
+            }
+        }
+    }
+
+    /// The same note as a launch warning, so a launch says it beside its other warnings and on
+    /// every adapter: printing it only where a deploy is asked for left launches silent about it.
+    /// A warning, not an error: the game still runs from the folder it kept.
+    pub fn note_diagnostic(&self) -> Option<Diagnostic> {
+        Some(Diagnostic {
+            code: FOLDER_NOTE_CODE.to_string(),
+            message: self.note()?.to_string(),
+            severity: DiagnosticSeverity::Warning,
+            repairs: Vec::new(),
+        })
     }
 }
 
@@ -637,7 +667,7 @@ fn plan_inner(
         .map_err(|e| DeployError::UnreadableBaseManifest(e.to_string()))?;
 
     let bases_root = trusted_bases_root(ctx, &base_manifest, &base_id)?;
-    let deployment_dir = bases_root.join("deployments").join(instance_id);
+    let deployment_dir = deployment_folder(&bases_root, instance_id);
     let game_dir = deployment_dir.join("game");
     let instance_dir = ctx
         .paths
@@ -1603,6 +1633,33 @@ pub fn visible_file_source(
         .map(|file| source_path(ctx, &file.source)))
 }
 
+/// The game folder this instance's deployment uses, or would use: `<bases root>/deployments/<leaf>/
+/// game`. Unlike [`deployment_dir`] it answers before the folder exists, so a launch can measure the
+/// paths a build has not written yet.
+pub fn game_folder(ctx: &Ctx, instance_id: &str) -> Result<Option<PathBuf>, DeployError> {
+    let manifest = match crate::game_instance::get_manifest(ctx, instance_id) {
+        Ok(m) => m,
+        Err(crate::game_instance::InstanceError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(DeployError::Other(e.to_string())),
+    };
+    let base_id = match &manifest.base {
+        BaseReference::Pinned { id, .. } => id,
+        BaseReference::Unpinned { .. } => return Ok(None),
+    };
+    let base_manifest_path = ctx.paths.base_manifest_path(base_id);
+    if !base_manifest_path.exists() {
+        return Ok(None);
+    }
+    let base_content = std::fs::read_to_string(&base_manifest_path)
+        .map_err(|e| DeployError::UnreadableBaseManifest(e.to_string()))?;
+    let base_manifest: BaseManifest = serde_json::from_str(&base_content)
+        .map_err(|e| DeployError::UnreadableBaseManifest(e.to_string()))?;
+    let bases_root = trusted_bases_root(ctx, &base_manifest, base_id)?;
+    Ok(Some(
+        deployment_folder(&bases_root, instance_id).join("game"),
+    ))
+}
+
 pub fn deployment_dir(ctx: &Ctx, instance_id: &str) -> Result<Option<PathBuf>, DeployError> {
     let manifest = match crate::game_instance::get_manifest(ctx, instance_id) {
         Ok(m) => m,
@@ -1622,7 +1679,7 @@ pub fn deployment_dir(ctx: &Ctx, instance_id: &str) -> Result<Option<PathBuf>, D
     let base_manifest: BaseManifest = serde_json::from_str(&base_content)
         .map_err(|e| DeployError::UnreadableBaseManifest(e.to_string()))?;
     let bases_root = trusted_bases_root(ctx, &base_manifest, base_id)?;
-    let deployment_dir = bases_root.join("deployments").join(instance_id);
+    let deployment_dir = deployment_folder(&bases_root, instance_id);
     let game_dir = deployment_dir.join("game");
     let record_path = deployment_dir.join("deployment.json");
     if game_dir.exists() && record_path.exists() {
@@ -1701,22 +1758,24 @@ pub fn deploy_while_running(
         mode,
         allow_while_running,
         redirects,
-        |_| Ok(()),
+        |_, _| Ok(()),
     )??;
     Ok(outcome)
 }
 
 /// [`deploy`] for a caller that wants to see the plan before anything is built (a launch). The plan
 /// is made under the instance's lock, and `before_build` sees it first, so it can refuse the launch
-/// with nothing built. Returns the outcome and the plan the deployment was built from. The outer
-/// `Err` is `before_build`'s refusal; the inner one is the deploy's own error.
+/// with nothing built. It is told whether the folder could not be renamed and so kept its old, longer
+/// name, which is what makes a path check's advice different. Returns the outcome and the plan the
+/// deployment was built from. The outer `Err` is `before_build`'s refusal; the inner one is the
+/// deploy's own error.
 pub(crate) fn deploy_checked<E>(
     ctx: &Ctx,
     instance_id: &str,
     definition: &GameDefinition,
     mode: DeployMode,
     redirects: RedirectedFolders,
-    before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
+    before_build: impl FnOnce(&DeploymentPlan, bool) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
     deploy_checked_while_running(
         ctx,
@@ -1736,7 +1795,7 @@ pub(crate) fn deploy_checked_while_running<E>(
     mode: DeployMode,
     allow_while_running: bool,
     redirects: RedirectedFolders,
-    before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
+    before_build: impl FnOnce(&DeploymentPlan, bool) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
     let guard = match guard_for(ctx, instance_id, "deploy", allow_while_running) {
         Ok(guard) => guard,
@@ -1751,7 +1810,7 @@ pub(crate) fn deploy_checked_locked<E>(
     definition: &GameDefinition,
     mode: DeployMode,
     redirects: RedirectedFolders,
-    before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
+    before_build: impl FnOnce(&DeploymentPlan, bool) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
     let instance_id = guard.instance_id();
     // An interrupted tool swap is put back before anything is deployed (MASTER_SPEC §26.9).
@@ -1874,9 +1933,145 @@ pub(crate) fn deploy_locked_with_copy(
         mode,
         copy_layer,
         RedirectedFolders::Refuse,
-        |_| Ok(()),
+        |_, _| Ok(()),
     )??;
     Ok(outcome)
+}
+
+/// The leaf name an instance's deployment folder has under `<bases root>/deployments`: sixteen hex
+/// characters of the SHA-256 of its id.
+///
+/// The folder holds the game's own writes as well as Agora's files, so its name is stable for the
+/// instance and derived from the instance id alone. The id is a slug of up to 40 characters plus six
+/// hex, and every character of it is added to the full path of every deployed file: on Windows the
+/// Creation Engine games stop opening files at 260, which was eight hundred files of one player's
+/// setup (see [`crate::deployed_paths`]). Sixteen characters take 31 of the 47 off, and 64 bits need
+/// no collision policy: the folder no longer depends on what else happens to be on disk.
+pub fn deployment_leaf(instance_id: &str) -> String {
+    let digest = Sha256::digest(instance_id.as_bytes());
+    format!("{digest:x}")[..16].to_string()
+}
+
+/// The folder this instance's deployment is in, or the folder it would get.
+///
+/// One function decides this, so the deploy, a launch, a tool run, the swap copy and a deletion
+/// agree. It answers with the older folder - named after the whole instance id - while that one has
+/// not been renamed yet ([`adopt_deployment_folder`]), and with the short name otherwise.
+pub fn deployment_folder(bases_root: &Path, instance_id: &str) -> PathBuf {
+    deployment_folder_in(&bases_root.join("deployments"), instance_id)
+}
+
+fn deployment_folder_in(deployments: &Path, instance_id: &str) -> PathBuf {
+    let short = deployments.join(deployment_leaf(instance_id));
+    let legacy = deployments.join(instance_id);
+    // A folder of each name is a leftover from a version switch; the short one is the one in use.
+    if short.exists() {
+        return short;
+    }
+    if legacy.is_dir() {
+        return legacy;
+    }
+    short
+}
+
+/// Whether a deployment's game folder still sits under the folder's old, longer name: a rename a
+/// launch makes ([`adopt_deployment_folder`]) has not happened yet, so every path in it is longer
+/// than it needs to be, and a path check's advice is about freeing the folder, not the data root.
+pub fn folder_kept_its_old_name(game_folder: &Path, instance_id: &str) -> bool {
+    let leaf = deployment_leaf(instance_id);
+    game_folder.parent().and_then(Path::file_name) != Some(OsStr::new(leaf.as_str()))
+}
+
+/// Which instance a deployment folder says it belongs to, from its farm marker: the id Agora wrote
+/// when it made the folder. `None` when there is no marker, or it cannot be read.
+pub(crate) fn deployment_owner(folder: &Path) -> Option<String> {
+    let bytes = std::fs::read(folder.join(FARM_FILE)).ok()?;
+    let owner = String::from_utf8(bytes).ok()?;
+    let owner = owner.trim();
+    if owner.is_empty() {
+        None
+    } else {
+        Some(owner.to_string())
+    }
+}
+
+/// The folder a deploy uses, and what there is to say about it.
+struct AdoptedFolder {
+    path: PathBuf,
+    /// The folder kept its old, longer name because the rename could not be made.
+    kept_old_name: bool,
+    /// What to tell the user about the folder, if anything.
+    note: Option<String>,
+}
+
+/// Decide the folder a deploy uses, renaming one an earlier release made under the instance's lock.
+///
+/// The folder is renamed, never rebuilt: the game and the tools write into it, so its files are the
+/// player's. A rename that cannot be made (a file in use) keeps the old folder in use for this run
+/// and says so, rather than leaving half a deployment. Two folders at once are a leftover from a
+/// version switch: the short one is used, the other is named for the user and left alone.
+///
+/// A folder whose farm marker names another instance is refused, never renamed or harvested: an
+/// instance id can be chosen (`--id`), so a folder named after this instance's id can be someone
+/// else's. Call it with the instance's lock held, before anything reads the folder.
+fn adopt_deployment_folder(
+    ctx: &Ctx,
+    deployments: &Path,
+    instance_id: &str,
+) -> Result<AdoptedFolder, DeployError> {
+    let short = deployments.join(deployment_leaf(instance_id));
+    let legacy = deployments.join(instance_id);
+    if short.exists() {
+        let note = legacy.is_dir().then(|| {
+            format!(
+                "An older copy of the game's folder from an earlier version of Agora is still at \
+                 '{}'. It is not used any more; delete it once you have checked it.",
+                legacy.display()
+            )
+        });
+        return Ok(AdoptedFolder {
+            path: short,
+            kept_old_name: false,
+            note,
+        });
+    }
+    if !legacy.is_dir() {
+        return Ok(AdoptedFolder {
+            path: short,
+            kept_old_name: false,
+            note: None,
+        });
+    }
+    if let Some(owner) = deployment_owner(&legacy) {
+        if owner != instance_id {
+            return Err(DeployError::Other(format!(
+                "the deployed folder '{}' belongs to another game instance, so it was neither \
+                 renamed nor used. If that copy is no longer needed, delete it and deploy again.",
+                legacy.display()
+            )));
+        }
+    }
+    let renamed = if ctx.test_seams.rename_fault_fires(&legacy) {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    } else {
+        std::fs::rename(&legacy, &short)
+    };
+    match renamed {
+        Ok(()) => Ok(AdoptedFolder {
+            path: short,
+            kept_old_name: false,
+            note: None,
+        }),
+        Err(error) => Ok(AdoptedFolder {
+            path: legacy,
+            kept_old_name: true,
+            note: Some(format!(
+                "The game's folder still has its old, longer name, because it could not be renamed: \
+                 {error}. Long files may fail to open until it is. Close anything using the folder, \
+                 then launch again: Agora shortens its name then."
+            )),
+        }),
+    }
 }
 
 /// Where a deployment goes: the instance, its base, and the folders the deployment uses.
@@ -1886,6 +2081,10 @@ struct DeployTarget {
     base_manifest: BaseManifest,
     deployment_dir: PathBuf,
     game_dir: PathBuf,
+    /// The folder kept its old, longer name because it could not be renamed.
+    kept_old_name: bool,
+    /// What to tell the user about the folder, if anything.
+    note: Option<String>,
 }
 
 fn deploy_target(ctx: &Ctx, instance_id: &str) -> Result<DeployTarget, DeployError> {
@@ -1911,14 +2110,29 @@ fn deploy_target(ctx: &Ctx, instance_id: &str) -> Result<DeployTarget, DeployErr
         .map_err(|e| DeployError::UnreadableBaseManifest(e.to_string()))?;
 
     let bases_root = trusted_bases_root(ctx, &base_manifest, &base_id)?;
-    let deployment_dir = bases_root.join("deployments").join(instance_id);
-    let game_dir = deployment_dir.join("game");
+    // A deployment folder made by an earlier release is renamed before anything reads it, so this
+    // run uses one folder and never two. A rename that cannot be made keeps the old name.
+    let adopted = adopt_deployment_folder(ctx, &bases_root.join("deployments"), instance_id)?;
+    // A folder whose own marker names another instance is never harvested or built into, whatever
+    // its name: the id it was found under can have been chosen by that instance's owner.
+    if let Some(owner) = deployment_owner(&adopted.path) {
+        if owner != instance_id {
+            return Err(DeployError::Other(format!(
+                "the deployed folder '{}' belongs to another game instance, so this instance was \
+                 not deployed into it",
+                adopted.path.display()
+            )));
+        }
+    }
+    let game_dir = adopted.path.join("game");
     Ok(DeployTarget {
         manifest,
         base_id,
         base_manifest,
-        deployment_dir,
+        deployment_dir: adopted.path,
         game_dir,
+        kept_old_name: adopted.kept_old_name,
+        note: adopted.note,
     })
 }
 
@@ -1932,7 +2146,7 @@ fn deploy_locked_checked<E>(
     mode: DeployMode,
     copy_layer: Option<&str>,
     redirects: RedirectedFolders,
-    before_build: impl FnOnce(&DeploymentPlan) -> Result<(), E>,
+    before_build: impl FnOnce(&DeploymentPlan, bool) -> Result<(), E>,
 ) -> Result<Result<(DeployOutcome, DeploymentPlan), DeployError>, E> {
     let target = match deploy_target(ctx, instance_id) {
         Ok(target) => target,
@@ -1972,7 +2186,7 @@ fn deploy_locked_checked<E>(
         Ok(plan) => plan,
         Err(e) => return Ok(Err(e)),
     };
-    before_build(&plan)?;
+    before_build(&plan, target.kept_old_name)?;
     Ok(build_deployment(
         ctx,
         instance_id,
@@ -2003,6 +2217,7 @@ fn build_deployment(
         base_id,
         base_manifest,
         deployment_dir,
+        note,
         ..
     } = target;
     // A build always refuses a redirected farm entry, whatever the caller chose: it has nowhere to
@@ -2070,7 +2285,7 @@ fn build_deployment(
                             &current_plan,
                             links_view(mode, &current_plan),
                         )?;
-                        return Ok((DeployOutcome::UpToDate { plugins }, current_plan));
+                        return Ok((DeployOutcome::UpToDate { plugins, note }, current_plan));
                     }
                 }
             }
@@ -2139,6 +2354,7 @@ fn build_deployment(
                     harvest: Some(applied.harvest),
                     plugins,
                     skipped_farm_entries,
+                    note,
                 };
                 return Ok((outcome, applied.plan));
             }
@@ -2224,6 +2440,7 @@ fn build_deployment(
             harvest,
             plugins,
             skipped_farm_entries,
+            note,
         },
         current_plan,
     ))
@@ -2685,7 +2902,7 @@ pub(crate) fn undeploy_locked(
         .map_err(|e| DeployError::UnreadableBaseManifest(e.to_string()))?;
 
     let bases_root = trusted_bases_root(ctx, &base_manifest, base_id)?;
-    let deployment_dir = bases_root.join("deployments").join(instance_id);
+    let deployment_dir = deployment_folder(&bases_root, instance_id);
 
     // An entry Agora cannot reach without going through a link is named and left alone when the
     // caller chose to skip: nothing below it is harvested, deleted, or even asked about. Each of
@@ -3228,6 +3445,10 @@ fn remove_farm_and_record(
 // change to the farm the record is renamed to `deployment.json.updating`, and the new record is
 // written, and the marker removed, only after the last one. A marker left behind (a crash, or an
 // error part way) means the farm is not trusted: the next deploy discards it and builds it again.
+
+/// The code of a launch warning about the deployment folder's own name, so an adapter can tell it
+/// from another warning without matching on the message.
+pub const FOLDER_NOTE_CODE: &str = "DEPLOYED_FOLDER_NOTE";
 
 /// The record, set aside while its farm is updated in place.
 const UPDATING_FILE: &str = "deployment.json.updating";
@@ -4610,6 +4831,7 @@ mod placement_tests {
     #[test]
     fn precompiled_path_rules_answer_as_the_definition_does() {
         let definition = GameDefinition {
+            long_path_aware: false,
             snapshot: None,
             mo2_game_name: None,
             import_ids: Default::default(),

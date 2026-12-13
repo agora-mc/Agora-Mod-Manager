@@ -62,6 +62,7 @@ fn register_test_game_with_features(def: GameDefinition) -> Arc<GameRegistry> {
 
 fn make_test_definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -1264,7 +1265,10 @@ fn changing_the_mode_rebuilds_and_the_virtual_farm_survives_writes() {
     ));
     assert_eq!(
         deploy(&ctx, id, &def, DeployMode::Virtual).unwrap(),
-        DeployOutcome::UpToDate { plugins: None }
+        DeployOutcome::UpToDate {
+            note: None,
+            plugins: None,
+        }
     );
 
     // The VFS shows the writable layer on top: the game writing there, and a marker for a
@@ -1276,7 +1280,10 @@ fn changing_the_mode_rebuilds_and_the_virtual_farm_survives_writes() {
     assert!(!game_dir.join("saves/quick.dat").exists());
     assert_eq!(
         deploy(&ctx, id, &def, DeployMode::Virtual).unwrap(),
-        DeployOutcome::UpToDate { plugins: None }
+        DeployOutcome::UpToDate {
+            note: None,
+            plugins: None,
+        }
     );
 
     // A declared write is the instance's own copy, not a link to the base: a DLL the game loads
@@ -1306,7 +1313,10 @@ fn changing_the_mode_rebuilds_and_the_virtual_farm_survives_writes() {
     assert_eq!(std::fs::read(&base_copy).unwrap(), base_before);
     assert_eq!(
         deploy(&ctx, id, &def, DeployMode::Virtual).unwrap(),
-        DeployOutcome::UpToDate { plugins: None }
+        DeployOutcome::UpToDate {
+            note: None,
+            plugins: None,
+        }
     );
 
     // Switching mode rebuilds, and the link farm now holds the writable layer.
@@ -2244,7 +2254,10 @@ fn real_injection_a_write_to_a_deployed_file_lands_in_the_writable_layer() {
     // the same mode is a no-op.
     assert_eq!(
         deploy(&ctx, id, &def, DeployMode::Virtual).unwrap(),
-        DeployOutcome::UpToDate { plugins: None }
+        DeployOutcome::UpToDate {
+            note: None,
+            plugins: None,
+        }
     );
 }
 
@@ -3750,4 +3763,685 @@ fn launch_with_error_and_normal_exit_never_leak_starting_lease() {
         agora_core::instance_runtime::GameActivity::Idle
     );
     agora_core::game_deploy::set_deployment(&ctx, id, Some(DeployMode::Copies)).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// S1: the deployment folder's name, and renaming one an older release made
+// ---------------------------------------------------------------------------
+
+/// The bases root a pinned instance deploys under, read from its base record the way a person
+/// would: `<base location>/..`.
+fn bases_root_of(ctx: &CoreContext, id: &str) -> PathBuf {
+    let manifest = get_manifest(ctx, id).unwrap();
+    let BaseReference::Pinned { id: base_id, .. } = manifest.base else {
+        panic!("the fixture's instance is pinned");
+    };
+    let text = std::fs::read_to_string(ctx.paths.base_manifest_path(&base_id)).unwrap();
+    let base: serde_json::Value = serde_json::from_str(&text).unwrap();
+    PathBuf::from(base["location"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// The game folder the instance's deployment runs from.
+fn deployed_game_dir(ctx: &CoreContext, id: &str) -> PathBuf {
+    deployment_dir(ctx, id)
+        .expect("the deployment can be read")
+        .expect("the instance is deployed")
+}
+
+#[test]
+fn the_deployment_folder_name_is_short_stable_and_one_per_instance() {
+    use agora_core::game_deploy::deployment_leaf;
+
+    // The same id answers the same name every time: a launch, a tool run and a deletion each
+    // derive it, and they have to agree.
+    assert_eq!(
+        deployment_leaf("skyrim-se-6f2a1b"),
+        deployment_leaf("skyrim-se-6f2a1b")
+    );
+    // The longest id an instance can have (40 characters of slug, a dash, 6 hex) gets a name of
+    // sixteen characters, so 31 of them leave every deployed path, and every id gets the same
+    // width: the name is a function of the id, never of what else is on disk.
+    let longest = format!("{}-abc123", "a".repeat(40));
+    assert_eq!(longest.len(), 47);
+    assert_eq!(deployment_leaf(&longest).len(), 16);
+    assert_eq!(deployment_leaf("one-abc123").len(), 16);
+    // Two instances never share a name by accident: a different id, a different folder.
+    assert_ne!(deployment_leaf("one-abc123"), deployment_leaf("two-abc123"));
+    // The name is a file name a person can type: lowercase hex.
+    assert!(deployment_leaf("one-abc123")
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+}
+
+/// Deploy the fixture's instance in `Copies`, have the game write a file into the deployed folder,
+/// and rename that folder the way a release before S1 named it. Answers both folder paths.
+fn deploy_then_name_it_the_old_way(
+    ctx: &CoreContext,
+    def: &GameDefinition,
+    id: &str,
+) -> (PathBuf, PathBuf) {
+    let item = add_content_folder(ctx, "OldNameMod", &[("Data/old_named.txt", b"mod file")]);
+    add_content(ctx, id, &item, None, None).unwrap();
+    deploy(ctx, id, def, DeployMode::Copies).expect("the first deploy");
+
+    let game_dir = deployed_game_dir(ctx, id);
+    let folder = game_dir.parent().unwrap().to_path_buf();
+    // What the game itself writes: not in the record, so the next deploy harvests it into the
+    // instance's writable layer rather than losing it.
+    std::fs::write(game_dir.join("game_write.txt"), b"the game's own file").unwrap();
+
+    let bases_root = bases_root_of(ctx, id);
+    let legacy = bases_root.join("deployments").join(id);
+    std::fs::rename(&folder, &legacy).expect("the folder is renamed to its old name");
+    (folder, legacy)
+}
+
+#[test]
+fn an_old_deployment_folder_is_renamed_and_its_files_and_writable_layer_survive() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "OldFolder");
+    let id = inst.instance_id.clone();
+
+    let (short_folder, legacy) = deploy_then_name_it_the_old_way(&ctx, &def, &id);
+    assert!(
+        legacy.is_dir(),
+        "the fixture starts from an old-named folder"
+    );
+    assert!(!short_folder.exists());
+
+    // A mod added since the last deploy makes this one update the folder in place, which is what
+    // harvests the game's own write.
+    let added = add_content_folder(
+        &ctx,
+        "AddedLater",
+        &[("Data/added_later.txt", b"newer mod")],
+    );
+    add_content(&ctx, &inst.instance_id, &added, None, None).unwrap();
+
+    let outcome = deploy(&ctx, &inst.instance_id, &def, DeployMode::Copies).expect("the deploy");
+    assert!(
+        outcome.note().is_none(),
+        "a rename that worked says nothing: {outcome:?}"
+    );
+
+    // The folder is the short-named one, the old name is gone, and the deploy used it.
+    assert!(short_folder.is_dir(), "the deployment folder was renamed");
+    assert!(!legacy.exists(), "no second folder is left behind");
+    assert_eq!(deployed_game_dir(&ctx, &id), short_folder.join("game"));
+
+    // The mod's file is where it was, and so is the file the game wrote.
+    assert_eq!(
+        std::fs::read(short_folder.join("game").join("Data").join("old_named.txt")).unwrap(),
+        b"mod file"
+    );
+    assert_eq!(
+        std::fs::read(short_folder.join("game").join("game_write.txt")).unwrap(),
+        b"the game's own file"
+    );
+    // The mod added after the first deploy is in the same folder.
+    assert_eq!(
+        std::fs::read(
+            short_folder
+                .join("game")
+                .join("Data")
+                .join("added_later.txt")
+        )
+        .unwrap(),
+        b"newer mod"
+    );
+    // The game's write was harvested into the instance's writable layer, so it survives the folder
+    // being rebuilt later.
+    let writable = ctx
+        .paths
+        .instance_dir(&id)
+        .unwrap()
+        .join("writable")
+        .join("game_write.txt");
+    assert_eq!(
+        std::fs::read(&writable).unwrap(),
+        b"the game's own file",
+        "the game's write is in the writable layer"
+    );
+}
+
+#[test]
+fn a_rename_that_cannot_be_made_keeps_the_old_folder_and_says_so() {
+    use agora_core::test_seams::RenameFaultHook;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "BusyFolder");
+    let id = inst.instance_id.clone();
+
+    let (short_folder, legacy) = deploy_then_name_it_the_old_way(&ctx, &def, &id);
+
+    // A file the game or a tool holds open refuses the rename on Windows; the seam stands in for
+    // it so this runs on every platform.
+    let hook: RenameFaultHook = Arc::new(|_folder: &Path| true);
+    ctx.test_seams.set_rename_fault_hook(Some(hook));
+
+    let outcome = deploy(&ctx, &inst.instance_id, &def, DeployMode::Copies).expect("the deploy");
+
+    assert_eq!(ctx.test_seams.rename_fault_hits(), 1, "the seam fired once");
+    let note = outcome
+        .note()
+        .expect("the result says the folder kept its old name");
+    assert!(
+        note.contains("old, longer name"),
+        "the note says what happened: {note}"
+    );
+    // The old folder is still the one in use, with the game's file harvested from it: one folder,
+    // never half of each.
+    assert!(legacy.is_dir(), "the old folder is still there");
+    assert!(!short_folder.exists(), "no half-deployment was made");
+    assert_eq!(deployed_game_dir(&ctx, &id), legacy.join("game"));
+    assert_eq!(
+        std::fs::read(legacy.join("game").join("game_write.txt")).unwrap(),
+        b"the game's own file"
+    );
+    ctx.test_seams.clear_rename_fault_hook();
+}
+
+#[test]
+fn recovery_finds_a_deployment_folder_named_by_an_older_release() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "RecoverOld");
+    let id = inst.instance_id.clone();
+
+    let (short_folder, legacy) = deploy_then_name_it_the_old_way(&ctx, &def, &id);
+
+    // A read that runs before any deploy (a launch, a deletion, the crash answer) still answers
+    // with the folder the files are really in.
+    assert_eq!(deployed_game_dir(&ctx, &id), legacy.join("game"));
+    assert_eq!(
+        agora_core::game_deploy::game_folder(&ctx, &id)
+            .unwrap()
+            .expect("a pinned instance has a game folder"),
+        legacy.join("game")
+    );
+    // The short name is where a deploy will put it, and it is not there yet.
+    assert!(!short_folder.exists());
+}
+
+#[test]
+fn deleting_an_instance_takes_its_old_named_deployment_folder_too() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "DeleteOld");
+    let id = inst.instance_id.clone();
+
+    let (_, legacy) = deploy_then_name_it_the_old_way(&ctx, &def, &id);
+    let bases_root = bases_root_of(&ctx, &id);
+    agora_core::game_instance::delete_permanently(&ctx, &id).expect("the deletion");
+    assert!(
+        !legacy.exists(),
+        "the old-named folder went with the instance"
+    );
+    assert!(!bases_root.join("deployments").join(&id).exists());
+}
+
+#[test]
+fn deleting_an_instance_takes_its_new_named_deployment_folder_too() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "DeleteNew");
+    let id = inst.instance_id.clone();
+
+    let item = add_content_folder(&ctx, "DeleteMod", &[("Data/keep.txt", b"mod file")]);
+    add_content(&ctx, &id, &item, None, None).unwrap();
+    deploy(&ctx, &id, &def, DeployMode::Copies).expect("the deploy");
+    let folder = deployed_game_dir(&ctx, &id).parent().unwrap().to_path_buf();
+    let bases_root = bases_root_of(&ctx, &id);
+
+    agora_core::game_instance::delete_permanently(&ctx, &id).expect("the deletion");
+    assert!(
+        !folder.exists(),
+        "the short-named folder went with the instance"
+    );
+    assert!(!bases_root.join("deployments").join(&id).exists());
+}
+
+// ---------------------------------------------------------------------------
+// S1: the pre-launch check for a game that cannot open a long path
+// ---------------------------------------------------------------------------
+
+/// A game-relative path whose full path under `folder` is exactly `length` characters, as nested
+/// folders so no single name is long. Counts ASCII only, which is what the test writes.
+fn content_path_of_length(length: usize) -> String {
+    let mut rel = String::from("Data");
+    let mut remaining = length - rel.len();
+    while remaining > 1 + 40 + 1 + 6 {
+        rel.push('/');
+        rel.push_str(&"d".repeat(40));
+        remaining -= 41;
+    }
+    let pad = remaining - 7;
+    rel.push('/');
+    rel.push_str(&"p".repeat(pad));
+    rel.push_str("/f.txt");
+    rel
+}
+
+/// The length of a path as the game's own code measures it: UTF-16 code units.
+fn path_length(path: &Path) -> usize {
+    path.display().to_string().encode_utf16().count()
+}
+
+/// The characters a game-relative path has room for under `game_folder` at `total` characters.
+fn room_for(game_folder: &Path, total: usize) -> usize {
+    total - path_length(game_folder) - 1
+}
+
+fn prepare_for_check(
+    ctx: &CoreContext,
+    install: &IdentifiedInstall,
+    def: &GameDefinition,
+    id: &str,
+    launch_anyway: bool,
+) -> Result<agora_core::game_launch::PreparedLaunch, InstanceError> {
+    let report = DiscoveryReport {
+        installs: vec![install.discovered.clone()],
+        warnings: vec![],
+    };
+    agora_core::game_instance::prepare_launch_with(
+        ctx,
+        id,
+        def,
+        agora_core::game_instance::LaunchOptions {
+            launch_anyway,
+            on_vfs_failure: VfsFailure::FallBack,
+            ..Default::default()
+        },
+        &|| report.clone(),
+        &agora_core::game_launch::SystemLauncher,
+    )
+}
+
+#[test]
+fn a_deployed_file_past_259_characters_stops_the_launch_and_is_named() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "LongPaths");
+    let id = inst.instance_id.clone();
+
+    let game_folder = agora_core::game_deploy::game_folder(&ctx, &id)
+        .unwrap()
+        .expect("a pinned instance has a game folder");
+    let past = content_path_of_length(room_for(&game_folder, 260));
+    let item = add_content_folder(&ctx, "DeepMod", &[(&past, b"deep file")]);
+    add_content(&ctx, &id, &item, None, None).unwrap();
+
+    let error = prepare_for_check(&ctx, &install, &def, &id, false)
+        .expect_err("a path of 260 characters stops the launch");
+    let InstanceError::LaunchError(agora_core::game_launch::LaunchError::PathsTooLong { finding }) =
+        error
+    else {
+        panic!("not a path-length refusal: {error:?}");
+    };
+    // The check names the longest path, how many files are over, and what to do about it.
+    assert!(finding.longest.ends_with("f.txt"), "{}", finding.longest);
+    assert_eq!(finding.longest_length, 260);
+    assert_eq!(finding.files_over, 1);
+    let message = finding.message();
+    assert!(message.contains(&finding.longest), "{message}");
+    assert!(message.contains("259"), "{message}");
+    assert!(message.contains("Move Agora's data folder"), "{message}");
+
+    // Nothing was deployed, so a refused launch leaves the instance as it was.
+    assert!(deployment_dir(&ctx, &id).unwrap().is_none());
+}
+
+#[test]
+fn a_deployed_file_at_259_characters_launches_quietly() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "JustFits");
+    let id = inst.instance_id.clone();
+
+    let game_folder = agora_core::game_deploy::game_folder(&ctx, &id)
+        .unwrap()
+        .expect("a pinned instance has a game folder");
+    let at_limit = content_path_of_length(room_for(&game_folder, 259));
+    let item = add_content_folder(&ctx, "DeepMod", &[(&at_limit, b"deep file")]);
+    add_content(&ctx, &id, &item, None, None).unwrap();
+
+    let prepared = prepare_for_check(&ctx, &install, &def, &id, false)
+        .expect("a path of 259 characters is one the game can open");
+    assert!(
+        prepared
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != agora_core::deployed_paths::DIAGNOSTIC_CODE),
+        "a path at the limit says nothing"
+    );
+    // The deployed file is 259 characters, which is the case this test is about.
+    let deployed = deployment_dir(&ctx, &id).unwrap().unwrap().join(&at_limit);
+    assert_eq!(path_length(&deployed), 259, "{}", deployed.display());
+    assert!(deployed.is_file());
+    // The launch kept what it found for the crash answer: nothing over the limit.
+    let record =
+        agora_core::deployed_paths::read_record(&ctx.paths.instance_dir(&id).unwrap()).unwrap();
+    assert!(record.is_none());
+}
+
+#[test]
+fn a_game_that_reads_long_paths_is_not_checked() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "ReadsLong");
+    let id = inst.instance_id.clone();
+
+    let game_folder = agora_core::game_deploy::game_folder(&ctx, &id)
+        .unwrap()
+        .expect("a pinned instance has a game folder");
+    let past = content_path_of_length(room_for(&game_folder, 260));
+    let item = add_content_folder(&ctx, "DeepMod", &[(&past, b"deep file")]);
+    add_content(&ctx, &id, &item, None, None).unwrap();
+
+    let aware = GameDefinition {
+        long_path_aware: true,
+        ..def.clone()
+    };
+    prepare_for_check(&ctx, &install, &aware, &id, false)
+        .expect("a game that reads long paths is not measured");
+}
+
+#[test]
+fn the_path_check_may_be_passed_and_the_crash_answer_then_quotes_it() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "PassedAnyway");
+    let id = inst.instance_id.clone();
+
+    let game_folder = agora_core::game_deploy::game_folder(&ctx, &id)
+        .unwrap()
+        .expect("a pinned instance has a game folder");
+    let past = content_path_of_length(room_for(&game_folder, 300));
+    let item = add_content_folder(&ctx, "DeepMod", &[(&past, b"deep file")]);
+    add_content(&ctx, &id, &item, None, None).unwrap();
+
+    // The player's own choice: the same check, passed with "launch anyway".
+    let prepared = prepare_for_check(&ctx, &install, &def, &id, true)
+        .expect("launch anyway starts the game past the check");
+    let finding = prepared
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == agora_core::deployed_paths::DIAGNOSTIC_CODE)
+        .expect("the launch still says what the check found");
+    assert_eq!(finding.severity, agora_game_api::DiagnosticSeverity::Error);
+    assert!(finding.message.contains("Move Agora's data folder"));
+
+    // The crash answer reads this back, so a run that dies opening a long file names the length
+    // instead of the mods.
+    let record = agora_core::deployed_paths::read_record(&ctx.paths.instance_dir(&id).unwrap())
+        .unwrap()
+        .expect("the launch kept what it found");
+    assert_eq!(record.files_over, 1);
+    assert!(record.longest.ends_with("f.txt"));
+
+    let fact = agora_core::crash_engine::path_length::fact(&record);
+    let answer_finding =
+        agora_core::crash_engine::path_length::finding(&[fact]).expect("a crash answer finding");
+    assert_eq!(
+        answer_finding.level,
+        agora_game_api::crash::Level::Likely,
+        "a likely cause, so a bisect is not offered first"
+    );
+    assert!(answer_finding
+        .headline
+        .get("en")
+        .expect("English")
+        .contains(&record.longest));
+}
+
+// ---------------------------------------------------------------------------
+// S1 follow-up: one name width, the folder's owner, and the note a launch shows
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_folder_whose_marker_names_another_instance_is_neither_renamed_nor_used() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "NotOurs");
+    let id = inst.instance_id.clone();
+
+    let (short_folder, legacy) = deploy_then_name_it_the_old_way(&ctx, &def, &id);
+    // Whoever makes an instance chooses its id, so a folder named after this instance's id can
+    // belong to another one. Its marker is what says whose it is.
+    let other = "somebody-else-4c1d2e";
+    std::fs::write(legacy.join("deployment.json.farm"), other.as_bytes()).unwrap();
+
+    let error = deploy(&ctx, &id, &def, DeployMode::Copies)
+        .expect_err("the folder says it is not this instance's, so the deploy refuses");
+    let message = error.to_string();
+    assert!(message.contains("another game instance"), "{message}");
+    assert!(message.contains("neither renamed nor used"), "{message}");
+
+    // The folder is where it was, with what was in it: not renamed, not rebuilt, not harvested.
+    assert!(legacy.is_dir(), "the folder that is not ours is left alone");
+    assert!(
+        !short_folder.exists(),
+        "nothing was built under the short name"
+    );
+    assert_eq!(
+        std::fs::read(legacy.join("game").join("game_write.txt")).unwrap(),
+        b"the game's own file"
+    );
+    assert_eq!(
+        std::fs::read(legacy.join("game").join("Data").join("old_named.txt")).unwrap(),
+        b"mod file"
+    );
+}
+
+#[test]
+fn a_short_folder_and_an_older_long_named_one_use_the_short_one_and_name_the_other() {
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "BothNames");
+    let id = inst.instance_id.clone();
+
+    let item = add_content_folder(&ctx, "BothMod", &[("Data/keep.txt", b"mod file")]);
+    add_content(&ctx, &id, &item, None, None).unwrap();
+    deploy(&ctx, &id, &def, DeployMode::Copies).expect("the first deploy");
+    let short_folder = deployed_game_dir(&ctx, &id).parent().unwrap().to_path_buf();
+    let bases_root = bases_root_of(&ctx, &id);
+
+    // Going back to a version from before S1 left a long-named folder behind beside the short one:
+    // this instance's, by its marker, with a file the short one does not have.
+    let legacy = bases_root.join("deployments").join(&id);
+    std::fs::create_dir_all(legacy.join("game")).unwrap();
+    std::fs::write(legacy.join("deployment.json.farm"), id.as_bytes()).unwrap();
+    std::fs::write(
+        legacy.join("game").join("kept_by_hand.txt"),
+        b"an older copy",
+    )
+    .unwrap();
+
+    let outcome = deploy(&ctx, &id, &def, DeployMode::Copies).expect("the deploy again");
+    let note = outcome
+        .note()
+        .expect("the deploy says an older copy of the game folder was left behind");
+    assert!(
+        note.contains(&legacy.display().to_string()),
+        "the note says where the older copy is: {note}"
+    );
+    assert!(
+        note.contains("delete it once you have checked it"),
+        "the note leaves the decision to the player: {note}"
+    );
+
+    // The short-named folder is the one in use; the other is exactly as it was left.
+    assert_eq!(
+        short_folder,
+        bases_root
+            .join("deployments")
+            .join(agora_core::game_deploy::deployment_leaf(&id))
+    );
+    assert_eq!(deployed_game_dir(&ctx, &id), short_folder.join("game"));
+    assert!(legacy.is_dir(), "the older copy is not deleted or renamed");
+    assert_eq!(
+        std::fs::read(legacy.join("game").join("kept_by_hand.txt")).unwrap(),
+        b"an older copy"
+    );
+}
+
+#[test]
+fn a_launch_says_the_folder_kept_its_old_name() {
+    use agora_core::test_seams::RenameFaultHook;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "LaunchNote");
+    let id = inst.instance_id.clone();
+
+    let (_short_folder, legacy) = deploy_then_name_it_the_old_way(&ctx, &def, &id);
+    // A file held open refuses the rename on Windows; the seam stands in for it so this runs
+    // everywhere.
+    let hook: RenameFaultHook = Arc::new(|_folder: &Path| true);
+    ctx.test_seams.set_rename_fault_hook(Some(hook));
+
+    let prepared = prepare_for_check(&ctx, &install, &def, &id, false);
+    ctx.test_seams.clear_rename_fault_hook();
+
+    // The launch goes ahead from the folder it kept, and says so: the deploy's note was printed by
+    // the deploy command alone, so a launch used to drop it.
+    let prepared = prepared.expect("the launch goes on from the folder it kept");
+    let note = prepared
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message.contains("old, longer name"))
+        .expect("the launch result says the folder kept its old, longer name");
+    assert_eq!(
+        note.severity,
+        agora_game_api::DiagnosticSeverity::Warning,
+        "a warning, so it never stops the launch"
+    );
+    assert!(
+        note.message.contains("Close anything using the folder"),
+        "the way out is closing what holds it: {}",
+        note.message
+    );
+    assert_eq!(deployed_game_dir(&ctx, &id), legacy.join("game"));
+}
+
+#[test]
+fn a_path_check_on_a_folder_that_could_not_be_renamed_says_to_close_it() {
+    use agora_core::test_seams::RenameFaultHook;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let def = make_test_definition();
+    let ctx = create_test_context(&tmp, &def);
+    let install_dir = tmp.path().join("install");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    setup_fake_install(&install_dir);
+    let install = make_test_install(&install_dir, true, true);
+    let inst = create_pinned_instance(&ctx, &install, &def, "StuckOldName");
+    let id = inst.instance_id.clone();
+
+    let (_short_folder, legacy) = deploy_then_name_it_the_old_way(&ctx, &def, &id);
+    // A mod whose deployed path reaches 260 characters under the folder that is in use, whose name
+    // the next launch cannot shorten.
+    let game_folder = agora_core::game_deploy::game_folder(&ctx, &id)
+        .unwrap()
+        .expect("a pinned instance has a game folder");
+    assert_eq!(game_folder, legacy.join("game"));
+    let past = content_path_of_length(room_for(&game_folder, 260));
+    let item = add_content_folder(&ctx, "DeepMod", &[(&past, b"deep file")]);
+    add_content(&ctx, &id, &item, None, None).unwrap();
+
+    let hook: RenameFaultHook = Arc::new(|_folder: &Path| true);
+    ctx.test_seams.set_rename_fault_hook(Some(hook));
+    let checked = prepare_for_check(&ctx, &install, &def, &id, false);
+    ctx.test_seams.clear_rename_fault_hook();
+
+    let error = checked.expect_err("a path of 260 characters stops the launch");
+    let InstanceError::LaunchError(agora_core::game_launch::LaunchError::PathsTooLong { finding }) =
+        error
+    else {
+        panic!("not a path-length refusal: {error:?}");
+    };
+    let message = finding.message();
+    // The folder's own name is what makes these paths long, so moving the data folder is not the
+    // advice: closing what holds the folder is.
+    assert!(
+        message.contains("Close anything using the game's folder"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Move Agora's data folder"),
+        "the data folder is not the problem here: {message}"
+    );
+    // It still names the longest path, how long it is and how many are over.
+    assert!(message.contains(&finding.longest), "{message}");
+    assert_eq!(finding.longest_length, 260);
+    assert_eq!(finding.files_over, 1);
+    assert!(legacy.is_dir(), "the folder stayed where it was");
 }

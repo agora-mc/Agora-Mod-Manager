@@ -513,16 +513,13 @@ fn load_base(ctx: &Ctx, base_id: &str) -> Result<BaseManifest, ToolError> {
         .map_err(|e| ToolError::Other(format!("base manifest is unreadable: {e}")))
 }
 
-/// The folder the game runs from when an instance is deployed: `<bases>/deployments/<id>/game`.
+/// The folder the game runs from when an instance is deployed: `<bases>/deployments/<leaf>/game`.
 fn deployment_folder(base: &BaseManifest, instance_id: &str) -> Result<PathBuf, ToolError> {
     let bases_root = base
         .location
         .parent()
         .ok_or_else(|| ToolError::Other("base location has no parent".into()))?;
-    Ok(bases_root
-        .join("deployments")
-        .join(instance_id)
-        .join("game"))
+    Ok(crate::game_deploy::deployment_folder(bases_root, instance_id).join("game"))
 }
 
 /// The id a user tool runs under (MASTER_SPEC §26.9): `user-` plus the tool's own generated id. The
