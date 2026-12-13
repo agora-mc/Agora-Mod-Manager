@@ -1179,9 +1179,7 @@ fn a_stale_output_and_an_unknown_one_warn_and_never_refuse() {
     assert_eq!(findings[0].status, OutputStatus::Stale);
     assert_eq!(
         findings[0].message,
-        "Nemesis output is out of date: rebuild with `agora games instance tools run ".to_string()
-            + f.id()
-            + " nemesis`"
+        "Nemesis output is out of date. Run Nemesis again from this instance's Tools tab."
     );
     let launched = launch(&f.ctx, f.id(), &f.def, &StagingLauncher::plain())
         .expect("a stale output does not refuse a launch");
@@ -1223,7 +1221,9 @@ fn a_stale_output_and_an_unknown_one_warn_and_never_refuse() {
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].status, OutputStatus::Unknown);
     assert!(
-        findings[0].message.contains("rebuild with"),
+        findings[0]
+            .message
+            .contains("Run it again from this instance's Tools tab"),
         "{}",
         findings[0].message
     );

@@ -6698,7 +6698,7 @@ fn games_instance_tools_list_shows_installed_and_output_only_tools_by_default() 
 }
 
 #[test]
-fn loot_says_how_to_get_a_masterlist_and_names_the_setting_that_blocks_it() {
+fn loot_says_how_to_get_a_masterlist_and_what_blocks_it() {
     let fixture = skyrim_fixture("1.6.1170.0", &[]);
     let id = fixture.instance_id.clone();
 
@@ -6713,7 +6713,10 @@ fn loot_says_how_to_get_a_masterlist_and_names_the_setting_that_blocks_it() {
         stdout.contains("No LOOT masterlist is saved yet"),
         "{stdout}"
     );
-    assert!(stdout.contains("network_plugins_enabled"), "{stdout}");
+    assert!(
+        stdout.contains("Let plugins reach the network in Settings"),
+        "{stdout}"
+    );
 }
 
 #[test]

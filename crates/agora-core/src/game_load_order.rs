@@ -321,11 +321,8 @@ impl Finding {
             Finding::RulesFailed { list, reason } => {
                 format!("the '{list}' load order's rules could not be read: {reason}")
             }
-            Finding::SorterMoves {
-                moves, instance, ..
-            } => format!(
-                "Warning: LOOT would move {} plugin{}. Run 'agora games instance plugins sort \
-                 {instance}' to apply them.",
+            Finding::SorterMoves { moves, .. } => format!(
+                "Warning: LOOT would move {} plugin{}.",
                 moves.len(),
                 if moves.len() == 1 { "" } else { "s" },
             ),
@@ -1853,8 +1850,7 @@ pub fn overlap_findings(
         };
         out.push(Finding::ListLevel {
             message: format!(
-                "Info: {} conflict{} between {} pair{} of plugins{own}. Run \
-                 'agora games instance plugins conflicts {instance_id}' to see them.",
+                "Info: {} conflict{} between {} pair{} of plugins{own}.",
                 report.conflicts(),
                 if report.conflicts() == 1 { "" } else { "s" },
                 report.pairs.len(),
@@ -1952,7 +1948,7 @@ fn sorter_findings(
             }
         };
         if sorter.update.is_some() && status.is_none() {
-            out.push(no_masterlist_finding(ctx, instance_id));
+            out.push(no_masterlist_finding(ctx));
             continue;
         }
         let installed = match installed_files(ctx, instance_id, definition, rule, links) {
@@ -2023,17 +2019,15 @@ fn could_not_check(message: String) -> Finding {
     }
 }
 
-/// The one line a list with no downloaded masterlist gets, naming the setting when plugin network
-/// access is off (MASTER_SPEC §31.6).
-fn no_masterlist_finding(ctx: &Ctx, instance_id: &str) -> Finding {
-    let mut message = format!(
-        "Info: No LOOT masterlist is saved yet. Run 'agora games instance plugins masterlist \
-         {instance_id}' to download one."
-    );
+/// The one line a list with no downloaded masterlist gets, naming the setting by what Settings
+/// calls it when plugin network access is off (MASTER_SPEC §31.6).
+fn no_masterlist_finding(ctx: &Ctx) -> Finding {
+    let mut message =
+        "Info: No LOOT masterlist is saved yet, so the load order cannot be checked against it."
+            .to_string();
     if plugin_network_enabled(ctx) == Some(false) {
         message.push_str(
-            " Plugin network access is turned off in Settings; turn on 'network_plugins_enabled' \
-             (with Lockdown Mode off) to let it download.",
+            " Let plugins reach the network in Settings, with Lockdown Mode off, to download it.",
         );
     }
     Finding::ListLevel {
@@ -2192,7 +2186,7 @@ fn sorter_update(
         // was refused, say which setting turns plugin downloads back on (MASTER_SPEC §31.6).
         if update && reason.contains("turned off in Settings") {
             reason.push_str(
-                " Turn on 'network_plugins_enabled' in Settings (with Lockdown Mode off) to \
+                " Let plugins reach the network in Settings (with Lockdown Mode off) to \
                  download the masterlist.",
             );
         } else if update && reason.contains("Lockdown Mode is on") {

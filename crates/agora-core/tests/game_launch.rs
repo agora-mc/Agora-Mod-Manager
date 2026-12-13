@@ -384,7 +384,14 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
                 )),
                 "{message}"
             );
-            assert!(message.contains("--without-mods"), "{message}");
+            assert!(
+                message.contains("start the game through another launcher that Agora can reach"),
+                "the refusal names the way out in words, not in flags: {message}"
+            );
+            assert!(
+                !message.contains("--without-mods") && !message.contains("agora "),
+                "the desktop app shows this too: {message}"
+            );
             assert!(sandbox.urls.lock().unwrap().is_empty());
             assert!(game_wrap::take_pending(&ctx).is_none());
         }

@@ -87,8 +87,14 @@ fn an_instance_with_a_change_that_needs_a_hand_refuses_every_writer() {
     );
     let error = InstanceGuard::for_mutation(&ctx, ID, "a later change").unwrap_err();
     assert!(
-        error.to_string().contains("agora instance recover stuck"),
+        error
+            .to_string()
+            .contains("Open the instance and try again"),
         "the refusal names the way out: {error}"
+    );
+    assert!(
+        !error.to_string().contains("agora "),
+        "the refusal names no command, since the desktop has none: {error}"
     );
 }
 

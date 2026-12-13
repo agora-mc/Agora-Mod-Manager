@@ -306,11 +306,9 @@ pub(crate) fn needs_attention(folder: &str, reasons: &[String]) -> LauncherError
         ErrorCode::InstanceNeedsAttention,
         format!(
             "Instance '{folder}' has an interrupted change Agora could not finish or undo on its \
-             own ({}), so it is not changed further until you decide. Open the instance in Agora, \
-             or run `{}` to try again and `--keep-aside --yes` to keep Agora's files aside and \
-             use the instance as it stands.",
-            reasons.join("; "),
-            command(folder)
+             own ({}), so it is not changed further until you decide. Open the instance and try \
+             again, or keep Agora's files aside and use the instance as it stands.",
+            reasons.join("; ")
         ),
     )
 }
