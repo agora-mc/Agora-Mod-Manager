@@ -2082,3 +2082,58 @@ fn an_unknown_mod_type_is_imported_with_a_warning_that_names_it() {
     assert!(warning.contains("Odd Tool"), "{warning}");
     assert!(warning.contains("guess"), "{warning}");
 }
+
+/// A Vortex staging folder is installed output too: the installer folder an author shipped inside
+/// it is not stored, and it never stops the import.
+#[test]
+fn a_staging_folder_with_a_leftover_fomod_folder_imports_as_installed_content() {
+    let f = fixture();
+    write(
+        &f.staging.join("Alpha Folder/fomod/ModuleConfig.xml"),
+        b"<config/>",
+    );
+    write(&f.staging.join("Alpha Folder/meshes/alpha.nif"), b"NIF");
+
+    let plan = vortex::plan(&f.ctx, &f.inventory, &request(&f, None)).expect("the plan is made");
+    let alpha = plan
+        .mods
+        .iter()
+        .find(|item| item.name == "Alpha Mod")
+        .expect("Alpha is planned");
+    assert_eq!(alpha.installer_files, 1);
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|warning| warning.contains("installer folder")),
+        "the plan says the installer folder is not stored: {:?}",
+        plan.warnings
+    );
+
+    let report = vortex::run(
+        &f.ctx,
+        &f.inventory,
+        &request(&f, None),
+        Default::default(),
+        &|_| {},
+    )
+    .expect("the import finishes");
+    let instance = report.instance_id.clone().expect("an instance was made");
+    let manifest = agora_core::game_instance::get_manifest(&f.ctx, &instance).unwrap();
+    assert_eq!(report.content_layers, 2, "both enabled mods are layers");
+    assert_eq!(manifest.layers.layers().len(), 2);
+
+    let item = agora_core::content_store::list_items(&f.ctx)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.into_item().unwrap())
+        .find(|item| item.name == "Alpha Mod")
+        .expect("Alpha is stored");
+    let files: Vec<&str> = item.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(
+        files
+            .iter()
+            .all(|path| !path.to_lowercase().starts_with("fomod/")),
+        "the installer's files were stored: {files:?}"
+    );
+    assert!(files.contains(&"meshes/alpha.nif"), "{files:?}");
+}

@@ -386,25 +386,89 @@ pub struct PlannedMod {
     /// Whether the mod's top-level `meta.ini` was left out of the stored files (it is MO2's
     /// metadata; its claims are still read as provenance).
     pub meta_ini_excluded: bool,
+    /// Files below a `fomod` folder, left out of the stored files: the installer's paperwork, which
+    /// the game never reads.
+    pub installer_files: usize,
 }
 
-/// The files of a mod folder that are stored as its content. A `meta.ini` at the top of the folder
-/// is MO2's own metadata, so it is left out (the caller reads it as provenance). A `meta.ini`
-/// deeper in the folder is the mod's content and stays. Returns the files and whether one was left
-/// out.
-fn collect_mod_files(path: &Path) -> Result<(Vec<(RelPath, PathBuf)>, bool), ContentError> {
+/// A mod folder's files, and what reading it left out of them.
+struct ModFiles {
+    files: Vec<(RelPath, PathBuf)>,
+    /// A top-level `meta.ini` was left out (it is MO2's metadata, read as provenance instead).
+    meta_ini_excluded: bool,
+    /// Files below a `fomod` folder, which is an installer's paperwork rather than content.
+    installer_files: usize,
+}
+
+/// The files of a mod folder that are stored as its content.
+///
+/// An imported mod folder is already installed output: MO2 ran its installer when the player
+/// installed it, and many mods ship that installer's `fomod/` folder inside the installed files
+/// (BodySlide, which is in almost every Skyrim modlist, does). The game never reads that folder, so
+/// it is left out rather than stored and deployed: keeping it would put installer paperwork in the
+/// game's data folder, and one `fomod/ModuleConfig.xml` per mod would look like a conflict between
+/// every pair of them. This is the one rule for both import sources; [`leave_out_installer_folders`]
+/// is the Vortex half of it.
+///
+/// A `meta.ini` at the top of the folder is MO2's own metadata, so it is left out too (the caller
+/// reads it as provenance). A `meta.ini` deeper in the folder is the mod's content and stays.
+fn collect_mod_files(path: &Path) -> Result<ModFiles, ContentError> {
     let all = content_store::collect_folder_files(path)?;
-    let mut kept = Vec::with_capacity(all.len());
-    let mut excluded = false;
+    let mut files = Vec::with_capacity(all.len());
+    let mut meta_ini_excluded = false;
     for (rel, abs) in all {
         let text = rel.as_str();
         if !text.contains('/') && text.eq_ignore_ascii_case("meta.ini") {
-            excluded = true;
+            meta_ini_excluded = true;
             continue;
         }
-        kept.push((rel, abs));
+        files.push((rel, abs));
     }
-    Ok((kept, excluded))
+    let (files, installer_files) = leave_out_installer_folders(files);
+    Ok(ModFiles {
+        files,
+        meta_ini_excluded,
+        installer_files,
+    })
+}
+
+/// An imported mod folder without its FOMOD installer folders, and how many files that left out.
+/// A `fomod` folder is the installer's paperwork: the tool that owns the mod folder already ran it,
+/// and the game never reads it. Any letter case, at any depth, but never a file's own name.
+pub(super) fn leave_out_installer_folders(
+    files: Vec<(RelPath, PathBuf)>,
+) -> (Vec<(RelPath, PathBuf)>, usize) {
+    // Every component but the last names a folder; a file called `fomod` is content.
+    let is_installer = |rel: &RelPath| {
+        let mut parts = rel.as_str().split('/');
+        let mut current = parts.next();
+        for next in parts {
+            if current.is_some_and(|part| fold_path_case(part) == fold_path_case(INSTALLER_FOLDER))
+            {
+                return true;
+            }
+            current = Some(next);
+        }
+        false
+    };
+    let before = files.len();
+    let kept: Vec<(RelPath, PathBuf)> = files
+        .into_iter()
+        .filter(|(rel, _)| !is_installer(rel))
+        .collect();
+    let left_out = before - kept.len();
+    (kept, left_out)
+}
+
+/// The folder an installer archive keeps its options in.
+const INSTALLER_FOLDER: &str = "fomod";
+
+/// The note both importers show for installer folders left out of the stored content, in the
+/// player's words: what was left out, how much, and why it costs nothing.
+pub(super) fn installer_files_note(mods: usize, files: usize) -> String {
+    format!(
+        "the installer folder (`fomod/`) in {mods} mod(s) is not stored ({files} file(s)): the mod is already installed, and the game never reads that folder"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +645,62 @@ fn imported_mod_destination(
         PlacementDecision::Installer { reason, .. } => Err(reason),
         PlacementDecision::Unknown { note, .. } => {
             Err(note.unwrap_or_else(|| "the game declares no placement for these files".into()))
+        }
+    }
+}
+
+/// Why an import can refuse a mod folder, with the words the player is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ImportRefusal {
+    /// The run would refuse this mod and stop the import.
+    Refused(String),
+    /// Whether the run refuses it depends on the new instance's own contents, which exist only
+    /// during the run, so a dry run cannot say yet.
+    Unjudged(String),
+}
+
+/// Where an imported mod folder's files go, or why the run would refuse it.
+///
+/// This is the one placement check an import makes on a mod folder: the dry run runs it for every
+/// mod before anything is copied, and it answers with the run's own words, so a folder no rule can
+/// place is named before gigabytes are stored rather than after. The run asks
+/// [`game_deploy::placement_for_instance_item`], which passes the new instance's facts to the same
+/// rules; the only difference is the instance, and [`ImportRefusal::Unjudged`] says when that
+/// difference could matter.
+pub(super) fn imported_mod_placement(
+    definition: &GameDefinition,
+    name: &str,
+    files: &[(RelPath, PathBuf)],
+) -> Result<(String, String), ImportRefusal> {
+    let layout = definition.content_layout.clone().unwrap_or_default();
+    let paths: Vec<RelPath> = files.iter().map(|(rel, _)| rel.clone()).collect();
+    let decision = game_deploy::decide_placement_for_files(
+        name,
+        &paths,
+        &layout,
+        &definition.content_rules,
+        None,
+        None,
+    );
+    match imported_mod_destination(definition, decision.clone()) {
+        Ok(destination) => Ok(destination),
+        Err(reason) => {
+            // A rule whose `when` asks about the instance cannot be judged before it exists; the
+            // run may still place this mod. An installer is refused whatever the instance holds.
+            let waits_for_instance =
+                matches!(decision, game_deploy::PlacementDecision::Unknown { .. })
+                    && definition
+                        .content_rules
+                        .iter()
+                        .any(|rule| rule.when.is_some());
+            Err(if waits_for_instance {
+                ImportRefusal::Unjudged(format!(
+                    "Agora cannot tell yet where the files of '{}' go, because {} decides some placements from the new instance, so the import may stop at it: {reason}",
+                    name, definition.name
+                ))
+            } else {
+                ImportRefusal::Refused(reason)
+            })
         }
     }
 }
@@ -777,7 +897,11 @@ pub fn plan(
                 }
             }
         }
-        let (files, meta_ini_excluded) = match collect_mod_files(&path) {
+        let ModFiles {
+            files,
+            meta_ini_excluded,
+            installer_files,
+        } = match collect_mod_files(&path) {
             Ok(found) => found,
             Err(e) => {
                 problems.push(Problem {
@@ -795,6 +919,18 @@ pub fn plan(
                 reason: "the folder holds no files; skipped".into(),
             });
             continue;
+        }
+        // The same check the run makes after the copy, made now: a folder no rule can place would
+        // stop the import once every mod before it had been stored.
+        match imported_mod_placement(def, &line.name, &files) {
+            Ok(_) => {}
+            Err(ImportRefusal::Refused(reason)) => {
+                return Err(ImportError::Other(format!(
+                    "could not place imported mod '{}': {reason}",
+                    line.name
+                )))
+            }
+            Err(ImportRefusal::Unjudged(reason)) => warnings.push(reason),
         }
         let mut bytes = 0u64;
         let mut plugin_files = Vec::new();
@@ -816,6 +952,7 @@ pub fn plan(
             provenance,
             plugin_files,
             meta_ini_excluded,
+            installer_files,
         });
     }
 
@@ -911,6 +1048,11 @@ pub fn plan(
     let file_total: usize = mods.iter().map(|m| m.files).sum::<usize>() + overwrite.files;
     let byte_total: u64 = mods.iter().map(|m| m.bytes).sum::<u64>() + overwrite.bytes;
     let meta_ini_excluded = mods.iter().filter(|m| m.meta_ini_excluded).count();
+    let installer_files: usize = mods.iter().map(|m| m.installer_files).sum();
+    let installer_mods = mods.iter().filter(|m| m.installer_files > 0).count();
+    if installer_mods > 0 {
+        warnings.push(installer_files_note(installer_mods, installer_files));
+    }
 
     Ok(Mo2Plan {
         setup: ini_path.clone(),
@@ -1745,7 +1887,7 @@ fn run_inner(
             mod_folder: planned.folder.clone(),
             reason: e.to_string(),
         };
-        let (files, _) = collect_mod_files(&planned.path).map_err(store_error)?;
+        let files = collect_mod_files(&planned.path).map_err(store_error)?.files;
         let outcome = content_store::add_collected(ctx, &planned.folder, files, source)
             .map_err(store_error)?;
         stored.push((plan_index, outcome.item().item_id.clone()));
@@ -2300,10 +2442,12 @@ fn add_mo2_mod_to_merged(
         provenance: item.provenance.clone(),
         added_at_unix_ms: content_store::now_unix_ms(),
     };
-    let (files, _) = collect_mod_files(&item.path).map_err(|e| ImportError::Store {
-        mod_folder: item.folder.clone(),
-        reason: e.to_string(),
-    })?;
+    let files = collect_mod_files(&item.path)
+        .map_err(|e| ImportError::Store {
+            mod_folder: item.folder.clone(),
+            reason: e.to_string(),
+        })?
+        .files;
     let outcome = content_store::add_collected(ctx, &item.folder, files, source).map_err(|e| {
         ImportError::Store {
             mod_folder: item.folder.clone(),

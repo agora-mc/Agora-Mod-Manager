@@ -4283,6 +4283,13 @@ Most people who will try this already have a setup. Import has to be good.
   `ModOrganizer.ini` (a forgotten setup appeared only that way, F6). What is imported:
   - **Bytes first.** Every mod folder is copied into the content store as it is on disk, whether or
     not it could be downloaded again. Local edits survive; nothing is replaced by a download.
+  - **An imported folder is installed output, never an archive** (decided 2026-12-12, BACKLOG S2). The
+    tool that owns it ran its installer when the player installed the mod, so a `fomod/` folder
+    inside it is the installer's leftover, which the game never reads: it is left out of the stored
+    content rather than treated as "needs an installer", in any letter case and at any depth, and the
+    plan says how many files it left out. Vortex staging folders are the same. A *new* archive with
+    `fomod/` still gets the installer treatment. The dry run makes the same placement check the run
+    makes, per mod folder, so a folder no rule can place is refused before the copy, not after it.
   - **Provenance where it is real.** `meta.ini` names the Nexus mod id and archive name for most
     mods (101 of 107, F6). That is recorded as the source, and a file is linked to a specific
     download only when a hash proves it matches.
