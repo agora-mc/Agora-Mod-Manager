@@ -135,11 +135,21 @@ impl GameHost for CoreContext {
                 message: format!("Checking '{instance_id}' requires its instance lock."),
             });
         }
-        instance_runtime::check_idle(&self.paths, instance_id).map_err(host_error)
+        instance_runtime::check_idle(
+            &self.paths,
+            instance_id,
+            &instance_runtime::game_label(self, instance_id),
+        )
+        .map_err(host_error)
     }
 
     fn legacy_instance_lease_idle(&self, instance_id: &str) -> GameResult<()> {
-        instance_runtime::check_idle(&self.paths, instance_id).map_err(host_error)
+        instance_runtime::check_idle(
+            &self.paths,
+            instance_id,
+            &instance_runtime::game_label(self, instance_id),
+        )
+        .map_err(host_error)
     }
 
     fn lock(&self, resource: HostLock, operation: &str) -> GameResult<Box<dyn HostLockGuard>> {
@@ -368,7 +378,12 @@ mod tests {
             Liveness::CantTell(_)
         ));
         assert_same_error(
-            instance_runtime::check_idle(&ctx.paths, instance).unwrap_err(),
+            instance_runtime::check_idle(
+                &ctx.paths,
+                instance,
+                &instance_runtime::game_label(&ctx, instance),
+            )
+            .unwrap_err(),
             ctx.instance_idle_holding(guard.as_ref(), instance)
                 .unwrap_err(),
             "ERR_RUNTIME_LEASE_UNREADABLE",
@@ -380,7 +395,12 @@ mod tests {
             Liveness::CantTell(_)
         ));
         assert_same_error(
-            instance_runtime::check_idle(&ctx.paths, instance).unwrap_err(),
+            instance_runtime::check_idle(
+                &ctx.paths,
+                instance,
+                &instance_runtime::game_label(&ctx, instance),
+            )
+            .unwrap_err(),
             ctx.instance_idle_holding(guard.as_ref(), instance)
                 .unwrap_err(),
             "ERR_INSTANCE_LAUNCH_INDETERMINATE",
@@ -390,7 +410,12 @@ mod tests {
             .unwrap();
         assert!(matches!(ctx.instance_liveness(instance), Liveness::Busy(_)));
         assert_same_error(
-            instance_runtime::check_idle(&ctx.paths, instance).unwrap_err(),
+            instance_runtime::check_idle(
+                &ctx.paths,
+                instance,
+                &instance_runtime::game_label(&ctx, instance),
+            )
+            .unwrap_err(),
             ctx.instance_idle_holding(guard.as_ref(), instance)
                 .unwrap_err(),
             "ERR_INSTANCE_RUNNING",

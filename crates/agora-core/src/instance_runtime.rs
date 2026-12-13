@@ -480,19 +480,39 @@ fn indeterminate_guidance(instance_id: &str) -> String {
 }
 
 /// The whole indeterminate refusal for an instance: what was seen, and what to do about it.
-fn indeterminate_message(instance_id: &str) -> String {
+fn indeterminate_message(instance_id: &str, game: &str) -> String {
     let guidance = indeterminate_guidance(instance_id);
     format!(
         "A launch of '{instance_id}' was recorded but never finished starting, so it is not \
-         possible to tell whether Minecraft is running. {guidance}"
+         possible to tell whether {game} is running. {guidance}"
     )
+}
+
+/// What to call an instance's game in a sentence a player reads.
+///
+/// This module is shared by every game, so a message that names one of them is wrong for an
+/// instance of another: a killed Skyrim launch used to say it could not tell whether *Minecraft*
+/// was running. The instance's own game definition supplies the display name; an instance whose
+/// game is not installed here — or whose row cannot be read — falls back to "the game", which is
+/// true of every game and never names the wrong one.
+pub(crate) fn game_label(ctx: &Ctx, instance_id: &str) -> String {
+    let Ok(Some(game)) = crate::game_instance::game_of(ctx, instance_id) else {
+        return "the game".to_string();
+    };
+    ctx.games
+        .game(&game)
+        .map(|definition| definition.name.clone())
+        .unwrap_or_else(|| "the game".to_string())
 }
 
 /// Establish that no game is using this instance.
 ///
 /// Call while holding the instance lock, before any mutation. A lease whose game cannot be looked
 /// up is not cleared: a question that got no answer proves nothing, so it refuses.
-pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
+///
+/// `game` names the game in the refusal, so a player of any game reads the right one; callers that
+/// have a [`Ctx`] get it from [`game_label`].
+pub fn check_idle(paths: &AppPaths, instance_id: &str, game: &str) -> LauncherResult<()> {
     let Some(lease) = read(paths, instance_id)? else {
         return Ok(());
     };
@@ -503,7 +523,7 @@ pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
                     return Err(LauncherError::Generic {
                         code: "ERR_INSTANCE_RUNNING".into(),
                         message: format!(
-                            "Minecraft is still running for '{instance_id}' (pid {}). Close the \
+                            "{game} is still running for '{instance_id}' (pid {}). Close the \
                              game before changing this instance.",
                             identity.pid
                         ),
@@ -532,7 +552,7 @@ pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
         (RuntimeState::Running, None) | (RuntimeState::Starting, _) => {
             Err(LauncherError::Generic {
                 code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
-                message: indeterminate_message(instance_id),
+                message: indeterminate_message(instance_id, game),
             })
         }
     }
@@ -635,7 +655,7 @@ pub fn ensure_game_not_running(ctx: &Ctx, instance_id: &str, action: &str) -> Re
         )),
         GameActivity::Starting => Err(format!(
             "{} Refusing to {action}.",
-            indeterminate_message(instance_id)
+            indeterminate_message(instance_id, &game_label(ctx, instance_id))
         )),
         GameActivity::CouldNotTell(reason) => Err(format!(
             "could not tell whether '{instance_id}' is running ({reason}); refusing to {action}"
@@ -907,8 +927,9 @@ fn lease_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
             ProcessCheck::Alive => Liveness::Busy(LauncherError::Generic {
                 code: "ERR_INSTANCE_RUNNING".into(),
                 message: format!(
-                    "Minecraft is still running for '{instance_id}' (pid {}). Close the game \
+                    "{} is still running for '{instance_id}' (pid {}). Close the game \
                      before changing this instance.",
+                    game_label(ctx, instance_id),
                     identity.pid
                 ),
             }),
@@ -932,7 +953,7 @@ fn lease_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
         (RuntimeState::Running, None) | (RuntimeState::Starting, _) => {
             Liveness::CantTell(LauncherError::Generic {
                 code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
-                message: indeterminate_message(instance_id),
+                message: indeterminate_message(instance_id, &game_label(ctx, instance_id)),
             })
         }
     }
@@ -970,7 +991,7 @@ fn activity_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
         // that has to be resolved by hand, the same answer the lease gives for that state.
         GameActivity::Starting => Liveness::CantTell(LauncherError::Generic {
             code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
-            message: indeterminate_message(instance_id),
+            message: indeterminate_message(instance_id, &game_label(ctx, instance_id)),
         }),
         GameActivity::CouldNotTell(reason) => Liveness::CantTell(LauncherError::Generic {
             code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
@@ -1422,10 +1443,72 @@ mod tests {
         (paths, tmp)
     }
 
+    /// A context whose registry defines one game under a display name of its own, and whose
+    /// identity table says `instance` belongs to it.
+    fn ctx_with_an_instance_of(
+        instance: &str,
+        game_id: &str,
+        name: &str,
+    ) -> (tempfile::TempDir, Ctx) {
+        struct NoServices;
+        impl crate::game_hooks::CompiledServices for NoServices {}
+        struct Named(agora_game_api::PackageDefinition);
+        impl agora_game_api::GamePackage for Named {
+            fn definition(&self) -> &agora_game_api::PackageDefinition {
+                &self.0
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = Ctx::for_testing(tmp.path().to_path_buf());
+        init_test_state(&ctx);
+        let mut definition = crate::game_registry::test_support::package(game_id)
+            .definition()
+            .clone();
+        definition.games[0].name = name.to_string();
+        let mut builder = crate::game_registry::GameRegistry::builder();
+        builder
+            .add_compiled(
+                "test",
+                std::sync::Arc::new(Named(definition)),
+                std::sync::Arc::new(NoServices),
+            )
+            .unwrap();
+        let ctx = ctx.with_games(std::sync::Arc::new(builder.build()));
+        ctx.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO instances (instance_id, game, name, created_at)
+                 VALUES (?1, ?2, ?1, datetime('now'))",
+                rusqlite::params![instance, game_id],
+            )
+            .unwrap();
+        (tmp, ctx)
+    }
+
+    /// A killed launch is reported to a player of any game, so it must not name Minecraft when the
+    /// instance is not one (B6): the instance's own game is what the definition calls it.
+    #[test]
+    fn an_unverified_launch_names_the_instance_own_game_not_minecraft() {
+        let (_tmp, ctx) = ctx_with_an_instance_of("skyrim", "skyrim-se", "Skyrim Special Edition");
+        publish_starting(&ctx.paths, "skyrim").unwrap();
+
+        let refusal = InstanceGuard::for_mutation(&ctx, "skyrim", "test").unwrap_err();
+        assert_eq!(refusal.code(), "ERR_INSTANCE_LAUNCH_INDETERMINATE");
+        assert!(
+            refusal.to_string().contains("Skyrim Special Edition"),
+            "the refusal must name the instance's own game: {refusal}"
+        );
+        assert!(
+            !refusal.to_string().contains("Minecraft"),
+            "a Skyrim instance must not be told Minecraft is running: {refusal}"
+        );
+    }
+
     #[test]
     fn no_lease_means_idle() {
         let (paths, _tmp) = paths();
-        check_idle(&paths, "demo").unwrap();
+        check_idle(&paths, "demo", "the game").unwrap();
     }
 
     #[test]
@@ -1436,7 +1519,7 @@ mod tests {
         let generation = publish_starting(&paths, "demo").unwrap();
         publish_running(&paths, "demo", &generation, identity).unwrap();
 
-        let error = check_idle(&paths, "demo").unwrap_err();
+        let error = check_idle(&paths, "demo", "the game").unwrap_err();
         assert!(format!("{error:?}").contains("ERR_INSTANCE_RUNNING"));
         clear(&paths, "demo", Some(&generation)).unwrap();
         clear(&paths, "demo", None).unwrap();
@@ -1467,12 +1550,12 @@ mod tests {
     fn an_unfinished_launch_is_indeterminate_not_idle() {
         let (paths, _tmp) = paths();
         publish_starting(&paths, "demo").unwrap();
-        let error = check_idle(&paths, "demo").unwrap_err();
+        let error = check_idle(&paths, "demo", "the game").unwrap_err();
         assert!(format!("{error:?}").contains("ERR_INSTANCE_LAUNCH_INDETERMINATE"));
 
         // ...and it clears only when something explicitly says so.
         clear(&paths, "demo", None).unwrap();
-        check_idle(&paths, "demo").unwrap();
+        check_idle(&paths, "demo", "the game").unwrap();
     }
 
     #[test]
@@ -1494,7 +1577,7 @@ mod tests {
         let (paths, _tmp) = paths();
         let path = lease_path(&paths, "demo").unwrap();
         fs::write(&path, b"{ this is not a lease").unwrap();
-        assert!(check_idle(&paths, "demo").is_err());
+        assert!(check_idle(&paths, "demo", "the game").is_err());
     }
 
     /// A lease record that cannot be read at all (a directory at its path, a permission denial or
@@ -1511,7 +1594,7 @@ mod tests {
             error.to_string().contains("try again"),
             "a transient read failure must give a retryable message: {error}"
         );
-        let idle = check_idle(&paths, "demo").unwrap_err();
+        let idle = check_idle(&paths, "demo", "the game").unwrap_err();
         assert_eq!(idle.code(), "ERR_RUNTIME_LEASE_UNREADABLE");
         assert!(game_has_record(&paths, "demo"));
         assert!(!game_is_provably_gone(&paths, "demo"));
