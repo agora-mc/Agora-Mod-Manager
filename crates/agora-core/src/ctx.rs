@@ -110,6 +110,8 @@ pub struct CoreContext {
     pub task_scheduler: TaskScheduler,
     /// Process session manager for direct-launch lifecycle tracking.
     pub process_session_manager: ProcessSessionManager,
+    /// Starts the host's detached user-files watcher after a direct launch swaps files in.
+    pub(crate) user_files_watcher: Option<Arc<crate::game_user_files::watcher::Start>>,
     /// Registry of supported games and their packages.
     pub games: Arc<crate::game_registry::GameRegistry>,
     /// The keys this context trusts for the signed catalog, and (in tests) the
@@ -670,6 +672,7 @@ impl CoreContext {
             operation_manager: OperationManager::new(),
             task_scheduler: TaskScheduler::default(),
             process_session_manager: ProcessSessionManager::new(),
+            user_files_watcher: None,
             games,
             registry_trust: registry_trust.clone(),
             test_seams,
@@ -739,11 +742,24 @@ impl CoreContext {
             operation_manager: OperationManager::new(),
             task_scheduler: TaskScheduler::default(),
             process_session_manager: ProcessSessionManager::new(),
+            user_files_watcher: None,
             games: Arc::new(crate::game_registry::GameRegistry::empty()),
             registry_trust: crate::registry_bundle::RegistryTrust::unverified_debug(),
             test_seams: crate::test_seams::TestSeams::default(),
             gate,
         }
+    }
+
+    /// Supply the adapter's detached watcher executable.
+    pub fn with_user_files_watcher(
+        mut self,
+        start: impl Fn(&AppPaths, &crate::game_user_files::watcher::Session) -> std::io::Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.user_files_watcher = Some(Arc::new(start));
+        self
     }
 
     /// Replace the game registry.

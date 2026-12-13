@@ -994,7 +994,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
             'The Plugins tab lists Problems with the load order, including anything LOOT\'s masterlist says.',
             'If Agora cannot tell where an item\'s files go, a dialog names the top-level entries it found and the item is not added. Check that you downloaded the main file rather than a patch or a nested archive, then add it again.',
             'If Agora was closed while a tool ran, the Tools tab says A tool swap was interrupted and offers Put the Data folder back. Do that before you launch.',
-            'Settings > (your game) > Recovery lists game files that are still swapped and offers Put the files back.',
+            'Agora puts your files back when the game closes, even if you close Agora first. If the files are still swapped, Settings > (your game) > Recovery offers Put the files back.',
           ],
         },
       ],

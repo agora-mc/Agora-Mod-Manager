@@ -16,6 +16,9 @@ use agora_game_api::{
 };
 use tempfile::TempDir;
 
+#[path = "game_user_files/watcher.rs"]
+mod watcher_tests;
+
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TestHarness {
@@ -28,7 +31,9 @@ struct TestHarness {
 
 impl TestHarness {
     fn new() -> Self {
-        let lock = TEST_LOCK.lock().unwrap();
+        let lock = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let data_dir = TempDir::new().unwrap();
         let user_data_dir = TempDir::new().unwrap();
 
@@ -1200,22 +1205,27 @@ impl Drop for Sleeper {
     }
 }
 
-fn spawn_sleeper() -> Sleeper {
-    Sleeper(if cfg!(windows) {
-        std::process::Command::new("cmd.exe")
-            .args(["/c", "ping", "-n", "120", "127.0.0.1>nul"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("a sleeper process")
+fn sleeper_command(seconds: u32) -> std::process::Command {
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/PING.EXE"),
+        );
+        command.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]);
+        command
     } else {
-        std::process::Command::new("sleep")
-            .arg("120")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("a sleeper process")
-    })
+        let mut command = std::process::Command::new("sleep");
+        command.arg(seconds.to_string());
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+fn spawn_sleeper() -> Sleeper {
+    Sleeper(sleeper_command(120).spawn().expect("a sleeper process"))
 }
 
 #[test]
