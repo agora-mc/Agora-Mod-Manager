@@ -10,7 +10,7 @@
 
 use crate::install_pipeline::{
     ArtifactMetadata, ArtifactSource, HashAlgorithm, HashSpec, HashedValue, InstallAction,
-    InstallIntent, InstallOutcome, OptionalDepsPolicy, PlanOverrides, PreparedPlan,
+    InstallIntent, InstallOutcome, OptionalDepsPolicy, PendingChoice, PlanOverrides, PreparedPlan,
     ProgressReporter, RequestSource, ResolvedArtifact, ResolvedDownload, ResolvedInstallPlan,
     ResolvedOperation, SourceType,
 };
@@ -132,7 +132,19 @@ fn refuse_unresolved(plan: &ResolvedInstallPlan) -> ac::error::LauncherResult<()
         .map(|error| error.message.clone())
         .collect::<Vec<_>>();
     for choice in &plan.pending_choices {
-        reasons.push(format!("A decision is needed: {choice:?}"));
+        reasons.push(match choice {
+            PendingChoice::OptionalDependencies { .. } => {
+                "A lockfile artifact has optional dependencies, and a restore never adds them."
+                    .into()
+            }
+            PendingChoice::Conflict { .. } => {
+                "The lockfile's artifacts conflict with each other; restore them one at a time."
+                    .into()
+            }
+            PendingChoice::LoaderChange { loader, .. } => format!(
+                "The lockfile's artifacts need a different {loader} version, which a restore never switches."
+            ),
+        });
     }
     if reasons.is_empty() {
         reasons.push("The instance cannot be restored to this lockfile.".into());
@@ -289,12 +301,9 @@ fn plan_operations(
 
     let mut operations = Vec::new();
     for artifact in &lockfile.artifacts {
-        if artifact.unresolved_reason.is_some() || artifact.source_url.is_none() {
-            return Err(lockfile_error(
-                "ERR_LOCKFILE_UNRESOLVED",
-                format!("{} has no reproducible verified source.", artifact.filename),
-            ));
-        }
+        // A file that is already exactly what the lockfile describes needs no
+        // source: a lockfile exported from an instance whose files came from
+        // somewhere Agora cannot fetch again is still restorable while it matches.
         let expected_path = artifact_path(artifact);
         let in_sync = live_hashes
             .get(&expected_path)
@@ -302,6 +311,12 @@ fn plan_operations(
             == Some(true);
         if in_sync {
             continue;
+        }
+        if artifact.unresolved_reason.is_some() || artifact.source_url.is_none() {
+            return Err(lockfile_error(
+                "ERR_LOCKFILE_UNRESOLVED",
+                format!("{} has no reproducible verified source.", artifact.filename),
+            ));
         }
         let resolved = resolved_lockfile_artifact(artifact)?;
         let existing = installed.iter().find(|entry| {
@@ -843,6 +858,28 @@ mod tests {
         assert_eq!(installed_lockfile_identity(&installed), "registry:example");
         let locked = test_locked_artifact(false);
         assert_eq!(lockfile_identity(&locked), "registry:example");
+    }
+
+    #[test]
+    fn an_artifact_already_in_sync_needs_no_source() {
+        let directory = temp_instance_dir();
+        std::fs::write(directory.join("mods/example.jar"), b"example").unwrap();
+        let mut manifest = test_manifest();
+        manifest.mods = vec![test_installed_mod("example.jar", true)];
+        std::fs::write(
+            directory.join("instance_manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut lockfile = test_lockfile();
+        // A file installed by hand carries no source Agora could fetch again.
+        lockfile.artifacts[0].source_url = None;
+        lockfile.artifacts[0].enabled = true;
+
+        let (operations, already_in_sync) = super::plan_operations(&directory, &lockfile).unwrap();
+        assert!(operations.is_empty(), "nothing needs doing");
+        assert!(already_in_sync);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
