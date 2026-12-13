@@ -1255,8 +1255,8 @@ fn cached_java_candidates(
     if let Ok(cache) = JAVA_DISCOVERY_CACHE.lock() {
         if let Some((fetched_at, candidates)) = cache.get(&key) {
             if fetched_at.elapsed() < JAVA_DISCOVERY_CACHE_TTL {
-                eprintln!(
-                    "[launch-timing] java-discovery: in-memory cache hit ({} candidates)",
+                crate::launch_timing!(
+                    "java-discovery: in-memory cache hit ({} candidates)",
                     candidates.len()
                 );
                 return candidates.clone();
@@ -1272,8 +1272,8 @@ fn cached_java_candidates(
         runtimes_root,
         minecraft_dir.as_deref(),
     );
-    eprintln!(
-        "[launch-timing] java-discovery: {} candidates in {} ms",
+    crate::launch_timing!(
+        "java-discovery: {} candidates in {} ms",
         candidates.len(),
         discovery_started.elapsed().as_millis()
     );
@@ -1322,8 +1322,8 @@ fn create_or_reuse_snapshot(instance_dir: &Path) -> LauncherResult<String> {
     let scope = crate::snapshot_scope::prelaunch_tracked_entries();
     let Some(snapshot_id) = lkg.current_lkg_snapshot_id else {
         let snapshot_id = create_fresh_prelaunch_snapshot(instance_dir, scope)?;
-        eprintln!(
-            "[launch-timing] snapshot: no LKG snapshot, created fresh in {} ms",
+        crate::launch_timing!(
+            "snapshot: no LKG snapshot, created fresh in {} ms",
             started.elapsed().as_millis()
         );
         return Ok(snapshot_id);
@@ -1332,21 +1332,21 @@ fn create_or_reuse_snapshot(instance_dir: &Path) -> LauncherResult<String> {
     // O(1) reuse: the mutation journal is untouched since the snapshot was
     // verified, so no filesystem walk is needed to prove the state is current.
     if agora_core::snapshot::prelaunch_snapshot_is_reusable(instance_dir, &snapshot_id, scope) {
-        eprintln!(
-            "[launch-timing] snapshot: O(1) journal reuse in {} ms",
+        crate::launch_timing!(
+            "snapshot: O(1) journal reuse in {} ms",
             started.elapsed().as_millis()
         );
         return Ok(snapshot_id);
     }
-    eprintln!(
-        "[launch-timing] snapshot: journal mismatch/missing, falling back to fingerprint verification"
+    crate::launch_timing!(
+        "snapshot: journal mismatch/missing, falling back to fingerprint verification"
     );
 
     let fingerprint_started = Instant::now();
     let metadata_fingerprint =
         agora_core::snapshot::live_metadata_fingerprint_scoped(instance_dir, scope).ok();
-    eprintln!(
-        "[launch-timing] snapshot: metadata fingerprint walk took {} ms",
+    crate::launch_timing!(
+        "snapshot: metadata fingerprint walk took {} ms",
         fingerprint_started.elapsed().as_millis()
     );
     if metadata_fingerprint.as_deref().is_some_and(|fingerprint| {
@@ -1366,8 +1366,8 @@ fn create_or_reuse_snapshot(instance_dir: &Path) -> LauncherResult<String> {
                 scope,
             );
         }
-        eprintln!(
-            "[launch-timing] snapshot: fingerprint verified reuse in {} ms",
+        crate::launch_timing!(
+            "snapshot: fingerprint verified reuse in {} ms",
             started.elapsed().as_millis()
         );
         return Ok(snapshot_id);
@@ -1392,8 +1392,8 @@ fn create_or_reuse_snapshot(instance_dir: &Path) -> LauncherResult<String> {
                 scope,
             );
         }
-        eprintln!(
-            "[launch-timing] snapshot: incremental verified reuse in {} ms",
+        crate::launch_timing!(
+            "snapshot: incremental verified reuse in {} ms",
             incremental_started.elapsed().as_millis()
         );
         return Ok(snapshot_id);
@@ -1401,8 +1401,8 @@ fn create_or_reuse_snapshot(instance_dir: &Path) -> LauncherResult<String> {
 
     let create_started = Instant::now();
     let snapshot_id = create_fresh_prelaunch_snapshot(instance_dir, scope)?;
-    eprintln!(
-        "[launch-timing] snapshot: created new snapshot in {} ms (total {} ms)",
+    crate::launch_timing!(
+        "snapshot: created new snapshot in {} ms (total {} ms)",
         create_started.elapsed().as_millis(),
         started.elapsed().as_millis()
     );

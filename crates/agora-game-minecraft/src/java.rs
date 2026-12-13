@@ -779,16 +779,14 @@ pub fn java_candidates_cached(
     if let Some(candidates) =
         persisted_java_candidates(inventory_path, runtimes_root, minecraft_dir)
     {
-        eprintln!(
-            "[launch-timing] java-discovery: persistent inventory hit ({} candidates, no JVM probes) in {} ms",
+        crate::launch_timing!(
+            "java-discovery: persistent inventory hit ({} candidates, no JVM probes) in {} ms",
             candidates.len(),
             started.elapsed().as_millis()
         );
         return candidates;
     }
-    eprintln!(
-        "[launch-timing] java-discovery: inventory miss, running full discovery (JVM probes)"
-    );
+    crate::launch_timing!("java-discovery: inventory miss, running full discovery (JVM probes)");
     let candidates = detect_java_candidates(Some(runtimes_root), minecraft_dir);
     persist_java_inventory(inventory_path, runtimes_root, minecraft_dir, &candidates);
     candidates

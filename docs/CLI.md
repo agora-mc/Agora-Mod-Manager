@@ -1357,7 +1357,7 @@ agora launch <INSTANCE> --server <HOST[:PORT]>
 
 `--world` opens a world as soon as the game starts (Minecraft 1.20 or newer), and `--server` joins a server (any version that can join servers from the command line). They cannot be combined.
 
-The CLI writes the total session duration to standard error. `--timings` adds individual launch-phase durations there as well.
+The CLI writes the total session duration to standard error. `--timings` adds individual launch-phase durations there as well, and turns on the launch's own internal timing lines (`[launch-timing] ...`: plan cache hits and misses, and how long each stage took). Those lines are off otherwise, so ordinary output carries only messages meant for you. `agora games instance launch` has no `--timings`; export `AGORA_LAUNCH_TIMING=1` to see the same lines there.
 
 `--yes` bypasses the interactive health confirmation. It does not make an unhealthy instance safe and should not be used as a generic automation default.
 

@@ -2729,8 +2729,11 @@ fn launch_migrated_manifest_uses_cold_and_warm_plan_cache() {
     agora_core::helpers::atomic_write_manifest(&manifest_path, &manifest).unwrap();
 
     for cache_state in ["miss", "hit"] {
-        let output =
-            run_agora_json_with_test_credentials(&data_dir, &["launch", &instance_id, "--yes"]);
+        // The plan-cache line is a diagnostic (W4): it prints only when timings are asked for.
+        let output = run_agora_json_with_test_credentials(
+            &data_dir,
+            &["launch", &instance_id, "--yes", "--timings"],
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
