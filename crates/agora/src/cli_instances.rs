@@ -1157,6 +1157,11 @@ pub(crate) async fn run_launch_service(
                     "Run `agora health {instance}` to see what is wrong. --yes launches anyway; use it only once the person using this computer has agreed."
                 );
             }
+            // Core says what happened; the command is this frontend's business, and this is the
+            // one place that knows which instance was asked for.
+            if let Some(hint) = clear_launch_hint(error.code().as_str(), instance) {
+                eprintln!("{hint}");
+            }
             return Err(error.into());
         }
     };
@@ -1242,11 +1247,40 @@ pub(crate) fn wait_for_initial_snapshot(
     }
 }
 
+/// The command that clears a launch state Agora could not resolve by itself, for the instance this
+/// command was asked about.
+///
+/// Core's message says what happened and names no command, because the desktop app shows the same
+/// words. The CLI is where a command belongs, and it already knows the instance id.
+fn clear_launch_hint(code: &str, instance: &str) -> Option<String> {
+    (code == "ERR_INSTANCE_LAUNCH_INDETERMINATE").then(|| {
+        format!(
+            "Once the game has closed, run `agora instance clear-launch {instance}` to clear the \
+             launch state."
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Cli, CliProgressSink, Commands};
     use clap::Parser;
+
+    /// Core's message names no command, because the desktop shows the same words; the CLI adds its
+    /// own line, with the instance this run was asked about.
+    #[test]
+    fn an_unfinished_launch_is_followed_by_the_command_that_clears_it() {
+        assert_eq!(
+            clear_launch_hint("ERR_INSTANCE_LAUNCH_INDETERMINATE", "survival").as_deref(),
+            Some(
+                "Once the game has closed, run `agora instance clear-launch survival` to clear the \
+                 launch state."
+            )
+        );
+        // Any other failure is reported without a command: there is nothing to clear.
+        assert_eq!(clear_launch_hint("ERR_INSTANCE_RUNNING", "survival"), None);
+    }
 
     #[test]
     fn inventory_command_parses_instance_id() {
