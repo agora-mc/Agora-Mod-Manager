@@ -19,12 +19,22 @@ use super::plugins::{core_failed, game_definition, run_blocking};
 /// not a core code, so it is named here rather than added to `error.rs`.
 const INVALID_REQUEST: &str = "invalid_request";
 
+/// The game definition keeps no per-user files for this instance's store. Retrying the read cannot
+/// change that, so the page says so instead of offering "Try again" (L8).
+const NO_PER_USER_FILES: &str = agora_core::error_code::ErrorCode::IniNoPerUserFiles.as_str();
+
 /// The refusal a page may offer to override: the game's own session is running for this instance's
 /// game and store, so a change to its files can be overwritten when the game saves or exits.
+///
+/// The one refusal a retry cannot change — the store keeps no per-user files — gets its own code,
+/// so the page can say why instead of offering "Try again" (L8).
 fn session_running(error: game_ini::IniError) -> GamesError {
     match error {
         error @ game_ini::IniError::SessionRunning { .. } => {
             GamesError::new(SESSION_RUNNING, error.to_string())
+        }
+        error @ game_ini::IniError::NoPerUserFilesForStore { .. } => {
+            GamesError::new(NO_PER_USER_FILES, error.to_string())
         }
         other => core_failed(other),
     }

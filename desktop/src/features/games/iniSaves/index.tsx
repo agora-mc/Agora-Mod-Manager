@@ -12,6 +12,7 @@ import { useConfirm } from '@/components/ui/confirm';
 import { useOptionalInstanceSession } from '../instances';
 import { isGamesError } from '../shared/types';
 import {
+  cannotChangeOnItsOwn,
   describeFailure,
   getIni,
   getModIni,
@@ -58,7 +59,10 @@ export function InstanceIniSavesTab({ instanceId }: InstanceIniSavesTabProps) {
   );
 }
 
-type ReadState<T> = { status: 'loading' } | { status: 'failed'; message: string } | { status: 'loaded'; value: T };
+type ReadState<T> =
+  | { status: 'loading' }
+  | { status: 'failed'; message: string; retryable: boolean }
+  | { status: 'loaded'; value: T };
 
 /**
  * Runs `read` for the instance on mount and again when the instance changes. A reply for an older
@@ -76,7 +80,13 @@ function useReadOnMount<T>(read: (instanceId: string) => Promise<T>, instanceId:
         if (id === requestId.current) setState({ status: 'loaded', value });
       })
       .catch((failure: unknown) => {
-        if (id === requestId.current) setState({ status: 'failed', message: describeFailure(failure) });
+        if (id === requestId.current) {
+          setState({
+            status: 'failed',
+            message: describeFailure(failure),
+            retryable: !cannotChangeOnItsOwn(failure),
+          });
+        }
       });
   }, [read, instanceId]);
 
@@ -101,15 +111,32 @@ function SectionFrame({ title, id, children }: { title: string; id: string; chil
   );
 }
 
-function FailureNote({ message, onRetry }: { message: string; onRetry: () => void }) {
+/**
+ * A read that failed.
+ *
+ * "Try again" is offered only when trying again can change the answer. A store the game definition
+ * keeps no per-user files for refuses every time (L8), so the note says what is wrong and offers
+ * nothing to press.
+ */
+function FailureNote({
+  message,
+  onRetry,
+  retryable,
+}: {
+  message: string;
+  onRetry: () => void;
+  retryable: boolean;
+}) {
   return (
     <div className="space-y-3">
       <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
         {message}
       </p>
-      <Button variant="outline" size="sm" onClick={onRetry}>
-        Try again
-      </Button>
+      {retryable ? (
+        <Button variant="outline" size="sm" onClick={onRetry}>
+          Try again
+        </Button>
+      ) : null}
     </div>
   );
 }
@@ -236,7 +263,9 @@ function SavesSection({ instanceId }: { instanceId: string }) {
   return (
     <SectionFrame title="Save folder" id="ini-saves-folder-heading">
       {state.status === 'loading' && <p className="text-sm text-muted-foreground">Reading the save choice…</p>}
-      {state.status === 'failed' && <FailureNote message={state.message} onRetry={refetch} />}
+      {state.status === 'failed' && (
+        <FailureNote message={state.message} onRetry={refetch} retryable={state.retryable} />
+      )}
       {state.status === 'loaded' && (
         <div className="space-y-4" data-testid="saves-panel">
           {state.value.other && (
@@ -425,7 +454,9 @@ function IniSection({ instanceId }: { instanceId: string }) {
   return (
     <SectionFrame title="Game settings (INI files)" id="ini-saves-ini-heading">
       {state.status === 'loading' && <p className="text-sm text-muted-foreground">Reading the INI files…</p>}
-      {state.status === 'failed' && <FailureNote message={state.message} onRetry={refetch} />}
+      {state.status === 'failed' && (
+        <FailureNote message={state.message} onRetry={refetch} retryable={state.retryable} />
+      )}
       {state.status === 'loaded' && files.length === 0 && (
         <p className="rounded-xl border border-dashed border-border bg-card/60 p-4 text-sm text-muted-foreground">
           This game keeps no per-user INI files for this instance's store, so there is nothing to edit here.
@@ -816,7 +847,9 @@ function ModIniSection({ instanceId }: { instanceId: string }) {
   return (
     <SectionFrame title="From your mods" id="ini-saves-mod-heading">
       {state.status === 'loading' && <p className="text-sm text-muted-foreground">Reading the mods' INI files…</p>}
-      {state.status === 'failed' && <FailureNote message={state.message} onRetry={refetch} />}
+      {state.status === 'failed' && (
+        <FailureNote message={state.message} onRetry={refetch} retryable={state.retryable} />
+      )}
       {state.status === 'loaded' && rows.length === 0 && (
         <p className="text-sm text-muted-foreground">None of this instance's enabled mods ships an INI file.</p>
       )}
