@@ -64,6 +64,7 @@ fn game_id() -> GameId {
 
 fn test_definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         mo2_game_name: None,
         session: Default::default(),
         id: game_id(),
