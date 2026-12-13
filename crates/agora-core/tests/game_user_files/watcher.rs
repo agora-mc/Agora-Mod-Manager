@@ -1,12 +1,15 @@
 use super::*;
+use agora_core::game_launch::{RunningFrom, UnreadableProcess};
 use agora_core::game_user_files::{
     self,
     watcher::{self, Session},
 };
+use agora_core::process_identity::{Lookup, OsProcesses, ProcessView};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const CHILD_TEST: &str = "watcher_tests::watcher_fixture_child";
@@ -43,6 +46,59 @@ fn await_file(path: &Path) -> Vec<u8> {
     }
 }
 
+struct UnverifiableLauncher {
+    root: PathBuf,
+    pid: u32,
+    polled: AtomicBool,
+}
+
+impl ProcessView for UnverifiableLauncher {
+    fn lookup(&self, pid: u32) -> Lookup {
+        if pid == self.pid && !self.root.join("proceed").exists() {
+            if self.polled.swap(true, Ordering::Relaxed) {
+                fs::write(self.root.join("watch-polled-again"), b"1").unwrap();
+            }
+            return Lookup::CantTell("injected launcher lookup failure".into());
+        }
+        OsProcesses.lookup(pid)
+    }
+
+    fn job_members(&self, job: &str) -> Result<usize, String> {
+        OsProcesses.job_members(job)
+    }
+
+    fn running_from(&self, _: &Path) -> RunningFrom {
+        Default::default()
+    }
+}
+
+struct IndeterminateRestoreOnce(PathBuf);
+
+impl ProcessView for IndeterminateRestoreOnce {
+    fn lookup(&self, pid: u32) -> Lookup {
+        OsProcesses.lookup(pid)
+    }
+
+    fn job_members(&self, job: &str) -> Result<usize, String> {
+        OsProcesses.job_members(job)
+    }
+
+    fn running_from(&self, dir: &Path) -> RunningFrom {
+        if self.0.exists() {
+            return OsProcesses.running_from(dir);
+        }
+        fs::write(&self.0, b"1").unwrap();
+        RunningFrom {
+            processes: Vec::new(),
+            unreadable: vec![UnreadableProcess {
+                pid: 0,
+                name: "test process table".into(),
+                reason: "injected lookup failure during locked restore".into(),
+            }],
+        }
+    }
+}
+
 #[test]
 fn watcher_fixture_child() {
     let Some(root) = std::env::var_os("AGORA_WATCHER_TEST_ROOT").map(PathBuf::from) else {
@@ -55,7 +111,28 @@ fn watcher_fixture_child() {
     if role == "watch" {
         let session: Session =
             serde_json::from_str(&std::env::var("AGORA_WATCHER_TEST_SESSION").unwrap()).unwrap();
-        let outcome = watcher::watch(&ctx.paths, &session, || {
+        let unverifiable = std::env::var("AGORA_WATCHER_TEST_UNVERIFIABLE_LAUNCHER")
+            .ok()
+            .map(|pid| {
+                // The first poll must see the durable spawn intent, with no process recorded yet.
+                await_file(&root.join("launcher-ready"));
+                UnverifiableLauncher {
+                    root: root.clone(),
+                    pid: pid.parse().unwrap(),
+                    polled: AtomicBool::new(false),
+                }
+            });
+        let view: &dyn ProcessView = match &unverifiable {
+            Some(view) => view,
+            None => &OsProcesses,
+        };
+        let outcome = watcher::watch_with_process_view(&ctx.paths, &session, view, || {
+            if unverifiable.is_some() {
+                ctx.test_seams
+                    .set_process_view(Some(Arc::new(IndeterminateRestoreOnce(
+                        root.join("restore-liveness-indeterminate"),
+                    ))));
+            }
             if std::env::var_os("AGORA_WATCHER_TEST_PAUSE").is_some() {
                 let root = root.clone();
                 ctx.test_seams
@@ -73,15 +150,26 @@ fn watcher_fixture_child() {
             Err(error) => format!("error: {error}"),
         };
         fs::write(root.join("watch-result"), result).unwrap();
+        let polled_again = root.join("watch-polled-again");
+        if unverifiable.is_some() && !polled_again.exists() {
+            fs::write(polled_again, b"0").unwrap();
+        }
         return;
     }
 
-    let ctx = ctx.with_user_files_watcher(|paths, session| {
+    let pause_before_record = role == "spawn-before-record";
+    let ctx = ctx.with_user_files_watcher(move |paths, session| {
         let mut command = child_command(paths.root(), "watch");
         command.env(
             "AGORA_WATCHER_TEST_SESSION",
             serde_json::to_string(session)?,
         );
+        if pause_before_record {
+            command.env(
+                "AGORA_WATCHER_TEST_UNVERIFIABLE_LAUNCHER",
+                std::process::id().to_string(),
+            );
+        }
         watcher::start_detached(command, paths, session)
     });
     let from = root.join("running-from");
@@ -110,6 +198,10 @@ fn watcher_fixture_child() {
         std::thread::spawn(move || game.wait());
         pid
     };
+    if pause_before_record {
+        fs::write(root.join("launcher-ready"), b"ready").unwrap();
+        await_file(&root.join("proceed"));
+    }
     record_process(
         &ctx,
         &def.id,
@@ -210,6 +302,35 @@ fn watcher_leaves_files_swapped_until_game_exits_after_parent_dies() {
     drop(game);
     f.assert_result(b"restored 1");
     f.assert_bytes(ORIGINAL, SWAPPED);
+}
+
+#[test]
+fn watcher_waits_for_an_unverifiable_launcher_to_record_the_game() {
+    let f = Fixture::new();
+    let game = spawn_sleeper();
+    let mut launcher = f.launcher("spawn-before-record", Some(&game), false);
+    let root = f.ctx.paths.root();
+    await_file(&root.join("launcher-ready"));
+    assert_eq!(
+        await_file(&root.join("watch-polled-again")),
+        b"1",
+        "watcher exited on its first poll: {}",
+        fs::read_to_string(root.join("watch-result")).unwrap()
+    );
+    assert!(launcher.0.try_wait().unwrap().is_none());
+    f.assert_bytes(SWAPPED, SWAPPED);
+
+    fs::write(root.join("proceed"), b"go").unwrap();
+    assert!(launcher.0.wait().unwrap().success());
+    f.assert_bytes(SWAPPED, SWAPPED);
+    drop(game);
+    f.assert_result(b"restored 1");
+    assert_eq!(
+        await_file(&root.join("restore-liveness-indeterminate")),
+        b"1"
+    );
+    f.assert_bytes(ORIGINAL, SWAPPED);
+    f.assert_journal_gone();
 }
 
 #[test]

@@ -2029,6 +2029,29 @@ pub struct FinishedRestore {
     pub kept: Vec<String>,
 }
 
+impl FinishedRestore {
+    fn from_outcome(journal: &Journal, outcome: Result<RestoreReport, String>) -> Self {
+        let (restored, changed, error, kept) = match outcome {
+            Ok(found) => (
+                found.files.len(),
+                found.files.iter().filter(|file| file.changed).count(),
+                None,
+                found.kept,
+            ),
+            Err(error) => (0, 0, Some(error), Vec::new()),
+        };
+        Self {
+            game: journal.game.clone(),
+            store: journal.store.clone(),
+            instance_id: journal.instance_id.clone(),
+            restored,
+            changed,
+            error,
+            kept,
+        }
+    }
+}
+
 /// Put back the user files of this instance's finished swap session, if there is one and its game
 /// is not running. A running game is left alone, and a journal that cannot be read or restored is
 /// reported rather than called success. Game-free: the journal itself names the game and store.
@@ -2095,44 +2118,21 @@ fn unreadable_root_catch_up(ctx: &Ctx, instance_id: &str, error: String) -> Fini
 fn restore_finished_journal(
     ctx: &Ctx,
     journal: &Journal,
-    error: Option<String>,
-) -> Option<FinishedRestore> {
-    let mut report = FinishedRestore {
-        game: journal.game.clone(),
-        store: journal.store.clone(),
-        instance_id: journal.instance_id.clone(),
-        restored: 0,
-        changed: 0,
-        error,
-        kept: Vec::new(),
-    };
-    if report.error.is_some() {
-        return Some(report);
-    }
+) -> Result<Option<RestoreReport>, UserFilesError> {
     let Some(definition) = ctx.games.game(&journal.game) else {
-        report.error = Some(format!(
+        return Err(UserFilesError::Other(format!(
             "the game '{}' is not registered, so its user files could not be restored",
             journal.game
-        ));
-        return Some(report);
+        )));
     };
     ctx.test_seams.user_files_recovery_checked();
-    match restore_checked_for_recovery(
+    restore_checked_for_recovery(
         ctx,
         definition,
         &journal.store,
         &journal.envelope.operation_id,
         &journal.instance_id,
-    ) {
-        Ok(Some(found)) => {
-            report.restored = found.files.len();
-            report.changed = found.files.iter().filter(|file| file.changed).count();
-            report.kept = found.kept;
-        }
-        Ok(None) => return None,
-        Err(error) => report.error = Some(error.to_string()),
-    }
-    Some(report)
+    )
 }
 
 fn needs_hand_for_run(
@@ -2293,19 +2293,21 @@ pub fn restore_finished_for_instance(ctx: &Ctx, instance_id: &str) -> Option<Fin
             continue;
         }
         let view = ctx.process_view();
-        let error = match run_check(&journal, &*view) {
-            process_identity::RunLiveness::Over => None,
+        let outcome = match run_check(&journal, &*view) {
+            process_identity::RunLiveness::Over => match restore_finished_journal(ctx, &journal) {
+                Ok(Some(report)) => Ok(report),
+                Ok(None) => continue,
+                Err(error) => Err(error.to_string()),
+            },
             process_identity::RunLiveness::Running(_)
             | process_identity::RunLiveness::IndeterminateRunning(_) => {
                 return unusable;
             }
             process_identity::RunLiveness::NeedsHand(why) => {
-                Some(needs_hand_for_run(&journal_path, &journal, &*view, &why))
+                Err(needs_hand_for_run(&journal_path, &journal, &*view, &why))
             }
         };
-        if let Some(report) = restore_finished_journal(ctx, &journal, error) {
-            return Some(report);
-        }
+        return Some(FinishedRestore::from_outcome(&journal, outcome));
     }
     unusable
 }

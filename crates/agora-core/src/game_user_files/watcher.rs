@@ -12,7 +12,7 @@ use super::{FinishedRestore, Journal, UserFilesError};
 use crate::app_paths::AppPaths;
 use crate::ctx::Ctx;
 use crate::error::LauncherResult;
-use crate::process_identity::{self, ProcessCheck, ProcessIdentity, RunLiveness};
+use crate::process_identity::{self, ProcessCheck, ProcessIdentity, ProcessView, RunLiveness};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -95,53 +95,98 @@ pub fn watch(
     session: &Session,
     initialize: impl FnOnce() -> LauncherResult<Ctx>,
 ) -> Result<Option<FinishedRestore>, UserFilesError> {
+    watch_with_process_view(paths, session, &process_identity::OsProcesses, initialize)
+}
+
+#[doc(hidden)]
+pub fn watch_with_process_view(
+    paths: &AppPaths,
+    session: &Session,
+    view: &dyn ProcessView,
+    initialize: impl FnOnce() -> LauncherResult<Ctx>,
+) -> Result<Option<FinishedRestore>, UserFilesError> {
     let path = paths.user_files_journal_path(session.game.as_str(), session.store.as_str());
-    let view = process_identity::OsProcesses;
-    let checked = loop {
-        let Some(journal) = read_target(&path, session)? else {
+    let Some(checked) = wait_for_restore(&path, session, view, None)? else {
+        return Ok(None);
+    };
+    let ctx = initialize().map_err(|error| UserFilesError::Other(error.to_string()))?;
+    while let Some(journal) =
+        wait_for_restore(&path, session, view, Some(&checked.envelope.operation_id))?
+    {
+        let outcome = match super::restore_finished_journal(&ctx, &journal) {
+            Ok(Some(report)) => Ok(report),
+            Ok(None) => return Ok(None),
+            // The locked check can see a change since our last poll. The lock has been
+            // released, so wait for the same session again.
+            Err(UserFilesError::CannotRestoreRunning { .. }) => {
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        return Ok(Some(FinishedRestore::from_outcome(&journal, outcome)));
+    }
+    Ok(None)
+}
+
+fn wait_for_restore(
+    path: &Path,
+    session: &Session,
+    view: &dyn ProcessView,
+    operation_id: Option<&str>,
+) -> Result<Option<Journal>, UserFilesError> {
+    let mut gone_launcher = None;
+    loop {
+        let Some(journal) = read_target(path, session)? else {
             return Ok(None);
         };
-        // A verified game process can wake us without a full process-table scan. The
-        // launcher can record a game and stay open, so its identity uses the poll below.
+        if operation_id.is_some_and(|id| id != journal.envelope.operation_id) {
+            return Ok(None);
+        }
+
+        // The writer still owns the launch when a VFS fallback or an unverified spawn clears
+        // the starting mark. Use it when the journal has no starting launcher.
+        let launcher = journal
+            .starting_launcher
+            .as_ref()
+            .or(journal.envelope.writer.as_ref());
+        let pending_launcher = launcher.filter(|process| Some(*process) != gone_launcher.as_ref());
+        if let Some(launcher) = pending_launcher {
+            match process_identity::check_with(launcher, view) {
+                ProcessCheck::Gone => {
+                    // The launcher may have recorded the game after this read and before dying.
+                    gone_launcher = Some(launcher.clone());
+                    continue;
+                }
+                ProcessCheck::Alive if wait_on_process(launcher) => continue,
+                ProcessCheck::Alive | ProcessCheck::CantTell(_) => {}
+            }
+            std::thread::sleep(POLL_INTERVAL);
+            continue;
+        }
+
+        // A verified game process can wake us without a full process-table scan.
         if journal.processes.iter().any(wait_on_process) {
             continue;
         }
-        match super::run_check(&journal, &view) {
-            RunLiveness::Over => break journal.envelope.operation_id,
-            RunLiveness::Running(_) => std::thread::sleep(POLL_INTERVAL),
-            // A VFS fallback clears the spawn intent and starting mark while redeploying. The
-            // writer still owns the launch during that gap. Wait for the mark or its death.
-            RunLiveness::NeedsHand(_)
-                if !journal.spawning
-                    && super::liveness_unknown(&journal)
-                    && journal.envelope.writer.as_ref().is_some_and(|writer| {
-                        process_identity::check(writer) == ProcessCheck::Alive
-                    }) =>
-            {
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            RunLiveness::IndeterminateRunning(why) | RunLiveness::NeedsHand(why) => {
+        // The spawning rule can take precedence over an indeterminate process lookup.
+        let can_report = launcher.is_some()
+            && (!journal.spawning
+                || journal.processes.iter().all(|process| {
+                    process_identity::check_with(process, view) == ProcessCheck::Gone
+                }));
+        match super::run_check(&journal, view) {
+            RunLiveness::Over => return Ok(Some(journal)),
+            RunLiveness::NeedsHand(why) if can_report => {
                 return Err(UserFilesError::Other(super::needs_hand_for_run(
-                    &path, &journal, &view, &why,
+                    path, &journal, view, &why,
                 )));
             }
+            RunLiveness::Running(_)
+            | RunLiveness::IndeterminateRunning(_)
+            | RunLiveness::NeedsHand(_) => {}
         }
-    };
-
-    let ctx = initialize().map_err(|error| UserFilesError::Other(error.to_string()))?;
-    let Some(journal) = read_target(&path, session)? else {
-        return Ok(None);
-    };
-    if journal.envelope.operation_id != checked {
-        return Ok(None);
-    }
-    match super::run_check(&journal, &view) {
-        RunLiveness::Over => Ok(super::restore_finished_journal(&ctx, &journal, None)),
-        RunLiveness::Running(why)
-        | RunLiveness::IndeterminateRunning(why)
-        | RunLiveness::NeedsHand(why) => Err(UserFilesError::Other(super::needs_hand_for_run(
-            &path, &journal, &view, &why,
-        ))),
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
