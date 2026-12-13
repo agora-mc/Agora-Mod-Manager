@@ -5,6 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import {
   backupSaves,
+  cannotChangeOnItsOwn,
   saveBackupForSession,
   getIni,
   getModIni,
@@ -300,5 +301,21 @@ describe('mod INI commands', () => {
       instanceId: 'inst-1',
       path: modRow.path,
     });
+  });
+});
+
+describe('when a read failure is worth retrying', () => {
+  it('knows a store with no per-user files will refuse the same way every time', () => {
+    // L8: the page used to offer "Try again" on a refusal that cannot change.
+    expect(
+      cannotChangeOnItsOwn({
+        code: 'ERR_INI_NO_PER_USER_FILES',
+        message: "Skyrim Special Edition keeps no per-user files for the 'gog' store, so 'user/Skyrim.ini' is not one of them.",
+      }),
+    ).toBe(true);
+    // Anything else may clear up: the game can be closed, a file can be freed.
+    expect(cannotChangeOnItsOwn({ code: 'session_running', message: 'The game is running.' })).toBe(false);
+    expect(cannotChangeOnItsOwn(new Error('offline'))).toBe(false);
+    expect(cannotChangeOnItsOwn(null)).toBe(false);
   });
 });

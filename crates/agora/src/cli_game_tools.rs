@@ -270,7 +270,7 @@ pub(crate) fn instance_tools_command(
     match action {
         InstanceToolsCmd::List { all, .. } => {
             let mut states = game_tools::list(ctx, &instance_id, game_def)
-                .unwrap_or_else(|e| fail(e.to_string()));
+                .unwrap_or_else(|e| tool_fail(json, &e));
             if !all {
                 states.retain(game_tools::ToolState::is_present);
             }
@@ -335,7 +335,7 @@ pub(crate) fn instance_tools_command(
             });
             capture
                 .validate_platform()
-                .unwrap_or_else(|error| fail(error.to_string()));
+                .unwrap_or_else(|error| tool_fail(json, &error));
             let cancel = agora_core::event_sink::CancellationToken::new();
             let launcher = &agora_core::game_launch::SystemLauncher;
             let tool_scale =
@@ -363,7 +363,7 @@ pub(crate) fn instance_tools_command(
                 if !confirm_swap(ctx, &instance_id, game_def, tool.as_str(), json, yes)? {
                     std::process::exit(1);
                 }
-                run_as(capture, true, false).unwrap_or_else(|e| fail(e.to_string()))
+                run_as(capture, true, false).unwrap_or_else(|e| tool_fail(json, &e))
             } else {
                 let scale_flag =
                     scale.map_or_else(String::new, |percent| format!(" --scale {percent}"));
@@ -380,7 +380,7 @@ pub(crate) fn instance_tools_command(
                     Err(game_tools::ToolError::InstallPathNeedsSwap { .. }) => {
                         if confirm_swap(ctx, &instance_id, game_def, tool.as_str(), json, yes)? {
                             run_as(game_tools::CaptureMode::Swap, true, false)
-                                .unwrap_or_else(|e| fail(e.to_string()))
+                                .unwrap_or_else(|e| tool_fail(json, &e))
                         } else {
                             std::process::exit(1);
                         }
@@ -416,13 +416,13 @@ pub(crate) fn instance_tools_command(
                                 launcher,
                                 &cancel,
                             )
-                            .unwrap_or_else(|e| fail(e.to_string()));
+                            .unwrap_or_else(|e| tool_fail(json, &e));
                             if json {
                                 merge_offers(&mut out.offers, vfs_refusal_offers(&e));
                             }
                             out
                         }
-                        None => fail(e.to_string()),
+                        None => tool_fail(json, &e),
                     },
                 }
             };
@@ -447,7 +447,7 @@ pub(crate) fn instance_tools_command(
                                 && ask_yes_no("Try the full-copy swap now? [y/N]: ")?
                             {
                                 outcome = run_as(game_tools::CaptureMode::Swap, true, false)
-                                    .unwrap_or_else(|e| fail(e.to_string()));
+                                    .unwrap_or_else(|e| tool_fail(json, &e));
                                 print_tool_run(&outcome);
                             } else {
                                 println!("To try it, run:");
@@ -475,7 +475,7 @@ pub(crate) fn instance_tools_command(
                 &tool,
                 while_running,
             )
-            .unwrap_or_else(|e| fail(e.to_string()));
+            .unwrap_or_else(|e| tool_fail(json, &e));
             if json {
                 println!("{}", serde_json::to_string_pretty(&state)?);
             } else {
@@ -491,7 +491,7 @@ pub(crate) fn instance_tools_command(
             let tool = tool_id(&tool);
             let removed =
                 game_tools::remove_while_running(ctx, &instance_id, game_def, &tool, while_running)
-                    .unwrap_or_else(|e| fail(e.to_string()));
+                    .unwrap_or_else(|e| tool_fail(json, &e));
             if json {
                 let out = serde_json::json!({
                     "instance_id": instance_id,
@@ -509,7 +509,7 @@ pub(crate) fn instance_tools_command(
         InstanceToolsCmd::Diff { tool, .. } => {
             let tool = tool_id(&tool);
             let report =
-                game_tools::diff(ctx, &instance_id, &tool).unwrap_or_else(|e| fail(e.to_string()));
+                game_tools::diff(ctx, &instance_id, &tool).unwrap_or_else(|e| tool_fail(json, &e));
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1083,6 +1083,22 @@ fn offer_vfs_tool_fallback(
     std::process::exit(1);
 }
 
+/// A tool failure: core says what happened, and the CLI adds the command that gets past it.
+pub(crate) fn tool_fail(json: bool, error: &agora_core::game_tools::ToolError) -> ! {
+    ini_fail(json, tool_failure_message(error))
+}
+
+/// What a tool failure says: core's account of what happened, and the CLI's command under it when
+/// the tool's folder was left swapped and only a person can put it back.
+pub(crate) fn tool_failure_message(error: &agora_core::game_tools::ToolError) -> String {
+    let mut message = error.to_string();
+    if matches!(error, agora_core::game_tools::ToolError::SwapKept { .. }) {
+        message.push('\n');
+        message.push_str(crate::cli_way_out::TOOL_SWAP_RESTORE);
+    }
+    message
+}
+
 /// A failure in the `ini` and `saves` commands: the message as JSON or as text, and exit 1.
 pub(crate) fn ini_fail(json: bool, message: String) -> ! {
     if json {
@@ -1113,12 +1129,34 @@ pub(crate) fn ask_yes_no(prompt: &str) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_offers, swap_cost_lines, switch_to_links_lines, tool_run_command, vfs_fallback_step,
-        vfs_next_tier, vfs_offer_lines, vfs_tool_envelope, VfsFallbackStep,
+        merge_offers, swap_cost_lines, switch_to_links_lines, tool_failure_message,
+        tool_run_command, vfs_fallback_step, vfs_next_tier, vfs_offer_lines, vfs_tool_envelope,
+        VfsFallbackStep,
     };
     use agora_core::game_tool_copy::{CopyKind, SwapCosts};
     use agora_core::game_tools::{CaptureMode, ToolError, ToolOffer};
     use clap::Parser;
+
+    /// Core says the swap was kept; the CLI adds the command that puts the original folder back.
+    /// The desktop shows the same message and offers its Tools tab, so the command is not in it.
+    #[test]
+    fn a_kept_swap_is_followed_by_the_restore_command() {
+        let kept = ToolError::SwapKept {
+            message: "the tool was started, but Agora could not record its process (denied)".into(),
+        };
+        let message = tool_failure_message(&kept);
+        assert!(
+            message.contains("Agora could not record its process"),
+            "{message}"
+        );
+        assert!(
+            message.contains("agora games tools-swap restore"),
+            "{message}"
+        );
+        // Any other tool failure names no command: there is nothing to swap back.
+        let plain = tool_failure_message(&ToolError::NoOutput("bodyslide".into()));
+        assert!(!plain.contains("agora "), "{plain}");
+    }
 
     #[test]
     fn tool_dpi_scale_flag_accepts_only_the_supported_range() {

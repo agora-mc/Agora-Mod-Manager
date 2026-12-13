@@ -109,6 +109,32 @@ Where Microsoft credentials live depends on the platform and the root:
 
 All signed-in Microsoft accounts are kept together in one encrypted record that is replaced in a single write. A killed process leaves either the previous complete record or the new one, and an unreadable record is reported as an error rather than shown as an empty account list.
 
+### Remove Agora's data completely
+
+Renaming is the safest way to start over, but deleting is fine when you want the space back.
+Where the data is depends on which copy of Agora wrote it:
+
+- **Installed app and normal data root:** uninstall Agora from Windows Settings › Apps, then delete
+  the data root `agora paths` printed. That folder holds instances, the catalog, Java runtimes,
+  snapshots and the local state database, and the uninstaller leaves it alone so an update or a
+  reinstall keeps your profiles.
+- **Portable copy (`portable.txt` beside the executable):** the data root is the folder beside the
+  executable. Quit Agora, then delete that folder.
+
+Either way, close Agora, the game, and any running `agora` process first.
+
+On Windows, deleting a data root that stored content can stop with "Access is denied". Agora marks
+each stored file as read-only to protect it from modification, and that mark also refuses deletion to
+this Windows account. Clear it on the whole folder, then delete:
+
+```powershell
+icacls "<data root>" /remove:d "$env:USERDOMAIN\$env:USERNAME" /T
+```
+
+`/T` applies to every file and subfolder, and `/remove:d` removes only the deny entry, so nothing is
+granted wider access than the folder already had. If Windows still refuses a file, the game or Agora
+is holding it open: close them, or sign out and back in, then delete again.
+
 ## Filesystems without atomic no-replace renames
 
 Recovery, snapshot restore, and content-store conversion refuse to move a file when the filesystem cannot perform an atomic no-replace rename (`RENAME_NOREPLACE` on Linux, for example on `ntfs-3g` FUSE mounts, NFS, or CIFS; `RENAME_EXCL` on macOS). Without atomic support, checking first and renaming afterward leaves a brief window in which a file another program creates at the destination could be replaced.

@@ -457,8 +457,8 @@ fn asset_completion_matches(
         && marker.virtual_ == virtual_
         && marker.map_to_resources == map_to_resources
         && marker.storage_fingerprint == storage_fingerprint;
-    eprintln!(
-        "[launch-timing] materialize: asset completion {} for {} objects in {} ms",
+    crate::launch_timing!(
+        "materialize: asset completion {} for {} objects in {} ms",
         if matched { "matched" } else { "MISSED" },
         grouped.len(),
         fingerprint_started.elapsed().as_millis()
@@ -676,8 +676,8 @@ pub async fn resolve_cached(request: ResolveRequest) -> LauncherResult<ResolvedL
                 // remains safe to use when the user is offline, so use the
                 // current policy for any later materialization miss.
                 plan.network_policy = request.network_policy.clone();
-                eprintln!(
-                    "[launch-timing] resolve: durable plan cache hit in {} ms",
+                crate::launch_timing!(
+                    "resolve: durable plan cache hit in {} ms",
                     started.elapsed().as_millis()
                 );
                 return Ok(plan);
@@ -685,7 +685,7 @@ pub async fn resolve_cached(request: ResolveRequest) -> LauncherResult<ResolvedL
         }
     }
 
-    eprintln!("[launch-timing] resolve: durable plan cache miss, running standard resolver");
+    crate::launch_timing!("resolve: durable plan cache miss, running standard resolver");
     let plan = resolve(request.clone()).await?;
     // Resolution may populate previously missing version/profile metadata.
     // Bind the durable entry to the post-resolution state so the very next
@@ -699,8 +699,8 @@ pub async fn resolve_cached(request: ResolveRequest) -> LauncherResult<ResolvedL
     if let Ok(bytes) = serde_json::to_vec(&entry) {
         let _ = atomic_write(&cache_path, &bytes);
     }
-    eprintln!(
-        "[launch-timing] resolve: resolved plan in {} ms",
+    crate::launch_timing!(
+        "resolve: resolved plan in {} ms",
         started.elapsed().as_millis()
     );
     Ok(plan)
@@ -1406,8 +1406,8 @@ async fn materialize_adopted_profile(
         sha1: client_download.sha1.clone(),
         size: client_download.size,
     };
-    eprintln!(
-        "[launch-timing] materialize: client jar adopted in {} ms",
+    crate::launch_timing!(
+        "materialize: client jar adopted in {} ms",
         materialize_started.elapsed().as_millis()
     );
 
@@ -1617,8 +1617,8 @@ async fn materialize_adopted_profile(
 
     classpath.push(client_jar.clone());
     extract_natives_atomically(&native_archives, natives_dir)?;
-    eprintln!(
-        "[launch-timing] materialize: {} libraries verified in {} ms",
+    crate::launch_timing!(
+        "materialize: {} libraries verified in {} ms",
         classpath.len() - 1,
         libraries_started.elapsed().as_millis()
     );
@@ -1820,8 +1820,8 @@ async fn materialize_adopted_profile(
             );
         }
     }
-    eprintln!(
-        "[launch-timing] materialize: asset index + objects stage took {} ms",
+    crate::launch_timing!(
+        "materialize: asset index + objects stage took {} ms",
         assets_started.elapsed().as_millis()
     );
 
@@ -1868,8 +1868,8 @@ async fn materialize_adopted_profile(
         None
     };
 
-    eprintln!(
-        "[launch-timing] materialize: adopted profile materialized {} classpath entries in {} ms",
+    crate::launch_timing!(
+        "materialize: adopted profile materialized {} classpath entries in {} ms",
         classpath.len(),
         materialize_started.elapsed().as_millis()
     );
@@ -3281,14 +3281,14 @@ fn extract_natives_atomically(
     }
     let archive_key = native_archive_key(archives)?;
     if native_marker_matches(destination, &archive_key) {
-        eprintln!(
-            "[launch-timing] materialize: natives completion marker hit (O(1), {} archives)",
+        crate::launch_timing!(
+            "materialize: natives completion marker hit (O(1), {} archives)",
             archives.len()
         );
         return Ok(());
     }
-    eprintln!(
-        "[launch-timing] materialize: natives marker miss, extracting {} archives",
+    crate::launch_timing!(
+        "materialize: natives marker miss, extracting {} archives",
         archives.len()
     );
     // Never reuse a predictable staging path: another launch may be extracting

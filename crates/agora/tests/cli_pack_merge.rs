@@ -1333,7 +1333,7 @@ fn pack_add_while_the_game_runs_needs_the_flag() {
     );
     let stderr = stderr_of(&refused);
     assert!(stderr.contains("still running"), "{stderr}");
-    assert!(stderr.contains(ID), "{stderr}");
+    assert!(stderr.contains("Minecraft: Java Edition"), "{stderr}");
     assert_eq!(
         before,
         folder_snapshot(&instance_dir(&data_dir, ID)),

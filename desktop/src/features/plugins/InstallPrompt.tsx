@@ -342,7 +342,12 @@ export function InstallPrompt({
 
       {targetAsksAboutCode ? <CodeQuestion preview={preview} name={manifestName} /> : null}
 
-      <div className="mt-4 flex gap-2">
+      {/*
+        The buttons wrap rather than widening the card. Three labels this long at the app's 150%
+        text size are wider than a 1280x800 window's content area, and a row that cannot wrap puts
+        Cancel off the right edge - the consent prompt for the Skyrim add-on was unanswerable.
+      */}
+      <div className="mt-4 flex flex-wrap gap-2" data-testid="install-prompt-actions">
         <Button size="sm" onClick={() => onConfirm(needsCodeAnswer)} disabled={busy || blocked}>
           {busy
             ? busyLabel

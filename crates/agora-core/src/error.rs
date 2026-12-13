@@ -399,7 +399,7 @@ impl std::fmt::Display for LauncherError {
             LauncherError::MsaAuthRequired => {
                 write!(
                     f,
-                    "Minecraft launch requires Microsoft sign-in. Run `agora auth login`."
+                    "Minecraft launch needs a Microsoft sign-in. Sign in again to continue."
                 )
             }
             LauncherError::ModrinthDisabled => {
@@ -615,9 +615,7 @@ impl serde::Serialize for LauncherError {
             }
             LauncherError::AuthExpired => Some("Sign in again via Settings to continue."),
             LauncherError::AuthRequired => Some("Sign in via Settings to use this feature."),
-            LauncherError::MsaAuthRequired => {
-                Some("Run `agora auth login` and complete Microsoft authorization.")
-            }
+            LauncherError::MsaAuthRequired => Some("Sign in with Microsoft to continue."),
             LauncherError::GameVersionNotFound => {
                 Some("Check that the instance targets a released Minecraft version and update the registry.")
             }

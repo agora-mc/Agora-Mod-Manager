@@ -329,8 +329,10 @@ pub enum DeployError {
         folder_layer: String,
     },
     /// A generated layer's folder is not on disk. Deployed without it, the game would silently lose
-    /// the tool's output, so it is an error instead of an empty layer (MASTER_SPEC §26.9).
-    #[error("the output of tool '{tool}' (generation {generation}) is missing from {}; rebuild it with `agora games instance tools run <instance> {tool}`", path.display())]
+    /// the tool's output, so it is an error instead of an empty layer (MASTER_SPEC §26.9). The
+    /// tool's id is carried for the frontend: the CLI names its `tools run` command, the desktop
+    /// offers the Tools tab.
+    #[error("the output of tool '{tool}' (generation {generation}) is missing from {}, so the game would start without it", path.display())]
     GeneratedLayerMissing {
         tool: String,
         generation: String,

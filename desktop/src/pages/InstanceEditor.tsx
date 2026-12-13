@@ -15,6 +15,8 @@ import { takeRequestedEditorTab } from '../lib/editorDeepLink';
 import { focusSkipTarget } from '../lib/skipLink';
 import { InstallFlow } from '../components/InstallFlow';
 import { LaunchFailedBanner } from '../components/LaunchFailedBanner';
+import { LaunchFailureNotice } from '../components/LaunchFailureNotice';
+import { snapshotLabel } from '../features/library/format';
 import { InstanceRecoveryBanner } from '../components/InstanceRecoveryBanner';
 import { LauncherImportWizard } from '../components/LauncherImportWizard';
 import { DependencyPrompt } from '../components/DependencyPrompt';
@@ -1668,6 +1670,13 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
     && ['launching', 'running', 'stopping', 'delegated'].includes(processState.phase)
     && !isCurrentProcess;
   const gameActive = processLaunching || processStopping || processRunning || processDelegated;
+  // A failed launch is stored on the controller, not thrown at whoever pressed Play, so the
+  // button that started it has to read it back here (L1). A failed health check also lands on
+  // `phase: 'failed'`, but that one opens the health review, and it has no `error`.
+  const launchError =
+    isCurrentProcess && processState?.phase === 'failed' && processState?.error && !processState?.healthReport
+      ? { message: processState.error, code: processState.errorCode ?? null }
+      : null;
   // Why an operation is holding this instance, or null. Core refuses concurrent
   // changes anyway; this says so up front instead of leaving a dead control.
   const operationHoldReason: string | null = migrationBusy
@@ -2287,6 +2296,13 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
             </div>
           )}
 
+          {launchError && (
+            <LaunchFailureNotice
+              className="mt-4"
+              message={launchError.message}
+              code={launchError.code}
+            />
+          )}
           {error && (
             <div ref={errorBannerRef} className="mt-4 rounded-lg bg-destructive p-3 text-sm text-destructive-foreground">
               {error}
@@ -2484,7 +2500,7 @@ export function InstanceEditor({ instanceId, onBack, onOpenInstanceEditor, onOpe
                 <div key={snap.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2 text-sm">
                   <div className="min-w-0 flex-1">
                     <span className="font-medium flex items-center gap-2">
-                      <span>{snap.unreadable ? 'Unreadable snapshot' : snap.label}</span>
+                      <span>{snap.unreadable ? 'Unreadable snapshot' : snapshotLabel(snap)}</span>
                       {snap.unreadable && (
                         <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-xs text-destructive" title={snap.unreadable}>Unreadable</span>
                       )}

@@ -226,6 +226,11 @@ pub enum Finding {
         message: String,
         items: Vec<String>,
         refuses: bool,
+        /// What a person can do about it, when there is something: the CLI prints the command
+        /// that does it, and the desktop offers the control it already has. Core never writes a
+        /// command into the message itself, because both frontends show the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fix: Option<Fix>,
     },
     /// LOOT would move these plugins to reach the order it recommends (MASTER_SPEC §31.6). A
     /// warning: the check never reorders anything itself.
@@ -252,6 +257,18 @@ pub enum Finding {
 
 fn default_true() -> bool {
     true
+}
+
+/// What a person can do about a finding, in a form each frontend renders its own way: the CLI
+/// prints the command that does it, the desktop offers the control it already has. It is typed
+/// rather than written into the message so neither frontend shows the other's way of saying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fix {
+    /// Show the plugin pairs that conflict.
+    ShowConflicts,
+    /// Download the masterlist the load order is checked against.
+    DownloadMasterlist,
 }
 
 /// Why a master does not come before its plugin.
@@ -321,11 +338,8 @@ impl Finding {
             Finding::RulesFailed { list, reason } => {
                 format!("the '{list}' load order's rules could not be read: {reason}")
             }
-            Finding::SorterMoves {
-                moves, instance, ..
-            } => format!(
-                "Warning: LOOT would move {} plugin{}. Run 'agora games instance plugins sort \
-                 {instance}' to apply them.",
+            Finding::SorterMoves { moves, .. } => format!(
+                "Warning: LOOT would move {} plugin{}.",
                 moves.len(),
                 if moves.len() == 1 { "" } else { "s" },
             ),
@@ -1823,6 +1837,7 @@ pub fn overlap_findings(
                     message: format!("Warning: overlaps could not be checked: {error}"),
                     items: Vec::new(),
                     refuses: false,
+                    fix: None,
                 });
                 continue;
             }
@@ -1841,6 +1856,7 @@ pub fn overlap_findings(
                     vec![note.plugin.clone()]
                 },
                 refuses: false,
+                fix: None,
             });
         }
         if report.pairs.is_empty() {
@@ -1853,8 +1869,7 @@ pub fn overlap_findings(
         };
         out.push(Finding::ListLevel {
             message: format!(
-                "Info: {} conflict{} between {} pair{} of plugins{own}. Run \
-                 'agora games instance plugins conflicts {instance_id}' to see them.",
+                "Info: {} conflict{} between {} pair{} of plugins{own}.",
                 report.conflicts(),
                 if report.conflicts() == 1 { "" } else { "s" },
                 report.pairs.len(),
@@ -1862,6 +1877,7 @@ pub fn overlap_findings(
             ),
             items: Vec::new(),
             refuses: false,
+            fix: Some(Fix::ShowConflicts),
         });
         let Some(manifest) = &previous else {
             continue;
@@ -1896,6 +1912,7 @@ pub fn overlap_findings(
                     ),
                     items: vec![pair.winner.clone(), pair.loser.clone()],
                     refuses: false,
+                    fix: None,
                 });
             }
         }
@@ -1952,7 +1969,7 @@ fn sorter_findings(
             }
         };
         if sorter.update.is_some() && status.is_none() {
-            out.push(no_masterlist_finding(ctx, instance_id));
+            out.push(no_masterlist_finding(ctx));
             continue;
         }
         let installed = match installed_files(ctx, instance_id, definition, rule, links) {
@@ -2020,26 +2037,26 @@ fn could_not_check(message: String) -> Finding {
         message: format!("Warning: {message}"),
         items: Vec::new(),
         refuses: false,
+        fix: None,
     }
 }
 
-/// The one line a list with no downloaded masterlist gets, naming the setting when plugin network
-/// access is off (MASTER_SPEC §31.6).
-fn no_masterlist_finding(ctx: &Ctx, instance_id: &str) -> Finding {
-    let mut message = format!(
-        "Info: No LOOT masterlist is saved yet. Run 'agora games instance plugins masterlist \
-         {instance_id}' to download one."
-    );
+/// The one line a list with no downloaded masterlist gets, naming the setting by what Settings
+/// calls it when plugin network access is off (MASTER_SPEC §31.6).
+fn no_masterlist_finding(ctx: &Ctx) -> Finding {
+    let mut message =
+        "Info: No LOOT masterlist is saved yet, so the load order cannot be checked against it."
+            .to_string();
     if plugin_network_enabled(ctx) == Some(false) {
         message.push_str(
-            " Plugin network access is turned off in Settings; turn on 'network_plugins_enabled' \
-             (with Lockdown Mode off) to let it download.",
+            " Let plugins reach the network in Settings, with Lockdown Mode off, to download it.",
         );
     }
     Finding::ListLevel {
         message,
         items: Vec::new(),
         refuses: false,
+        fix: Some(Fix::DownloadMasterlist),
     }
 }
 
@@ -2109,6 +2126,7 @@ fn note_finding(level: NoteLevel, note: &SorterNote) -> Finding {
             vec![note.item.clone()]
         },
         refuses: false,
+        fix: None,
     }
 }
 
@@ -2192,7 +2210,7 @@ fn sorter_update(
         // was refused, say which setting turns plugin downloads back on (MASTER_SPEC §31.6).
         if update && reason.contains("turned off in Settings") {
             reason.push_str(
-                " Turn on 'network_plugins_enabled' in Settings (with Lockdown Mode off) to \
+                " Let plugins reach the network in Settings (with Lockdown Mode off) to \
                  download the masterlist.",
             );
         } else if update && reason.contains("Lockdown Mode is on") {
@@ -2460,6 +2478,7 @@ pub fn apply_reply(
             message: finding.message.clone(),
             items: finding.items.clone(),
             refuses: finding.refuses,
+            fix: None,
         })
         .collect();
     out.extend(script_findings(entries, &reply.rules, list));

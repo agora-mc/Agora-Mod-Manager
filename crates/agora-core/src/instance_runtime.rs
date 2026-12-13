@@ -109,9 +109,8 @@ pub fn read(paths: &AppPaths, instance_id: &str) -> LauncherResult<Option<Runtim
             return Err(LauncherError::Generic {
                 code: "ERR_RUNTIME_LEASE_UNREADABLE".into(),
                 message: format!(
-                    "The runtime record for '{instance_id}' at {} could not be read ({error}), so \
-                     it is not possible to tell whether a game is using it. Close any running game \
-                     and try again.",
+                    "The launch record at {} could not be read ({error}), so it is not possible \
+                     to tell whether a game is using it. Close any running game and try again.",
                     path.display()
                 ),
             })
@@ -125,9 +124,8 @@ pub fn read(paths: &AppPaths, instance_id: &str) -> LauncherResult<Option<Runtim
         _ => Err(LauncherError::Generic {
             code: "ERR_RUNTIME_LEASE_UNREADABLE".into(),
             message: format!(
-                "The runtime record for '{instance_id}' at {} cannot be read, so it is not \
-                 possible to tell whether a game is using it. Close any running game and remove \
-                 that file to continue.",
+                "The launch record at {} cannot be read, so it is not possible to tell whether a \
+                 game is using it. Close any running game and remove that file to continue.",
                 path.display()
             ),
         }),
@@ -283,23 +281,21 @@ pub struct ClearedLaunch {
 
 fn live_identity_reason(
     identity: &ProcessIdentity,
-    instance_id: &str,
     view: &dyn process_identity::ProcessView,
 ) -> Option<String> {
     if let Some(job) = identity.job.as_deref() {
         if let Ok(count) = view.job_members(job) {
             if count > 0 {
                 return Some(format!(
-                    "The launch job '{job}' for '{instance_id}' still has {count} running \
-                     process(es). Close the game before clearing the launch state."
+                    "The game's launch still has {count} running process(es). Close the game \
+                     before clearing the launch state."
                 ));
             }
         }
     }
     if process_identity::check_with(identity, view) == ProcessCheck::Alive {
         return Some(format!(
-            "The recorded process (pid {}) for '{instance_id}' is still running. Close the game \
-             before clearing the launch state.",
+            "The game is still running (process {}). Close it before clearing the launch state.",
             identity.pid
         ));
     }
@@ -323,7 +319,7 @@ pub fn clear_launch(ctx: &Ctx, instance_id: &str) -> LauncherResult<ClearedLaunc
 
     if let Ok(Some(lease)) = read(&ctx.paths, instance_id) {
         if let Some(identity) = &lease.identity {
-            if let Some(message) = live_identity_reason(identity, instance_id, &*view) {
+            if let Some(message) = live_identity_reason(identity, &*view) {
                 return Err(LauncherError::Generic {
                     code: "ERR_INSTANCE_RUNNING".into(),
                     message,
@@ -345,8 +341,8 @@ pub fn clear_launch(ctx: &Ctx, instance_id: &str) -> LauncherResult<ClearedLaunc
             return Err(LauncherError::Generic {
                 code: "ERR_INSTANCE_RUNNING".into(),
                 message: format!(
-                    "Process(es) {listed} are still running from '{}' for '{instance_id}'. \
-                     Close the game before clearing the launch state.",
+                    "Process(es) {listed} are still running from {}. Close the game before \
+                     clearing the launch state.",
                     instance_dir.display()
                 ),
             });
@@ -357,7 +353,7 @@ pub fn clear_launch(ctx: &Ctx, instance_id: &str) -> LauncherResult<ClearedLaunc
         if let Ok(open) = crate::session_ledger::open_sessions_for_instance(&conn, instance_id) {
             for session in &open {
                 if let Some(process) = &session.game_process {
-                    if let Some(message) = live_identity_reason(process, instance_id, &*view) {
+                    if let Some(message) = live_identity_reason(process, &*view) {
                         return Err(LauncherError::Generic {
                             code: "ERR_INSTANCE_RUNNING".into(),
                             message,
@@ -472,27 +468,49 @@ pub fn game_has_record(paths: &AppPaths, instance_id: &str) -> bool {
 /// What to do about a launch that was recorded but never verified. The same words reach the player
 /// from the `ERR_INSTANCE_LAUNCH_INDETERMINATE` refusal, from [`game_activity`]'s can't-tell answer
 /// and from [`ensure_game_not_running`], so the instruction cannot drift between them.
-fn indeterminate_guidance(instance_id: &str) -> String {
-    format!(
-        "Make sure the game is closed, then clear the launch state for this instance with \
-         `agora instance clear-launch {instance_id}` and try again."
-    )
+///
+/// It names no command and no instance id: this sentence is shared by the desktop app, where
+/// neither belongs. Each frontend adds its own way to clear the launch state — a button in the
+/// desktop, `agora instance clear-launch <id>` in the CLI — because each already knows which
+/// instance it is asking about.
+fn indeterminate_guidance() -> &'static str {
+    "Close the game if it is open, then clear the launch state and try again."
 }
 
 /// The whole indeterminate refusal for an instance: what was seen, and what to do about it.
-fn indeterminate_message(instance_id: &str) -> String {
-    let guidance = indeterminate_guidance(instance_id);
+fn indeterminate_message(game: &str) -> String {
     format!(
-        "A launch of '{instance_id}' was recorded but never finished starting, so it is not \
-         possible to tell whether Minecraft is running. {guidance}"
+        "A launch was recorded but never finished starting, so it is not possible to tell \
+         whether {game} is running. {}",
+        indeterminate_guidance()
     )
+}
+
+/// What to call an instance's game in a sentence a player reads.
+///
+/// This module is shared by every game, so a message that names one of them is wrong for an
+/// instance of another: a killed Skyrim launch used to say it could not tell whether *Minecraft*
+/// was running. The instance's own game definition supplies the display name; an instance whose
+/// game is not installed here — or whose row cannot be read — falls back to "the game", which is
+/// true of every game and never names the wrong one.
+pub(crate) fn game_label(ctx: &Ctx, instance_id: &str) -> String {
+    let Ok(Some(game)) = crate::game_instance::game_of(ctx, instance_id) else {
+        return "the game".to_string();
+    };
+    ctx.games
+        .game(&game)
+        .map(|definition| definition.name.clone())
+        .unwrap_or_else(|| "the game".to_string())
 }
 
 /// Establish that no game is using this instance.
 ///
 /// Call while holding the instance lock, before any mutation. A lease whose game cannot be looked
 /// up is not cleared: a question that got no answer proves nothing, so it refuses.
-pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
+///
+/// `game` names the game in the refusal, so a player of any game reads the right one; callers that
+/// have a [`Ctx`] get it from [`game_label`].
+pub fn check_idle(paths: &AppPaths, instance_id: &str, game: &str) -> LauncherResult<()> {
     let Some(lease) = read(paths, instance_id)? else {
         return Ok(());
     };
@@ -503,9 +521,8 @@ pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
                     return Err(LauncherError::Generic {
                         code: "ERR_INSTANCE_RUNNING".into(),
                         message: format!(
-                            "Minecraft is still running for '{instance_id}' (pid {}). Close the \
-                             game before changing this instance.",
-                            identity.pid
+                            "{game} is still running. Close the game before changing this \
+                             instance."
                         ),
                     });
                 }
@@ -513,14 +530,12 @@ pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
                 // longer match — so the lease is stale.
                 ProcessCheck::Gone => remove_lease(paths, instance_id)?,
                 ProcessCheck::CantTell(why) => {
-                    let guidance = indeterminate_guidance(instance_id);
+                    let guidance = indeterminate_guidance();
                     return Err(LauncherError::Generic {
                         code: "ERR_RUNTIME_LEASE_UNREADABLE".into(),
                         message: format!(
-                            "The launch record of '{instance_id}' records pid {}, which could not \
-                             be checked ({why}), so it is not possible to tell whether the game is \
-                             running. {guidance}",
-                            identity.pid
+                            "A launch recorded a process that could not be checked ({why}), so it is \
+                             not possible to tell whether the game is running. {guidance}"
                         ),
                     });
                 }
@@ -532,7 +547,7 @@ pub fn check_idle(paths: &AppPaths, instance_id: &str) -> LauncherResult<()> {
         (RuntimeState::Running, None) | (RuntimeState::Starting, _) => {
             Err(LauncherError::Generic {
                 code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
-                message: indeterminate_message(instance_id),
+                message: indeterminate_message(game),
             })
         }
     }
@@ -575,9 +590,7 @@ pub fn game_activity(ctx: &Ctx, instance_id: &str) -> GameActivity {
                 // either.
                 ProcessCheck::CantTell(why) => {
                     return GameActivity::CouldNotTell(format!(
-                        "the launch record of '{instance_id}' records pid {}, which could not be \
-                         checked ({why})",
-                        identity.pid
+                        "a launch recorded a process that could not be checked ({why})"
                     ))
                 }
             },
@@ -635,7 +648,7 @@ pub fn ensure_game_not_running(ctx: &Ctx, instance_id: &str, action: &str) -> Re
         )),
         GameActivity::Starting => Err(format!(
             "{} Refusing to {action}.",
-            indeterminate_message(instance_id)
+            indeterminate_message(&game_label(ctx, instance_id))
         )),
         GameActivity::CouldNotTell(reason) => Err(format!(
             "could not tell whether '{instance_id}' is running ({reason}); refusing to {action}"
@@ -907,23 +920,20 @@ fn lease_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
             ProcessCheck::Alive => Liveness::Busy(LauncherError::Generic {
                 code: "ERR_INSTANCE_RUNNING".into(),
                 message: format!(
-                    "Minecraft is still running for '{instance_id}' (pid {}). Close the game \
-                     before changing this instance.",
-                    identity.pid
+                    "{} is still running. Close the game before changing this instance.",
+                    game_label(ctx, instance_id)
                 ),
             }),
             // Provably gone: the lease is stale, and the holder of the lock clears it. Nothing is
             // known about anything else, so the next record is asked.
             ProcessCheck::Gone => Liveness::Free,
             ProcessCheck::CantTell(why) => {
-                let guidance = indeterminate_guidance(instance_id);
+                let guidance = indeterminate_guidance();
                 Liveness::CantTell(LauncherError::Generic {
                     code: "ERR_RUNTIME_LEASE_UNREADABLE".into(),
                     message: format!(
-                        "The launch record of '{instance_id}' records pid {}, which could not be \
-                         checked ({why}), so it is not possible to tell whether the game is \
-                         running. {guidance}",
-                        identity.pid
+                        "A launch recorded a process that could not be checked ({why}), so it is \
+                         not possible to tell whether the game is running. {guidance}"
                     ),
                 })
             }
@@ -932,7 +942,7 @@ fn lease_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
         (RuntimeState::Running, None) | (RuntimeState::Starting, _) => {
             Liveness::CantTell(LauncherError::Generic {
                 code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
-                message: indeterminate_message(instance_id),
+                message: indeterminate_message(&game_label(ctx, instance_id)),
             })
         }
     }
@@ -970,7 +980,7 @@ fn activity_answer(ctx: &Ctx, instance_id: &str) -> Liveness {
         // that has to be resolved by hand, the same answer the lease gives for that state.
         GameActivity::Starting => Liveness::CantTell(LauncherError::Generic {
             code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
-            message: indeterminate_message(instance_id),
+            message: indeterminate_message(&game_label(ctx, instance_id)),
         }),
         GameActivity::CouldNotTell(reason) => Liveness::CantTell(LauncherError::Generic {
             code: "ERR_INSTANCE_LAUNCH_INDETERMINATE".into(),
@@ -1372,7 +1382,7 @@ pub fn stop_game(ctx: &Ctx, instance_id: &str) -> LauncherResult<u32> {
     }
     let not_running = || LauncherError::Generic {
         code: "ERR_GAME_NOT_RUNNING".into(),
-        message: format!("Agora has no record of a running game for '{instance_id}'."),
+        message: "Agora has no record of a running game for this instance.".to_string(),
     };
     let lease = read(&ctx.paths, instance_id)?.ok_or_else(not_running)?;
     let identity = match (lease.state, lease.identity) {
@@ -1380,11 +1390,10 @@ pub fn stop_game(ctx: &Ctx, instance_id: &str) -> LauncherResult<u32> {
         (RuntimeState::Running, None) | (RuntimeState::Starting, _) => {
             return Err(LauncherError::Generic {
                 code: "ERR_GAME_IDENTITY_UNKNOWN".into(),
-                message: format!(
-                    "A launch of '{instance_id}' was recorded without the game's process identity, \
-                     so Agora cannot safely tell which process to stop. Close the game yourself, \
-                     then run `agora instance clear-launch {instance_id}`."
-                ),
+                message: "A launch was recorded without the game's process identity, so Agora \
+                          cannot safely tell which process to stop. Close the game yourself, then \
+                          clear the launch state."
+                    .to_string(),
             })
         }
     };
@@ -1422,10 +1431,93 @@ mod tests {
         (paths, tmp)
     }
 
+    /// A context whose registry defines one game under a display name of its own, and whose
+    /// identity table says `instance` belongs to it.
+    fn ctx_with_an_instance_of(
+        instance: &str,
+        game_id: &str,
+        name: &str,
+    ) -> (tempfile::TempDir, Ctx) {
+        struct NoServices;
+        impl crate::game_hooks::CompiledServices for NoServices {}
+        struct Named(agora_game_api::PackageDefinition);
+        impl agora_game_api::GamePackage for Named {
+            fn definition(&self) -> &agora_game_api::PackageDefinition {
+                &self.0
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = Ctx::for_testing(tmp.path().to_path_buf());
+        init_test_state(&ctx);
+        let mut definition = crate::game_registry::test_support::package(game_id)
+            .definition()
+            .clone();
+        definition.games[0].name = name.to_string();
+        let mut builder = crate::game_registry::GameRegistry::builder();
+        builder
+            .add_compiled(
+                "test",
+                std::sync::Arc::new(Named(definition)),
+                std::sync::Arc::new(NoServices),
+            )
+            .unwrap();
+        let ctx = ctx.with_games(std::sync::Arc::new(builder.build()));
+        ctx.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO instances (instance_id, game, name, created_at)
+                 VALUES (?1, ?2, ?1, datetime('now'))",
+                rusqlite::params![instance, game_id],
+            )
+            .unwrap();
+        (tmp, ctx)
+    }
+
+    /// A killed launch is reported to a player of any game, so it must not name Minecraft when the
+    /// instance is not one (B6): the instance's own game is what the definition calls it.
+    #[test]
+    fn an_unverified_launch_names_the_instance_own_game_not_minecraft() {
+        let (_tmp, ctx) = ctx_with_an_instance_of("skyrim", "skyrim-se", "Skyrim Special Edition");
+        publish_starting(&ctx.paths, "skyrim").unwrap();
+
+        let refusal = InstanceGuard::for_mutation(&ctx, "skyrim", "test").unwrap_err();
+        assert_eq!(refusal.code(), "ERR_INSTANCE_LAUNCH_INDETERMINATE");
+        assert!(
+            refusal.to_string().contains("Skyrim Special Edition"),
+            "the refusal must name the instance's own game: {refusal}"
+        );
+        assert!(
+            !refusal.to_string().contains("Minecraft"),
+            "a Skyrim instance must not be told Minecraft is running: {refusal}"
+        );
+    }
+
+    /// The same refusals reach the desktop app, which has no command line and does not name
+    /// instances by id. Core says what happened; each frontend says how to fix it in its own terms
+    /// (a button there, `agora instance clear-launch` in the CLI, which knows the id it was given).
+    #[test]
+    fn a_launch_refusal_carries_no_command_and_no_instance_id() {
+        let (_tmp, ctx) =
+            ctx_with_an_instance_of("skyrim-se-1", "skyrim-se", "Skyrim Special Edition");
+        publish_starting(&ctx.paths, "skyrim-se-1").unwrap();
+
+        let refusal = InstanceGuard::for_mutation(&ctx, "skyrim-se-1", "test").unwrap_err();
+        let message = refusal.to_string();
+        assert!(
+            !message.contains("agora "),
+            "no command line belongs in a message both frontends show: {message}"
+        );
+        assert!(
+            !message.contains("skyrim-se-1"),
+            "the desktop does not name instances by id: {message}"
+        );
+    }
+
     #[test]
     fn no_lease_means_idle() {
         let (paths, _tmp) = paths();
-        check_idle(&paths, "demo").unwrap();
+        check_idle(&paths, "demo", "the game").unwrap();
     }
 
     #[test]
@@ -1436,7 +1528,7 @@ mod tests {
         let generation = publish_starting(&paths, "demo").unwrap();
         publish_running(&paths, "demo", &generation, identity).unwrap();
 
-        let error = check_idle(&paths, "demo").unwrap_err();
+        let error = check_idle(&paths, "demo", "the game").unwrap_err();
         assert!(format!("{error:?}").contains("ERR_INSTANCE_RUNNING"));
         clear(&paths, "demo", Some(&generation)).unwrap();
         clear(&paths, "demo", None).unwrap();
@@ -1467,12 +1559,12 @@ mod tests {
     fn an_unfinished_launch_is_indeterminate_not_idle() {
         let (paths, _tmp) = paths();
         publish_starting(&paths, "demo").unwrap();
-        let error = check_idle(&paths, "demo").unwrap_err();
+        let error = check_idle(&paths, "demo", "the game").unwrap_err();
         assert!(format!("{error:?}").contains("ERR_INSTANCE_LAUNCH_INDETERMINATE"));
 
         // ...and it clears only when something explicitly says so.
         clear(&paths, "demo", None).unwrap();
-        check_idle(&paths, "demo").unwrap();
+        check_idle(&paths, "demo", "the game").unwrap();
     }
 
     #[test]
@@ -1494,7 +1586,7 @@ mod tests {
         let (paths, _tmp) = paths();
         let path = lease_path(&paths, "demo").unwrap();
         fs::write(&path, b"{ this is not a lease").unwrap();
-        assert!(check_idle(&paths, "demo").is_err());
+        assert!(check_idle(&paths, "demo", "the game").is_err());
     }
 
     /// A lease record that cannot be read at all (a directory at its path, a permission denial or
@@ -1511,7 +1603,7 @@ mod tests {
             error.to_string().contains("try again"),
             "a transient read failure must give a retryable message: {error}"
         );
-        let idle = check_idle(&paths, "demo").unwrap_err();
+        let idle = check_idle(&paths, "demo", "the game").unwrap_err();
         assert_eq!(idle.code(), "ERR_RUNTIME_LEASE_UNREADABLE");
         assert!(game_has_record(&paths, "demo"));
         assert!(!game_is_provably_gone(&paths, "demo"));
@@ -1671,12 +1763,12 @@ mod tests {
             "an unfinished launch gets the indeterminate guidance: {refusal}"
         );
         assert!(
-            refusal.contains("agora instance clear-launch demo"),
-            "an unfinished launch refusal must name `agora instance clear-launch demo`: {refusal}"
+            !refusal.contains("agora "),
+            "the desktop app shows this too, so it names no command: {refusal}"
         );
         assert!(
-            !refusal.contains("close the game"),
-            "there is no game to close: {refusal}"
+            refusal.contains("Close the game if it is open"),
+            "there may be a game to close, so say so: {refusal}"
         );
         assert!(
             refusal.contains("take a snapshot"),
@@ -1749,12 +1841,12 @@ mod tests {
             "an unfinished launch gets the indeterminate guidance: {refusal}"
         );
         assert!(
-            refusal.contains("agora instance clear-launch demo"),
-            "an unfinished launch refusal must name `agora instance clear-launch demo`: {refusal}"
+            !refusal.contains("agora "),
+            "the desktop app shows this too, so it names no command: {refusal}"
         );
         assert!(
-            !refusal.contains("close the game"),
-            "there is no game to close: {refusal}"
+            refusal.contains("Close the game if it is open"),
+            "there may be a game to close, so say so: {refusal}"
         );
     }
 
@@ -2242,8 +2334,8 @@ mod tests {
         let err = clear_launch(&ctx, "demo").unwrap_err();
         assert_eq!(err.code(), "ERR_INSTANCE_RUNNING");
         assert!(
-            err.to_string().contains("Local\\agora-session-live"),
-            "refusal must name the live job: {err}"
+            err.to_string().contains("still has 2 running process"),
+            "refusal says how much is still running, in words a player can read: {err}"
         );
 
         // 2. Process running from the instance folder refuses and names it.

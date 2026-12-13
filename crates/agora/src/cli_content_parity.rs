@@ -829,7 +829,18 @@ pub async fn run_instance(
             print_table(&["Started", "Outcome", "Played", "Mods", "Version"], &rows);
         }
         InstanceParityCmd::Stop { instance } => {
-            let pid = agora_core::instance_runtime::stop_game(ctx, &instance)?;
+            let pid = match agora_core::instance_runtime::stop_game(ctx, &instance) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    // Core says what happened; clearing the launch record is the CLI's command.
+                    if let Some(line) = agora_core::error_code::ErrorCode::from_code(&error.code())
+                        .and_then(|code| crate::cli_way_out::for_code(code, &instance))
+                    {
+                        eprintln!("{line}");
+                    }
+                    return Err(error.into());
+                }
+            };
             if json {
                 print_json(&serde_json::json!({
                     "status": "stopped", "instanceId": instance, "pid": pid

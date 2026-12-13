@@ -48,8 +48,9 @@ describe('BrowseStats score line on a card', () => {
     expect(screen.queryByText(/Score/)).toBeNull();
   });
 
-  it('keeps the download and follower line for other sources', () => {
+  it('keeps the download and follower line for other sources, written short', () => {
     render(<BrowseStats item={curated({ source: 'modrinth', netScore: null, downloads: 1200, follows: 30 })} />);
-    expect(screen.getByText('1,200 downloads · 30 followers')).toBeInTheDocument();
+    // A raw 1,200 pushed the rest of the card out of the row; the card face is for reading.
+    expect(screen.getByText('1.2K downloads · 30 followers')).toBeInTheDocument();
   });
 });

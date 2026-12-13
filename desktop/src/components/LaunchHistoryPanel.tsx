@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { formatError, getLaunchHistory, type LaunchHistoryView } from '@/lib/tauri';
+import { plural } from '@/features/library/format';
 
 function seconds(ms: number | null): string {
   if (ms == null) return '—';
@@ -90,7 +91,7 @@ export function LaunchHistoryPanel({ instanceId }: { instanceId: string }) {
               versus {seconds(earlier!)} before
               {stats.latest_mod_count != null && stats.earliest_mod_count != null
                 && stats.latest_mod_count !== stats.earliest_mod_count
-                && `, with ${stats.latest_mod_count} enabled mods now versus ${stats.earliest_mod_count} then`}.
+                && `, with ${plural(stats.latest_mod_count, 'enabled mod')} now versus ${plural(stats.earliest_mod_count, 'enabled mod')} then`}.
             </p>
           )}
 
@@ -101,7 +102,7 @@ export function LaunchHistoryPanel({ instanceId }: { instanceId: string }) {
                   {new Date(record.started_at).toLocaleString()}
                 </span>
                 <span>{duration(record.duration_ms)}</span>
-                <span className="text-muted-foreground">{record.enabled_mod_count} mods</span>
+                <span className="text-muted-foreground">{plural(record.enabled_mod_count, 'mod')}</span>
                 <span className={`ml-auto ${record.outcome === 'crashed' ? 'text-destructive' : 'text-muted-foreground'}`}>
                   {record.outcome === 'crashed' ? 'crashed'
                     : record.outcome === 'ok' ? 'ok'

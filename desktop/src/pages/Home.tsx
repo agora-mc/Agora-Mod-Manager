@@ -26,6 +26,7 @@ import { useConfirm } from '@/components/ui/confirm';
 import { GUIDE_OVERVIEW } from '../data/guideContent';
 import { healthCounts } from '@/lib/healthSummary';
 import { HealthNotice, ReviewBeforeLaunchButtons } from '../components/HealthLaunchControls';
+import { LaunchFailureNotice } from '../components/LaunchFailureNotice';
 import { MoreGamesCard } from '../features/games/support/MoreGames';
 import { listCrashAnswers } from '../features/games/instances/crashAnswerApi';
 
@@ -458,6 +459,13 @@ function ContinuePlayingCard({ instance, loading, processState, healthReport, on
     && ['launching', 'running', 'stopping', 'delegated'].includes(processState.phase)
     && !isCurrent;
   const buttonDisabled = isLaunching || isStopping || isDelegated || anotherProcessActive;
+  // Where Play was pressed: a failed launch is held on the controller, not thrown at this card,
+  // so it has to be read back (L1). A failed health check lands on the same phase, opens the
+  // review, and carries no error.
+  const launchError =
+    isCurrent && processState.phase === 'failed' && processState.error && !processState.healthReport
+      ? { message: processState.error, code: processState.errorCode ?? null }
+      : null;
   // Same rule as My Instances: a blocker means "not ready", so the main action is to review it.
   const blockedByHealth = healthReport !== null && healthCounts(healthReport).problems > 0;
 
@@ -470,6 +478,9 @@ function ContinuePlayingCard({ instance, loading, processState, healthReport, on
       <p className="text-xs text-muted-foreground mb-4">{timeAgo}</p>
       {healthReport && (
         <HealthNotice className="mb-4" report={healthReport} onReview={() => onReviewHealth(healthReport)} />
+      )}
+      {launchError && (
+        <LaunchFailureNotice className="mb-4" message={launchError.message} code={launchError.code} />
       )}
       <div className="flex gap-2">
         {isRunning ? (

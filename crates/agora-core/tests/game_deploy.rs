@@ -3627,10 +3627,13 @@ fn launch_persists_spawn_intent_before_starting_and_keeps_unmapped_unverified_sp
         Ok(_) => panic!("expected ProcessCapture error"),
         Err(err) => err.to_string(),
     };
-    let expected_cmd = format!("agora instance clear-launch {}", inst2.instance_id);
     assert!(
-        err2.contains(&expected_cmd),
-        "unverified launch error must name `{expected_cmd}`, got: {err2}"
+        err2.contains("clear the launch state"),
+        "unverified launch error must name what to do, got: {err2}"
+    );
+    assert!(
+        !err2.contains("agora instance") && !err2.contains(&inst2.instance_id),
+        "unverified launch error must name no command and no instance id, got: {err2}"
     );
 }
 

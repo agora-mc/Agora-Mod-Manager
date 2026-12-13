@@ -100,6 +100,7 @@ import { formatDate, sortLoaderVersionsLatestFirst } from '../lib/utils';
 import { usePackInstall } from '../components/PackInstallProgress';
 import type { InstallIntent, SourceType } from '../lib/installFlow';
 import { contentTypeLabel, installContentType, projectFormats, type ModrinthFormat } from '../lib/modrinthFormats';
+import { formatCompactNumber, licenseLabel } from '@/features/library/format';
 
 // Whether a candidate version is a pre-release (alpha/beta/rc/snapshot) —
 // mirrors `agora_core::models::is_prerelease_version` and the backend
@@ -1525,7 +1526,9 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
               </p>
             )}
             <p className="text-xs text-muted-foreground mt-2 flex flex-wrap gap-x-3 gap-y-1">
-              {modrinthProject?.license_id ? <span>License: {modrinthProject.license_id}</span> : item.license_id ? <span>License: {item.license_id}</span> : null}
+              {modrinthProject?.license_id || item.license_id ? (
+                <span>License: {licenseLabel(modrinthProject?.license_id ?? item.license_id)}</span>
+              ) : null}
               {modrinthProject?.source_updated_at ? <span>Updated {modrinthProject.source_updated_at.slice(0, 10)}</span> : item.source_updated_at ? <span>Source updated {item.source_updated_at.slice(0, 10)}</span> : null}
               {(modrinthProject?.page_url || item.page_url) && (
                 <button
@@ -2059,12 +2062,12 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
               (() => {
                 const stats: string[] = [];
                 if (technicDetail) {
-                  stats.push(`${technicDetail.installs.toLocaleString()} installs`);
+                  stats.push(`${formatCompactNumber(technicDetail.installs)} installs`);
                   // Technic's counter is likes (`ratings`), not followers.
                   stats.push(`${technicDetail.likes.toLocaleString()} likes`);
                 } else if (modrinthProject) {
-                  stats.push(`${modrinthProject.downloads.toLocaleString()} downloads`);
-                  stats.push(`${modrinthProject.followers.toLocaleString()} followers`);
+                  stats.push(`${formatCompactNumber(modrinthProject.downloads)} downloads`);
+                  stats.push(`${formatCompactNumber(modrinthProject.followers)} followers`);
                 }
                 return stats.length > 0 ? (
                   <p className="text-xs text-muted-foreground mt-3">{stats.join(' · ')}</p>

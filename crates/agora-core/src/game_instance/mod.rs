@@ -3178,28 +3178,23 @@ pub fn launch_with_answer(
                         &store,
                         &swapped.launch_id,
                     );
-                    let restore = crate::game_user_files::restore_instruction_forced(
-                        definition.id.as_str(),
-                        store.as_str(),
-                    );
                     return Err(InstanceError::Other(match kept {
                         Ok(false) => format!(
                             "the game was started, but Agora could not record its process ({detail}), \
                              so it may still be running. Its launch state was kept as starting. Once the \
-                             game has closed, clear the launch state with `agora instance clear-launch {id}` \
-                             and try again."
+                             game has closed, clear the launch state and try again."
                         ),
                         Ok(true) => format!(
                             "the game was started, but Agora could not record its process ({detail}), \
-                             so it may still be running. The player's files stay swapped in and their \
-                             journal says a launch was spawning. Once the game has closed, run \
-                             `agora instance clear-launch {id}` and `{restore}` to put them back."
+                             so it may still be running. The game's own files stay swapped in and its \
+                             journal says a launch was spawning. Once the game has closed, clear the \
+                             launch state and put the files back."
                         ),
                         Err(error) => format!(
                             "the game was started, but Agora could not record its process ({detail}), \
                              so it may still be running, and the journal could not say so ({error}). \
-                             The player's files stay swapped in. Once the game has closed, run \
-                             `agora instance clear-launch {id}` and `{restore}` to put them back."
+                             The game's own files stay swapped in. Once the game has closed, clear the \
+                             launch state and put the files back."
                         ),
                     }));
                 }

@@ -1117,6 +1117,11 @@ pub(crate) async fn run_launch_service(
     output_fmt: OutputFormat,
 ) -> anyhow::Result<()> {
     let json = output_fmt.is_json_output();
+    // `--timings` asks for the launch's own diagnostics as well as the phase timings below, and
+    // they are read from the environment by the package that prints them, several layers down.
+    if timings {
+        std::env::set_var(agora_game_minecraft::timing::ENV, "1");
+    }
     // A session left open by a previous run is closed and checked before this launch starts.
     crate::cli_crash::catch_up_crash_answers(ctx, instance);
     let request = agora_game_minecraft::launch_service::LaunchRequest {
@@ -1151,6 +1156,13 @@ pub(crate) async fn run_launch_service(
                 eprintln!(
                     "Run `agora health {instance}` to see what is wrong. --yes launches anyway; use it only once the person using this computer has agreed."
                 );
+            }
+            // Core says what happened; the command is this frontend's business, and this is the
+            // one place that knows which instance was asked for.
+            if let Some(line) = agora_core::error_code::ErrorCode::from_code(&error.code())
+                .and_then(|code| crate::cli_way_out::for_code(code, instance))
+            {
+                eprintln!("{line}");
             }
             return Err(error.into());
         }
