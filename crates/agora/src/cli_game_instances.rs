@@ -687,16 +687,20 @@ pub(crate) fn run_game_instance_command(
                 while_running,
                 redirected_folders(skip_redirected),
             ) {
-                Ok(agora_core::game_deploy::DeployOutcome::UpToDate { plugins }) => {
+                Ok(agora_core::game_deploy::DeployOutcome::UpToDate { plugins, note }) => {
                     if json {
                         let out = serde_json::json!({
                             "status": "up_to_date",
                             "instance_id": instance_id,
                             "plugins": plugins,
+                            "note": note,
                         });
                         println!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
                         println!("Deployment for instance '{instance_id}' is up to date.");
+                        if let Some(note) = &note {
+                            println!("{note}");
+                        }
                         if let Some(report) = &plugins {
                             print_plugin_sync(report);
                         }
@@ -712,6 +716,7 @@ pub(crate) fn run_game_instance_command(
                     harvest,
                     plugins,
                     skipped_farm_entries,
+                    note,
                 }) => {
                     if json {
                         let out = serde_json::json!({
@@ -726,6 +731,7 @@ pub(crate) fn run_game_instance_command(
                             "harvest": harvest,
                             "skipped_farm_entries": skipped_farm_entries,
                             "plugins": plugins,
+                            "note": note,
                         });
                         println!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
@@ -878,7 +884,11 @@ pub(crate) fn run_game_instance_command(
             let order_refuses = load_order
                 .iter()
                 .any(agora_core::game_load_order::Finding::refuses_launch);
-            let refuses = framework_refuses || order_refuses;
+            // The deployed-path check refuses a launch the same way, and the page says so.
+            let path_refuses = diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == agora_core::deployed_paths::DIAGNOSTIC_CODE);
+            let refuses = framework_refuses || order_refuses || path_refuses;
             // Tool output that is stale or unknown is a warning, never a refusal (§26.9).
             let status = if refuses {
                 "findings"

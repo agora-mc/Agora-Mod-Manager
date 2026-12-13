@@ -59,6 +59,7 @@ fn register_test_game_with_features(def: GameDefinition) -> Arc<GameRegistry> {
 
 fn make_test_definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -540,8 +541,14 @@ fn undeploy_refuses_a_redirected_deployment_folder() {
     std::fs::write(&victim, b"outside bytes").unwrap();
     make_folder_link(deployment, &outside);
 
+    // The message names the deployment folder itself, which is the short name, not the id.
+    let folder = deployment
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let error = undeploy(&ctx, id).unwrap_err().to_string();
-    assert!(error.contains(id) && error.contains("link"), "{error}");
+    assert!(error.contains(&folder) && error.contains("link"), "{error}");
     assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
     assert!(outside.join("deployment.json").is_file());
 }
@@ -570,10 +577,15 @@ fn deploy_refuses_a_redirected_deployment_folder() {
     let before = names(&outside);
 
     // The deploy writes its staging folder, its record and its markers below this deployment.
+    let folder = deployment
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let error = deploy(&ctx, id, &def, DeployMode::Links)
         .unwrap_err()
         .to_string();
-    assert!(error.contains(id) && error.contains("link"), "{error}");
+    assert!(error.contains(&folder) && error.contains("link"), "{error}");
     assert_eq!(std::fs::read(victim).unwrap(), b"outside bytes");
     assert_eq!(names(&outside), before, "nothing new was written outside");
 }
@@ -712,8 +724,13 @@ fn undeploy_skips_a_redirected_deployment_folder_and_leaves_it() {
     std::fs::write(&victim, b"outside bytes").unwrap();
     make_folder_link(deployment, &outside);
 
+    let folder = deployment
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let error = undeploy(&ctx, id).unwrap_err().to_string();
-    assert!(error.contains(id) && error.contains("link"), "{error}");
+    assert!(error.contains(&folder) && error.contains("link"), "{error}");
 
     let report = undeploy_while_running(&ctx, id, false, RedirectedFolders::Skip)
         .expect("the override must leave the farm alone");
@@ -749,7 +766,12 @@ fn deploy_refuses_a_redirected_deployment_folder_even_when_asked_to_skip() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains(id) && error.contains("link"), "{error}");
+    let folder = deployment
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(error.contains(&folder) && error.contains("link"), "{error}");
 }
 
 #[test]

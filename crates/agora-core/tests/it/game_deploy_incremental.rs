@@ -37,6 +37,7 @@ impl GamePackage for TestPackage {
 
 fn definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -229,7 +230,7 @@ fn deployment_folder(f: &Fixture, id: &str) -> PathBuf {
     };
     let text = std::fs::read_to_string(f.ctx.paths.base_manifest_path(&base_id)).unwrap();
     let base: BaseManifest = serde_json::from_str(&text).unwrap();
-    base.location.parent().unwrap().join("deployments").join(id)
+    agora_core::game_deploy::deployment_folder(base.location.parent().unwrap(), id)
 }
 
 fn read_record(folder: &Path) -> DeploymentRecord {

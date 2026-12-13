@@ -42,6 +42,7 @@ fn make_package(
 
 fn dummy_game(id: &str, stores: Vec<(&str, &str)>) -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -493,6 +494,7 @@ fn install_id_sanitizing_and_uniqueness() {
 fn spike_machine_skyrim_steam_and_gog_identification() {
     let mut builder = GameRegistry::builder();
     let skyrim_def = GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -659,6 +661,7 @@ fn spike_machine_skyrim_steam_and_gog_identification() {
 fn unreadable_executable_falls_back_to_store_record_and_nothing_usable_gives_unidentified() {
     let mut builder = GameRegistry::builder();
     let game = GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),

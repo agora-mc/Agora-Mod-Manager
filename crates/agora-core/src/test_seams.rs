@@ -22,6 +22,10 @@ use std::time::Duration;
 
 pub use crate::game_tool_swap::{RunHook, VolumeSeam, WriteFaultHook};
 
+/// The hook that makes a deployment folder's rename fail, standing in for a file the game or
+/// a tool holds open, which Windows will not rename a folder over.
+pub type RenameFaultHook = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// The test seams of one context. Clone it to share them: an operation that carries a clone of its
 /// context onto another thread carries the same seams.
 #[derive(Clone, Default)]
@@ -54,6 +58,9 @@ struct Seams {
     write_fault_installed: AtomicBool,
     write_fault_hits: AtomicUsize,
     plan_calls: AtomicUsize,
+    rename_fault: Mutex<Option<RenameFaultHook>>,
+    rename_fault_installed: AtomicBool,
+    rename_fault_hits: AtomicUsize,
     #[cfg(debug_assertions)]
     path_denial: Mutex<Option<(PathBuf, Arc<AtomicUsize>)>>,
     update_fault: Mutex<Option<usize>>,
@@ -604,6 +611,40 @@ impl TestSeams {
     /// benchmark and the launch tests count the plans one operation makes.
     pub fn plan_calls(&self) -> usize {
         self.0.plan_calls.load(Ordering::Relaxed)
+    }
+
+    /// Install the hook that makes a deployment folder's rename fail, or clear it.
+    pub fn set_rename_fault_hook(&self, hook: Option<RenameFaultHook>) {
+        let installed = hook.is_some();
+        *slot(&self.0.rename_fault) = hook;
+        self.0
+            .rename_fault_installed
+            .store(installed, Ordering::Release);
+    }
+
+    /// Clear the deployment rename-fault hook.
+    pub fn clear_rename_fault_hook(&self) {
+        self.set_rename_fault_hook(None);
+    }
+
+    /// Whether renaming `folder` fails right now. `false` unless this context's test installed a
+    /// fault hook that names it. One atomic load when none is installed; a rename the hook fails
+    /// counts one hit.
+    pub fn rename_fault_fires(&self, folder: &Path) -> bool {
+        if !self.0.rename_fault_installed.load(Ordering::Acquire) {
+            return false;
+        }
+        let hook = slot(&self.0.rename_fault).clone();
+        let fires = hook.is_some_and(|hook| hook(folder));
+        if fires {
+            self.0.rename_fault_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        fires
+    }
+
+    /// How many deployment renames an installed fault hook made fail with this context.
+    pub fn rename_fault_hits(&self) -> usize {
+        self.0.rename_fault_hits.load(Ordering::Relaxed)
     }
 
     /// The test seam for crash safety: the next in-place update with this context stops once it

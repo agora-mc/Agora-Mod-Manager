@@ -326,6 +326,25 @@ pub(crate) fn run_instance_launch_command(
                 std::process::exit(1);
             }
             Err(agora_core::game_instance::InstanceError::LaunchError(
+                agora_core::game_launch::LaunchError::PathsTooLong { finding },
+            )) => {
+                if json {
+                    let out = serde_json::json!({
+                        "status": "error",
+                        "error": "paths_too_long",
+                        "instance_id": instance_id,
+                        "filesOver": finding.files_over,
+                        "longest": finding.longest,
+                        "exitCode": 1,
+                    });
+                    eprintln!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    eprintln!("{}", finding.message());
+                    eprintln!("Pass --launch-anyway to start the game anyway.");
+                }
+                std::process::exit(1);
+            }
+            Err(agora_core::game_instance::InstanceError::LaunchError(
                 agora_core::game_launch::LaunchError::LoadOrderProblems { findings },
             )) => {
                 if json {
@@ -1006,6 +1025,23 @@ pub(crate) fn run_pinned_base_launch_command(
             } else {
                 eprintln!("Base '{base_id}' has framework(s) built for another game version:");
                 print_runtime_findings(&findings);
+                eprintln!("Pass --launch-anyway to start the game anyway.");
+            }
+            std::process::exit(1);
+        }
+        Err(agora_core::game_launch::LaunchError::PathsTooLong { finding }) => {
+            if json {
+                let out = serde_json::json!({
+                    "status": "error",
+                    "error": "paths_too_long",
+                    "base_id": base_id,
+                    "filesOver": finding.files_over,
+                    "longest": finding.longest,
+                    "exitCode": 1,
+                });
+                eprintln!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                eprintln!("{}", finding.message());
                 eprintln!("Pass --launch-anyway to start the game anyway.");
             }
             std::process::exit(1);

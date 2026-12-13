@@ -1484,14 +1484,38 @@ pub fn delete_permanently(ctx: &Ctx, id: &str) -> Result<DeleteOutcome, Instance
 
 /// The deployment folder Agora would have made for `id`, searched across the base roots it knows,
 /// when the instance's own record cannot say where its base is.
+///
+/// A deployment folder is named after a short form of the instance id; one an earlier release made
+/// is still named after the whole id until a deploy renames it, so both names are looked for. A
+/// folder that says which instance it belongs to is recognized wherever it is.
 fn find_instance_deployment_folder(
     paths: &AppPaths,
     id: &str,
 ) -> Result<Option<PathBuf>, InstanceError> {
-    Ok(crate::game_base::known_base_roots(paths)?
-        .into_iter()
-        .map(|root| root.join("deployments").join(id))
-        .find(|folder| folder.is_dir()))
+    let roots = crate::game_base::known_base_roots(paths)?;
+    let expected: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| crate::game_deploy::deployment_folder(root, id))
+        .filter(|folder| folder.is_dir())
+        .collect();
+    if let Some(folder) = expected.into_iter().next() {
+        return Ok(Some(folder));
+    }
+    for root in roots {
+        let deployments = root.join("deployments");
+        let Ok(read) = std::fs::read_dir(&deployments) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let folder = entry.path();
+            if folder.is_dir()
+                && crate::game_deploy::deployment_owner(&folder).as_deref() == Some(id)
+            {
+                return Ok(Some(folder));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Move a deployment folder Agora cannot prove is the instance's out of the instance-id space, so
@@ -1798,7 +1822,15 @@ pub fn runtime_findings(
     id: &str,
     definition: &GameDefinition,
 ) -> Result<Vec<agora_game_api::RuntimeFileFinding>, InstanceError> {
-    Ok(runtime_check(ctx, id, definition)?.0)
+    Ok(runtime_check(ctx, id, definition)?.findings)
+}
+
+/// What one reading of the files the game will see found: the framework rules' findings and passes,
+/// and the deployment's over-long paths when the game cannot open them.
+struct RuntimeCheck {
+    findings: Vec<agora_game_api::RuntimeFileFinding>,
+    passes: Vec<agora_game_api::RuntimeFilePass>,
+    over_long: Option<crate::deployed_paths::OverLongPaths>,
 }
 
 /// The framework findings and passes for a launch of this instance, from one reading of the files
@@ -1807,16 +1839,14 @@ fn runtime_check(
     ctx: &Ctx,
     id: &str,
     definition: &GameDefinition,
-) -> Result<
-    (
-        Vec<agora_game_api::RuntimeFileFinding>,
-        Vec<agora_game_api::RuntimeFilePass>,
-    ),
-    InstanceError,
-> {
+) -> Result<RuntimeCheck, InstanceError> {
     let record = get(ctx, id)?.ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
     let BaseReference::Pinned { id: base_id, .. } = record.base else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(RuntimeCheck {
+            findings: Vec::new(),
+            passes: Vec::new(),
+            over_long: None,
+        });
     };
     let manifest = get_manifest(ctx, id)?;
     let manifest_path = ctx.paths.base_manifest_path(&base_id);
@@ -1825,7 +1855,8 @@ fn runtime_check(
     }
     let content = std::fs::read_to_string(&manifest_path)?;
     let base_manifest: crate::game_base::BaseManifest = serde_json::from_str(&content)?;
-    let paths: Vec<String> = match deploys_on_launch(&manifest, definition, manifest.deployment) {
+    let deployed = deploys_on_launch(&manifest, definition, manifest.deployment);
+    let paths: Vec<String> = match deployed {
         Some(mode) => crate::game_deploy::visible_paths(ctx, id, definition, mode)?,
         None => base_manifest.files.iter().map(|f| f.path.clone()).collect(),
     };
@@ -1840,10 +1871,25 @@ fn runtime_check(
             source: &base_manifest.source_location,
         }),
     ));
-    Ok((
+    // The same measurement the launch makes, so the page and the launch cannot disagree about
+    // whether this game can open its own files. An instance that runs from its install folder is
+    // not measured: its paths are not the deployment's.
+    let over_long = if definition.long_path_aware || deployed.is_none() {
+        None
+    } else {
+        crate::game_deploy::game_folder(ctx, id)?.and_then(|folder| {
+            crate::deployed_paths::over_long_paths(&folder, paths.iter().map(String::as_str))
+        })
+    };
+    Ok(RuntimeCheck {
         findings,
-        crate::game_launch::runtime_passes(definition, &base_manifest.runtime.version, &paths),
-    ))
+        passes: crate::game_launch::runtime_passes(
+            definition,
+            &base_manifest.runtime.version,
+            &paths,
+        ),
+        over_long,
+    })
 }
 
 /// A check that ran and passed, in words a page can show. Only checks that actually examined
@@ -1905,7 +1951,11 @@ pub fn launch_checks(
         });
         (join_scoped(runtime), join_scoped(links))
     });
-    let (runtime, framework_passes) = runtime?;
+    let RuntimeCheck {
+        findings: runtime,
+        passes: framework_passes,
+        over_long,
+    } = runtime?;
     let links = links?;
     // The load order is planned before the hook so a diagnostics hook can see which plugins the
     // game will load. Without it the hook would have to guess "enabled" from the files present.
@@ -1923,6 +1973,9 @@ pub fn launch_checks(
         &orders,
     );
     add_plugin_mapping_diagnostic(ctx, &get_manifest(ctx, id)?, definition, &mut diagnostics)?;
+    if let Some(finding) = &over_long {
+        diagnostics.push(finding.diagnostic());
+    }
     // The game's own INI rules read the instance's copies, so they apply to a pinned or unpinned
     // instance alike. They are warnings, never a refusal: the player decides.
     diagnostics.extend(crate::game_ini::check_instance_ini(ctx, id, definition));
@@ -2485,6 +2538,11 @@ fn prepare_deployed(
     // The launch plans the deployment once. The runtime-file check reads that plan before anything
     // is built, so a refused launch leaves nothing newly built, and the build uses the same plan.
     let mut findings = Vec::new();
+    let mut over_long: Option<crate::deployed_paths::OverLongPaths> = None;
+    let instance_dir = ctx
+        .paths
+        .instance_dir(id)
+        .map_err(|error| InstanceError::InvalidId(id.to_string(), error.to_string()))?;
     let (outcome, deployed) = crate::game_deploy::deploy_checked(
         ctx,
         id,
@@ -2508,6 +2566,27 @@ fn prepare_deployed(
                 }),
             ));
             findings = crate::game_launch::refuse_runtime_mismatch(runtime, options.launch_anyway)?;
+            // A game that cannot open a long path is measured before anything is built, so a
+            // refused launch leaves the deployment as it was. What the check found stays in the
+            // instance folder for the crash answer after a failed run.
+            over_long = if definition.long_path_aware {
+                None
+            } else {
+                crate::game_deploy::game_folder(ctx, id)?.and_then(|folder| {
+                    crate::deployed_paths::over_long_paths(
+                        &folder,
+                        visible.iter().map(String::as_str),
+                    )
+                })
+            };
+            crate::deployed_paths::write_record(&instance_dir, over_long.as_ref()).map_err(
+                |error| {
+                    InstanceError::Other(format!(
+                        "what the path check found could not be kept: {error}"
+                    ))
+                },
+            )?;
+            crate::game_launch::refuse_long_paths(over_long.clone(), options.launch_anyway)?;
             Ok::<(), InstanceError>(())
         },
     )??;
@@ -2558,6 +2637,11 @@ fn prepare_deployed(
                 .cloned()
                 .map(crate::game_plugins::sync_diagnostic),
         );
+    }
+    // A deployment the player chose to launch anyway still says what the check found, beside the
+    // other launch warnings. The finding is an error, which is what the check told the player.
+    if let Some(finding) = &over_long {
+        diagnostics.push(finding.diagnostic());
     }
     let requirements = crate::catalog_install::requirement_findings(ctx, id, definition);
 

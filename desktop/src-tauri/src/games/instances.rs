@@ -19,7 +19,7 @@ use agora_core::game_instance::{
     self, GameInstanceManifest, GameInstanceRecord, InstanceError, LaunchOptions, LaunchedInstance,
     PlayStats,
 };
-use agora_core::game_launch::{LaunchError, LaunchedGame};
+use agora_core::game_launch::LaunchedGame;
 use agora_core::game_user_files::{self, SessionStatus};
 use agora_game_api::GameDefinition;
 use agora_game_api::{
@@ -36,6 +36,7 @@ use super::error::{
 
 use super::linux_launch;
 pub use super::linux_launch::{LastWrap, SteamLaunchInfo};
+use launch_refusal::launch_refusal;
 
 /// No instance has this id.
 pub const INSTANCE_NOT_FOUND: &str = "instance_not_found";
@@ -991,17 +992,10 @@ fn launch_instance(
         }) => {
             return Ok(before_launch_failed(tool, name, message));
         }
-        Err(InstanceError::LaunchError(LaunchError::RuntimeMismatch { findings })) => {
-            return Ok(refused(findings.iter().map(framework_finding).collect()));
-        }
-        Err(InstanceError::LaunchError(LaunchError::LoadOrderProblems { findings })) => {
-            return Ok(refused(findings.iter().map(load_order_finding).collect()));
-        }
-        Err(InstanceError::LaunchError(LaunchError::BaseDamaged { problems })) => {
-            return Ok(refused(
-                problems.iter().map(|p| base_finding(p, true)).collect(),
-            ));
-        }
+        Err(InstanceError::LaunchError(error)) => match launch_refusal(&error) {
+            Some(findings) => return Ok(refused(findings)),
+            None => return Err(map_error(InstanceError::LaunchError(error))),
+        },
         Err(other) => return Err(map_error(other)),
     };
 
@@ -1661,6 +1655,8 @@ pub fn map_error(error: InstanceError) -> GamesError {
 pub(super) fn core_failed(error: impl std::fmt::Display) -> GamesError {
     GamesError::new(CORE_FAILED, error.to_string())
 }
+
+mod launch_refusal;
 
 #[cfg(test)]
 mod tests;

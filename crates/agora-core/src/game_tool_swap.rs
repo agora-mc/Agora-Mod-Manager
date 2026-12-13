@@ -632,10 +632,7 @@ pub fn swap_location(ctx: &Ctx, instance_id: &str) -> Result<SwapLocation, SwapE
         .ok_or_else(|| SwapError::Other(format!("base '{base_id}' has no parent folder")))?;
     Ok(SwapLocation {
         install: base.source_location.clone(),
-        swap_dir: bases_root
-            .join("deployments")
-            .join(instance_id)
-            .join("swap"),
+        swap_dir: crate::game_deploy::deployment_folder(bases_root, instance_id).join("swap"),
         base_id,
         store: base.runtime.store.as_str().to_string(),
     })

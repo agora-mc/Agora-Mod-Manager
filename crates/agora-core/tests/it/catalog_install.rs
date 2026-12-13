@@ -195,6 +195,7 @@ impl GamePackage for TestPackage {
 
 fn test_definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         id: GameId::new("test-game").unwrap(),
         extends: None,

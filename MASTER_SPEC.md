@@ -4749,8 +4749,12 @@ the generic halves in Phase 5, with its budget.
   is known; an unknown one stops `--defaults` from choosing for that option, while an explicit
   choice goes ahead with a warning.
 - **Deployment** (`agora_core::game_deploy`): the instance's `LayerStack` over its base, deployed
-  beside the base (`<bases root>/deployments/<instance>/`) as links, copies, or links under the VFS
-  (rungs 3, 2 and 1). Harvest returns a link or copy deployment's writes to the writable layer; under
+  beside the base (`<bases root>/deployments/<eight hex of the id>`) as links, copies, or links
+  under the VFS (rungs 3, 2 and 1). The folder's name is derived from the instance id and short on
+  purpose: every character of it is added to every deployed path, and the Creation Engine games
+  stop opening files at 260 (S1). One function decides it, a folder an earlier release named after
+  the whole id is renamed into it under the instance's lock, and every reader recognizes both
+  names until the old one is gone. Harvest returns a link or copy deployment's writes to the writable layer; under
   the VFS they land there directly. The rung is the user's choice per instance or launch, else the
   game's default; when the DLL is missing or cannot be injected the launch reports it and asks
   whether to step down (§26.5; slice 13).

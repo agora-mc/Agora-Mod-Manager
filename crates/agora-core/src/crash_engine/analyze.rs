@@ -681,6 +681,11 @@ pub fn analyze_with_history(
             }
         }
     }
+    // A deployment whose paths the game cannot open is a cause of its own, and one the log cannot
+    // show: the launch check measured it. It joins before the answer is ranked, so it can lead.
+    if let Some(finding) = super::path_length::finding(&engine_facts) {
+        evaluated.findings.push(finding);
+    }
     let level_caps: Vec<_> = evaluated.level_cap.into_iter().collect();
     let scored = consensus(
         &ConsensusInput {

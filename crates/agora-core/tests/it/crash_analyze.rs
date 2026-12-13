@@ -231,6 +231,46 @@ fn a_supplied_file_names_the_module_it_names_itself_and_says_the_user_supplied_i
 }
 
 #[test]
+fn a_launch_check_that_found_long_paths_leads_the_crash_answer() {
+    // The log names nobody: the game died opening a file, which no parser can see. What Agora's
+    // own launch check found is the only evidence, and it leads the answer.
+    let host = idle_host();
+    let over = agora_core::deployed_paths::OverLongPaths {
+        files_over: 808,
+        longest: "D:/Agora/bases/deployments/4f9c2a1b/game/Data/meshes/one.nif".to_string(),
+        longest_length: 291,
+    };
+    let fact = agora_core::crash_engine::path_length::fact(&over);
+    let output = agora_core::crash_engine::analyze_with_facts(
+        &AnalyzeInput {
+            packs: &[],
+            files: &[file(
+                "crash.log",
+                "nothing a parser knows
+",
+            )],
+            runtime_version: None,
+            host: &host,
+            built_in: &[],
+            instance: None,
+        },
+        &[fact],
+        &[],
+    )
+    .unwrap();
+
+    let headline = english(&output.answer);
+    assert!(headline.contains("one.nif"), "{headline}");
+    assert!(headline.contains("808"), "{headline}");
+    assert_eq!(output.answer.level, Level::Likely);
+    assert_eq!(
+        output.answer.next.kind,
+        agora_game_api::crash::NextStepKind::SecondOpinion,
+        "a likely cause is not a reason to halves the mods"
+    );
+}
+
+#[test]
 fn no_files_at_all_is_an_error() {
     let host = idle_host();
     let error = analyze(&AnalyzeInput {

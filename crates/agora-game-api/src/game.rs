@@ -675,6 +675,12 @@ pub struct GameDefinition {
     /// Files a framework ships once per game version (MASTER_SPEC §26.6), checked before launch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_files: Vec<RuntimeFileRule>,
+    /// Whether the game opens a file whose full path is longer than Windows' 260 characters. The
+    /// default is the safe answer: a game that says nothing is measured before each launch, and the
+    /// launch stops when a deployed file is past the limit unless the player chooses to launch
+    /// anyway (see `agora_core::deployed_paths`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_path_aware: bool,
     /// Where the game keeps its saves and how an instance gets its own (MASTER_SPEC §26.5). Empty
     /// when the game has no such setting; `save_paths` can describe those folders instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3284,6 +3290,7 @@ mod tests {
     #[test]
     fn linked_archive_matching_is_case_insensitive() {
         let def = GameDefinition {
+            long_path_aware: false,
             snapshot: None,
             mo2_game_name: None,
             import_ids: Default::default(),
@@ -3336,6 +3343,7 @@ mod tests {
     #[test]
     fn declared_write_matching_is_case_insensitive() {
         let def = GameDefinition {
+            long_path_aware: false,
             snapshot: None,
             mo2_game_name: None,
             import_ids: Default::default(),
@@ -3378,6 +3386,7 @@ mod tests {
     #[test]
     fn excluded_paths_matching_is_case_insensitive() {
         let def = GameDefinition {
+            long_path_aware: false,
             snapshot: None,
             mo2_game_name: None,
             import_ids: Default::default(),
@@ -3416,6 +3425,7 @@ mod tests {
     #[test]
     fn copy_patterns_match_defaults_and_custom_case_insensitively() {
         let def = GameDefinition {
+            long_path_aware: false,
             snapshot: None,
             mo2_game_name: None,
             import_ids: Default::default(),
