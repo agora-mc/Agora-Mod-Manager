@@ -226,6 +226,11 @@ pub enum Finding {
         message: String,
         items: Vec<String>,
         refuses: bool,
+        /// What a person can do about it, when there is something: the CLI prints the command
+        /// that does it, and the desktop offers the control it already has. Core never writes a
+        /// command into the message itself, because both frontends show the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fix: Option<Fix>,
     },
     /// LOOT would move these plugins to reach the order it recommends (MASTER_SPEC §31.6). A
     /// warning: the check never reorders anything itself.
@@ -252,6 +257,18 @@ pub enum Finding {
 
 fn default_true() -> bool {
     true
+}
+
+/// What a person can do about a finding, in a form each frontend renders its own way: the CLI
+/// prints the command that does it, the desktop offers the control it already has. It is typed
+/// rather than written into the message so neither frontend shows the other's way of saying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fix {
+    /// Show the plugin pairs that conflict.
+    ShowConflicts,
+    /// Download the masterlist the load order is checked against.
+    DownloadMasterlist,
 }
 
 /// Why a master does not come before its plugin.
@@ -1820,6 +1837,7 @@ pub fn overlap_findings(
                     message: format!("Warning: overlaps could not be checked: {error}"),
                     items: Vec::new(),
                     refuses: false,
+                    fix: None,
                 });
                 continue;
             }
@@ -1838,6 +1856,7 @@ pub fn overlap_findings(
                     vec![note.plugin.clone()]
                 },
                 refuses: false,
+                fix: None,
             });
         }
         if report.pairs.is_empty() {
@@ -1858,6 +1877,7 @@ pub fn overlap_findings(
             ),
             items: Vec::new(),
             refuses: false,
+            fix: Some(Fix::ShowConflicts),
         });
         let Some(manifest) = &previous else {
             continue;
@@ -1892,6 +1912,7 @@ pub fn overlap_findings(
                     ),
                     items: vec![pair.winner.clone(), pair.loser.clone()],
                     refuses: false,
+                    fix: None,
                 });
             }
         }
@@ -2016,6 +2037,7 @@ fn could_not_check(message: String) -> Finding {
         message: format!("Warning: {message}"),
         items: Vec::new(),
         refuses: false,
+        fix: None,
     }
 }
 
@@ -2034,6 +2056,7 @@ fn no_masterlist_finding(ctx: &Ctx) -> Finding {
         message,
         items: Vec::new(),
         refuses: false,
+        fix: Some(Fix::DownloadMasterlist),
     }
 }
 
@@ -2103,6 +2126,7 @@ fn note_finding(level: NoteLevel, note: &SorterNote) -> Finding {
             vec![note.item.clone()]
         },
         refuses: false,
+        fix: None,
     }
 }
 
@@ -2454,6 +2478,7 @@ pub fn apply_reply(
             message: finding.message.clone(),
             items: finding.items.clone(),
             refuses: finding.refuses,
+            fix: None,
         })
         .collect();
     out.extend(script_findings(entries, &reply.rules, list));

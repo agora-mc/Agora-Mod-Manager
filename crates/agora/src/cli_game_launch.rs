@@ -5,10 +5,12 @@ use crate::cli_crash;
 use crate::cli_game_catalog::{print_base_problems, print_runtime_findings};
 use crate::cli_game_instances::{diagnostic_lines, parse_deployment_arg};
 use crate::cli_game_plugins::{
-    launch_refusal_hint, print_load_order_findings, print_plugin_sync_changes, sort_hint,
+    finding_hints, launch_refusal_hint, print_load_order_findings, print_plugin_sync_changes,
+    sort_hint,
 };
 use crate::cli_game_tools::ask_yes_no;
 use crate::cli_game_user_files::report_user_files_restore;
+use crate::cli_way_out;
 
 pub(crate) fn run_wrap_command(
     ctx: &agora_core::ctx::Ctx,
@@ -123,7 +125,7 @@ pub(crate) fn run_instance_launch_command(
         use agora_core::game_wrap::{self, LaunchPlatform};
         let warning = match game_wrap::launch_plugin_warning(ctx, &instance_id) {
             Ok(warning) => warning,
-            Err(error) => std::process::exit(report_handoff_error(&error, json)?),
+            Err(error) => std::process::exit(report_handoff_error(&error, &instance_id, json)?),
         };
         match game_wrap::arm_launcher_launch(
             ctx,
@@ -155,7 +157,7 @@ pub(crate) fn run_instance_launch_command(
                 }
                 return Ok(());
             }
-            Err(error) => std::process::exit(report_handoff_error(&error, json)?),
+            Err(error) => std::process::exit(report_handoff_error(&error, &instance_id, json)?),
         }
     }
     if let Some(code) = cli_platform_launch(
@@ -626,6 +628,10 @@ pub(crate) fn run_instance_launch_command(
                     eprintln!("{}", serde_json::to_string_pretty(&out)?);
                 } else {
                     eprintln!("Launch failed: {e}");
+                    // Core says what happened; the command that rebuilds a missing layer is here.
+                    if let Some(line) = cli_way_out::instance_way_out(&instance_id, &e) {
+                        eprintln!("{line}");
+                    }
                 }
                 std::process::exit(1);
             }
@@ -692,6 +698,9 @@ pub(crate) fn run_instance_launch_command(
             );
             print_load_order_findings(&prepared.load_order_findings);
             if let Some(hint) = sort_hint(&instance_id, &prepared.load_order_findings) {
+                eprintln!("{hint}");
+            }
+            for hint in finding_hints(&instance_id, &prepared.load_order_findings) {
                 eprintln!("{hint}");
             }
         }
@@ -1287,10 +1296,18 @@ fn refuse_another_instance_running(
 
 fn report_handoff_error(
     error: &agora_core::game_wrap::WrapError,
+    instance_id: &str,
     json: bool,
 ) -> anyhow::Result<i32> {
     let code = error.code();
     let exit_code = code.map_or(1, agora_core::error_code::ErrorCode::exit_code);
+    // Core says what happened; the command, its flags and the instance are this frontend's.
+    let way_out = match error {
+        agora_core::game_wrap::WrapError::SandboxedSteam(_) => {
+            Some(cli_way_out::steam_sandbox(instance_id))
+        }
+        _ => code.and_then(|code| cli_way_out::for_code(code, instance_id)),
+    };
     if json {
         let mut out = serde_json::json!({
             "status": "error",
@@ -1300,11 +1317,19 @@ fn report_handoff_error(
         if let Some(code) = code {
             out["code"] = serde_json::json!(code.as_str());
         }
+        if let Some(way_out) = &way_out {
+            out["nextStep"] = serde_json::json!(way_out);
+        }
         eprintln!("{}", serde_json::to_string_pretty(&out)?);
     } else if let Some(code) = code {
         eprintln!("{}: {error}", code.as_str());
     } else {
         eprintln!("Error: {error}");
+    }
+    if !json {
+        if let Some(way_out) = way_out {
+            eprintln!("{way_out}");
+        }
     }
     Ok(exit_code)
 }
@@ -1332,7 +1357,7 @@ fn cli_platform_launch(
     )) {
         Ok(Some(status)) => status,
         Ok(None) => return Ok(None),
-        Err(error) => return Ok(Some(report_handoff_error(&error, json)?)),
+        Err(error) => return Ok(Some(report_handoff_error(&error, instance_id, json)?)),
     };
 
     if let Some(warning) = status.handoff_warning() {
@@ -1582,6 +1607,9 @@ mod tests {
     #[test]
     fn a_sandbox_refusal_uses_the_decision_exit_code() {
         let refusal = agora_core::game_wrap::WrapError::SandboxedSteam("Steam is sandboxed".into());
-        assert_eq!(super::report_handoff_error(&refusal, true).unwrap(), 71);
+        assert_eq!(
+            super::report_handoff_error(&refusal, "skyrim", true).unwrap(),
+            71
+        );
     }
 }

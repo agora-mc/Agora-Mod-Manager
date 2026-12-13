@@ -132,6 +132,12 @@ pub enum ToolError {
     SessionRunning(String),
     #[error("{message}")]
     BusyPrefix { message: String },
+    /// A tool that works on the real install was started and Agora could not record or watch it to
+    /// its end, so the copy stays in place of the game's folder. Typed rather than plain text so a
+    /// frontend can name its own way out: the CLI has `agora games tools-swap restore`, the desktop
+    /// has the instance's Tools tab. Core says only what happened.
+    #[error("{message}")]
+    SwapKept { message: String },
     /// The virtual file system could not start, so nothing ran (MASTER_SPEC §26.9). `next` is the tier
     /// the run can be captured by instead: `Links` for a tool that uses its own folder, `Swap` for one
     /// that works on the real install. Nothing switches to it without the user's answer. The refusal is
@@ -4319,13 +4325,14 @@ fn run_by_swap(
         // recovery needs a hand.
         Err(LaunchError::ProcessCapture(detail)) => {
             let _ = watch.finish();
-            return Err(ToolError::Other(format!(
-                "the tool was started, but Agora could not record its process ({detail}), so it \
-                 may still be running. The swap was kept: the copy stays in place of the game's \
-                 folder and the swap journal says a tool was spawning. Once no tool is running, \
-                 the instance's Tools tab can put the original folder back, and it says what to \
-                 check by hand."
-            )));
+            return Err(ToolError::SwapKept {
+                message: format!(
+                    "the tool was started, but Agora could not record its process ({detail}), so \
+                     it may still be running. The swap was kept: the copy stays in place of the \
+                     game's folder and the swap journal says a tool was spawning, so putting the \
+                     original folder back needs a person to decide."
+                ),
+            });
         }
         Err(e) => {
             let _ = watch.finish();
@@ -4381,12 +4388,13 @@ fn run_by_swap(
     // positive evidence that the whole run ended: the tool's job (or process group) is empty.
     if let Err(why) = wait_for_job(&launched, group, cancel) {
         let _ = watch.finish();
-        return Err(ToolError::Other(format!(
-            "the tool's own process has exited, but Agora cannot tell whether everything it \
-             started has ({why}). The swap was kept, so the copy is still in place of the game's \
-             folder. Once no tool is running, the instance's Tools tab can put the original \
-             folder back."
-        )));
+        return Err(ToolError::SwapKept {
+            message: format!(
+                "the tool's own process has exited, but Agora cannot tell whether everything it \
+                 started has ({why}). The swap was kept, so the copy is still in place of the \
+                 game's folder."
+            ),
+        });
     }
     let installed = watch.finish();
 

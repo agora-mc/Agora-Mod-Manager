@@ -2,8 +2,9 @@ use clap::Subcommand;
 
 use crate::cli_game_catalog::runtime_finding_lines;
 use crate::cli_game_launch::kept_removed_note;
-use crate::cli_game_plugins::{print_plugin_sync, sort_hint};
+use crate::cli_game_plugins::{finding_hints, print_plugin_sync, sort_hint};
 use crate::cli_game_tools::ini_fail;
+use crate::cli_way_out;
 use crate::{
     cli_game_instance_content, cli_game_launch, cli_game_plugins, cli_game_tools, cli_games_parity,
 };
@@ -776,6 +777,10 @@ pub(crate) fn run_game_instance_command(
                         eprintln!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
                         eprintln!("Error: {e}");
+                        // Core says what happened; the command that rebuilds a missing layer is here.
+                        if let Some(line) = cli_way_out::deploy_missing_output(&instance_id, &e) {
+                            eprintln!("{line}");
+                        }
                     }
                     std::process::exit(1);
                 }
@@ -938,10 +943,23 @@ pub(crate) fn run_game_instance_command(
                         if let Some(hint) = sort_hint(&instance_id, &load_order) {
                             println!("{hint}");
                         }
+                        for hint in finding_hints(&instance_id, &load_order) {
+                            println!("{hint}");
+                        }
                     }
                 }
                 for finding in &generated {
                     println!("- {}", finding.message);
+                }
+                // A tool's output that is out of date or was imported names the command that
+                // rebuilds it: core's finding says what is wrong, the CLI says how to fix it.
+                for finding in &generated {
+                    if finding.status != agora_core::game_tools::OutputStatus::Conflict {
+                        println!(
+                            "{}",
+                            cli_way_out::rebuild_tool_output(&instance_id, &finding.tool)
+                        );
+                    }
                 }
             }
             if !json {

@@ -2039,6 +2039,7 @@ fn refuse_load_order_refuses_only_the_refusing_kinds() {
             message: "'B.esp' has a header that cannot be read: bad".into(),
             items: vec!["B.esp".into()],
             refuses: false,
+            fix: None,
         },
     ];
     assert_eq!(
@@ -2071,6 +2072,7 @@ fn refuse_load_order_refuses_only_the_refusing_kinds() {
         message: "255 full plugins are active; the game loads at most 254".into(),
         items: Vec::new(),
         refuses: true,
+        fix: None,
     }];
     assert!(refuse_load_order(full, false).is_err());
 }
@@ -2994,6 +2996,7 @@ fn the_check_reports_conflicts_and_warns_only_about_a_pair_new_since_the_last_la
                 .to_string(),
             items: vec!["C.esp".into(), "B.esp".into()],
             refuses: false,
+            fix: None,
         }
     );
 }

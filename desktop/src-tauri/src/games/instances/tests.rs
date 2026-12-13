@@ -468,6 +468,7 @@ fn only_refusing_plugin_findings_block() {
         message: "'c.esp' has a header that cannot be read: truncated".into(),
         items: vec!["c.esp".into()],
         refuses: false,
+        fix: None,
     });
     assert!(
         !unreadable.blocks,

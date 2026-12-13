@@ -6703,7 +6703,8 @@ fn loot_says_how_to_get_a_masterlist_and_what_blocks_it() {
     let id = fixture.instance_id.clone();
 
     // No masterlist is saved, and plugin downloads ship off, so the check says how to get one
-    // and names the setting that turns the download back on.
+    // and names what turns the download back on. Core names no command, because the desktop app
+    // shows the same wording; the CLI adds the command it can run.
     let check = run_agora(
         &fixture.data_dir,
         &["games", "instance", "plugins", "check", &id],
@@ -6716,6 +6717,12 @@ fn loot_says_how_to_get_a_masterlist_and_what_blocks_it() {
     assert!(
         stdout.contains("Let plugins reach the network in Settings"),
         "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "Run 'agora games instance plugins masterlist {id}' to download one."
+        )),
+        "the CLI names the command that downloads a masterlist: {stdout}"
     );
 }
 

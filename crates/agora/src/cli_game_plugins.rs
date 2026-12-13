@@ -346,6 +346,42 @@ pub(crate) fn sort_hint(
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// The one command that acts on each of these findings, for this instance.
+///
+/// Core's findings say what is wrong and name no command, because the desktop shows the same
+/// words; the CLI is where a command belongs. Which command comes from the finding's own shape —
+/// a sorter's moves, or the `Fix` a list-level finding carries — never from its text.
+pub(crate) fn finding_hints(
+    instance_id: &str,
+    findings: &[agora_core::game_load_order::Finding],
+) -> Vec<String> {
+    use agora_core::game_load_order::{Finding, Fix};
+    let mut lines: Vec<String> = Vec::new();
+    for finding in findings {
+        let line = match finding {
+            Finding::SorterMoves { moves, .. } if !moves.is_empty() => {
+                format!("Run 'agora games instance plugins sort {instance_id}' to apply them.")
+            }
+            Finding::ListLevel {
+                fix: Some(Fix::ShowConflicts),
+                ..
+            } => format!("Run 'agora games instance plugins conflicts {instance_id}' to see them."),
+            Finding::ListLevel {
+                fix: Some(Fix::DownloadMasterlist),
+                ..
+            } => format!(
+                "Run 'agora games instance plugins masterlist {instance_id}' to download one."
+            ),
+            _ => continue,
+        };
+        // One line per command, however many findings ask for it.
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 /// What to do about a launch the plugin load order refuses. An inactive master is enabled;
 /// only a master that is merely out of order is sorted.
 pub(crate) fn launch_refusal_hint(
@@ -723,6 +759,9 @@ pub(crate) fn plugins_load_order_command(
                             }
                         }
                         if let Some(hint) = sort_hint(&instance_id, &findings) {
+                            println!("{hint}");
+                        }
+                        for hint in finding_hints(&instance_id, &findings) {
                             println!("{hint}");
                         }
                     }
@@ -1165,7 +1204,80 @@ pub(crate) fn print_plugin_sync_changes(report: &agora_core::game_plugins::Plugi
 
 #[cfg(test)]
 mod tests {
-    use super::{launch_refusal_hint, overlap_patch_line, overlap_plugin_lines, sorter_move_lines};
+    use super::{
+        finding_hints, launch_refusal_hint, overlap_patch_line, overlap_plugin_lines,
+        sorter_move_lines,
+    };
+
+    /// Every finding that has a command gets its own line, once, with this instance in it. Core's
+    /// findings name no command because the desktop shows the same words (b68f2ef8).
+    #[test]
+    fn each_finding_with_a_command_names_it_once() {
+        use agora_core::game_load_order::{Finding, Fix, SortMove};
+        let findings = vec![
+            Finding::SorterMoves {
+                list: "plugins".into(),
+                instance: "skyrim".into(),
+                moves: vec![SortMove {
+                    plugin: "Patch.esp".into(),
+                    from: 3,
+                    to: 1,
+                }],
+            },
+            Finding::ListLevel {
+                message: "Info: 2 conflicts between 1 pair of plugins.".into(),
+                items: Vec::new(),
+                refuses: false,
+                fix: Some(Fix::ShowConflicts),
+            },
+            Finding::ListLevel {
+                message: "Info: No LOOT masterlist is saved yet.".into(),
+                items: Vec::new(),
+                refuses: false,
+                fix: Some(Fix::DownloadMasterlist),
+            },
+            // A second finding asking for the same command adds no second line.
+            Finding::ListLevel {
+                message: "Info: No LOOT masterlist is saved yet.".into(),
+                items: Vec::new(),
+                refuses: false,
+                fix: Some(Fix::DownloadMasterlist),
+            },
+            // A finding with nothing to do gets no line.
+            Finding::ListLevel {
+                message: "Warning: overlaps could not be checked.".into(),
+                items: Vec::new(),
+                refuses: false,
+                fix: None,
+            },
+        ];
+        let hints = finding_hints("skyrim", &findings);
+        assert_eq!(
+            hints,
+            vec![
+                "Run 'agora games instance plugins sort skyrim' to apply them.".to_string(),
+                "Run 'agora games instance plugins conflicts skyrim' to see them.".to_string(),
+                "Run 'agora games instance plugins masterlist skyrim' to download one.".to_string(),
+            ]
+        );
+    }
+
+    /// A refusal the desktop shows too carries no command inside it.
+    #[test]
+    fn a_finding_message_names_no_command() {
+        use agora_core::game_load_order::{Finding, Fix};
+        let conflicts = Finding::ListLevel {
+            message: "Info: 2 conflicts between 1 pair of plugins.".into(),
+            items: Vec::new(),
+            refuses: false,
+            fix: Some(Fix::ShowConflicts),
+        };
+        assert!(
+            !conflicts.message().contains("agora "),
+            "{}",
+            conflicts.message()
+        );
+    }
 
     #[test]
     fn an_inactive_master_hint_names_the_plugin_and_the_enable_command() {

@@ -37,6 +37,7 @@ mod cli_official;
 mod cli_plugins;
 mod cli_tools;
 mod cli_updates;
+mod cli_way_out;
 mod cli_worlds;
 
 /// The guide `agora skill` prints for an AI agent driving this CLI.
