@@ -397,7 +397,7 @@ fn deleting_an_instance_with_an_unreadable_base_record_needs_the_force_answer() 
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::len),
-        Some(8),
+        Some(16),
         "the folder is named with the short form of the id"
     );
     std::fs::create_dir_all(deployment.join("game")).unwrap();

@@ -1878,7 +1878,15 @@ fn runtime_check(
         None
     } else {
         crate::game_deploy::game_folder(ctx, id)?.and_then(|folder| {
-            crate::deployed_paths::over_long_paths(&folder, paths.iter().map(String::as_str))
+            crate::deployed_paths::over_long_paths(&folder, paths.iter().map(String::as_str)).map(
+                |mut finding| {
+                    // A folder a launch could not rename is what makes these paths long, and the
+                    // page says so too rather than sending the player to move the data root.
+                    finding.folder_kept_its_old_name =
+                        crate::game_deploy::folder_kept_its_old_name(&folder, id);
+                    finding
+                },
+            )
         })
     };
     Ok(RuntimeCheck {
@@ -2549,7 +2557,7 @@ fn prepare_deployed(
         definition,
         rung.mode,
         options.redirects,
-        |plan| {
+        |plan, kept_old_name| {
             let visible = crate::game_deploy::visible_paths_of(ctx, id, plan, options.redirects)?;
             let mut runtime = crate::game_launch::runtime_findings(
                 definition,
@@ -2579,6 +2587,11 @@ fn prepare_deployed(
                     )
                 })
             };
+            // A folder that could not be renamed is why these paths are long, so the message the
+            // player sees (and the crash answer after a failed run) says to free the folder.
+            if let Some(finding) = over_long.as_mut() {
+                finding.folder_kept_its_old_name = kept_old_name;
+            }
             crate::deployed_paths::write_record(&instance_dir, over_long.as_ref()).map_err(
                 |error| {
                     InstanceError::Other(format!(
@@ -2642,6 +2655,11 @@ fn prepare_deployed(
     // other launch warnings. The finding is an error, which is what the check told the player.
     if let Some(finding) = &over_long {
         diagnostics.push(finding.diagnostic());
+    }
+    // What the deploy had to say about the folder itself (an old name it kept, an older copy it
+    // left alone) belongs in the launch result too, not only where a deploy was asked for.
+    if let Some(note) = outcome.note_diagnostic() {
+        diagnostics.push(note);
     }
     let requirements = crate::catalog_install::requirement_findings(ctx, id, definition);
 

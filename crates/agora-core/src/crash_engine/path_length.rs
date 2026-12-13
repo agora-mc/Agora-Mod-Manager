@@ -35,6 +35,10 @@ pub fn fact(evidence: &OverLongPaths) -> Fact {
         "longest_length".to_string(),
         AttrValue::Scalar(Scalar::Number(evidence.longest_length as f64)),
     );
+    attrs.insert(
+        "folder_kept_its_old_name".to_string(),
+        AttrValue::Scalar(Scalar::Bool(evidence.folder_kept_its_old_name)),
+    );
     Fact {
         kind: FACT_KIND.to_string(),
         attrs,
@@ -66,6 +70,10 @@ pub fn finding(engine_facts: &[Fact]) -> Option<Finding> {
         files_over,
         longest,
         longest_length,
+        folder_kept_its_old_name: matches!(
+            fact.attrs.get("folder_kept_its_old_name"),
+            Some(AttrValue::Scalar(Scalar::Bool(true)))
+        ),
     };
     let mut headline = LocalText::new();
     headline.insert("en".to_string(), headline_text(&evidence));
@@ -100,11 +108,11 @@ fn headline_text(evidence: &OverLongPaths) -> String {
     };
     format!(
         "This game cannot open a file whose full path is longer than {} characters, and {subject} \
-         past that: the longest is '{}' at {} characters. Moving Agora's data folder somewhere \
-         shorter, such as a folder directly on a drive, and deploying again is the fix.",
+         past that: the longest is '{}' at {} characters. {}",
         crate::deployed_paths::MAX_FILE_PATH,
         evidence.longest,
-        evidence.longest_length
+        evidence.longest_length,
+        evidence.advice()
     )
 }
 
@@ -129,6 +137,7 @@ mod tests {
             files_over: count,
             longest: longest.to_string(),
             longest_length: length,
+            folder_kept_its_old_name: false,
         }
     }
 
@@ -154,6 +163,19 @@ mod tests {
     fn a_clean_check_and_no_check_name_nothing() {
         assert!(finding(&[]).is_none());
         assert!(finding(&[fact(&over(0, "", 0))]).is_none());
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_renamed_makes_the_headline_about_freeing_it() {
+        let mut evidence = over(2, "C:/deep/meshes/one.nif", 262);
+        evidence.folder_kept_its_old_name = true;
+        let finding = finding(&[fact(&evidence)]).expect("a finding");
+        let headline = finding.headline.get("en").expect("English");
+        assert!(
+            headline.contains("Close anything using the game's folder"),
+            "{headline}"
+        );
+        assert!(!headline.contains("data folder"), "{headline}");
     }
 
     #[test]

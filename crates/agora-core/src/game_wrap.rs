@@ -1938,7 +1938,7 @@ fn run_step_down(
         definition,
         mode,
         request.redirects,
-        |_| Ok(()),
+        |_, _| Ok(()),
     );
     let (outcome, _) = match outcome? {
         Ok(deployed) => deployed,

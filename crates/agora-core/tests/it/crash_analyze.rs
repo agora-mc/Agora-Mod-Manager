@@ -239,6 +239,7 @@ fn a_launch_check_that_found_long_paths_leads_the_crash_answer() {
         files_over: 808,
         longest: "D:/Agora/bases/deployments/4f9c2a1b/game/Data/meshes/one.nif".to_string(),
         longest_length: 291,
+        folder_kept_its_old_name: false,
     };
     let fact = agora_core::crash_engine::path_length::fact(&over);
     let output = agora_core::crash_engine::analyze_with_facts(

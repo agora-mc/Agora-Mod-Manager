@@ -396,7 +396,7 @@ mod linux_impl {
                     definition,
                     DeployMode::Virtual,
                     request.redirects,
-                    |_| Ok(()),
+                    |_, _| Ok(()),
                 )??
                 .0
             }

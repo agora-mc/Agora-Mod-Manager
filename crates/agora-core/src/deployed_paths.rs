@@ -6,13 +6,15 @@
 //! characters of instance id.
 //!
 //! The deployment folder's name is now short ([`crate::game_deploy::deployment_leaf`]), which takes
-//! up to 39 characters off every deployed path. That is not always enough: the data folder can be
+//! up to 31 characters off every deployed path. That is not always enough: the data folder can be
 //! deep, and the game's own files are what they are. So a game that says it cannot address long
 //! paths ([`agora_game_api::GameDefinition::long_path_aware`] is false) is measured before it
 //! launches, and the measurement is a launch check the user may pass with "launch anyway".
 //!
 //! The result is also kept in the instance folder, so the crash answer after a failed run can say
-//! what the launch check found: a crash in `Data\Meshes` is length before it is mods.
+//! what the launch check found: a crash in `Data\Meshes` is length before it is mods. A folder a
+//! launch could not rename is named as the reason when it is, so the advice is to free the folder
+//! rather than to move a data folder that may already be as short as it can be.
 
 use std::path::{Path, PathBuf};
 
@@ -40,12 +42,17 @@ pub struct OverLongPaths {
     pub longest: String,
     /// How long that path is, in UTF-16 code units.
     pub longest_length: usize,
+    /// The deployment folder could not be renamed, so it kept its old, longer name and every path
+    /// here is that much longer than it would be. The repair is the folder, not the data root.
+    #[serde(default)]
+    pub folder_kept_its_old_name: bool,
 }
 
 impl OverLongPaths {
     /// What is wrong and what to do about it, in words a player reads. The path is named because
     /// it is the one thing that makes the problem obvious; the repair is Agora's own data folder,
-    /// which the player chooses.
+    /// which the player chooses. When the deployment folder could not be renamed, though, moving
+    /// the data folder would be the wrong advice: closing what holds the folder fixes the paths.
     pub fn message(&self) -> String {
         let files = if self.files_over == 1 {
             "1 deployed file has a path".to_string()
@@ -54,10 +61,24 @@ impl OverLongPaths {
         };
         format!(
             "{files} longer than this game can open ({MAX_FILE_PATH} characters). The longest is \
-             '{}' at {} characters. Move Agora's data folder somewhere shorter, such as a folder \
-             directly on a drive, and deploy again.",
-            self.longest, self.longest_length
+             '{}' at {} characters. {}",
+            self.longest,
+            self.longest_length,
+            self.advice()
         )
+    }
+
+    /// What to do about the paths being long, in one sentence. A folder that could not be renamed
+    /// is what makes them long, so it is what the player is told to free up.
+    pub fn advice(&self) -> &'static str {
+        if self.folder_kept_its_old_name {
+            "The game's folder could not be renamed to a shorter name, which is what makes these \
+             paths long. Close anything using the game's folder and launch again: Agora shortens \
+             it then."
+        } else {
+            "Move Agora's data folder somewhere shorter, such as a folder directly on a drive, \
+             then launch again."
+        }
     }
 
     /// The same finding as a launch check: an error, so the launch stops unless the player
@@ -67,11 +88,7 @@ impl OverLongPaths {
             code: DIAGNOSTIC_CODE.to_string(),
             message: self.message(),
             severity: agora_game_api::DiagnosticSeverity::Error,
-            repairs: vec![
-                "Move Agora's data folder to a shorter place, such as a folder directly on a \
-                 drive, then launch again."
-                    .to_string(),
-            ],
+            repairs: vec![self.advice().to_string()],
         }
     }
 }
@@ -101,6 +118,8 @@ pub fn over_long_paths<'a>(
         files_over,
         longest,
         longest_length,
+        // Whether the folder could be renamed is the deploy's to know, not a measurement's.
+        folder_kept_its_old_name: false,
     })
 }
 
@@ -113,6 +132,7 @@ pub fn write_record(instance_dir: &Path, finding: Option<&OverLongPaths>) -> std
         files_over: 0,
         longest: String::new(),
         longest_length: 0,
+        folder_kept_its_old_name: false,
     };
     let bytes = serde_json::to_vec_pretty(finding.unwrap_or(&clean))?;
     std::fs::write(path, bytes)
@@ -174,6 +194,26 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_could_not_be_renamed_changes_the_advice_to_freeing_it() {
+        let root = std::env::temp_dir().join("agora-deployed-paths");
+        let past = path_of_length(&root, MAX_FILE_PATH + 1);
+        let mut found = over_long_paths(&root, [past.as_str()]).expect("over the limit");
+        // The ordinary case: the data folder is what the player can shorten.
+        assert!(found.message().contains("Move Agora's data folder"));
+        assert!(found.diagnostic().repairs[0].contains("Move Agora's data folder"));
+        // A folder a launch could not rename is why these paths are long, and the data folder the
+        // player uses may be as short as it can be: free the folder instead.
+        found.folder_kept_its_old_name = true;
+        assert!(found
+            .message()
+            .contains("Close anything using the game's folder"));
+        assert!(!found.message().contains("Move Agora's data folder"));
+        assert!(found
+            .advice()
+            .contains("Close anything using the game's folder"));
+    }
+
+    #[test]
     fn a_record_of_a_clean_check_reads_as_none_and_of_a_bad_one_as_the_finding() {
         let dir = std::env::temp_dir().join(format!(
             "agora-deployed-path-record-{}",
@@ -187,6 +227,7 @@ mod tests {
             files_over: 3,
             longest: "C:/deep/one.nif".to_string(),
             longest_length: 262,
+            folder_kept_its_old_name: true,
         };
         write_record(&dir, Some(&finding)).expect("write");
         assert_eq!(read_record(&dir).expect("bad"), Some(finding));
