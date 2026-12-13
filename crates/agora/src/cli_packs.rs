@@ -104,13 +104,15 @@ pub(crate) enum LockfileCmd {
         #[arg(long = "out", short = 'o', help = "Write path (default: stdout)")]
         out: Option<PathBuf>,
     },
-    /// Import a lockfile and restore the instance to match.
+    /// Restore an instance so it matches a lockfile: install, replace and remove
+    /// files until the instance is what the lockfile describes.
     Import {
         /// Path to the lockfile JSON.
         path: PathBuf,
-        /// Target instance ID.
+        /// Instance to restore.
         instance: String,
-        #[arg(long, help = "Skip health scan after import")]
+        /// Restore without the health check that normally runs afterwards.
+        #[arg(long)]
         skip_health_scan: bool,
     },
 }
@@ -1199,9 +1201,10 @@ pub(crate) async fn run_export(
     Ok(())
 }
 
-pub(crate) fn run_lockfile_command(
+pub(crate) async fn run_lockfile_command(
     action: LockfileCmd,
     data_dir: &Path,
+    ctx: &Ctx,
     output_fmt: OutputFormat,
 ) -> anyhow::Result<()> {
     let json = output_fmt.is_json_output();
@@ -1319,7 +1322,7 @@ pub(crate) fn run_lockfile_command(
         LockfileCmd::Import {
             path,
             instance,
-            skip_health_scan: _,
+            skip_health_scan,
         } => {
             let instance_dir = agora_core::paths::instance_dir(data_dir, &instance)?;
             if !instance_dir.exists() {
@@ -1331,50 +1334,119 @@ pub(crate) fn run_lockfile_command(
                 agora_game_minecraft::lockfile::InstanceLockfile::parse_and_validate(&json_text)
                     .map_err(|e| anyhow::anyhow!("Invalid lockfile: {e}"))?;
 
-            // Build a lockfile from the current instance to detect drift.
-            let _current = agora_game_minecraft::lockfile::build_from_instance(&instance_dir)
-                .map_err(|e| anyhow::anyhow!("Cannot read current instance: {e}"))?;
+            // The same transaction the desktop runs: one recovery snapshot, one
+            // verified install, then the lockfile's metadata and health gate.
+            let report = agora_game_minecraft::lockfile_service::restore_instance(
+                ctx,
+                &instance,
+                &lockfile,
+                &crate::cli_mods::SilentReporter,
+                Some(ctx.paths.registry_db().as_path()),
+                agora_game_minecraft::install_pipeline::RequestSource::CLI,
+                skip_health_scan,
+            )
+            .await?;
 
-            // Compute the drift between the lockfile and current instance
-            let mut live_files: std::collections::BTreeMap<String, String> =
-                std::collections::BTreeMap::new();
-            let content_dirs = ["mods", "resourcepacks", "shaderpacks", "datapacks", "saves"];
-            for dir_name in &content_dirs {
-                let dir = instance_dir.join(dir_name);
-                if !dir.is_dir() {
-                    continue;
+            let failure = match &report.outcome {
+                agora_game_minecraft::install_pipeline::InstallOutcome::Success { .. } => None,
+                agora_game_minecraft::install_pipeline::InstallOutcome::HealthRollback {
+                    health_report,
+                    snapshot_id,
+                    ..
+                } => Some(format!(
+                    "The restored instance has {} health problem(s) and was put back as it was. Recovery snapshot {} is still there.",
+                    health_report.blockers.len(),
+                    snapshot_id
+                )),
+                agora_game_minecraft::install_pipeline::InstallOutcome::Cancelled { phase, .. } => {
+                    Some(format!("The restore was cancelled during {phase}."))
                 }
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() {
-                            if let Ok(data) = std::fs::read(&path) {
-                                let sha256 = agora_core::download::sha256_hex(&data);
-                                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                                    live_files.insert(format!("{dir_name}/{name}"), sha256);
-                                }
-                            }
-                        }
-                    }
+                agora_game_minecraft::install_pipeline::InstallOutcome::Failed {
+                    error,
+                    rollback_performed,
+                    ..
+                } => Some(if *rollback_performed {
+                    format!("The restore failed and was undone: {error}")
+                } else {
+                    format!("The restore failed: {error}")
+                }),
+            };
+            let snapshot_id = match &report.outcome {
+                agora_game_minecraft::install_pipeline::InstallOutcome::Success {
+                    snapshot_id,
+                    ..
+                } => Some(snapshot_id.as_str()),
+                _ => None,
+            };
+
+            if json {
+                let value = serde_json::json!({
+                    "status": if failure.is_some() {
+                        "failed"
+                    } else if report.already_in_sync {
+                        "in_sync"
+                    } else {
+                        "restored"
+                    },
+                    "instance": instance,
+                    "alreadyInSync": report.already_in_sync,
+                    "installed": report.installed,
+                    "removed": report.removed,
+                    "disabled": report.disabled,
+                    "snapshotId": snapshot_id,
+                    "outcome": report.outcome,
+                    "error": failure,
+                });
+                if let Some(reason) = &failure {
+                    eprintln!("{}", serde_json::to_string_pretty(&value)?);
+                    anyhow::bail!("{}", reason);
                 }
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
             }
 
-            let drift = agora_game_minecraft::lockfile::detect_drift(&lockfile, &live_files, None);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&drift)?);
-            } else {
-                if drift.status == agora_game_minecraft::lockfile::DriftStatus::InSync {
-                    println!("Instance is already in sync with lockfile");
-                } else {
-                    println!("Drift detected ({} differences):", drift.differences.len());
-                    for diff in &drift.differences {
-                        println!("  [{:?}] {}", diff.kind, diff.path);
-                    }
-                }
+            if let Some(reason) = failure {
+                anyhow::bail!("{}", reason);
+            }
+            if report.already_in_sync {
+                println!(
+                    "Instance '{}' already matches the lockfile; no files were changed.",
+                    instance
+                );
+                return Ok(());
+            }
+            println!("Restored instance '{}' to match the lockfile.", instance);
+            print_lockfile_changes(&report);
+            if let Some(snapshot_id) = snapshot_id {
+                println!(
+                    "  Recovery snapshot: {snapshot_id} (undo with `agora snapshots restore {instance} {snapshot_id}`)"
+                );
             }
         }
     }
     Ok(())
+}
+
+/// Say what a restore changed, one file per line, grouped by what happened to
+/// it. Only the groups that have something in them are printed.
+fn print_lockfile_changes(report: &agora_game_minecraft::lockfile_service::LockfileRestoreReport) {
+    for (heading, files) in [
+        ("Installed", &report.installed),
+        ("Removed", &report.removed),
+        ("Kept switched off", &report.disabled),
+    ] {
+        if files.is_empty() {
+            continue;
+        }
+        println!(
+            "  {heading}: {} file{}",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        );
+        for file in files {
+            println!("    {file}");
+        }
+    }
 }
 
 #[cfg(test)]

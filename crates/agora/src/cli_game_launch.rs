@@ -5,10 +5,12 @@ use crate::cli_crash;
 use crate::cli_game_catalog::{print_base_problems, print_runtime_findings};
 use crate::cli_game_instances::{diagnostic_lines, parse_deployment_arg};
 use crate::cli_game_plugins::{
-    launch_refusal_hint, print_load_order_findings, print_plugin_sync_changes, sort_hint,
+    finding_hints, launch_refusal_hint, print_load_order_findings, print_plugin_sync_changes,
+    sort_hint,
 };
 use crate::cli_game_tools::ask_yes_no;
 use crate::cli_game_user_files::report_user_files_restore;
+use crate::cli_way_out;
 
 pub(crate) fn run_wrap_command(
     ctx: &agora_core::ctx::Ctx,
@@ -123,7 +125,7 @@ pub(crate) fn run_instance_launch_command(
         use agora_core::game_wrap::{self, LaunchPlatform};
         let warning = match game_wrap::launch_plugin_warning(ctx, &instance_id) {
             Ok(warning) => warning,
-            Err(error) => std::process::exit(report_handoff_error(&error, json)?),
+            Err(error) => std::process::exit(report_handoff_error(&error, &instance_id, json)?),
         };
         match game_wrap::arm_launcher_launch(
             ctx,
@@ -155,7 +157,7 @@ pub(crate) fn run_instance_launch_command(
                 }
                 return Ok(());
             }
-            Err(error) => std::process::exit(report_handoff_error(&error, json)?),
+            Err(error) => std::process::exit(report_handoff_error(&error, &instance_id, json)?),
         }
     }
     if let Some(code) = cli_platform_launch(
@@ -322,6 +324,25 @@ pub(crate) fn run_instance_launch_command(
                     eprintln!(
                         "Run 'agora games instance check {instance_id}' to see this again, or pass --launch-anyway to start the game anyway."
                     );
+                }
+                std::process::exit(1);
+            }
+            Err(agora_core::game_instance::InstanceError::LaunchError(
+                agora_core::game_launch::LaunchError::PathsTooLong { finding },
+            )) => {
+                if json {
+                    let out = serde_json::json!({
+                        "status": "error",
+                        "error": "paths_too_long",
+                        "instance_id": instance_id,
+                        "filesOver": finding.files_over,
+                        "longest": finding.longest,
+                        "exitCode": 1,
+                    });
+                    eprintln!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    eprintln!("{}", finding.message());
+                    eprintln!("Pass --launch-anyway to start the game anyway.");
                 }
                 std::process::exit(1);
             }
@@ -520,7 +541,7 @@ pub(crate) fn run_instance_launch_command(
         let admission =
             agora_core::instance_runtime::lock_game_activity(ctx, &game_def.id, "launch")?;
         refuse_another_instance_running(ctx, &instance_id, alongside, json)?;
-        let swapped = match agora_core::game_user_files::swap_in(
+        let (swapped, watcher_notice) = match agora_core::game_user_files::swap_in_for_launch(
             ctx,
             &instance_id,
             game_def,
@@ -551,13 +572,14 @@ pub(crate) fn run_instance_launch_command(
             .map(|v| (v.log.clone(), agora_core::game_launch::log_len(&v.log)));
         // With `--fall-back` the launch may step down from the virtual file system,
         // which replaces `prepared` with the one that actually ran.
-        let (mut launched, prepared) = match agora_core::game_instance::spawn_prepared(
+        let (mut launched, mut prepared) = match agora_core::game_instance::spawn_prepared(
             ctx,
             &instance_id,
             game_def,
             prepared,
             launch_options.clone(),
             &agora_core::game_launch::SystemLauncher,
+            (swapped.swapped_files > 0).then_some((&store, swapped.launch_id.as_str())),
         ) {
             Ok(l) => l,
             Err(
@@ -626,10 +648,15 @@ pub(crate) fn run_instance_launch_command(
                     eprintln!("{}", serde_json::to_string_pretty(&out)?);
                 } else {
                     eprintln!("Launch failed: {e}");
+                    // Core says what happened; the command that rebuilds a missing layer is here.
+                    if let Some(line) = cli_way_out::instance_way_out(&instance_id, &e) {
+                        eprintln!("{line}");
+                    }
                 }
                 std::process::exit(1);
             }
         };
+        prepared.add_notice(watcher_notice);
         // Only a session that really ran under the VFS has anything in its log.
         let vfs_log_before = vfs_log_before.filter(|_| prepared.vfs.is_some());
         if !json {
@@ -644,16 +671,9 @@ pub(crate) fn run_instance_launch_command(
             }
         }
 
-        let _ = agora_core::game_user_files::record_process(
-            ctx,
-            &record.game,
-            &store,
-            launched.identity.clone(),
-        );
-
         let _ = agora_core::game_instance::record_launch(ctx, &instance_id);
-        // What this launch ran with. Without `--wait` nothing watches the game to
-        // its end, so the session stays open and is closed as unknown later.
+        // What this launch ran with. The detached watcher only puts back the
+        // user files. Without `--wait` the ledger closes the session as unknown later.
         let session_id = agora_core::session_ledger::record_launch(
             ctx,
             &instance_id,
@@ -692,6 +712,9 @@ pub(crate) fn run_instance_launch_command(
             );
             print_load_order_findings(&prepared.load_order_findings);
             if let Some(hint) = sort_hint(&instance_id, &prepared.load_order_findings) {
+                eprintln!("{hint}");
+            }
+            for hint in finding_hints(&instance_id, &prepared.load_order_findings) {
                 eprintln!("{hint}");
             }
         }
@@ -1010,6 +1033,23 @@ pub(crate) fn run_pinned_base_launch_command(
             }
             std::process::exit(1);
         }
+        Err(agora_core::game_launch::LaunchError::PathsTooLong { finding }) => {
+            if json {
+                let out = serde_json::json!({
+                    "status": "error",
+                    "error": "paths_too_long",
+                    "base_id": base_id,
+                    "filesOver": finding.files_over,
+                    "longest": finding.longest,
+                    "exitCode": 1,
+                });
+                eprintln!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                eprintln!("{}", finding.message());
+                eprintln!("Pass --launch-anyway to start the game anyway.");
+            }
+            std::process::exit(1);
+        }
         Err(agora_core::game_launch::LaunchError::NoRecipe) => {
             if json {
                 let out = serde_json::json!({
@@ -1287,10 +1327,18 @@ fn refuse_another_instance_running(
 
 fn report_handoff_error(
     error: &agora_core::game_wrap::WrapError,
+    instance_id: &str,
     json: bool,
 ) -> anyhow::Result<i32> {
     let code = error.code();
     let exit_code = code.map_or(1, agora_core::error_code::ErrorCode::exit_code);
+    // Core says what happened; the command, its flags and the instance are this frontend's.
+    let way_out = match error {
+        agora_core::game_wrap::WrapError::SandboxedSteam(_) => {
+            Some(cli_way_out::steam_sandbox(instance_id))
+        }
+        _ => code.and_then(|code| cli_way_out::for_code(code, instance_id)),
+    };
     if json {
         let mut out = serde_json::json!({
             "status": "error",
@@ -1300,11 +1348,19 @@ fn report_handoff_error(
         if let Some(code) = code {
             out["code"] = serde_json::json!(code.as_str());
         }
+        if let Some(way_out) = &way_out {
+            out["nextStep"] = serde_json::json!(way_out);
+        }
         eprintln!("{}", serde_json::to_string_pretty(&out)?);
     } else if let Some(code) = code {
         eprintln!("{}: {error}", code.as_str());
     } else {
         eprintln!("Error: {error}");
+    }
+    if !json {
+        if let Some(way_out) = way_out {
+            eprintln!("{way_out}");
+        }
     }
     Ok(exit_code)
 }
@@ -1332,7 +1388,7 @@ fn cli_platform_launch(
     )) {
         Ok(Some(status)) => status,
         Ok(None) => return Ok(None),
-        Err(error) => return Ok(Some(report_handoff_error(&error, json)?)),
+        Err(error) => return Ok(Some(report_handoff_error(&error, instance_id, json)?)),
     };
 
     if let Some(warning) = status.handoff_warning() {
@@ -1582,6 +1638,9 @@ mod tests {
     #[test]
     fn a_sandbox_refusal_uses_the_decision_exit_code() {
         let refusal = agora_core::game_wrap::WrapError::SandboxedSteam("Steam is sandboxed".into());
-        assert_eq!(super::report_handoff_error(&refusal, true).unwrap(), 71);
+        assert_eq!(
+            super::report_handoff_error(&refusal, "skyrim", true).unwrap(),
+            71
+        );
     }
 }

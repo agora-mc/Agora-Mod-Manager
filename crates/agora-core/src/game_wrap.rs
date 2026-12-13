@@ -629,14 +629,16 @@ fn start_steam_launch(
 
 fn sandbox_refusal(sandbox: SandboxedSteam) -> WrapError {
     WrapError::SandboxedSteam(format!(
-        "Your mods won't load: this Steam is the {} version, which runs games in a sandbox Agora can't reach, so the game would start without your mods or SKSE. Install Steam from Valve's package (on Ubuntu: `sudo apt install steam-installer`), or launch through another launcher (see `agora games instance launch --via-launcher`). To start the game anyway without your mods, use --without-mods.",
+        "Your mods won't load: this Steam is the {} version, which runs games in a sandbox Agora \
+         can't reach, so the game would start without your mods or SKSE. Install Steam from \
+         Valve's package (on Ubuntu, the steam-installer package from apt, not the Snap).",
         sandbox.package()
     ))
 }
 
 fn unverified_steam(reason: &str) -> WrapError {
     WrapError::SandboxedSteam(format!(
-        "Agora could not verify whether Steam can load your mods: {reason}. Launch through another launcher (see `agora games instance launch --via-launcher`), or use --without-mods to start this game without your mods."
+        "Agora could not verify whether Steam can load your mods: {reason}. Start the game through another launcher that Agora can reach, or accept starting it without your mods."
     ))
 }
 
@@ -1938,7 +1940,7 @@ fn run_step_down(
         definition,
         mode,
         request.redirects,
-        |_| Ok(()),
+        |_, _| Ok(()),
     );
     let (outcome, _) = match outcome? {
         Ok(deployed) => deployed,
@@ -2823,6 +2825,7 @@ mod tests {
 
     fn loader_definition() -> GameDefinition {
         GameDefinition {
+            long_path_aware: false,
             snapshot: None,
             mo2_game_name: None,
             session: Default::default(),
@@ -3338,6 +3341,7 @@ exit 0
         report.chosen_because("one", &PendingRoute::Steam, "a pending launch from 1s ago");
 
         let outcome = crate::game_deploy::DeployOutcome::UpToDate {
+            note: None,
             plugins: Some(crate::game_plugins::PluginSyncReport {
                 added: Vec::new(),
                 removed: Vec::new(),

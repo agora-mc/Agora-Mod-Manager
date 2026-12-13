@@ -154,3 +154,183 @@ test('the clone dialog of an instance does not scroll sideways', async ({ page }
   await expect(clone.getByRole('heading', { name: /clone/i })).toBeVisible();
   expect(await horizontalOverflow(clone), 'the clone dialog').toEqual([]);
 });
+
+/*
+ * A 1280x800 window at the app's 150% text size is an 853x533 CSS viewport: that is the laptop the
+ * blind test ran on, and the size at which the Skyrim add-on's consent card hid its own Cancel.
+ * Every consent and confirmation surface has to fit there, with long content scrolling inside it.
+ *
+ * `--font-scale` already defaults to 1.5, so the text size here is the app's default; the wide
+ * Ubuntu font and classic scrollbars are the rest of that machine.
+ */
+const LAPTOP_AT_150_PERCENT = { width: 853, height: 533 };
+
+/** The Skyrim plugin "More games" offers, and the consent its install asks for. */
+const SKYRIM_ADD_ON = {
+  id: 'agora.skyrim',
+  name: 'Skyrim Special Edition',
+  description: 'Adds Skyrim Special Edition to Agora.',
+  gameIds: ['skyrim-se'],
+  version: '1.0.0',
+  previousVersion: null,
+  sizeBytes: 1024,
+  minAgoraVersion: '1.0.0',
+  state: 'notInstalled',
+  installedVersion: null,
+  canRollBack: false,
+  installedStatus: null,
+  problem: null,
+};
+
+/** What the add-on may do: the list that made the card tall as well as wide. */
+const SKYRIM_CONSENT = {
+  manifest: {
+    manifest: 1,
+    id: 'agora.skyrim',
+    name: 'Skyrim Special Edition',
+    version: '1.0.0',
+    description:
+      'Adds Skyrim Special Edition: its game definition, its load order, its save locations and the tools it runs before a launch.',
+    license: 'MIT',
+    network: { hosts: ['nexusmods.com', 'bethesda.net'] },
+    withoutCode: 'The load order sorter and the save converter would be unavailable.',
+  },
+  runsCode: true,
+  official: true,
+  requiredCapabilities: [
+    { name: 'game:define', summary: 'Add a game to Agora', isMutating: false },
+    { name: 'instance:read', summary: "Read this instance's files", isMutating: false },
+    { name: 'instance:write', summary: "Change this instance's files", isMutating: true },
+  ],
+  optionalCapabilities: [
+    { name: 'network:fetch', summary: 'Download its own data', isMutating: false },
+  ],
+  unsupportedCapabilities: [],
+  replacesVersion: null,
+  addedCapabilities: [],
+  addedHosts: [],
+  alsoInstalls: [
+    {
+      manifest: {
+        manifest: 1,
+        id: 'agora.creation-engine',
+        name: 'Creation Engine',
+        version: '1.0.0',
+        description: 'The engine support Skyrim Special Edition is built on.',
+        license: 'MIT',
+      },
+      runsCode: false,
+      official: true,
+      requiredCapabilities: [
+        { name: 'game:define', summary: 'Add a game to Agora', isMutating: false },
+      ],
+      optionalCapabilities: [],
+      unsupportedCapabilities: [],
+      replacesVersion: null,
+      addedCapabilities: [],
+      addedHosts: [],
+    },
+  ],
+};
+
+test('the add-on consent card keeps its buttons on screen at a 1280x800 window with 150% text', async ({
+  page,
+}) => {
+  await page.setViewportSize(LAPTOP_AT_150_PERCENT);
+  await installGamesMock(page, {
+    replies: {
+      ...MINECRAFT_BOOT,
+      list_official_plugins: { plugins: [SKYRIM_ADD_ON], unavailableReason: null },
+      // Home asks what the add-on wants before it installs it.
+      install_official_plugin: { outcome: 'needsConsent', preview: SKYRIM_CONSENT },
+    },
+    settings: { active_game: 'minecraft' },
+  });
+  await page.goto('/');
+  await useWideUbuntuFont(page);
+
+  const card = page.getByTestId('more-games');
+  await card.getByRole('button', { name: 'Install Skyrim Special Edition' }).click();
+
+  // The three answers are the decision, so all three have to be inside the window, not merely in
+  // the document: a row that cannot wrap put Cancel past the right edge, where it cannot be clicked.
+  for (const label of [/allow code/, /without running code/, /^Cancel$/]) {
+    const button = card.getByRole('button', { name: label });
+    await expect(button, `the consent card's "${label}" answer`).toBeVisible();
+    const box = await button.boundingBox();
+    expect(box, `a box for ${label}`).not.toBeNull();
+    expect(box!.x, `left edge of ${label}`).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width, `right edge of ${label}`).toBeLessThanOrEqual(
+      LAPTOP_AT_150_PERCENT.width,
+    );
+  }
+
+  // Nothing inside the card scrolls sideways with the wide font and classic scrollbars.
+  expect(await horizontalOverflow(card), 'the More games card').toEqual([]);
+});
+
+test('the create-instance dialog fits the window and its buttons are reachable at a 1280x800 window with 150% text', async ({
+  page,
+}) => {
+  await page.setViewportSize(LAPTOP_AT_150_PERCENT);
+  await start(page, MINECRAFT_BOOT, 'minecraft');
+
+  await page.getByRole('button', { name: 'Create Instance' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByText('Create Custom Instance')).toBeVisible();
+
+  // The dialog is inside the window. A dialog taller than the window is unreachable at its end:
+  // the page behind it cannot scroll.
+  const box = await dialog.boundingBox();
+  expect(box, 'a box for the dialog').not.toBeNull();
+  expect(box!.y, 'top edge of the dialog').toBeGreaterThanOrEqual(0);
+  expect(box!.y + box!.height, 'bottom edge of the dialog').toBeLessThanOrEqual(
+    LAPTOP_AT_150_PERCENT.height,
+  );
+
+  // ...and its content scrolls inside it, so its own buttons can still be brought into view.
+  const create = dialog.getByRole('button', { name: 'Create', exact: true });
+  await create.scrollIntoViewIfNeeded();
+  await expect(create).toBeVisible();
+  const createBox = await create.boundingBox();
+  expect(createBox!.y + createBox!.height, 'bottom edge of the dialog button').toBeLessThanOrEqual(
+    LAPTOP_AT_150_PERCENT.height,
+  );
+  expect(await horizontalOverflow(dialog), 'the create-instance dialog').toEqual([]);
+});
+
+/**
+ * The shared primitive, not one dialog: a confirmation has no height of its own to cap, so the
+ * height cap and the footer that stays put have to come from `DialogContent` and `DialogFooter`.
+ * Without them a confirm whose body grows (the unverified-install consent lists every file) runs
+ * past the bottom of the window, and its Cancel goes with it.
+ */
+test('every dialog caps its height to the window and keeps its buttons in view', async ({ page }) => {
+  await page.setViewportSize(LAPTOP_AT_150_PERCENT);
+  await start(page, { ...MINECRAFT_BOOT, list_instances: [MINECRAFT_INSTANCE] }, 'minecraft');
+
+  await page.getByRole('button', { name: /^Delete/ }).first().click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: /delete/i })).toBeVisible();
+
+  // The cap is the primitive's, so it applies to a dialog that asks for nothing: 16rem of gutter
+  // on each side would still leave it inside the window.
+  const capped = await dialog.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { maxHeight: style.maxHeight, position: style.position };
+  });
+  expect(capped.maxHeight, 'a dialog with no height of its own still caps to the window').not.toBe(
+    'none',
+  );
+  const limit = Number.parseFloat(capped.maxHeight);
+  expect(limit).toBeLessThanOrEqual(LAPTOP_AT_150_PERCENT.height);
+
+  // The answers stay on screen while the body scrolls.
+  const footer = dialog.locator('> div').last();
+  expect(await footer.evaluate((element) => getComputedStyle(element).position)).toBe('sticky');
+
+  const cancel = await dialog.getByRole('button', { name: 'Cancel' }).boundingBox();
+  expect(cancel!.y + cancel!.height, 'bottom edge of Cancel').toBeLessThanOrEqual(
+    LAPTOP_AT_150_PERCENT.height,
+  );
+});

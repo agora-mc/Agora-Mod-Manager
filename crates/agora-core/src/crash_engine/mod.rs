@@ -18,6 +18,7 @@ pub mod history;
 mod inspector;
 pub mod instance_view;
 pub mod parsers;
+pub mod path_length;
 mod profile;
 pub mod runtime;
 pub mod save_risk;

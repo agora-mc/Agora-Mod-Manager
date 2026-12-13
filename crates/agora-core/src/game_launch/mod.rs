@@ -72,6 +72,12 @@ pub enum LaunchError {
     LoadOrderProblems { findings: Vec<Finding> },
     #[error("root '{0}' is not configured")]
     RootNotConfigured(String),
+    /// The deployment puts files where this game cannot open them: the game reads paths with
+    /// Windows' 260-character limit, and `files_over` of them are longer.
+    #[error("{}", .finding.message())]
+    PathsTooLong {
+        finding: Box<crate::deployed_paths::OverLongPaths>,
+    },
     #[error("user data location '{0:?}' could not be resolved")]
     UserDataNotFound(UserDataLocation),
     #[error("process capture failed: {0}")]
@@ -117,6 +123,19 @@ pub struct PreparedLaunch {
 }
 
 impl PreparedLaunch {
+    /// Add a launch notice without losing the deployment notice.
+    pub fn add_notice(&mut self, notice: Option<String>) {
+        if let Some(notice) = notice {
+            match &mut self.notice {
+                Some(existing) => {
+                    existing.push(' ');
+                    existing.push_str(&notice);
+                }
+                None => self.notice = Some(notice),
+            }
+        }
+    }
+
     /// A launch with no deployment: the game runs from the folder the recipe names.
     pub fn undeployed(
         resolved: ResolvedLaunch,
@@ -170,6 +189,23 @@ pub fn refuse_runtime_mismatch(
         Err(LaunchError::RuntimeMismatch { findings })
     } else {
         Ok(findings)
+    }
+}
+
+/// Refuse a launch whose deployed files are longer than this game can open, unless `launch_anyway`
+/// is set. The same severity as a framework built for another version: a finding that stops the
+/// launch until the player says so, never a rule the player cannot pass (MASTER_SPEC §15).
+/// `finding` comes from [`crate::deployed_paths::over_long_paths`], and is `None` for a game that
+/// reads long paths or a deployment whose every file fits.
+pub fn refuse_long_paths(
+    finding: Option<crate::deployed_paths::OverLongPaths>,
+    launch_anyway: bool,
+) -> Result<Option<crate::deployed_paths::OverLongPaths>, LaunchError> {
+    match finding {
+        Some(finding) if !launch_anyway => Err(LaunchError::PathsTooLong {
+            finding: Box::new(finding),
+        }),
+        other => Ok(other),
     }
 }
 

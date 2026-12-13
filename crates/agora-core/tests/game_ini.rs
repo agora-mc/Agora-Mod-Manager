@@ -478,6 +478,34 @@ fn a_file_the_game_does_not_keep_is_refused_and_a_path_out_of_the_instance_is_in
     assert!(matches!(escape, IniError::Invalid(_)), "{escape:?}");
 }
 
+/// A store the definition keeps no per-user files for (a GOG Skyrim install, whose user files are
+/// declared for Steam) used to answer "its files are: " - a sentence that ends in a stray full stop
+/// and tells the reader nothing (L8). It now says what is true and why it matters.
+#[test]
+fn a_store_with_no_per_user_files_says_so_instead_of_listing_nothing() {
+    let h = Harness::new();
+    // The packaged Skyrim definition declares its per-user files for the Steam store only, and a
+    // GOG install still names them in its save locations. That combination used to render as
+    // "its files are: " (L8).
+    let mut def = skyrim();
+    for mapping in &mut def.user_files {
+        mapping.stores = vec![StoreId::steam()];
+    }
+    h.make_instance("inst-gog", StoreId::new("gog").unwrap());
+
+    let error = game_ini::read(&h.ctx, "inst-gog", &def, "user/Skyrim.ini").unwrap_err();
+    assert!(
+        matches!(error, IniError::NoPerUserFilesForStore { .. }),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        !message.contains("its files are:"),
+        "an empty list must not be printed as one: {message}"
+    );
+    assert!(message.contains("no per-user files"), "{message}");
+}
+
 #[test]
 fn listing_shows_each_file_the_store_keeps_with_its_copy_and_game_file() {
     let h = Harness::new();

@@ -42,6 +42,7 @@ import { useControllerLayer } from '@/features/controller/useControllerLayer';
 import { cn, formatDateTime } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/confirm';
 import { askUnverifiedInstall, LOW_SECURITY_CODE } from '@/lib/unverifiedConsent';
+import { snapshotLabel } from '@/features/library/format';
 
 // ---------------------------------------------------------------------------
 // User choices model
@@ -1608,7 +1609,7 @@ function ResultView({ outcome, instanceId, onOpenInstance, onInstallAnyway, onCl
           </div>
           <p className="text-xs text-muted-foreground">
             Recovery snapshot: {snapshotInfo
-              ? `${snapshotInfo.label || 'Restore point'}, ${formatDateTime(snapshotInfo.createdAt)}`
+              ? `${snapshotLabel({ label: snapshotInfo.label, created_at: snapshotInfo.createdAt })}, ${formatDateTime(snapshotInfo.createdAt)}`
               : 'saved before the install'}
           </p>
           <details className="text-xs text-muted-foreground">

@@ -244,6 +244,20 @@ export function describeFailure(error: unknown): string {
   return 'Agora could not finish that. Try again.';
 }
 
+/** The refusal the desktop names for a store the game definition keeps no per-user files for. */
+const NO_PER_USER_FILES_CODE = 'ERR_INI_NO_PER_USER_FILES';
+
+/**
+ * Whether reading again is wasted effort.
+ *
+ * A game definition keeps per-user files for some stores and not others (Skyrim's are declared for
+ * Steam, so a GOG copy has none). That is a fact about the instance: every read refuses the same
+ * way, so the page must not offer a "Try again" that cannot help (L8).
+ */
+export function cannotChangeOnItsOwn(error: unknown): boolean {
+  return isGamesError(error) && error.code === NO_PER_USER_FILES_CODE;
+}
+
 /**
  * The instance's INI files. Pass `file` to read that file's keys as well. Reading never makes the
  * instance's copy.

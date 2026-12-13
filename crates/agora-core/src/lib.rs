@@ -32,6 +32,7 @@ pub mod ctx;
 pub mod data_migration;
 pub mod db;
 pub mod dependency_ops;
+pub mod deployed_paths;
 pub mod download;
 pub mod download_watch;
 pub mod error;

@@ -1774,6 +1774,22 @@ fn diagnose_record(
         .map(|how| SessionVerdict::Crashed { how })
         .or(record.verdict);
     let mut engine_facts = session_engine_facts(record, effective_verdict, &changes);
+    // What the last launch's path-length check found belongs to this run: it is the one piece of
+    // evidence a crash cannot show, because the game dies reading the file rather than naming it.
+    // A record that cannot be read is said, never read as "the paths were fine".
+    let mut path_record_error = None;
+    match ctx
+        .paths
+        .instance_dir(&record.instance_id)
+        .map_err(|error| error.to_string())
+        .and_then(|dir| crate::deployed_paths::read_record(&dir).map_err(|error| error.to_string()))
+    {
+        Ok(Some(over_long)) => {
+            engine_facts.push(crate::crash_engine::path_length::fact(&over_long))
+        }
+        Ok(None) => {}
+        Err(why) => path_record_error = Some(why),
+    }
     // The same runtime-file check the instance and launch checks run, so a crash can say a
     // framework file the session's plugins needed was missing. A check that could not run is
     // stated, never silently absent.
@@ -1878,6 +1894,12 @@ fn diagnose_record(
         push_history_note(
             &mut output,
             format!("the older crash logs could not be read: {why}"),
+        );
+    }
+    if let Some(why) = path_record_error {
+        push_history_note(
+            &mut output,
+            format!("what the last check found about path length could not be read: {why}"),
         );
     }
     if attributed_with_current_setup {

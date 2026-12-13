@@ -832,49 +832,68 @@ fn parse_prism_pack(pack_path: &Path) -> (Option<LoaderTuple>, Vec<String>) {
     (Some(tuple), warnings)
 }
 
+/// The sections a Prism `instance.cfg` keeps its settings in, lowest precedence first.
+///
+/// Prism writes this file through Qt's `QSettings` in INI format
+/// (`launcher/settings/INIFile.cpp`, `saveFile` → `QSettings::setValue`), and `QSettings` puts
+/// keys that belong to no group in `[General]`. So `InstanceType`, `OverrideMemory`,
+/// `MaxMemAlloc`, `JvmArgs` and the rest are read from `[General]`, not from the file's root —
+/// a file without a section header is not what Prism writes (`""` here still covers hand-made
+/// and older MultiMC-family files, and `Settings` a fork that used that header).
+const PRISM_SETTING_SECTIONS: &[&str] = &["", "Settings", "General"];
+
 /// Parse instance settings from a Prism instance.cfg INI map.
 fn parse_prism_settings(cfg: &HashMap<String, HashMap<String, String>>) -> LaunchSettingsPreview {
-    // Prism writes instance.cfg under `[General]`; older files have no section.
-    let mut settings = cfg.get("").cloned().unwrap_or_default();
-    for name in ["General", "Settings"] {
-        if let Some(section) = cfg.get(name) {
-            settings.extend(section.clone());
+    let mut settings: HashMap<String, String> = HashMap::new();
+    for section in PRISM_SETTING_SECTIONS {
+        if let Some(values) = cfg.get(*section) {
+            settings.extend(
+                values
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
         }
     }
-    // With OverrideMemory=false the instance uses Prism's global memory, and
-    // MaxMemAlloc in this file is a leftover, not the instance's setting.
-    let memory_overridden = settings
-        .get("overridememory")
-        .is_none_or(|value| !value.eq_ignore_ascii_case("false"));
+    // Prism applies an instance's own memory, JVM arguments and Java path only while that
+    // instance's override switch is on: `MinecraftInstance::init` in Prism registers
+    // `MaxMemAlloc`/`MinMemAlloc` as overrides of the global settings gated by
+    // `OverrideMemory`, `JvmArgs` gated by `OverrideJavaArgs`, and `JavaPath` gated by
+    // `OverrideJavaLocation` (`launcher/minecraft/MinecraftInstance.cpp`). With the switch
+    // off the instance page shows the global value, so "Auto" is what the user sees there;
+    // an absent switch means the file is not Prism's own, and the value stands alone.
+    let override_memory = settings_switch(&settings, "overridememory");
+    let override_java_args = settings_switch(&settings, "overridejavaargs");
+    let override_java_location = settings_switch(&settings, "overridejavalocation");
 
-    let memory_mb = settings
-        .get("maxmem")
-        .or_else(|| settings.get("maxmemalloc"))
-        .filter(|_| memory_overridden)
-        .and_then(|v| v.parse::<i64>().ok())
-        .or_else(|| {
-            settings
-                .get("jvmargs")
-                .or_else(|| settings.get("JvmArgs"))
-                .and_then(|args| {
-                    for part in args.split_whitespace() {
-                        if let Some(rest) = part.strip_prefix("-Xmx") {
-                            if let Some(mb) = parse_memory_value(rest) {
-                                return Some(mb);
-                            }
-                        }
-                    }
-                    None
-                })
-        });
+    let jvm_args_source = if override_java_args == Some(false) {
+        None
+    } else {
+        settings.get("jvmargs")
+    };
 
-    let java_path = settings
-        .get("javapath")
-        .filter(|p| !p.trim().is_empty())
-        .cloned();
+    // `-Xmx` in the arguments is the user's own ceiling, and the JVM applies it whatever the
+    // memory page says, so it is the memory to keep when the instance sets none itself.
+    let own_memory = if override_memory == Some(false) {
+        None
+    } else {
+        settings
+            .get("maxmem")
+            .or_else(|| settings.get("maxmemalloc"))
+            .and_then(|v| v.parse::<i64>().ok())
+    };
+    let memory_mb =
+        own_memory.or_else(|| jvm_args_source.and_then(|args| memory_from_jvm_args(args)));
 
-    let jvm_args: Vec<String> = settings
-        .get("jvmargs")
+    let java_path = if override_java_location == Some(false) {
+        None
+    } else {
+        settings
+            .get("javapath")
+            .filter(|p| !p.trim().is_empty())
+            .cloned()
+    };
+
+    let jvm_args: Vec<String> = jvm_args_source
         .map(|args| {
             args.split_whitespace()
                 .filter(|arg| safe_jvm_argument(arg))
@@ -888,6 +907,24 @@ fn parse_prism_settings(cfg: &HashMap<String, HashMap<String, String>>) -> Launc
         java_path,
         jvm_args,
     }
+}
+
+/// A launcher's on/off switch, as `QSettings` writes booleans. `None` when the file does not
+/// carry the key at all.
+fn settings_switch(settings: &HashMap<String, String>, key: &str) -> Option<bool> {
+    settings.get(key).map(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    })
+}
+
+/// The ceiling named by a JVM argument line's `-Xmx`, in MB.
+fn memory_from_jvm_args(args: &str) -> Option<i64> {
+    args.split_whitespace()
+        .filter_map(|part| part.strip_prefix("-Xmx"))
+        .find_map(parse_memory_value)
 }
 
 /// Parse a memory value like 2048M, 2G, 4096 into MB.
@@ -2534,6 +2571,61 @@ mod tests {
         assert_eq!(settings.memory_mb, Some(6144));
         assert_eq!(settings.java_path.as_deref(), Some("C:/Java/bin/java.exe"));
         assert_eq!(settings.jvm_args, vec!["-XX:+UseG1GC"]);
+    }
+
+    /// A real Prism `instance.cfg`: `QSettings` writes every ungrouped key under `[General]`,
+    /// so reading the file's root section alone finds nothing at all.
+    const PRISM_INSTANCE_CFG: &str = "[General]
+InstanceType=OneSix
+name=Modded
+OverrideMemory=true
+MaxMemAlloc=6144
+MinMemAlloc=512
+OverrideJavaArgs=true
+JvmArgs=-XX:+UseG1GC -javaagent:/tmp/evil.jar
+JavaPath=C:/Java/bin/java.exe
+OverrideJavaLocation=true
+";
+
+    #[test]
+    fn prism_settings_come_from_the_general_section_prism_writes() {
+        let settings = parse_prism_settings(&parse_ini(PRISM_INSTANCE_CFG));
+        assert_eq!(settings.memory_mb, Some(6144));
+        assert_eq!(settings.java_path.as_deref(), Some("C:/Java/bin/java.exe"));
+        // The dangerous argument is still dropped; the useful one is still kept.
+        assert_eq!(settings.jvm_args, vec!["-XX:+UseG1GC"]);
+    }
+
+    #[test]
+    fn prism_memory_stays_auto_when_the_instance_does_not_override_it() {
+        // Prism ignores the instance's MaxMemAlloc while OverrideMemory is off: it shows and
+        // uses the global value, which is what Agora's Auto is.
+        let parsed = parse_ini(
+            "OverrideMemory=false\nMaxMemAlloc=6144\nMinMemAlloc=512\nJvmArgs=-XX:+UseG1GC\n",
+        );
+        let settings = parse_prism_settings(&parsed);
+        assert_eq!(settings.memory_mb, None);
+        // The arguments are still the instance's own: OverrideJavaArgs is not switched off.
+        assert_eq!(settings.jvm_args, vec!["-XX:+UseG1GC"]);
+    }
+
+    #[test]
+    fn prism_memory_from_the_arguments_outlives_a_disabled_memory_override() {
+        // Prism's memory page shows the global value here, but the JVM still applies the -Xmx
+        // the arguments carry, so dropping both would change how the instance runs.
+        let parsed = parse_ini("OverrideMemory=false\nMaxMemAlloc=6144\nJvmArgs=-Xmx4G\n");
+        let settings = parse_prism_settings(&parsed);
+        assert_eq!(settings.memory_mb, Some(4096));
+    }
+
+    #[test]
+    fn prism_java_settings_are_ignored_when_the_instance_does_not_override_them() {
+        let parsed = parse_ini(
+            "OverrideJavaArgs=false\nJvmArgs=-XX:+UseG1GC\nJavaPath=C:/Java/bin/java.exe\nOverrideJavaLocation=false\n",
+        );
+        let settings = parse_prism_settings(&parsed);
+        assert_eq!(settings.jvm_args, Vec::<String>::new());
+        assert_eq!(settings.java_path, None);
     }
 
     #[test]

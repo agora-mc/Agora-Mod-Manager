@@ -4284,6 +4284,13 @@ Most people who will try this already have a setup. Import has to be good.
   `ModOrganizer.ini` (a forgotten setup appeared only that way, F6). What is imported:
   - **Bytes first.** Every mod folder is copied into the content store as it is on disk, whether or
     not it could be downloaded again. Local edits survive; nothing is replaced by a download.
+  - **An imported folder is installed output, never an archive** (decided 2026-12-12, BACKLOG S2). The
+    tool that owns it ran its installer when the player installed the mod, so a `fomod/` folder
+    inside it is the installer's leftover, which the game never reads: it is left out of the stored
+    content rather than treated as "needs an installer", in any letter case and at any depth, and the
+    plan says how many files it left out. Vortex staging folders are the same. A *new* archive with
+    `fomod/` still gets the installer treatment. The dry run makes the same placement check the run
+    makes, per mod folder, so a folder no rule can place is refused before the copy, not after it.
   - **Provenance where it is real.** `meta.ini` names the Nexus mod id and archive name for most
     mods (101 of 107, F6). That is recorded as the source, and a file is linked to a specific
     download only when a hash proves it matches.
@@ -4750,8 +4757,15 @@ the generic halves in Phase 5, with its budget.
   is known; an unknown one stops `--defaults` from choosing for that option, while an explicit
   choice goes ahead with a warning.
 - **Deployment** (`agora_core::game_deploy`): the instance's `LayerStack` over its base, deployed
-  beside the base (`<bases root>/deployments/<instance>/`) as links, copies, or links under the VFS
-  (rungs 3, 2 and 1). Harvest returns a link or copy deployment's writes to the writable layer; under
+  beside the base (`<bases root>/deployments/<sixteen hex of the id>`) as links, copies, or links
+  under the VFS (rungs 3, 2 and 1). The folder's name is derived from the instance id and short on
+  purpose: every character of it is added to every deployed path, and the Creation Engine games
+  stop opening files at 260 (S1). It is the same width for every id, sixteen hex characters of the
+  id's SHA-256, so 64 bits make a collision policy unnecessary and the name never depends on what
+  else is on disk. One function decides it, a folder an earlier release named after the whole id is
+  renamed into it under the instance's lock, and every reader recognizes both names until the old
+  one is gone. A folder whose farm marker names another instance is never renamed or built into:
+  instance ids are chosen by whoever creates them. Harvest returns a link or copy deployment's writes to the writable layer; under
   the VFS they land there directly. The rung is the user's choice per instance or launch, else the
   game's default; when the DLL is missing or cannot be injected the launch reports it and asks
   whether to step down (§26.5; slice 13).

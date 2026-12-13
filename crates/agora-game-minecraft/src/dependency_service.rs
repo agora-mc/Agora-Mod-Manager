@@ -310,6 +310,9 @@ pub fn refresh_installed_jar_metadata(
         // Best-effort: a cache that cannot be written must never fail the read
         // it was speeding up.
         if let Ok(text) = serde_json::to_string(&cache) {
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let _ = std::fs::write(&cache_path, text);
         }
     }
@@ -344,7 +347,13 @@ struct JarMetaCache {
 }
 
 const JAR_META_CACHE_VERSION: u32 = 1;
-const JAR_META_CACHE_FILE: &str = "dependency_cache.json";
+/// Agora's own bookkeeping, so it lives in Agora's folder inside the instance, beside the
+/// content-state cache. Reading an instance writes it (the dependency graph and the health
+/// check both refresh jar metadata), and a file beside the game's own files would read as the
+/// user having changed the instance to anything that compares the tree afterwards — the
+/// launcher-import provenance baseline did, and offering a second copy instead of an update
+/// is what that looked like.
+const JAR_META_CACHE_FILE: &str = ".agora/dependency-cache.json";
 
 /// Is a cache entry still good for this jar?
 ///

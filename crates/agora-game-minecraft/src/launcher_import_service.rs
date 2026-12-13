@@ -870,8 +870,16 @@ fn batch_fingerprint(item_fingerprints: &[String]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Check whether a file path is in a baseline-ignored directory (logs, crash-reports).
+/// Check whether a file path holds nothing the user authored: a log folder, or a cache Agora
+/// itself writes when it reads the instance.
 fn is_baseline_ignored(rel: &str) -> bool {
+    // A dependency cache from a version that kept it beside the game's own files. Reading an
+    // instance writes it, so counting it made an untouched import look edited and the wizard
+    // offer a second copy. The file now lives in `.agora/`, which is already excluded from the
+    // copy and the inventory; this keeps the instances that already have the old one updatable.
+    if rel.trim_end_matches('/') == "dependency_cache.json" {
+        return true;
+    }
     // Use Path to check prefixes like "logs/", "crash-reports/".
     let p = Path::new(rel);
     for component in p.components() {
@@ -6441,6 +6449,287 @@ name=Dup Instance
 
         copy_dir_recursive(&src, &dst).unwrap();
         assert!(dst.join("real.txt").exists());
+    }
+
+    // --------------------------------------------------------------
+    // Preserved Prism launch settings, and the provenance baseline
+    // --------------------------------------------------------------
+
+    fn write_fabric_jar(path: &Path, id: &str, depends: &[&str]) {
+        use std::io::Write;
+        let metadata = serde_json::json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0.0",
+            "depends": depends
+                .iter()
+                .map(|dep| (dep.to_string(), "*".to_string()))
+                .collect::<std::collections::HashMap<_, _>>(),
+        });
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("fabric.mod.json", options).unwrap();
+        zip.write_all(metadata.to_string().as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    /// A Prism Launcher installation holding one modded instance with two Fabric-mod jars, plus
+    /// the 1.21 version JSON an import would otherwise download. Its pack names no loader:
+    /// installing one is the only download an import does, and these tests are about the
+    /// settings a Prism instance carries and the provenance baseline, not about the loader.
+    fn prism_fixture(ctx: &Ctx, label: &str, instance_cfg: &str) -> PathBuf {
+        let version_dir = ctx
+            .paths
+            .minecraft_runtime_root()
+            .join("versions")
+            .join("1.21");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("1.21.json"),
+            serde_json::json!({
+                "id": "1.21",
+                "mainClass": "net.minecraft.client.main.Main",
+                "type": "release",
+                "libraries": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let root = test_tmp(label);
+        let prism = root.join("PrismLauncher");
+        std::fs::create_dir_all(&prism).unwrap();
+        std::fs::write(
+            prism.join("prismlauncher.cfg"),
+            "[General]\nInstanceDir=instances\n",
+        )
+        .unwrap();
+        let instance = prism.join("instances").join("Modded");
+        let mods = instance.join("minecraft").join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(instance.join("instance.cfg"), instance_cfg).unwrap();
+        std::fs::write(
+            instance.join("mmc-pack.json"),
+            r#"{"components":[{"uid":"net.minecraft","version":"1.21"}]}"#,
+        )
+        .unwrap();
+        write_fabric_jar(&mods.join("alpha.jar"), "alpha", &[]);
+        write_fabric_jar(&mods.join("beta.jar"), "beta", &["alpha"]);
+        prism
+    }
+
+    /// The same instance as a Fabric one: the file a real Prism setup has.
+    fn name_the_fabric_loader(prism: &Path) {
+        std::fs::write(
+            prism
+                .join("instances")
+                .join("Modded")
+                .join("mmc-pack.json"),
+            r#"{"components":[{"uid":"net.minecraft","version":"1.21"},{"uid":"net.fabricmc.fabric-loader","version":"0.20.1"}]}"#,
+        )
+        .unwrap();
+    }
+
+    /// Prism's real `instance.cfg`: `QSettings` keeps every ungrouped key in `[General]`.
+    const PRISM_INSTANCE_CFG: &str = "[General]\nInstanceType=OneSix\nname=Modded\nOverrideMemory=true\nMaxMemAlloc=6144\nMinMemAlloc=512\nOverrideJavaArgs=true\nJvmArgs=-XX:+UseG1GC -javaagent:/tmp/evil.jar\n";
+
+    /// Import the fixture's one instance, and answer the selection the wizard would send on a
+    /// second run along with the row the import created.
+    async fn import_modded_prism_instance(
+        ctx: &Ctx,
+        prism: &Path,
+        preserve_settings: bool,
+    ) -> (ImportSelection, InstanceRow) {
+        let service = LauncherImportService::new(ctx.clone());
+        let candidate = service
+            .discover(Some(prism.to_path_buf()))
+            .prism
+            .candidates
+            .into_iter()
+            .next()
+            .expect("the fixture has one instance");
+        let selection = ImportSelection {
+            source_key: candidate.source_key.clone(),
+            launcher_kind: candidate.launcher,
+            installation_key: candidate.launcher_installation_key.clone(),
+            destination_name: None,
+            preserve_settings,
+        };
+        let plan = service.plan(vec![selection.clone()]).unwrap();
+        assert!(
+            plan.items[0].blockers.is_empty(),
+            "{:?}",
+            plan.items[0].blockers
+        );
+        let destination = plan.items[0].destination_id.clone();
+        service.execute(plan).await.unwrap();
+        let conn = local_state_connection(&ctx.paths.local_state_db()).unwrap();
+        let row = db::get_instance(&conn, &destination)
+            .unwrap()
+            .expect("the import registered the instance");
+        (selection, row)
+    }
+
+    #[tokio::test]
+    async fn an_import_keeps_the_prism_memory_and_jvm_arguments() {
+        let ctx = test_ctx();
+        let prism = prism_fixture(&ctx, "prism-settings", PRISM_INSTANCE_CFG);
+        let (_, row) = import_modded_prism_instance(&ctx, &prism, true).await;
+
+        // The 6 GB the instance was set to in Prism, not Auto.
+        assert_eq!(row.jvm_memory_mb, 6144);
+        assert_eq!(row.jvm_memory_mode, "manual");
+        // The instance's own argument, past the sanitiser that drops the agent path.
+        assert_eq!(row.jvm_custom_args, "-XX:+UseG1GC");
+        assert_eq!(row.minecraft_version, "1.21");
+    }
+
+    /// The same instance as the Fabric one it would really be: what survives planning is what
+    /// the import writes, so the memory and the arguments are checked here as well.
+    #[tokio::test]
+    async fn a_fabric_prism_plan_keeps_the_memory_and_jvm_arguments() {
+        let ctx = test_ctx();
+        let prism = prism_fixture(&ctx, "prism-fabric-settings", PRISM_INSTANCE_CFG);
+        name_the_fabric_loader(&prism);
+        let service = LauncherImportService::new(ctx.clone());
+        let candidate = service
+            .discover(Some(prism.clone()))
+            .prism
+            .candidates
+            .into_iter()
+            .next()
+            .expect("the fixture has one instance");
+        let plan = service
+            .plan(vec![ImportSelection {
+                source_key: candidate.source_key.clone(),
+                launcher_kind: candidate.launcher,
+                installation_key: candidate.launcher_installation_key.clone(),
+                destination_name: None,
+                preserve_settings: true,
+            }])
+            .unwrap();
+
+        let item = &plan.items[0];
+        assert!(item.blockers.is_empty(), "{:?}", item.blockers);
+        let tuple = item.loader_tuple.as_ref().expect("a loader tuple");
+        assert_eq!(tuple.loader, "fabric");
+        assert_eq!(item.sanitized_settings.memory_mb, Some(6144));
+        assert_eq!(item.sanitized_settings.jvm_args, vec!["-XX:+UseG1GC"]);
+    }
+
+    #[tokio::test]
+    async fn a_prism_instance_that_does_not_override_memory_arrives_on_auto() {
+        let ctx = test_ctx();
+        let cfg = PRISM_INSTANCE_CFG.replace("OverrideMemory=true", "OverrideMemory=false");
+        let prism = prism_fixture(&ctx, "prism-auto-memory", &cfg);
+        let (_, row) = import_modded_prism_instance(&ctx, &prism, true).await;
+
+        // Prism ignores the instance's MaxMemAlloc while OverrideMemory is off, so Agora keeps
+        // its own choice rather than importing a value Prism was not using.
+        assert_eq!(row.jvm_memory_mode, "auto");
+        assert_eq!(row.jvm_custom_args, "-XX:+UseG1GC");
+    }
+
+    /// Names in an instance's folder, for comparing what a read wrote.
+    fn instance_root_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Everything the desktop instance editor asks for when it opens a page. Each is a read of
+    /// the instance, and none of them may count as the user having changed it.
+    fn open_the_instance_editor(ctx: &Ctx, instance_id: &str) {
+        let service = crate::instance_service::InstanceService::new(ctx.clone());
+        let detail = service
+            .get(instance_id)
+            .unwrap()
+            .expect("the instance is there");
+        let manifest = detail.manifest.expect("the instance has a manifest");
+        let instance_dir = ctx.paths.instance_dir(instance_id).unwrap();
+        crate::installed_content::list_installed_content(
+            &instance_dir,
+            &manifest,
+            None,
+            None,
+            Some(&ctx.paths.content_objects_dir()),
+        );
+        service.memory_recommendation(instance_id).unwrap();
+        let _ = crate::dependency_service::DependencyService::new(ctx.clone()).graph(instance_id);
+    }
+
+    #[tokio::test]
+    async fn opening_an_imported_instance_does_not_make_it_modified() {
+        let ctx = test_ctx();
+        let prism = prism_fixture(&ctx, "open-unmodified", PRISM_INSTANCE_CFG);
+        let (selection, row) = import_modded_prism_instance(&ctx, &prism, true).await;
+        let instance_dir = ctx.paths.instance_dir(&row.instance_id).unwrap();
+        let before = instance_root_entries(&instance_dir);
+
+        open_the_instance_editor(&ctx, &row.instance_id);
+
+        // The read cached what it parsed, in Agora's own folder rather than beside the game's
+        // files: an instance folder otherwise gains a file every time it is looked at.
+        assert!(
+            instance_dir
+                .join(".agora")
+                .join("dependency-cache.json")
+                .is_file(),
+            "the dependency read should have cached its answer"
+        );
+        let after: Vec<String> = instance_root_entries(&instance_dir)
+            .into_iter()
+            .filter(|name| name != ".agora")
+            .collect();
+        assert_eq!(before, after);
+
+        let replanned = LauncherImportService::new(ctx.clone())
+            .plan(vec![selection])
+            .unwrap();
+        assert!(
+            !replanned.items[0]
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Agora copy was modified")),
+            "{:?}",
+            replanned.items[0].warnings
+        );
+        assert!(
+            matches!(replanned.items[0].action, ItemAction::Unchanged),
+            "{:?}",
+            replanned.items[0].action
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dependency_cache_from_an_older_agora_does_not_count_as_an_edit() {
+        let ctx = test_ctx();
+        let prism = prism_fixture(&ctx, "open-legacy-cache", PRISM_INSTANCE_CFG);
+        let (selection, row) = import_modded_prism_instance(&ctx, &prism, true).await;
+        let instance_dir = ctx.paths.instance_dir(&row.instance_id).unwrap();
+        // What an older Agora left beside the game's files after a read.
+        std::fs::write(instance_dir.join("dependency_cache.json"), b"{}").unwrap();
+
+        let replanned = LauncherImportService::new(ctx.clone())
+            .plan(vec![selection])
+            .unwrap();
+        assert!(
+            !replanned.items[0]
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Agora copy was modified")),
+            "{:?}",
+            replanned.items[0].warnings
+        );
+        assert!(
+            matches!(replanned.items[0].action, ItemAction::Unchanged),
+            "{:?}",
+            replanned.items[0].action
+        );
     }
 }
 

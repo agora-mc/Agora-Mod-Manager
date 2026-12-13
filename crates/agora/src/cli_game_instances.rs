@@ -2,8 +2,9 @@ use clap::Subcommand;
 
 use crate::cli_game_catalog::runtime_finding_lines;
 use crate::cli_game_launch::kept_removed_note;
-use crate::cli_game_plugins::{print_plugin_sync, sort_hint};
+use crate::cli_game_plugins::{finding_hints, print_plugin_sync, sort_hint};
 use crate::cli_game_tools::ini_fail;
+use crate::cli_way_out;
 use crate::{
     cli_game_instance_content, cli_game_launch, cli_game_plugins, cli_game_tools, cli_games_parity,
 };
@@ -687,16 +688,20 @@ pub(crate) fn run_game_instance_command(
                 while_running,
                 redirected_folders(skip_redirected),
             ) {
-                Ok(agora_core::game_deploy::DeployOutcome::UpToDate { plugins }) => {
+                Ok(agora_core::game_deploy::DeployOutcome::UpToDate { plugins, note }) => {
                     if json {
                         let out = serde_json::json!({
                             "status": "up_to_date",
                             "instance_id": instance_id,
                             "plugins": plugins,
+                            "note": note,
                         });
                         println!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
                         println!("Deployment for instance '{instance_id}' is up to date.");
+                        if let Some(note) = &note {
+                            println!("{note}");
+                        }
                         if let Some(report) = &plugins {
                             print_plugin_sync(report);
                         }
@@ -712,6 +717,7 @@ pub(crate) fn run_game_instance_command(
                     harvest,
                     plugins,
                     skipped_farm_entries,
+                    note,
                 }) => {
                     if json {
                         let out = serde_json::json!({
@@ -726,6 +732,7 @@ pub(crate) fn run_game_instance_command(
                             "harvest": harvest,
                             "skipped_farm_entries": skipped_farm_entries,
                             "plugins": plugins,
+                            "note": note,
                         });
                         println!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
@@ -776,6 +783,10 @@ pub(crate) fn run_game_instance_command(
                         eprintln!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
                         eprintln!("Error: {e}");
+                        // Core says what happened; the command that rebuilds a missing layer is here.
+                        if let Some(line) = cli_way_out::deploy_missing_output(&instance_id, &e) {
+                            eprintln!("{line}");
+                        }
                     }
                     std::process::exit(1);
                 }
@@ -878,7 +889,11 @@ pub(crate) fn run_game_instance_command(
             let order_refuses = load_order
                 .iter()
                 .any(agora_core::game_load_order::Finding::refuses_launch);
-            let refuses = framework_refuses || order_refuses;
+            // The deployed-path check refuses a launch the same way, and the page says so.
+            let path_refuses = diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == agora_core::deployed_paths::DIAGNOSTIC_CODE);
+            let refuses = framework_refuses || order_refuses || path_refuses;
             // Tool output that is stale or unknown is a warning, never a refusal (§26.9).
             let status = if refuses {
                 "findings"
@@ -938,10 +953,23 @@ pub(crate) fn run_game_instance_command(
                         if let Some(hint) = sort_hint(&instance_id, &load_order) {
                             println!("{hint}");
                         }
+                        for hint in finding_hints(&instance_id, &load_order) {
+                            println!("{hint}");
+                        }
                     }
                 }
                 for finding in &generated {
                     println!("- {}", finding.message);
+                }
+                // A tool's output that is out of date or was imported names the command that
+                // rebuilds it: core's finding says what is wrong, the CLI says how to fix it.
+                for finding in &generated {
+                    if finding.status != agora_core::game_tools::OutputStatus::Conflict {
+                        println!(
+                            "{}",
+                            cli_way_out::rebuild_tool_output(&instance_id, &finding.tool)
+                        );
+                    }
                 }
             }
             if !json {

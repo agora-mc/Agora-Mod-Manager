@@ -870,8 +870,14 @@ pub fn get_manifest(ctx: &Ctx, id: &str) -> Result<GameInstanceManifest, Instanc
 
 /// The launch log an instance's launches append plain-word notes to.
 pub fn launch_log_path(ctx: &Ctx, id: &str) -> Result<PathBuf, InstanceError> {
-    let dir = ctx
-        .paths
+    launch_log_path_for(&ctx.paths, id)
+}
+
+pub(crate) fn launch_log_path_for(
+    paths: &crate::app_paths::AppPaths,
+    id: &str,
+) -> Result<PathBuf, InstanceError> {
+    let dir = paths
         .instance_dir(id)
         .map_err(|e| InstanceError::InvalidId(id.to_string(), e.to_string()))?;
     Ok(dir.join("logs").join("launch.log"))
@@ -1484,14 +1490,38 @@ pub fn delete_permanently(ctx: &Ctx, id: &str) -> Result<DeleteOutcome, Instance
 
 /// The deployment folder Agora would have made for `id`, searched across the base roots it knows,
 /// when the instance's own record cannot say where its base is.
+///
+/// A deployment folder is named after a short form of the instance id; one an earlier release made
+/// is still named after the whole id until a deploy renames it, so both names are looked for. A
+/// folder that says which instance it belongs to is recognized wherever it is.
 fn find_instance_deployment_folder(
     paths: &AppPaths,
     id: &str,
 ) -> Result<Option<PathBuf>, InstanceError> {
-    Ok(crate::game_base::known_base_roots(paths)?
-        .into_iter()
-        .map(|root| root.join("deployments").join(id))
-        .find(|folder| folder.is_dir()))
+    let roots = crate::game_base::known_base_roots(paths)?;
+    let expected: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| crate::game_deploy::deployment_folder(root, id))
+        .filter(|folder| folder.is_dir())
+        .collect();
+    if let Some(folder) = expected.into_iter().next() {
+        return Ok(Some(folder));
+    }
+    for root in roots {
+        let deployments = root.join("deployments");
+        let Ok(read) = std::fs::read_dir(&deployments) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let folder = entry.path();
+            if folder.is_dir()
+                && crate::game_deploy::deployment_owner(&folder).as_deref() == Some(id)
+            {
+                return Ok(Some(folder));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Move a deployment folder Agora cannot prove is the instance's out of the instance-id space, so
@@ -1798,7 +1828,15 @@ pub fn runtime_findings(
     id: &str,
     definition: &GameDefinition,
 ) -> Result<Vec<agora_game_api::RuntimeFileFinding>, InstanceError> {
-    Ok(runtime_check(ctx, id, definition)?.0)
+    Ok(runtime_check(ctx, id, definition)?.findings)
+}
+
+/// What one reading of the files the game will see found: the framework rules' findings and passes,
+/// and the deployment's over-long paths when the game cannot open them.
+struct RuntimeCheck {
+    findings: Vec<agora_game_api::RuntimeFileFinding>,
+    passes: Vec<agora_game_api::RuntimeFilePass>,
+    over_long: Option<crate::deployed_paths::OverLongPaths>,
 }
 
 /// The framework findings and passes for a launch of this instance, from one reading of the files
@@ -1807,16 +1845,14 @@ fn runtime_check(
     ctx: &Ctx,
     id: &str,
     definition: &GameDefinition,
-) -> Result<
-    (
-        Vec<agora_game_api::RuntimeFileFinding>,
-        Vec<agora_game_api::RuntimeFilePass>,
-    ),
-    InstanceError,
-> {
+) -> Result<RuntimeCheck, InstanceError> {
     let record = get(ctx, id)?.ok_or_else(|| InstanceError::NotFound(id.to_string()))?;
     let BaseReference::Pinned { id: base_id, .. } = record.base else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(RuntimeCheck {
+            findings: Vec::new(),
+            passes: Vec::new(),
+            over_long: None,
+        });
     };
     let manifest = get_manifest(ctx, id)?;
     let manifest_path = ctx.paths.base_manifest_path(&base_id);
@@ -1825,7 +1861,8 @@ fn runtime_check(
     }
     let content = std::fs::read_to_string(&manifest_path)?;
     let base_manifest: crate::game_base::BaseManifest = serde_json::from_str(&content)?;
-    let paths: Vec<String> = match deploys_on_launch(&manifest, definition, manifest.deployment) {
+    let deployed = deploys_on_launch(&manifest, definition, manifest.deployment);
+    let paths: Vec<String> = match deployed {
         Some(mode) => crate::game_deploy::visible_paths(ctx, id, definition, mode)?,
         None => base_manifest.files.iter().map(|f| f.path.clone()).collect(),
     };
@@ -1840,10 +1877,33 @@ fn runtime_check(
             source: &base_manifest.source_location,
         }),
     ));
-    Ok((
+    // The same measurement the launch makes, so the page and the launch cannot disagree about
+    // whether this game can open its own files. An instance that runs from its install folder is
+    // not measured: its paths are not the deployment's.
+    let over_long = if definition.long_path_aware || deployed.is_none() {
+        None
+    } else {
+        crate::game_deploy::game_folder(ctx, id)?.and_then(|folder| {
+            crate::deployed_paths::over_long_paths(&folder, paths.iter().map(String::as_str)).map(
+                |mut finding| {
+                    // A folder a launch could not rename is what makes these paths long, and the
+                    // page says so too rather than sending the player to move the data root.
+                    finding.folder_kept_its_old_name =
+                        crate::game_deploy::folder_kept_its_old_name(&folder, id);
+                    finding
+                },
+            )
+        })
+    };
+    Ok(RuntimeCheck {
         findings,
-        crate::game_launch::runtime_passes(definition, &base_manifest.runtime.version, &paths),
-    ))
+        passes: crate::game_launch::runtime_passes(
+            definition,
+            &base_manifest.runtime.version,
+            &paths,
+        ),
+        over_long,
+    })
 }
 
 /// A check that ran and passed, in words a page can show. Only checks that actually examined
@@ -1905,7 +1965,11 @@ pub fn launch_checks(
         });
         (join_scoped(runtime), join_scoped(links))
     });
-    let (runtime, framework_passes) = runtime?;
+    let RuntimeCheck {
+        findings: runtime,
+        passes: framework_passes,
+        over_long,
+    } = runtime?;
     let links = links?;
     // The load order is planned before the hook so a diagnostics hook can see which plugins the
     // game will load. Without it the hook would have to guess "enabled" from the files present.
@@ -1923,6 +1987,9 @@ pub fn launch_checks(
         &orders,
     );
     add_plugin_mapping_diagnostic(ctx, &get_manifest(ctx, id)?, definition, &mut diagnostics)?;
+    if let Some(finding) = &over_long {
+        diagnostics.push(finding.diagnostic());
+    }
     // The game's own INI rules read the instance's copies, so they apply to a pinned or unpinned
     // instance alike. They are warnings, never a refusal: the player decides.
     diagnostics.extend(crate::game_ini::check_instance_ini(ctx, id, definition));
@@ -2485,13 +2552,18 @@ fn prepare_deployed(
     // The launch plans the deployment once. The runtime-file check reads that plan before anything
     // is built, so a refused launch leaves nothing newly built, and the build uses the same plan.
     let mut findings = Vec::new();
+    let mut over_long: Option<crate::deployed_paths::OverLongPaths> = None;
+    let instance_dir = ctx
+        .paths
+        .instance_dir(id)
+        .map_err(|error| InstanceError::InvalidId(id.to_string(), error.to_string()))?;
     let (outcome, deployed) = crate::game_deploy::deploy_checked(
         ctx,
         id,
         definition,
         rung.mode,
         options.redirects,
-        |plan| {
+        |plan, kept_old_name| {
             let visible = crate::game_deploy::visible_paths_of(ctx, id, plan, options.redirects)?;
             let mut runtime = crate::game_launch::runtime_findings(
                 definition,
@@ -2508,6 +2580,32 @@ fn prepare_deployed(
                 }),
             ));
             findings = crate::game_launch::refuse_runtime_mismatch(runtime, options.launch_anyway)?;
+            // A game that cannot open a long path is measured before anything is built, so a
+            // refused launch leaves the deployment as it was. What the check found stays in the
+            // instance folder for the crash answer after a failed run.
+            over_long = if definition.long_path_aware {
+                None
+            } else {
+                crate::game_deploy::game_folder(ctx, id)?.and_then(|folder| {
+                    crate::deployed_paths::over_long_paths(
+                        &folder,
+                        visible.iter().map(String::as_str),
+                    )
+                })
+            };
+            // A folder that could not be renamed is why these paths are long, so the message the
+            // player sees (and the crash answer after a failed run) says to free the folder.
+            if let Some(finding) = over_long.as_mut() {
+                finding.folder_kept_its_old_name = kept_old_name;
+            }
+            crate::deployed_paths::write_record(&instance_dir, over_long.as_ref()).map_err(
+                |error| {
+                    InstanceError::Other(format!(
+                        "what the path check found could not be kept: {error}"
+                    ))
+                },
+            )?;
+            crate::game_launch::refuse_long_paths(over_long.clone(), options.launch_anyway)?;
             Ok::<(), InstanceError>(())
         },
     )??;
@@ -2558,6 +2656,16 @@ fn prepare_deployed(
                 .cloned()
                 .map(crate::game_plugins::sync_diagnostic),
         );
+    }
+    // A deployment the player chose to launch anyway still says what the check found, beside the
+    // other launch warnings. The finding is an error, which is what the check told the player.
+    if let Some(finding) = &over_long {
+        diagnostics.push(finding.diagnostic());
+    }
+    // What the deploy had to say about the folder itself (an old name it kept, an older copy it
+    // left alone) belongs in the launch result too, not only where a deploy was asked for.
+    if let Some(note) = outcome.note_diagnostic() {
+        diagnostics.push(note);
     }
     let requirements = crate::catalog_install::requirement_findings(ctx, id, definition);
 
@@ -2687,6 +2795,7 @@ fn prepare_deployed(
 /// `options.on_vfs_failure` decides: `Ask` returns [`InstanceError::VfsUnavailable`] (nothing is
 /// running; the caller restores whatever it swapped in and may ask the user), `FallBack` deploys
 /// the next rung and launches from it, and the returned launch says so.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_prepared(
     ctx: &Ctx,
     id: &str,
@@ -2694,6 +2803,7 @@ pub fn spawn_prepared(
     prepared: PreparedLaunch,
     options: LaunchOptions,
     launcher: &dyn Launcher,
+    user_files: Option<(&StoreId, &str)>,
 ) -> Result<(crate::game_launch::LaunchedGame, PreparedLaunch), InstanceError> {
     let spawn = |prepared: &PreparedLaunch| {
         use crate::instance_runtime::{clear_failed_start, publish_running, publish_starting};
@@ -2707,10 +2817,31 @@ pub fn spawn_prepared(
             .map_err(|error| InstanceError::Other(error.to_string()))?;
         let generation = publish_starting(&ctx.paths, id)
             .map_err(|error| InstanceError::Other(error.to_string()))?;
+        if let Some((store, launch_id)) = user_files {
+            if let Err(error) = crate::game_user_files::mark_spawning_for_launch(
+                ctx,
+                &definition.id,
+                store,
+                launch_id,
+            ) {
+                clear_failed_start(&ctx.paths, id, &generation, &lock)
+                    .map_err(|cleanup| InstanceError::Other(format!("{error}; {cleanup}")))?;
+                return Err(error.into());
+            }
+        }
         match launcher.launch(prepared) {
             Ok(launched) => {
                 // If this update fails, the Starting lease still prevents unsafe operations.
                 let _ = publish_running(&ctx.paths, id, &generation, launched.identity.clone());
+                if let Some((store, _)) = user_files {
+                    crate::game_user_files::record_launched_process(
+                        ctx,
+                        id,
+                        &definition.id,
+                        store,
+                        &launched,
+                    );
+                }
                 Ok(launched)
             }
             Err(error @ LaunchError::ProcessCapture(_)) => Err(error.into()),
@@ -2729,6 +2860,14 @@ pub fn spawn_prepared(
             let BaseReference::Pinned { id: base_id, .. } = record.base else {
                 return Err(LaunchError::VfsUnavailable { reason }.into());
             };
+            if let Some((store, launch_id)) = user_files {
+                crate::game_user_files::finish_starting_launch(
+                    ctx,
+                    &definition.id,
+                    store,
+                    launch_id,
+                )?;
+            }
             let fallback = prepare_deployed(
                 ctx,
                 id,
@@ -2910,7 +3049,8 @@ pub fn launch_with_answer(
     let _admission = crate::instance_runtime::lock_game_activity(ctx, &definition.id, "launch")
         .map_err(|error| InstanceError::Other(error.to_string()))?;
     check_no_other_instance_running(ctx, id, definition, alongside)?;
-    let swapped = crate::game_user_files::swap_in(ctx, id, definition, &store, &running_from)?;
+    let (swapped, watcher_notice) =
+        crate::game_user_files::swap_in_for_launch(ctx, id, definition, &store, &running_from)?;
     let undo_user_files = || {
         let _ = crate::game_user_files::finish_starting_launch(
             ctx,
@@ -2947,7 +3087,7 @@ pub fn launch_with_answer(
     // 4. Spawn game process. VFS fallback re-deploys through `prepare_deployed`, which takes
     //    `InstanceGuard::for_mutation`, so clear the unspawned Starting intent first and re-publish
     //    a fresh one before launching the fallback rung.
-    let (launched, prepared, lease_generation) = {
+    let (launched, mut prepared, lease_generation) = {
         let mut current_prepared = prepared;
         let mut current_gen = lease_generation;
         loop {
@@ -3038,28 +3178,23 @@ pub fn launch_with_answer(
                         &store,
                         &swapped.launch_id,
                     );
-                    let restore = crate::game_user_files::restore_instruction_forced(
-                        definition.id.as_str(),
-                        store.as_str(),
-                    );
                     return Err(InstanceError::Other(match kept {
                         Ok(false) => format!(
                             "the game was started, but Agora could not record its process ({detail}), \
                              so it may still be running. Its launch state was kept as starting. Once the \
-                             game has closed, clear the launch state with `agora instance clear-launch {id}` \
-                             and try again."
+                             game has closed, clear the launch state and try again."
                         ),
                         Ok(true) => format!(
                             "the game was started, but Agora could not record its process ({detail}), \
-                             so it may still be running. The player's files stay swapped in and their \
-                             journal says a launch was spawning. Once the game has closed, run \
-                             `agora instance clear-launch {id}` and `{restore}` to put them back."
+                             so it may still be running. The game's own files stay swapped in and its \
+                             journal says a launch was spawning. Once the game has closed, clear the \
+                             launch state and put the files back."
                         ),
                         Err(error) => format!(
                             "the game was started, but Agora could not record its process ({detail}), \
                              so it may still be running, and the journal could not say so ({error}). \
-                             The player's files stay swapped in. Once the game has closed, run \
-                             `agora instance clear-launch {id}` and `{restore}` to put them back."
+                             The game's own files stay swapped in. Once the game has closed, clear the \
+                             launch state and put the files back."
                         ),
                     }));
                 }
@@ -3098,12 +3233,10 @@ pub fn launch_with_answer(
         &lease_generation,
         launched.identity.clone(),
     );
-    let _ = crate::game_user_files::record_process(
-        ctx,
-        &definition.id,
-        &store,
-        launched.identity.clone(),
-    );
+    if swapped.swapped_files > 0 {
+        crate::game_user_files::record_launched_process(ctx, id, &definition.id, &store, &launched);
+    }
+    prepared.add_notice(watcher_notice);
 
     // 6. Record launch
     let _ = record_launch(ctx, id);

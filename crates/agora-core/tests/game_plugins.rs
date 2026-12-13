@@ -275,6 +275,7 @@ fn set_active_prefix(rule: &mut LoadOrderDefinition, prefix: String) {
 
 fn definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -2039,6 +2040,7 @@ fn refuse_load_order_refuses_only_the_refusing_kinds() {
             message: "'B.esp' has a header that cannot be read: bad".into(),
             items: vec!["B.esp".into()],
             refuses: false,
+            fix: None,
         },
     ];
     assert_eq!(
@@ -2071,6 +2073,7 @@ fn refuse_load_order_refuses_only_the_refusing_kinds() {
         message: "255 full plugins are active; the game loads at most 254".into(),
         items: Vec::new(),
         refuses: true,
+        fix: None,
     }];
     assert!(refuse_load_order(full, false).is_err());
 }
@@ -2376,9 +2379,8 @@ fn the_check_reports_loot_moves_and_checks_but_not_its_say_messages() {
     assert!(
         messages
             .iter()
-            .any(|m| m.contains("LOOT would move 2 plugins")
-                && m.contains("agora games instance plugins sort")),
-        "{messages:?}"
+            .any(|m| m == "Warning: LOOT would move 2 plugins."),
+        "the finding says what would happen, and leaves the command to the CLI: {messages:?}"
     );
     assert!(
         messages.contains(&"Warning: a warning from LOOT".to_string()),
@@ -2441,8 +2443,14 @@ fn a_sorter_with_no_masterlist_says_how_to_get_one_and_names_the_setting() {
         .map(|f| f.message())
         .find(|m| m.starts_with("Info: No LOOT masterlist is saved yet"))
         .expect("the missing masterlist is reported");
-    assert!(info.contains("plugins masterlist"), "{info}");
-    assert!(info.contains("network_plugins_enabled"), "{info}");
+    assert!(
+        info.contains("Let plugins reach the network in Settings"),
+        "the setting is named the way Settings labels it: {info}"
+    );
+    assert!(
+        !info.contains("network_plugins_enabled") && !info.contains("agora "),
+        "no internal key and no command reach the desktop: {info}"
+    );
     assert_eq!(
         h.sorter_calls(),
         0,
@@ -2487,7 +2495,10 @@ fn a_masterlist_update_error_names_the_setting_that_turned_it_off() {
         .expect_err("the update fails");
     let message = error.to_string();
     assert!(message.contains("turned off in Settings"), "{message}");
-    assert!(message.contains("network_plugins_enabled"), "{message}");
+    assert!(
+        message.contains("Let plugins reach the network in Settings"),
+        "the setting is named the way Settings labels it: {message}"
+    );
 }
 
 #[test]
@@ -2986,6 +2997,7 @@ fn the_check_reports_conflicts_and_warns_only_about_a_pair_new_since_the_last_la
                 .to_string(),
             items: vec!["C.esp".into(), "B.esp".into()],
             refuses: false,
+            fix: None,
         }
     );
 }

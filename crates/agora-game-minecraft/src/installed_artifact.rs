@@ -757,8 +757,8 @@ pub fn adopt_asset_objects(
         });
     }
 
-    eprintln!(
-        "[launch-timing] materialize: verified {} asset objects in {} ms",
+    crate::launch_timing!(
+        "materialize: verified {} asset objects in {} ms",
         total_objects,
         started.elapsed().as_millis()
     );

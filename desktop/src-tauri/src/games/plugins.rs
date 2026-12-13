@@ -1119,6 +1119,7 @@ mod tests {
             message: "300 full plugins are active; the game loads at most 254".into(),
             items: Vec::new(),
             refuses: true,
+            fix: None,
         };
         let view = PluginsView::from_order(&order(Vec::new(), vec![missing, limit]));
 
@@ -1270,6 +1271,7 @@ mod tests {
             message: "Info: 2 conflicts between 1 pair of plugins.".into(),
             items: Vec::new(),
             refuses: false,
+            fix: None,
         };
         let view = finding_view(&info);
         assert_eq!(view.level, "info");

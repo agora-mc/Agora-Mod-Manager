@@ -71,6 +71,7 @@ impl Drop for TestHarness {
 
 fn test_skyrim_definition() -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),

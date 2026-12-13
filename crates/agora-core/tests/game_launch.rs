@@ -20,6 +20,7 @@ use tempfile::TempDir;
 
 fn make_test_definition(recipe: Option<LaunchRecipe>) -> GameDefinition {
     GameDefinition {
+        long_path_aware: false,
         snapshot: None,
         mo2_game_name: None,
         import_ids: Default::default(),
@@ -384,7 +385,14 @@ fn steam_wrap_checks_the_pinned_source_before_recording_a_launch() {
                 )),
                 "{message}"
             );
-            assert!(message.contains("--without-mods"), "{message}");
+            assert!(
+                message.contains("steam-installer package from apt, not the Snap"),
+                "the refusal names the concrete package, for both frontends: {message}"
+            );
+            assert!(
+                !message.contains("--without-mods") && !message.contains("agora "),
+                "the desktop app shows this too: {message}"
+            );
             assert!(sandbox.urls.lock().unwrap().is_empty());
             assert!(game_wrap::take_pending(&ctx).is_none());
         }

@@ -272,6 +272,8 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "skin",
 ];
 
+const HIDDEN_COMMANDS: &[&str] = &["watch-user-files"];
+
 const NESTED_COMMANDS: &[&[&str]] = &[
     &["instance", "create"],
     &["instance", "clone"],
@@ -533,6 +535,9 @@ fn top_level_help_lists_public_commands_and_global_flags() {
             "missing command {command} in:\n{stdout}"
         );
     }
+    for command in HIDDEN_COMMANDS {
+        assert!(!stdout.contains(command), "{command} must stay hidden");
+    }
     for flag in [
         "--data-dir",
         "--json",
@@ -566,7 +571,7 @@ fn skill_prints_the_agent_guide_without_touching_the_data_root() {
 #[test]
 fn every_command_help_exits_zero() {
     let (_tmp, data_dir) = temp_data_dir();
-    for command in TOP_LEVEL_COMMANDS {
+    for command in TOP_LEVEL_COMMANDS.iter().chain(HIDDEN_COMMANDS) {
         let output = run_agora(&data_dir, &[*command, "--help"]);
         assert!(
             output.status.success(),
@@ -585,6 +590,20 @@ fn every_command_help_exits_zero() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn watcher_for_a_gone_session_skips_startup_recovery() {
+    let (_tmp, data_dir) = temp_data_dir();
+    let session = r#"{"game":"skyrim-se","store":"steam","instance_id":"gone","launch_id":"old"}"#;
+    let output = run_agora(&data_dir, &["watch-user-files", session]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!data_dir.join("local_state.db").exists());
 }
 
 #[test]
@@ -2729,8 +2748,11 @@ fn launch_migrated_manifest_uses_cold_and_warm_plan_cache() {
     agora_core::helpers::atomic_write_manifest(&manifest_path, &manifest).unwrap();
 
     for cache_state in ["miss", "hit"] {
-        let output =
-            run_agora_json_with_test_credentials(&data_dir, &["launch", &instance_id, "--yes"]);
+        // The plan-cache line is a diagnostic (W4): it prints only when timings are asked for.
+        let output = run_agora_json_with_test_credentials(
+            &data_dir,
+            &["launch", &instance_id, "--yes", "--timings"],
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
@@ -4055,7 +4077,7 @@ fn lockfile_repair_json_output() {
 }
 
 #[test]
-fn lockfile_import_detects_drift() {
+fn lockfile_import_removes_content_the_lockfile_does_not_list() {
     let (_tmp, data_dir) = temp_data_dir();
     create_loader_instance(&data_dir, "lf-import", &["sodium.jar"]);
 
@@ -4072,7 +4094,7 @@ fn lockfile_import_detects_drift() {
         ],
     );
 
-    // Add a new mod after export (creates drift)
+    // A file added after the export is not the lockfile's, so a restore drops it.
     std::fs::write(
         data_dir.join("instances/lf-import/mods/extra.jar"),
         b"extra",
@@ -4090,13 +4112,23 @@ fn lockfile_import_detects_drift() {
     );
     assert!(
         output.status.success(),
-        "lockfile import should succeed (drift is informational):\n{}",
+        "lockfile import should succeed:\n{}",
         String::from_utf8_lossy(&output.stderr),
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("Drift") || stdout.contains("differences"),
-        "stdout should mention drift:\n{stdout}"
+        stdout.contains("Removed") && stdout.contains("extra.jar"),
+        "stdout should say it removed extra.jar:\n{stdout}"
+    );
+    assert!(
+        !data_dir.join("instances/lf-import/mods/extra.jar").exists(),
+        "extra.jar must be gone"
+    );
+    assert!(
+        data_dir
+            .join("instances/lf-import/mods/sodium.jar")
+            .is_file(),
+        "the file the lockfile lists must stay"
     );
 }
 
@@ -4128,8 +4160,8 @@ fn lockfile_import_without_drift_reports_in_sync() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("already in sync"),
-        "stdout should mention 'already in sync':\n{stdout}"
+        stdout.contains("already matches the lockfile"),
+        "stdout should say the instance already matches:\n{stdout}"
     );
 }
 
@@ -6470,6 +6502,61 @@ fn a_json_launch_prints_only_one_json_object_on_stdout_with_or_without_wait() {
     assert!(value["session_ended_quickly"].is_boolean(), "{value}");
 }
 
+#[cfg(windows)]
+#[test]
+fn watcher_restores_the_cli_fixture_after_launch_without_wait() {
+    let fixture = vfs_fixture();
+    let player_ini = fixture
+        .user_data
+        .join("documents/My Games/Skyrim Special Edition/Skyrim.ini");
+    let instance_ini = fixture
+        .ctx
+        .paths
+        .instance_dir(&fixture.instance_id)
+        .unwrap()
+        .join("user/Skyrim.ini");
+    let original = b"[General]\r\nsLanguage=ENGLISH\r\n";
+    let modded = b"[General]\r\nsLanguage=FRENCH\r\n";
+    for (path, bytes) in [
+        (&player_ini, original.as_slice()),
+        (&instance_ini, modded.as_slice()),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let output = run_fixture(
+        &fixture,
+        &[
+            "--json",
+            "games",
+            "instance",
+            "launch",
+            &fixture.instance_id,
+            "--deployment",
+            "links",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(assert_json_stdout(&output)["status"], "launched");
+    let log =
+        agora_core::game_instance::launch_log_path(&fixture.ctx, &fixture.instance_id).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap();
+        if text.contains("User-files watcher put back") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read(&player_ini).unwrap(), original);
+    assert_eq!(std::fs::read(&instance_ini).unwrap(), modded);
+}
+
 #[test]
 fn launch_help_offers_fall_back() {
     let (_tmp, data_dir) = temp_data_dir();
@@ -6695,12 +6782,13 @@ fn games_instance_tools_list_shows_installed_and_output_only_tools_by_default() 
 }
 
 #[test]
-fn loot_says_how_to_get_a_masterlist_and_names_the_setting_that_blocks_it() {
+fn loot_says_how_to_get_a_masterlist_and_what_blocks_it() {
     let fixture = skyrim_fixture("1.6.1170.0", &[]);
     let id = fixture.instance_id.clone();
 
     // No masterlist is saved, and plugin downloads ship off, so the check says how to get one
-    // and names the setting that turns the download back on.
+    // and names what turns the download back on. Core names no command, because the desktop app
+    // shows the same wording; the CLI adds the command it can run.
     let check = run_agora(
         &fixture.data_dir,
         &["games", "instance", "plugins", "check", &id],
@@ -6710,7 +6798,16 @@ fn loot_says_how_to_get_a_masterlist_and_names_the_setting_that_blocks_it() {
         stdout.contains("No LOOT masterlist is saved yet"),
         "{stdout}"
     );
-    assert!(stdout.contains("network_plugins_enabled"), "{stdout}");
+    assert!(
+        stdout.contains("Let plugins reach the network in Settings"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "Run 'agora games instance plugins masterlist {id}' to download one."
+        )),
+        "the CLI names the command that downloads a masterlist: {stdout}"
+    );
 }
 
 #[test]

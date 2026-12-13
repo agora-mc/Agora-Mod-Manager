@@ -44,6 +44,17 @@ pub enum IniError {
         file: String,
         known: String,
     },
+    /// The same refusal when the store has no per-user files at all: naming an empty list read as
+    /// "its files are: ." (L8), which says nothing about what to do.
+    #[error(
+        "{game} keeps no per-user files for the '{store}' store, so '{file}' is not one of them. \
+         Agora can read this store's saves and settings only when the game definition declares them."
+    )]
+    NoPerUserFilesForStore {
+        game: String,
+        store: String,
+        file: String,
+    },
     #[error(
         "'{file}' matches more than one per-user file of {game} for the '{store}' store: {matches}. Name the path in full."
     )]
@@ -551,6 +562,13 @@ fn resolve_file<'a>(
         .map(|m| m.instance_path.as_str().to_string())
         .collect::<Vec<_>>()
         .join(", ");
+    if known.is_empty() {
+        return Err(IniError::NoPerUserFilesForStore {
+            game: definition.id.as_str().to_string(),
+            store: store.as_str().to_string(),
+            file: file.to_string(),
+        });
+    }
     Err(IniError::NotAGameFile {
         game: definition.id.as_str().to_string(),
         store: store.as_str().to_string(),

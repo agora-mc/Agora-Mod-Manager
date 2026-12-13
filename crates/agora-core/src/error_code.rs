@@ -736,6 +736,7 @@ error_codes! {
     GameSupportUnknownGame = "ERR_GAME_SUPPORT_UNKNOWN_GAME", Games, 1;
     GameVersionNotFound = "ERR_GAME_VERSION_NOT_FOUND", Games, 61;
     IniCheck = "ERR_INI_CHECK", Games, 1;
+    IniNoPerUserFiles = "ERR_INI_NO_PER_USER_FILES", Games, 1;
     InvalidJvmGc = "ERR_INVALID_JVM_GC", Games, 1;
     InvalidJvmMemory = "ERR_INVALID_JVM_MEMORY", Games, 1;
     JavaBinaryNotFound = "ERR_JAVA_BINARY_NOT_FOUND", Games, 1;

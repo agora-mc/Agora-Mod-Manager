@@ -18,7 +18,9 @@ use ac::{
 };
 use std::path::PathBuf;
 
-use agora_core as ac;
+// Crate-visible so sibling services (lockfile_service) reach core through the
+// alias this file already declares, rather than adding references of their own.
+pub(crate) use agora_core as ac;
 use agora_game_api::GameHost;
 
 // ---------------------------------------------------------------------------

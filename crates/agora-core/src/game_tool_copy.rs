@@ -867,10 +867,7 @@ pub fn remove_deleted_instance_copy(
     let Some(bases_root) = base.location.parent() else {
         return Ok(());
     };
-    let swap_dir = bases_root
-        .join("deployments")
-        .join(instance_id)
-        .join("swap");
+    let swap_dir = crate::game_deploy::deployment_folder(bases_root, instance_id).join("swap");
     if !swap_dir.exists() {
         return Ok(());
     }

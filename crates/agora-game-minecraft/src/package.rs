@@ -174,6 +174,9 @@ pub fn game_package() -> Arc<dyn GamePackage> {
                     excluded_paths: Vec::new(),
                     load_orders: Vec::new(),
                     runtime_files: Vec::new(),
+                    // The JVM prefixes a long path with \?\ itself, so no deployed path is too long
+                    // for Java. (Minecraft is not deployed into a game folder anyway.)
+                    long_path_aware: true,
                     save_location: Vec::new(),
                     ini_checks: Vec::new(),
                     launch_alternatives: Vec::new(),

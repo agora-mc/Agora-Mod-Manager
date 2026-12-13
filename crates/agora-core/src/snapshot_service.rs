@@ -442,6 +442,7 @@ mod tests {
         };
 
         let game = GameDefinition {
+            long_path_aware: false,
             snapshot: Some(
                 SnapshotScope::declared(TRACKED, Some(PRELAUNCH))
                     .expect("the fixture's Minecraft scope is usable"),

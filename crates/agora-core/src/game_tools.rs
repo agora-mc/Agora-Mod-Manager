@@ -132,6 +132,12 @@ pub enum ToolError {
     SessionRunning(String),
     #[error("{message}")]
     BusyPrefix { message: String },
+    /// A tool that works on the real install was started and Agora could not record or watch it to
+    /// its end, so the copy stays in place of the game's folder. Typed rather than plain text so a
+    /// frontend can name its own way out: the CLI has `agora games tools-swap restore`, the desktop
+    /// has the instance's Tools tab. Core says only what happened.
+    #[error("{message}")]
+    SwapKept { message: String },
     /// The virtual file system could not start, so nothing ran (MASTER_SPEC §26.9). `next` is the tier
     /// the run can be captured by instead: `Links` for a tool that uses its own folder, `Swap` for one
     /// that works on the real install. Nothing switches to it without the user's answer. The refusal is
@@ -513,16 +519,13 @@ fn load_base(ctx: &Ctx, base_id: &str) -> Result<BaseManifest, ToolError> {
         .map_err(|e| ToolError::Other(format!("base manifest is unreadable: {e}")))
 }
 
-/// The folder the game runs from when an instance is deployed: `<bases>/deployments/<id>/game`.
+/// The folder the game runs from when an instance is deployed: `<bases>/deployments/<leaf>/game`.
 fn deployment_folder(base: &BaseManifest, instance_id: &str) -> Result<PathBuf, ToolError> {
     let bases_root = base
         .location
         .parent()
         .ok_or_else(|| ToolError::Other("base location has no parent".into()))?;
-    Ok(bases_root
-        .join("deployments")
-        .join(instance_id)
-        .join("game"))
+    Ok(crate::game_deploy::deployment_folder(bases_root, instance_id).join("game"))
 }
 
 /// The id a user tool runs under (MASTER_SPEC §26.9): `user-` plus the tool's own generated id. The
@@ -1845,10 +1848,6 @@ fn layer_status(
     }
 }
 
-fn rebuild_command(instance_id: &str, tool: &str) -> String {
-    format!("agora games instance tools run {instance_id} {tool}")
-}
-
 /// The tools of an instance: every tool the game declares, and every tool with output here. The
 /// instance's Links plan is made once for the whole list, however many outputs it has.
 pub fn list(
@@ -2035,13 +2034,13 @@ pub(crate) fn output_findings_with_view(
             .tool(&definition.id, tool)
             .map(|t| t.name.clone())
             .unwrap_or_else(|| tool.to_string());
-        let command = rebuild_command(instance_id, tool.as_str());
         let message = match status {
             OutputStatus::Stale => format!(
-                "{name} output is out of date: rebuild with `{command}`"
+                "{name} output is out of date. Run {name} again from this instance's Tools tab."
             ),
             _ => format!(
-                "{name} output has unknown inputs (it was imported, so Agora cannot tell whether it is current): rebuild with `{command}`"
+                "{name} output has unknown inputs, because it was imported, so Agora cannot tell \
+                 whether it is current. Run it again from this instance's Tools tab."
             ),
         };
         findings.push(OutputFinding {
@@ -4323,13 +4322,14 @@ fn run_by_swap(
         // recovery needs a hand.
         Err(LaunchError::ProcessCapture(detail)) => {
             let _ = watch.finish();
-            return Err(ToolError::Other(format!(
-                "the tool was started, but Agora could not record its process ({detail}), so it \
-                 may still be running. The swap was kept: the copy stays in place of Data and the \
-                 swap journal says a tool was spawning. When no tool of instance {instance_id} \
-                 is running, run `agora games tools-swap restore`, which says what to check by \
-                 hand."
-            )));
+            return Err(ToolError::SwapKept {
+                message: format!(
+                    "the tool was started, but Agora could not record its process ({detail}), so \
+                     it may still be running. The swap was kept: the copy stays in place of the \
+                     game's folder and the swap journal says a tool was spawning, so putting the \
+                     original folder back needs a person to decide."
+                ),
+            });
         }
         Err(e) => {
             let _ = watch.finish();
@@ -4385,11 +4385,13 @@ fn run_by_swap(
     // positive evidence that the whole run ended: the tool's job (or process group) is empty.
     if let Err(why) = wait_for_job(&launched, group, cancel) {
         let _ = watch.finish();
-        return Err(ToolError::Other(format!(
-            "the tool's own process has exited, but Agora cannot tell whether everything it \
-             started has ({why}). The swap was kept: the copy stays in place of Data. When no tool \
-             of instance {instance_id} is running, run `agora games tools-swap restore`."
-        )));
+        return Err(ToolError::SwapKept {
+            message: format!(
+                "the tool's own process has exited, but Agora cannot tell whether everything it \
+                 started has ({why}). The swap was kept, so the copy is still in place of the \
+                 game's folder."
+            ),
+        });
     }
     let installed = watch.finish();
 
