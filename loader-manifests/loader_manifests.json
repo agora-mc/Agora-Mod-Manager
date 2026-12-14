@@ -40740,6 +40740,91 @@
           "lowcodefml": "13.0.0"
         },
         "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.26-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.26-beta/neoforge-26.4.0.26-beta-installer.jar",
+        "sha256": "44da8186473e0b95339b960095f6c753de648a8789ea4637493e9cd2a9e193fb",
+        "file_name": "neoforge-26.4.0.26-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "f8c4ebabdbe2e400ab88a14e34c539fb69964f2512b9968e7b754bbd73ee730d",
+        "content_sha256": "e1df7021cbd2da60f34392383d390bf3b54e0873c4c67e032149c233993990d6",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.26-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.27-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.27-beta/neoforge-26.4.0.27-beta-installer.jar",
+        "sha256": "1d59bd9146019fc20385a83a0113a5afd0ea4bc9499a54cf5126f5491578028e",
+        "file_name": "neoforge-26.4.0.27-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "1e99cac96bdcdac73e2699dfcfe86dfb67a26b43ce30fb553587b794ffe988f8",
+        "content_sha256": "26319e0ccc822f2c97e9a94df436f0e26f9831b7df049685178b715a212023ac",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.27-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.28-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.28-beta/neoforge-26.4.0.28-beta-installer.jar",
+        "sha256": "547d4e24ad8b9647cd8575763f5859be6f3e541baaab2734fce43b4c52141fbf",
+        "file_name": "neoforge-26.4.0.28-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "8ca32cd461752fe00dbef6f31aea7803ca814ed51096704a1dacb76209d73302",
+        "content_sha256": "8f8caf7f101637ef5ff9993579fae998d1d50fd0d77b47d2618300a176e970f2",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.28-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.30-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.30-beta/neoforge-26.4.0.30-beta-installer.jar",
+        "sha256": "a3cb1e8352338f1179818fa73f82b69b7f7cc2bdb4dc507f991febf25638a7f5",
+        "file_name": "neoforge-26.4.0.30-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "e92688784e8c8130de68096429aff599512e85dea782d361a4dfff54c5409290",
+        "content_sha256": "8e91fff9274bceea5dc55dabb170aaec47bc42ece59fb64a2938b4b202567924",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.30-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "26.4.0.31-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.0.31-beta/neoforge-26.4.0.31-beta-installer.jar",
+        "sha256": "e2dce8f169fd3bb348882a26ed5484e6f995a2003be1ca9ecf112b2725d32f07",
+        "file_name": "neoforge-26.4.0.31-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "7dd2a09eeb359ed9c34f6659c8eca781634229ce0341d9752c662ce955668745",
+        "content_sha256": "354fa0bc93e70b36779653b0e38ccf815afcb0a1ab056412ea2c196611f8525f",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.0.31-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
       }
     ],
     "forge": [
