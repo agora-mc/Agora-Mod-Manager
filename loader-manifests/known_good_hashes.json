@@ -541,7 +541,10 @@
       "neoforge-26.4.0.27-beta-installer.jar": "sha256:1d59bd9146019fc20385a83a0113a5afd0ea4bc9499a54cf5126f5491578028e",
       "neoforge-26.4.0.28-beta-installer.jar": "sha256:547d4e24ad8b9647cd8575763f5859be6f3e541baaab2734fce43b4c52141fbf",
       "neoforge-26.4.0.30-beta-installer.jar": "sha256:a3cb1e8352338f1179818fa73f82b69b7f7cc2bdb4dc507f991febf25638a7f5",
-      "neoforge-26.4.0.31-beta-installer.jar": "sha256:e2dce8f169fd3bb348882a26ed5484e6f995a2003be1ca9ecf112b2725d32f07"
+      "neoforge-26.4.0.31-beta-installer.jar": "sha256:e2dce8f169fd3bb348882a26ed5484e6f995a2003be1ca9ecf112b2725d32f07",
+      "neoforge-26.4.0.32-beta-installer.jar": "sha256:417158586f1c0fa3a41362017d7bfc2659dc17ad995bd25e0857a8346edb03f2",
+      "neoforge-26.4.0.33-beta-installer.jar": "sha256:f8860edeb23edfe9c484943e397753cdf83235f7646f726169fcedeaf71bb85e",
+      "neoforge-26.4.0.34-beta-installer.jar": "sha256:a58bccb39196b36da5faa61a60c4c4a2e5ade52474f902ad0d6559bbf9d30a10"
     },
     "forge": {
       "forge-1.5.2-7.8.0.729-installer.jar": "sha256:6f40354f8155787dab70c117f144efe616796ce286e33f2822d60b012ce4f51b",
@@ -1321,6 +1324,7 @@
       "forge-26.1.2-64.1.4-installer.jar": "sha256:65906d7cc8f175a92d9ce6e5041532e4b6a843a55ce67ff172f565d47d8a0649",
       "forge-26.1.2-64.1.5-installer.jar": "sha256:6e01323837051176762bd466340a601da122f179fe6a00ac616e05429ae07648",
       "forge-26.1.2-64.1.6-installer.jar": "sha256:b3e0d8dace3216bf01959970c4f55464f8df021a59899918039bf64c0d4ef7c5",
+      "forge-26.1.2-64.1.7-installer.jar": "sha256:4e61fa98f68ad9c4774cee7f9ba4435b8475d57e424ded623bf5b16e5909a03a",
       "forge-26.2-65.0.0-installer.jar": "sha256:683076136410174509e97c055086145f2bb7f41709bab8f3e1faf317d78e61dd",
       "forge-26.2-65.0.1-installer.jar": "sha256:e618ea131f99a670d4b27742f4aa8932fce31d7fe44ad4c39c4148126dc426d7",
       "forge-26.2-65.0.2-installer.jar": "sha256:d471ab366cc083501cb9c0b28e8ad41f0ff18e80582f3a5f7863d5148263a69f",
@@ -1340,6 +1344,7 @@
       "forge-26.2-65.1.6-installer.jar": "sha256:7adb91ff3ca1b09c785368e9f88df086521ca94a5e948c9a0192424bed2078a0",
       "forge-26.2-65.1.7-installer.jar": "sha256:09504b77668eabcdf8d76fcd2771f523cddf1b7a86ad010fab7bd5340a0f1315",
       "forge-26.2-65.1.8-installer.jar": "sha256:9370332ddfdd55c8edaf38329d3bc8e34fb07e26ed7453ac6093c339e5060af5",
+      "forge-26.2-65.1.9-installer.jar": "sha256:e38f8e6b7df49c4ddbca7802bfed53f9a6a1ca103c71dca13d44137aca680278",
       "forge-26.3-66.0.0-installer.jar": "sha256:c6173eea56aed0b947722f314542196e28a35285844961d517c7fb571492bbe3",
       "forge-26.3-66.0.2-installer.jar": "sha256:7ce840f220dc7897fb66541c6d856294c393fc86776ca50e903ad0461e06d984",
       "forge-26.3-66.0.3-installer.jar": "sha256:2599627c16f31306ead223de836e6394b47fab38851b585c51254c20dc02cb91",
@@ -1362,11 +1367,13 @@
       "forge-26.3-66.1.9-installer.jar": "sha256:8e86798a64454c6254edfe7c5d6707249a9e4b89190b5e40d59a93ca90143b31",
       "forge-26.3-66.1.10-installer.jar": "sha256:fb7b5152fcf67a83053c55bd6266ef2cff8a2f7978883009245ae65ff3e4c926",
       "forge-26.3-66.1.11-installer.jar": "sha256:dd1f6f3f3f17f3aa2e4dafcca0c05e2844ad80ce62825f7a9c6dfdf4828acfc9",
+      "forge-26.3-66.1.12-installer.jar": "sha256:cb2844db4ac9abae8edf9bce6f48e18522eb9aeb2f4d2134126d88a628108f4a",
       "forge-26.4-67.0.0-installer.jar": "sha256:082f912cd03c43dac8ac39d2c1d27468e1496b5b96161fea5b95bb7e06f4c8fb",
       "forge-26.4-67.0.1-installer.jar": "sha256:31948505079d2ca720814db71322f49cd305e546695bd6678d911d011a9f980a",
       "forge-26.4-67.0.2-installer.jar": "sha256:31984b4c0c38f6ed5f2519e43312bf066f65aba421996f8b271588d0f0005cb2",
       "forge-26.4-67.0.3-installer.jar": "sha256:bd4df8828187fd8ef9dd3a65c6724ef332b34aa5094ed0b1ee61554331574217",
-      "forge-26.4-67.0.4-installer.jar": "sha256:387d30ecd0eeb452d983081972f029478e095f597c5b3b2770a7991eec7e65a2"
+      "forge-26.4-67.0.4-installer.jar": "sha256:387d30ecd0eeb452d983081972f029478e095f597c5b3b2770a7991eec7e65a2",
+      "forge-26.4-67.0.5-installer.jar": "sha256:996fd9214af617eafeca3e6c67607408cabc8c1e292829a5637b0706bed792c1"
     }
   },
   "_source": "Generated from loader_manifests.json by scripts/fetch_loader_manifests.py. Do not edit manually."
