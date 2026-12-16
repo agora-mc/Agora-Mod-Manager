@@ -54534,6 +54534,23 @@
           "lowcodefml": "67"
         },
         "release_channel": "stable"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "67.0.6",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4-67.0.6/forge-26.4-67.0.6-installer.jar",
+        "sha256": "7a948e9f39fc7ca7fe8bcff83953ade3ed1042183c2d1afea990dcaa987a98ac",
+        "file_name": "forge-26.4-67.0.6-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "44003613c978b8691812f023614a0cc00f9ac81edfabd70a9f83647f1bfc4d85",
+        "content_sha256": "58c4f6768dcf0b3a5ca059a4ba9260740f6d1a913a8486b6ab4764b14cf299a5",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "67.0.6",
+          "javafml": "67",
+          "lowcodefml": "67"
+        },
+        "release_channel": "stable"
       }
     ]
   }
