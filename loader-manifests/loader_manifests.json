@@ -14342,6 +14342,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.14.4",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.14.4/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.14.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.14.4",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.14.4/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.14.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.15",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15/0.30.0-beta.0/profile/json",
@@ -14599,6 +14625,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.15",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.15.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.15",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.15.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -14866,6 +14918,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.15.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.15.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.15.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.15.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.15.2",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15.2/0.30.0-beta.0/profile/json",
@@ -15123,6 +15201,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.15.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.15.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.15.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.15.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.15.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -15390,6 +15494,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.16",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.16.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.16.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.16.1",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.1/0.30.0-beta.0/profile/json",
@@ -15647,6 +15777,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.16.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.16.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -15914,6 +16070,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.16.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.16.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.16.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.16.3",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.3/0.30.0-beta.0/profile/json",
@@ -16171,6 +16353,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.3",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.3/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.16.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.3",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.3/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.16.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -16438,6 +16646,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.16.4",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.4/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.16.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.4",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.4/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.16.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.16.5",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.5/0.30.0-beta.0/profile/json",
@@ -16695,6 +16929,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.5",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.5/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.16.5.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.16.5",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.16.5/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.16.5.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -16962,6 +17222,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.17",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.17/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.17.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.17",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.17/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.17.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.17.1",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.17.1/0.30.0-beta.0/profile/json",
@@ -17219,6 +17505,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.17.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.17.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.17.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.17.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.17.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.17.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -17486,6 +17798,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.18",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.18/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.18.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.18",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.18/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.18.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.18.1",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.18.1/0.30.0-beta.0/profile/json",
@@ -17743,6 +18081,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.18.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.18.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.18.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.18.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.18.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.18.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -18010,6 +18374,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.18.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.18.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.18.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.18.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.18.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.18.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.19",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19/0.30.0-beta.0/profile/json",
@@ -18267,6 +18657,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.19",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.19.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.19",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.19.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -18534,6 +18950,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.19.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.19.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.19.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.19.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.19.2",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.2/0.30.0-beta.0/profile/json",
@@ -18791,6 +19233,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.19.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.19.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.19.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.19.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -19058,6 +19526,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.19.3",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.3/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.19.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.19.3",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.3/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.19.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.19.4",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.4/0.30.0-beta.0/profile/json",
@@ -19320,6 +19814,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.19.4",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.4/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.19.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.19.4",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.19.4/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.19.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.20",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20/0.30.0-beta.0/profile/json",
@@ -19577,6 +20097,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.20.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.20.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -23312,6 +23858,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.20.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.20.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.20.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.20.2",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.2/0.30.0-beta.0/profile/json",
@@ -23569,6 +24141,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.20.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.20.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -23836,6 +24434,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.20.3",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.3/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.20.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.3",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.3/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.20.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.20.4",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.4/0.30.0-beta.0/profile/json",
@@ -24093,6 +24717,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.4",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.4/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.20.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.4",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.4/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.20.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -24360,6 +25010,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.20.5",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.5/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.20.5.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.5",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.5/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.20.5.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.20.6",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.6/0.30.0-beta.0/profile/json",
@@ -24622,6 +25298,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.20.6",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.6/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.20.6.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.20.6",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.20.6/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.20.6.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.21",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21/0.30.0-beta.0/profile/json",
@@ -24879,6 +25581,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -28614,6 +29342,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.21.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.21.2",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.2/0.30.0-beta.0/profile/json",
@@ -28871,6 +29625,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -29138,6 +29918,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.21.3",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.3/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.3",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.3/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.21.4",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.4/0.30.0-beta.0/profile/json",
@@ -29395,6 +30201,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.4",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.4/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.4",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.4/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -29662,6 +30494,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.21.5",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.5/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.5.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.5",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.5/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.5.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.21.6",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.6/0.30.0-beta.0/profile/json",
@@ -29919,6 +30777,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.6",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.6/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.6.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.6",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.6/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.6.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -30186,6 +31070,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.21.7",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.7/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.7.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.7",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.7/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.7.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.21.8",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.8/0.30.0-beta.0/profile/json",
@@ -30448,6 +31358,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.21.8",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.8/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.8.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.8",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.8/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.8.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.21.9",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.9/0.30.0-beta.0/profile/json",
@@ -30705,6 +31641,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.9",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.9/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-1.21.9.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "1.21.9",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.9/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.9.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -30985,6 +31947,19 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.21.10",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.10/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.10.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "1.21.11",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.11/0.30.0-beta.0/profile/json",
@@ -31260,6 +32235,19 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "1.21.11",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/1.21.11/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-1.21.11.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "26.1",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1/0.30.0-beta.0/profile/json",
@@ -31517,6 +32505,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-26.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-26.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -31784,6 +32798,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "26.1.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-26.1.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.1.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-26.1.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "26.1.2",
         "loader_version": "0.30.0-beta.0",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1.2/0.30.0-beta.0/profile/json",
@@ -32041,6 +33081,32 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.1.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-26.1.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.1.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.1.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-26.1.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -32308,6 +33374,32 @@
         "release_channel": "prerelease"
       },
       {
+        "mc_version": "26.2",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.2/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-26.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.2",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.2/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-26.2.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
         "mc_version": "26.3",
         "loader_version": "0.30.1",
         "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.3/0.30.1/profile/json",
@@ -32469,6 +33561,175 @@
         "verification": "profile_structure_and_maven_checksums",
         "provided_versions": {
           "quilt_loader": "0.31.0-beta.6",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.3",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.3/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-26.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.3",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.3/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-26.3.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "0.31.0-beta.3",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4/0.31.0-beta.3/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.3-26.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.3",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-26.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-26.4.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.30.2-beta.1",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.30.2-beta.1/profile/json",
+        "file_name": "quilt-loader-0.30.2-beta.1-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.30.2-beta.1",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.31.0-beta.1",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.31.0-beta.1/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.1-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.1",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.31.0-beta.2",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.31.0-beta.2/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.2-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.2",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.31.0-beta.3",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.31.0-beta.3/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.3-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.3",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.31.0-beta.4",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.31.0-beta.4/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.4-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.4",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.31.0-beta.5",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.31.0-beta.5/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.5-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.5",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.31.0-beta.7",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.31.0-beta.7/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.7-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.7",
+          "fabricloader": "0.19.5"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "0.31.0-beta.8",
+        "source_url": "https://meta.quiltmc.org/v3/versions/loader/26.4.1/0.31.0-beta.8/profile/json",
+        "file_name": "quilt-loader-0.31.0-beta.8-26.4.1.json",
+        "file_type": "profile_json",
+        "verification": "profile_structure_and_maven_checksums",
+        "provided_versions": {
+          "quilt_loader": "0.31.0-beta.8",
           "fabricloader": "0.19.5"
         },
         "release_channel": "prerelease"
@@ -41039,6 +42300,57 @@
           "lowcodefml": "13.0.0"
         },
         "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "26.4.1.1-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.1.1-beta/neoforge-26.4.1.1-beta-installer.jar",
+        "sha256": "4514e8a909030928e40f7ccb3330c16f66e31a71df8d35b7acdb94edbaa342d0",
+        "file_name": "neoforge-26.4.1.1-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "9b71fc1cf81a921aad63941f49a38dc1e9054893cdd313f7a4ae709c1a194b33",
+        "content_sha256": "9ce432d503b601b9f381767f2230df798873c5f3e7336a8825c3882925c8d2c1",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.1.1-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "26.4.1.2-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.1.2-beta/neoforge-26.4.1.2-beta-installer.jar",
+        "sha256": "617c63f046817c7d1b8f43e5414bff8bd05034ebc32362b57fd8faa22ad34632",
+        "file_name": "neoforge-26.4.1.2-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "7adc30e954d85e22c582c8eb69f36dc706d98e548434fb12ed9a9eb8eda6eb6f",
+        "content_sha256": "f03b900b39be0f1c0e883c88e56f05304aa00f454518318e36e6a05a49e34269",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.1.2-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "26.4.1.3-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.1.3-beta/neoforge-26.4.1.3-beta-installer.jar",
+        "sha256": "cde49dded59b0f2171ab636d43683f862991487a36c917c94c1c3c43b16f46f2",
+        "file_name": "neoforge-26.4.1.3-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "7c125219c95a3a4a23bdbb41913e3633c1956736cc7418c095dd97adc30e36d5",
+        "content_sha256": "4d153516bad67968ce25cab62a8734cf7a9a71a6158b20de9f5ca6c21e4cf09f",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.1.3-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
       }
     ],
     "forge": [
@@ -49394,6 +50706,40 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "1.20.1",
+        "loader_version": "47.4.30",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.30/forge-1.20.1-47.4.30-installer.jar",
+        "sha256": "03c93515c9ed35a6217e0e67f0dabdf075f0e64d2a09207916241e2467847ce9",
+        "file_name": "forge-1.20.1-47.4.30-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "5752320efde80ae0ff058113288997cb28498c04f2feee90ca9aa7b40a87193e",
+        "content_sha256": "2dff94fa5c698d29adf5cbf5341decc8da2bfafa49ebc49484c55c77bd260828",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "47.4.30",
+          "javafml": "47",
+          "lowcodefml": "47"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "1.20.1",
+        "loader_version": "47.4.32",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.32/forge-1.20.1-47.4.32-installer.jar",
+        "sha256": "bb9c8b89d6ec14ada5b9c7bd46c9465f6cda655e6dac5a9dd4ebf0d53d0c88c3",
+        "file_name": "forge-1.20.1-47.4.32-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "90c9c6a582b549d67e930877753095b7a763c78275987729c99c81ef42bf1f60",
+        "content_sha256": "5d713c597483de8d8548ef2f7060d8cc53d013c8930bb8463a522d9709a07c6d",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "47.4.32",
+          "javafml": "47",
+          "lowcodefml": "47"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "1.20.2",
         "loader_version": "48.0.40",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.2-48.0.40/forge-1.20.2-48.0.40-installer.jar",
@@ -50051,6 +51397,23 @@
         "installer_spec": 1,
         "provided_versions": {
           "forge": "50.2.15",
+          "javafml": "50",
+          "lowcodefml": "50"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "1.20.6",
+        "loader_version": "50.2.17",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.6-50.2.17/forge-1.20.6-50.2.17-installer.jar",
+        "sha256": "97acf2ee246c188baa72bdf5dfa219b6694cee9fd60665c613bf6a13aef9cf43",
+        "file_name": "forge-1.20.6-50.2.17-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "7205a6569f40437c850a48fbeb26da8774ef256edf7d82a99cb0108fe9f7f0ca",
+        "content_sha256": "98f5a27fb58e67c5ee4152b3c16c063b2a72ee4019c5aa0bf3eda0f5dbb27ffc",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "50.2.17",
           "javafml": "50",
           "lowcodefml": "50"
         },
@@ -51299,6 +52662,23 @@
         "installer_spec": 1,
         "provided_versions": {
           "forge": "52.1.21",
+          "javafml": "52",
+          "lowcodefml": "52"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "1.21.1",
+        "loader_version": "52.1.22",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.1-52.1.22/forge-1.21.1-52.1.22-installer.jar",
+        "sha256": "c7bfd275c0e40c77929f1f8785245513d0faf6d03b729f4561977be4625950fa",
+        "file_name": "forge-1.21.1-52.1.22-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "a04778de335670860bb3a229f046aa4a5fb74271d338834c980e9821e998e139",
+        "content_sha256": "684b6f5536c1c3a9ef1303651be3ec8279979c01dd5188fbc9b1d3ded03741bc",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "52.1.22",
           "javafml": "52",
           "lowcodefml": "52"
         },
@@ -53167,6 +54547,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "1.21.11",
+        "loader_version": "61.2.6",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.11-61.2.6/forge-1.21.11-61.2.6-installer.jar",
+        "sha256": "f02cb46e0fff3d4a5ae6ee573880bff07b0f38e48438cea431af2fc00c082319",
+        "file_name": "forge-1.21.11-61.2.6-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "6eabfaccc0f804b2cbe5fc55283d6f0eb5ed68d8120c7e163a5e36fd3e60f589",
+        "content_sha256": "0c4e5fca2484631ee5f000dbe0f0eacb2b877f2f1f810f172d6443305fa13f40",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "61.2.6",
+          "javafml": "61",
+          "lowcodefml": "61"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "26.1",
         "loader_version": "62.0.0",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.1-62.0.0/forge-26.1-62.0.0-installer.jar",
@@ -53728,6 +55125,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "26.1.2",
+        "loader_version": "64.1.8",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.1.2-64.1.8/forge-26.1.2-64.1.8-installer.jar",
+        "sha256": "494168755de4fe490380cf60d8d106e9648aa6614959cd126fd3aec3bbc7f3f1",
+        "file_name": "forge-26.1.2-64.1.8-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "d71329c68c0842f15ef2e45c54e80ea9f27ce954b8937fd66c233cd7c1b57d67",
+        "content_sha256": "01aef00c33c2b895c5b6ceb48c07028a7c9f9ecfefc64b8a07089867b9a164c8",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "64.1.8",
+          "javafml": "64",
+          "lowcodefml": "64"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "26.2",
         "loader_version": "65.0.0",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.2-65.0.0/forge-26.2-65.0.0-installer.jar",
@@ -54144,6 +55558,23 @@
         "installer_spec": 1,
         "provided_versions": {
           "forge": "65.1.9",
+          "javafml": "65",
+          "lowcodefml": "65"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "26.2",
+        "loader_version": "65.1.10",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.2-65.1.10/forge-26.2-65.1.10-installer.jar",
+        "sha256": "ec23df823accf693d0d45f48758ccc3ececf347ae6793538fa9ca7acd663caa1",
+        "file_name": "forge-26.2-65.1.10-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "ffedb27c78e11f04c66eb8ae6077c22f81a4cce565981a7226b93b176cc11afd",
+        "content_sha256": "3bdfec53d903ab04d90850e852fcfa4f1adcd03978e5f42362ce2c91b175f4aa",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "65.1.10",
           "javafml": "65",
           "lowcodefml": "65"
         },
@@ -54597,6 +56028,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "26.3",
+        "loader_version": "66.1.13",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.3-66.1.13/forge-26.3-66.1.13-installer.jar",
+        "sha256": "91af9b5aa5d1a7a92aff0d2ea6a29e9a3257bcf3b095019cfb0c72e615231645",
+        "file_name": "forge-26.3-66.1.13-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "913e7b91a41b7c7532a6717f37c3e85d5132fc46fa9cbf8739f4d8c071f4f3b1",
+        "content_sha256": "5549ff024ca9f01c0ece765d7b49f59b8d9f3b7f466d1aff01a96036dd3b548f",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "66.1.13",
+          "javafml": "66",
+          "lowcodefml": "66"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "26.4",
         "loader_version": "67.0.0",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4-67.0.0/forge-26.4-67.0.0-installer.jar",
@@ -54733,6 +56181,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "26.4",
+        "loader_version": "67.0.8",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4-67.0.8/forge-26.4-67.0.8-installer.jar",
+        "sha256": "587152abb812e3e79e5afcfc5cf427ffeec39f60a338ef5b3588327a977eccbb",
+        "file_name": "forge-26.4-67.0.8-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "cfcfc661bb29591f0630c7b035b4b5b4d9e0956ccd22418dc7abd5651f49d5aa",
+        "content_sha256": "a0c3407d06ee9cd8fc9fa2cdefa7c7b34b0126ba1f0128497f2e2f3335b169ae",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "67.0.8",
+          "javafml": "67",
+          "lowcodefml": "67"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "26.4.1",
         "loader_version": "68.0.0",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4.1-68.0.0/forge-26.4.1-68.0.0-installer.jar",
@@ -54744,6 +56209,23 @@
         "installer_spec": 1,
         "provided_versions": {
           "forge": "68.0.0",
+          "javafml": "68",
+          "lowcodefml": "68"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "68.0.1",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4.1-68.0.1/forge-26.4.1-68.0.1-installer.jar",
+        "sha256": "b0bffe01b099c4282b01bc5b9d9b6783056d6cda1db5d428c7b71b594616ecee",
+        "file_name": "forge-26.4.1-68.0.1-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "8359b81cb7f42ec70a09f2e561e69b567af8786926fb44a78f592b3f038dbeaa",
+        "content_sha256": "2866a0a943bbeb894dcf8bb54ddd2d6127c50999ea8994f0addaee71db0fe421",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "68.0.1",
           "javafml": "68",
           "lowcodefml": "68"
         },
