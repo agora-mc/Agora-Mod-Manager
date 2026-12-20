@@ -657,9 +657,9 @@
       "status": "failing"
     },
     "quilt/26.4.1/0.31.0-beta.6": {
-      "strikes": 1,
+      "strikes": 2,
       "first_failed": "2026-12-19T06:39:11Z",
-      "last_failed": "2026-12-19T06:39:11Z",
+      "last_failed": "2026-12-20T06:47:51Z",
       "status": "failing"
     },
     "quilt/26.4/0.30.2": {
@@ -669,39 +669,39 @@
       "status": "failing"
     },
     "quilt/26.4/0.30.2-beta.1": {
-      "strikes": 1,
+      "strikes": 2,
       "first_failed": "2026-12-19T06:39:17Z",
-      "last_failed": "2026-12-19T06:39:17Z",
+      "last_failed": "2026-12-20T06:47:56Z",
       "status": "failing"
     },
     "quilt/26.4/0.31.0-beta.1": {
-      "strikes": 1,
+      "strikes": 2,
       "first_failed": "2026-12-19T06:39:17Z",
-      "last_failed": "2026-12-19T06:39:17Z",
+      "last_failed": "2026-12-20T06:47:56Z",
       "status": "failing"
     },
     "quilt/26.4/0.31.0-beta.2": {
-      "strikes": 1,
+      "strikes": 2,
       "first_failed": "2026-12-19T06:39:17Z",
-      "last_failed": "2026-12-19T06:39:17Z",
+      "last_failed": "2026-12-20T06:47:56Z",
       "status": "failing"
     },
     "quilt/26.4/0.31.0-beta.4": {
-      "strikes": 1,
+      "strikes": 2,
       "first_failed": "2026-12-19T06:39:16Z",
-      "last_failed": "2026-12-19T06:39:16Z",
+      "last_failed": "2026-12-20T06:47:55Z",
       "status": "failing"
     },
     "quilt/26.4/0.31.0-beta.5": {
-      "strikes": 1,
+      "strikes": 2,
       "first_failed": "2026-12-19T06:39:16Z",
-      "last_failed": "2026-12-19T06:39:16Z",
+      "last_failed": "2026-12-20T06:47:55Z",
       "status": "failing"
     },
     "quilt/26.4/0.31.0-beta.6": {
-      "strikes": 1,
+      "strikes": 2,
       "first_failed": "2026-12-19T06:39:15Z",
-      "last_failed": "2026-12-19T06:39:15Z",
+      "last_failed": "2026-12-20T06:47:55Z",
       "status": "failing"
     }
   }
