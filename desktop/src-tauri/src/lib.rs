@@ -870,6 +870,8 @@ pub fn run() {
                 }
             };
 
+            // Only the debug-only registry seeding below needs it.
+            #[cfg(debug_assertions)]
             let handle = app.handle().clone();
             tauri::async_runtime::block_on(async move {
                 // Dev-only: seed registry.db from a local compiler build when
