@@ -17,13 +17,15 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useConfirm } from '@/components/ui/confirm';
-import { formatError, getSetting, openExternalUrl, pickOpenFile, setSetting } from '@/lib/tauri';
+import { formatError, exportCrashReport, getSetting, openExternalUrl, pickOpenFile, setSetting } from '@/lib/tauri';
 import type { GameInstancePage } from '@/lib/useDestination';
 import {
   CrashAnswerCard,
   CrashAnswerView,
+  english,
   formatSize,
   formatWhen,
+  ownerName,
   verdictWordFor,
 } from '@/components/CrashAnswerView';
 import {
@@ -42,6 +44,7 @@ import {
   PHOSTWOOD_ANALYZER_URL,
   readCrashArtifact,
   revealCrashArtifact,
+  type CrashAnswer,
   type CrashAnswerDetail,
   type CrashAnswerList,
   type CrashAnswerSummary,
@@ -49,6 +52,30 @@ import {
 } from './crashAnswerApi';
 
 const DISMISS_KEY = 'crash_answer_dismissed';
+
+/**
+ * The answer as plain text for the shared report, the way the CLI renders it
+ * (`crash report`): the headline, how sure Agora is, the suspects and the
+ * trust notes. Findings stay on screen; the report carries the conclusion.
+ */
+export function answerText(answer: CrashAnswer): string {
+  const lines: string[] = [];
+  lines.push(english(answer.headline));
+  lines.push(`How sure: ${answer.level.split('_').join(' ')}`);
+  if (answer.cause !== undefined) {
+    lines.push(`Likely cause: ${answer.cause.split('_').join(' ')}`);
+  }
+  if (answer.candidates.length > 0) {
+    lines.push('Suspects:');
+    for (const candidate of answer.candidates) {
+      lines.push(`- ${ownerName(candidate.owner)} (${candidate.level.split('_').join(' ')})`);
+    }
+  }
+  for (const note of answer.trust_notes) {
+    lines.push(`Note: ${english(note.text)}`);
+  }
+  return lines.join('\n');
+}
 
 function dismissKey(instanceId: string): string {
   return `${DISMISS_KEY}_${instanceId}`;
@@ -85,6 +112,8 @@ export function CrashAnswerOverview({
   const [notice, setNotice] = useState<string | null>(null);
   const [openBackupId, setOpenBackupId] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exported, setExported] = useState(false);
   const { confirm } = useConfirm();
 
   useEffect(() => {
@@ -129,6 +158,7 @@ export function CrashAnswerOverview({
     setDetailError(null);
     setOpenBackupId(null);
     setSaveNotice(null);
+    setExported(false);
     getCrashAnswer(sessionId)
       .then(setDetail)
       .catch((error: unknown) => setDetailError(formatError(error)));
@@ -274,6 +304,39 @@ Removing a mod partway through a playthrough can damage your saves. Back them up
     }
   };
 
+  /**
+   * Copy the AI-ready crash report — the answer plus the crash log text when
+   * Agora kept it — to the clipboard. Same label and confirmation as Crash
+   * Doctor's button, so both screens read the same. The report is assembled
+   * and redacted by the backend; Agora sends it nowhere.
+   */
+  const copyReport = async () => {
+    if (detail === null || exporting) return;
+    setExporting(true);
+    setExported(false);
+    try {
+      // The crash log text when Agora kept it — the same artifact the
+      // analyzer button reads.
+      let crashLog: string | null = null;
+      const artifact = detail.answer?.artifacts[0];
+      if (artifact !== undefined) {
+        crashLog = await readCrashArtifact(detail.sessionId, artifact.id);
+      }
+      const report = await exportCrashReport({
+        instance_id: detail.instanceId,
+        crash_log: crashLog,
+        answer: detail.answer === undefined ? null : answerText(detail.answer),
+        suspects: null,
+      });
+      await navigator.clipboard.writeText(report);
+      setExported(true);
+    } catch (error) {
+      setNotice(formatError(error));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const next = (kind: string) => {
     if (kind === 'confirm_experiment' || kind === 'bisect') {
       if (openSession !== null) {
@@ -363,10 +426,22 @@ Removing a mod partway through a playthrough can damage your saves. Back them up
 
       <Dialog open={openSession !== null} onOpenChange={(open) => { if (!open) setOpenSession(null); }}>
         <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>Why it crashed</DialogTitle>
-            <DialogDescription>What Agora found in the evidence it kept for this session.</DialogDescription>
-          </DialogHeader>
+          <div className="flex items-start justify-between gap-4">
+            <DialogHeader>
+              <DialogTitle>Why it crashed</DialogTitle>
+              <DialogDescription>What Agora found in the evidence it kept for this session.</DialogDescription>
+            </DialogHeader>
+            {detail !== null && (
+              <button
+                type="button"
+                onClick={() => void copyReport()}
+                disabled={exporting}
+                className="shrink-0 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+              >
+                {exporting ? 'Preparing…' : exported ? 'Copied!' : 'Copy report for help'}
+              </button>
+            )}
+          </div>
           {detailError !== null && (
             <p role="alert" className="text-sm text-destructive">{detailError}</p>
           )}

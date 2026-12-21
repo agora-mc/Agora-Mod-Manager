@@ -170,6 +170,8 @@ pub fn run_crash(
                 crash_log,
                 answer,
                 suspects: None,
+                // This command is Minecraft's; the Minecraft wording is the default.
+                game_name: None,
             };
             let report =
                 agora_core::crash_export::build_instance_crash_report(&ctx.paths, &context);

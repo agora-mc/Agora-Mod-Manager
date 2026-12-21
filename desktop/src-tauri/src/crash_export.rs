@@ -65,11 +65,32 @@ pub async fn export_crash_report(
     answer: Option<String>,
     suspects: Option<String>,
 ) -> crate::error::LauncherResult<String> {
+    let game_name = instance_id
+        .as_deref()
+        .and_then(|id| game_display_name(&app, id));
     let context = CrashReportContext {
         instance_id,
         crash_log,
         answer,
         suspects,
+        game_name,
     };
     Ok(build_crash_report(&app, &context))
+}
+
+/// The game's display name from the registry, for the report's header and
+/// briefing. Minecraft answers `None`: crash_export's built-in wording is
+/// already Minecraft's, and every other game gets the registry's name with
+/// game-neutral wording. An instance that cannot be resolved also answers
+/// `None` — the Crash Doctor's report is Minecraft's, and the games panel
+/// always passes a live instance.
+fn game_display_name(app: &tauri::AppHandle, instance_id: &str) -> Option<String> {
+    let ctx = crate::core_context(app).ok()?;
+    let record = agora_core::game_instance::get(&ctx, instance_id).ok()??;
+    if record.game == agora_game_api::GameId::minecraft() {
+        return None;
+    }
+    ctx.games
+        .game(&record.game)
+        .map(|definition| definition.name.clone())
 }

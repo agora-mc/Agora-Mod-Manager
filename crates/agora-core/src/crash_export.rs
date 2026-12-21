@@ -19,6 +19,14 @@ pub struct CrashReportContext {
     /// The rendered crash answer, shown after the log so a reader sees Agora's own conclusion.
     pub answer: Option<String>,
     pub suspects: Option<String>,
+    /// The game's display name, from the game registry through the adapter.
+    ///
+    /// `None` keeps the Minecraft wording this module has always emitted (the
+    /// Crash Doctor's report); a name switches the header and briefing to
+    /// game-neutral wording that names the game, so another game's report
+    /// never carries Minecraft-only vocabulary. The adapter passes `None` for
+    /// Minecraft itself and the registry's display name for every other game.
+    pub game_name: Option<String>,
 }
 
 /// Preamble telling whoever reads the report what it is and what's wanted.
@@ -87,6 +95,71 @@ memory, shaders, or world corruption.
 the repository above and the in-app Help & Guide are authoritative. Please \
 don't guess at Agora's behaviour; point the user at those, or at the Discord \
 for help from people who use Agora daily.";
+
+/// The header for a report. `None` keeps the Minecraft wording above; a game
+/// name switches to wording that names that game and nothing Minecraft-specific.
+fn report_header(game_name: Option<&str>) -> String {
+    match game_name {
+        None => REPORT_HEADER.to_string(),
+        Some(name) => format!(
+            "\
+# {name} crash report\n\n\
+Exported from Agora, a mod launcher for {name}. File paths and usernames have \
+been removed.\n\n\
+Please identify the most likely cause of this crash and what to change to fix \
+it. If a specific mod is responsible, say which and explain what in the \
+evidence points to it."
+        ),
+    }
+}
+
+/// The orientation section for a report. `None` keeps the Minecraft briefing
+/// above; a game name switches to game-neutral wording that names the game, so
+/// a report for another game never tells its reader about Minecraft, Mojang,
+/// Modrinth or Java.
+fn agora_briefing(game_name: Option<&str>) -> String {
+    let Some(name) = game_name else {
+        return AGORA_BRIEFING.to_string();
+    };
+    format!(
+        "\
+## About Agora (context for whoever is helping)\n\n\
+Agora is a free, open-source, ad-free mod launcher for {name}.\n\n\
+- Source code, releases and issue tracker: https://github.com/agora-mc/Agora-Mod-Manager\n\
+- Community help and curation: https://discord.gg/56tpsa2sTZ\n\n\
+Terms used above:\n\n\
+- **Instance** — one isolated installation of {name} with its own version, mods, \
+config and saves. Changing one instance never affects another.\n\
+- **Catalog** — Agora's curated, community-reviewed content set, compiled into \
+a signed database. Mods may also come from community sources when the user \
+enables them. Every download is verified by SHA-256.\n\
+- **Crash Doctor** — the local analyser that produced this report. It matches \
+curated crash signatures and ranks suspect mods by a weighted score over \
+evidence attribution, past confirmed causes, and co-occurrence across \
+crashes. A higher score means a stronger match, not a proven cause.\n\
+- **Snapshots** — Agora can restore an instance's previous mod set, so any \
+change suggested here is reversible from inside the app.\n\
+- **Launch modes** — how Agora starts the game: directly, or through the \
+game's own launcher.\n\n\
+How to give a useful answer:\n\n\
+- Prefer actions the user can take in Agora's interface over hand-editing files.\n\
+- Recommend one reversible change at a time, verified by launching the game, so \
+cause and effect stay clear. Taking a snapshot first costs nothing.\n\
+- Treat the ranked suspects as evidence, not a verdict. Say which line of the \
+log supports your conclusion, and say so when you are guessing.\n\
+- A mod must match the instance's game version. Check before recommending \
+anything be installed.\n\
+- Never advise disabling hash or signature verification, and never point the \
+user at unofficial mod mirrors. Suggest the in-app catalog or the mod's \
+official page.\n\
+- If nothing implicates a mod, consider GPU drivers, allocated memory, or save \
+corruption.\n\
+- For questions about Agora itself — features, settings, governance, curation — \
+the repository above and the in-app Help & Guide are authoritative. Please \
+don't guess at Agora's behaviour; point the user at those, or at the Discord \
+for help from people who use Agora daily."
+    )
+}
 
 /// The closing ask, appended only when there is actual evidence above it.
 const REPORT_FOOTER: &str = "\
@@ -172,8 +245,10 @@ pub fn build_crash_report(
     // Evidence first so it is not buried, then the context needed to read it,
     // then the ask.
     format!(
-        "{REPORT_HEADER}\n\n{}\n\n{AGORA_BRIEFING}\n\n{REPORT_FOOTER}\n",
-        parts.join("\n\n")
+        "{}\n\n{}\n\n{}\n\n{REPORT_FOOTER}\n",
+        report_header(context.game_name.as_deref()),
+        parts.join("\n\n"),
+        agora_briefing(context.game_name.as_deref()),
     )
 }
 
@@ -233,6 +308,7 @@ mod tests {
             crash_log: None,
             answer: None,
             suspects: None,
+            game_name: None,
         }
     }
 
@@ -363,5 +439,104 @@ mod tests {
             fences, 2,
             "the crash log closed its own code fence and became markup: {report}"
         );
+    }
+
+    /// (a) A Minecraft report — no game name, the wording this module has always
+    /// emitted — keeps its current sections in their current order.
+    #[test]
+    fn minecraft_report_keeps_its_current_sections_in_order() {
+        let ctx = CrashReportContext {
+            crash_log: Some("boom".into()),
+            answer: Some("The crash doctor's answer.".into()),
+            suspects: Some("1. examplemod.jar".into()),
+            ..context()
+        };
+        let report = build_crash_report(None, &ctx);
+
+        assert!(report.starts_with("# Minecraft crash report"));
+        let sections = [
+            "# Minecraft crash report",
+            "## Crash Log",
+            "## Agora's Crash Answer",
+            "## Ranked Suspect Mods",
+            "## About Agora",
+            "## What I need",
+        ];
+        let mut at = 0;
+        for section in sections {
+            let found = report[at..].find(section).unwrap_or_else(|| {
+                panic!("{section} missing or out of order in: {report}")
+            });
+            at += found + section.len();
+        }
+    }
+
+    /// (b) A report for another game names that game and never carries
+    /// Minecraft-only vocabulary.
+    #[test]
+    fn skyrim_report_never_says_minecraft() {
+        let ctx = CrashReportContext {
+            game_name: Some("The Elder Scrolls V: Skyrim Special Edition".into()),
+            crash_log: Some("Plugin crash: Acme.esp".into()),
+            answer: Some("The crash doctor's answer.".into()),
+            ..context()
+        };
+        let report = build_crash_report(None, &ctx);
+
+        assert!(
+            report.starts_with("# The Elder Scrolls V: Skyrim Special Edition crash report"),
+            "the header must name the game: {report}"
+        );
+        assert!(report.contains("a mod launcher for The Elder Scrolls V: Skyrim Special Edition"));
+        for word in ["Minecraft", "minecraft", "Mojang", "Modrinth", "Java", "Microsoft"] {
+            assert!(
+                !report.contains(word),
+                "a Skyrim report must not carry Minecraft-only vocabulary ({word}): {report}"
+            );
+        }
+        // The game-neutral briefing still carries the orientation every report needs.
+        assert!(report.contains("## About Agora"));
+        assert!(report.contains("https://github.com/agora-mc/Agora-Mod-Manager"));
+        assert!(report.contains("## What I need"));
+    }
+
+    /// (c) Another game's log redacts the user's name on every platform's paths.
+    #[test]
+    fn skyrim_log_paths_are_redacted() {
+        let ctx = CrashReportContext {
+            game_name: Some("The Elder Scrolls V: Skyrim Special Edition".into()),
+            crash_log: Some(
+                "Reading C:\\Users\\Alice\\Documents\\My Games\\Skyrim Special Edition\\Plugins.txt\n\
+                 Loading /home/alice/.steam/steamapps/common/Skyrim Special Edition/Data/Acme.esp"
+                    .into(),
+            ),
+            ..context()
+        };
+        let report = build_crash_report(None, &ctx);
+
+        assert!(!report.contains("Alice"), "username survived: {report}");
+        assert!(!report.contains("alice"), "username survived: {report}");
+        assert!(report.contains("C:\\Users\\<user>\\Documents\\My Games"));
+        assert!(report.contains("/home/<user>/.steam"));
+    }
+
+    /// (d) No answer and no log still gives a document that says what is
+    /// missing, on the game-aware path too — never an empty report.
+    #[test]
+    fn no_answer_and_no_log_still_says_what_is_missing() {
+        let ctx = CrashReportContext {
+            instance_id: None,
+            game_name: Some("The Elder Scrolls V: Skyrim Special Edition".into()),
+            ..context()
+        };
+        let report = build_crash_report(None, &ctx);
+
+        assert!(!report.trim().is_empty(), "the report must never be empty");
+        assert!(
+            report.contains("no crash evidence to export yet"),
+            "the report must say what is missing: {report}"
+        );
+        // No prompt scaffolding around an empty report.
+        assert!(!report.contains("## What I need"));
     }
 }

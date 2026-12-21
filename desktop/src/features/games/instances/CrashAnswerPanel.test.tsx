@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   restoreSaves: vi.fn(),
   saveBackupForSession: vi.fn(),
   confirm: vi.fn(),
+  exportCrashReport: vi.fn(),
 }));
 
 // The panel asks before it does anything a running game makes unsafe. These tests answer "no"
@@ -53,6 +54,7 @@ vi.mock('@/lib/tauri', () => ({
   setSetting: mocks.setSetting,
   pickOpenFile: mocks.pickOpenFile,
   openExternalUrl: mocks.openExternalUrl,
+  exportCrashReport: mocks.exportCrashReport,
   formatError: (error: unknown) => String(error),
 }));
 
@@ -136,6 +138,7 @@ beforeEach(() => {
     bytes: 2_400_000,
   });
   mocks.saveBackupForSession.mockResolvedValue(null);
+  mocks.exportCrashReport.mockResolvedValue('# the report');
   mocks.restoreSaves.mockResolvedValue({
     backupId: 'backup-1',
     folder: 'D:/Saves',
@@ -319,5 +322,61 @@ describe('backing up saves before a test', () => {
     );
     await waitFor(() => expect(mocks.restoreSaves).toHaveBeenLastCalledWith('inst', 'backup-1', true));
     expect(await screen.findByText('Agora put 3 save files back.')).toBeInTheDocument();
+  });
+});
+
+describe('copy report for help', () => {
+  const answerWithLog = {
+    ...answer,
+    artifacts: [{
+      id: 'log-1',
+      name: 'crash.log',
+      size: 11,
+      privacy: 'personal',
+      retained: { kind: 'whole' },
+    }],
+  };
+
+  it('copies the report — answer and kept log — and confirms on the button', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    mocks.listCrashAnswers.mockResolvedValue(list());
+    mocks.readCrashArtifact.mockResolvedValue('a crash log');
+    mocks.getCrashAnswer.mockResolvedValue({ ...detail('s2'), answer: answerWithLog });
+    render(<CrashAnswerOverview instanceId="inst" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'See what happened' }));
+
+    const copy = await screen.findByRole('button', { name: 'Copy report for help' });
+    fireEvent.click(copy);
+
+    await waitFor(() => expect(mocks.readCrashArtifact).toHaveBeenCalledWith('s2', 'log-1'));
+    await waitFor(() =>
+      expect(mocks.exportCrashReport).toHaveBeenCalledWith({
+        instance_id: 'inst',
+        crash_log: 'a crash log',
+        answer: expect.stringContaining('How sure: likely'),
+        suspects: null,
+      }),
+    );
+    const rendered = mocks.exportCrashReport.mock.calls[0][0].answer as string;
+    expect(rendered).toContain('The game crashed, and Example Mod is very likely the cause.');
+    expect(rendered).toContain('- Example Mod (very likely)');
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('# the report'));
+    expect(await screen.findByRole('button', { name: 'Copied!' })).toBeInTheDocument();
+  });
+
+  it('says so when the clipboard refuses the copy', async () => {
+    const writeText = vi.fn(async () => { throw new Error('clipboard denied'); });
+    Object.assign(navigator, { clipboard: { writeText } });
+    mocks.listCrashAnswers.mockResolvedValue(list());
+    mocks.readCrashArtifact.mockResolvedValue('a crash log');
+    mocks.getCrashAnswer.mockResolvedValue({ ...detail('s2'), answer: answerWithLog });
+    render(<CrashAnswerOverview instanceId="inst" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'See what happened' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy report for help' }));
+
+    expect(await screen.findByText(/clipboard denied/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copied!' })).toBeNull();
   });
 });
