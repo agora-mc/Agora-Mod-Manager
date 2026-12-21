@@ -42949,6 +42949,23 @@
           "lowcodefml": "13.0.0"
         },
         "release_channel": "prerelease"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "26.4.1.4-beta",
+        "source_url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.1.4-beta/neoforge-26.4.1.4-beta-installer.jar",
+        "sha256": "8889e8b1f79847730cc232f2525ddef8630c4d1c78d755933436b192af2b8121",
+        "file_name": "neoforge-26.4.1.4-beta-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "3ed8e704f8cf69f9cb5ccabbd22117d955bc930b50bae3f56e83d665a327833f",
+        "content_sha256": "8eb8cff7f80bb6bdad826fbcefd9604d2be6f6e555e3eee82954de3e2ef6045c",
+        "installer_spec": 1,
+        "provided_versions": {
+          "neoforge": "26.4.1.4-beta",
+          "javafml": "13.0.0",
+          "lowcodefml": "13.0.0"
+        },
+        "release_channel": "prerelease"
       }
     ],
     "forge": [
@@ -54828,6 +54845,30 @@
           "lowcodefml": "61"
         },
         "release_channel": "stable"
+      },
+      {
+        "mc_version": "1.21.11",
+        "loader_version": "61.1.7",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.11-61.1.7/forge-1.21.11-61.1.7-installer.jar",
+        "sha256": "704fac6f40ca683fc2e1d7ca219f3bf3216902348040161ec0fc234bc035ead0",
+        "file_name": "forge-1.21.11-61.1.7-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "45a057220610c867aab7839d4b08094b47217401bd6ee3164418a12fa882897f",
+        "content_sha256": "76d9aff023540702b83e62f097736ecf2fb2165c2e6217f4984f476906859fcc",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "61.1.7",
+          "javafml": "61",
+          "lowcodefml": "61"
+        },
+        "release_channel": "stable",
+        "sha256_history": [
+          {
+            "sha256": "0666f25bc077d1df212ed21bf1ff0c8b23146079cbf80d2ef84dff04ecafa0bf",
+            "replaced_on": "2026-12-21",
+            "reason": "approved: upstream file changed and its contents could not be shown unchanged"
+          }
+        ]
       },
       {
         "mc_version": "1.21.11",
