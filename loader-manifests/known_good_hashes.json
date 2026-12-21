@@ -548,7 +548,8 @@
       "neoforge-26.4.1.0-beta-installer.jar": "sha256:16e1155c006ab33cb0f970eab979b25c3a54144673bd8dba96d9e13ec8cfba08",
       "neoforge-26.4.1.1-beta-installer.jar": "sha256:4514e8a909030928e40f7ccb3330c16f66e31a71df8d35b7acdb94edbaa342d0",
       "neoforge-26.4.1.2-beta-installer.jar": "sha256:617c63f046817c7d1b8f43e5414bff8bd05034ebc32362b57fd8faa22ad34632",
-      "neoforge-26.4.1.3-beta-installer.jar": "sha256:cde49dded59b0f2171ab636d43683f862991487a36c917c94c1c3c43b16f46f2"
+      "neoforge-26.4.1.3-beta-installer.jar": "sha256:cde49dded59b0f2171ab636d43683f862991487a36c917c94c1c3c43b16f46f2",
+      "neoforge-26.4.1.4-beta-installer.jar": "sha256:8889e8b1f79847730cc232f2525ddef8630c4d1c78d755933436b192af2b8121"
     },
     "forge": {
       "forge-1.5.2-7.8.0.729-installer.jar": "sha256:6f40354f8155787dab70c117f144efe616796ce286e33f2822d60b012ce4f51b",
@@ -1290,6 +1291,7 @@
       "forge-1.21.10-60.1.18-installer.jar": "sha256:d13ecd5801859e50cfe5cf9419bb283cf3d87b94ad9d7da65e66e886a5286acf",
       "forge-1.21.11-61.1.4-installer.jar": "sha256:ea24ad020d60532bc7b0cd1da78e36dcf6b782203c4081653ecb41ccfb877709",
       "forge-1.21.11-61.1.5-installer.jar": "sha256:98b545b71d40308be0585da12f8d16c54dec0a001d7f889f4e93178606198d07",
+      "forge-1.21.11-61.1.7-installer.jar": "sha256:704fac6f40ca683fc2e1d7ca219f3bf3216902348040161ec0fc234bc035ead0",
       "forge-1.21.11-61.1.8-installer.jar": "sha256:a8116cbab59847b27d20a7403e3348f2196a1e5a28a4cde2b3b93cb6cf3c923e",
       "forge-1.21.11-61.1.9-installer.jar": "sha256:639c4eedebef1ce25eb011ebab53975a73161cfdc8efaa36897d7bcd06dddf2d",
       "forge-1.21.11-61.1.10-installer.jar": "sha256:fce85c000f81a6797ec09e6470ccc022c88abf2c09706a5a99bd5d5f7c037be9",
