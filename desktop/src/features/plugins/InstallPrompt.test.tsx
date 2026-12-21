@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { InstallPrompt } from './InstallPrompt';
 import type { InstallPreview } from './types';
 
@@ -62,13 +62,9 @@ describe('the install prompt code question', () => {
 
     expect(screen.getByText('One runs code')).toBeInTheDocument();
     expect(
-      screen.getByText(
-        'This is an official Agora plugin. Allowing its code is strongly recommended.',
-      ),
+      screen.getByText('Official Agora plugin: allowing its code is recommended.'),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText('Without its code, One will be missing features. Sorting will not work.'),
-    ).toBeInTheDocument();
+    expect(screen.getByText('Without its code: Sorting will not work.')).toBeInTheDocument();
     expect(screen.getByText('You can allow it later in Settings > Plugins.')).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Install and allow code (recommended)' }),
@@ -97,7 +93,7 @@ describe('the install prompt code question', () => {
       ),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(/This is an official Agora plugin/),
+      screen.queryByText(/Official Agora plugin/),
     ).toBeNull();
     expect(screen.getByRole('button', { name: 'Install and allow code' })).toBeInTheDocument();
     expect(
@@ -156,5 +152,114 @@ describe('the install prompt code question', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Install without running code' }));
     expect(onConfirm).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe('the compact install prompt', () => {
+  const skyrim = preview({
+    official: true,
+    runsCode: false,
+    manifest: {
+      manifest: 1,
+      id: 'agora.skyrim-se',
+      name: 'Skyrim Special Edition',
+      version: '0.1.0',
+      license: 'GPL-3.0-only',
+      apiRange: '>=0.1, <0.2',
+      source: 'https://example.invalid/skyrim-se',
+      description: 'Adds Skyrim Special Edition to Agora.',
+      network: { hosts: [] },
+    },
+    requiredCapabilities: [
+      { name: 'game:define', summary: 'Define games: their stores, versions, folders and how to launch them', isMutating: false },
+    ],
+    alsoInstalls: [
+      preview({
+        official: true,
+        manifest: {
+          manifest: 1,
+          id: 'agora.creation-engine',
+          name: 'Creation Engine',
+          version: '0.1.0',
+          license: 'GPL-3.0-only',
+          apiRange: '>=0.1, <0.2',
+          description: "Shared rules for games built on Bethesda's Creation Engine.",
+          network: { hosts: ['api.github.com'] },
+          withoutCode: "Sort, masterlist updates and the plugin list's checks won't work.",
+        },
+        requiredCapabilities: [
+          { name: 'game:define', summary: 'Define games: their stores, versions, folders and how to launch them', isMutating: false },
+          { name: 'game:read', summary: 'Read the files in your game instances, including their mods and settings.', isMutating: false },
+          { name: 'network', summary: 'Reach the internet, subject to your network settings', isMutating: false },
+          { name: 'game:write', summary: 'Add files to your game instances.', isMutating: true },
+        ],
+      }),
+    ],
+  });
+
+  it('shows one chip per permission across the set, with hosts on the Internet chip', () => {
+    renderPrompt(skyrim);
+
+    const chips = within(screen.getByRole('list', { name: 'Needs permission to' })).getAllByRole('listitem');
+    expect(chips.map((chip) => chip.textContent)).toEqual([
+      'Define games',
+      'Read game files',
+      'Internet: api.github.com',
+      'Add files to games',
+    ]);
+    // The full sentence is still there, as the chip's tooltip.
+    expect(chips[1]).toHaveAttribute('title', 'Read the files in your game instances, including their mods and settings.');
+    // A permission that makes changes is set apart.
+    expect(chips[3].className).toContain('amber');
+    expect(screen.getByText('Also installs Creation Engine 0.1.0')).toBeInTheDocument();
+    expect(screen.getByText('Needed by Skyrim Special Edition')).toBeInTheDocument();
+  });
+
+  it('keeps the full sentences, licence and source folded under More info', () => {
+    renderPrompt(skyrim);
+
+    expect(screen.queryByText('It needs permission to:')).toBeNull();
+    expect(screen.queryByText(/GPL-3\.0-only/)).toBeNull();
+
+    const toggle = screen.getByRole('button', { name: 'More info' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+
+    expect(screen.getByRole('button', { name: 'Less info' })).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getAllByText('It needs permission to:')).toHaveLength(2);
+    expect(screen.getByText('GPL-3.0-only · https://example.invalid/skyrim-se')).toBeInTheDocument();
+    expect(screen.getByText('It may contact: api.github.com')).toBeInTheDocument();
+    expect(screen.getByText('(makes changes)')).toBeInTheDocument();
+  });
+
+  it('marks only an official package as official, not one that merely needs an official one', () => {
+    const community = preview({
+      official: false,
+      runsCode: false,
+      alsoInstalls: [preview({ official: true, runsCode: false })],
+    });
+    renderPrompt(community);
+
+    expect(screen.queryByText('Official')).toBeNull();
+  });
+
+  it('turns a plugin that can reach any website into a warning chip', () => {
+    renderPrompt(
+      preview({
+        runsCode: false,
+        manifest: { manifest: 1, id: 'acme.one', name: 'One', version: '1.0.0', license: 'MIT', apiRange: '>=0.1, <0.2', network: { hosts: ['*'] } },
+        requiredCapabilities: [{ name: 'network', summary: 'Reach the internet', isMutating: false }],
+      }),
+    );
+
+    const chip = within(screen.getByRole('list', { name: 'Needs permission to' })).getByRole('listitem');
+    expect(chip).toHaveTextContent('Any website');
+    expect(chip.className).toContain('amber');
+  });
+
+  it('says so when nothing is asked for', () => {
+    renderPrompt(preview({ runsCode: false }));
+
+    expect(screen.getByText('Asks for no permissions.')).toBeInTheDocument();
   });
 });

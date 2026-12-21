@@ -114,7 +114,7 @@ describe('Plugins page and official plugins', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Update to 2.0.0' }));
 
-    expect(await screen.findByText('It needs permission to:')).toBeInTheDocument();
+    expect(await screen.findByRole('list', { name: 'Needs permission to' })).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith('update_official_plugin', {
       pluginId: 'agora.skyrim',
       acceptCapabilities: false,

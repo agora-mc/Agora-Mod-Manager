@@ -127,8 +127,11 @@ test('Home shows a game to add, asks for consent, and says to restart', async ({
   await expect(card).toContainText('Skyrim Special Edition');
 
   await page.getByRole('button', { name: 'Install Skyrim Special Edition' }).click();
-  await expect(page.getByText('It needs permission to:')).toBeVisible();
-  await expect(page.getByText('Add a game to Agora')).toBeVisible();
+  const permissions = page.getByRole('list', { name: 'Needs permission to' });
+  await expect(permissions).toBeVisible();
+  // A short chip; the sentence from core is its tooltip and is under More info.
+  await expect(permissions.getByRole('listitem')).toHaveText(['Define games']);
+  await expect(permissions.getByRole('listitem')).toHaveAttribute('title', 'Add a game to Agora');
 
   await page.getByRole('button', { name: 'Install', exact: true }).click();
   await expect(page.getByText('Restart Agora to finish adding Skyrim Special Edition.')).toBeVisible();

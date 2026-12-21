@@ -114,7 +114,7 @@ describe('More games card', () => {
     expect(await screen.findByText('Skyrim Special Edition')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Install Skyrim Special Edition' }));
 
-    expect(await screen.findByText('It needs permission to:')).toBeInTheDocument();
+    expect(await screen.findByRole('list', { name: 'Needs permission to' })).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith('install_official_plugin', {
       pluginId: 'agora.skyrim',
       acceptCapabilities: false,
@@ -305,9 +305,10 @@ describe('More games card', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Install Skyrim Special Edition' }));
 
-    expect(await screen.findByText('Creation Engine 1.0.0')).toBeInTheDocument();
+    expect(await screen.findByText('Also installs Creation Engine 1.0.0')).toBeInTheDocument();
     expect(screen.getByText('Needed by Skyrim Special Edition')).toBeInTheDocument();
-    expect(screen.getByText('Read game data')).toBeInTheDocument();
+    // The dependency's permissions are among the set's chips; the sentence is its tooltip.
+    expect(screen.getByText('Read game files')).toHaveAttribute('title', 'Read game data');
     expect(screen.getByText('Creation Engine runs code')).toBeInTheDocument();
     // A dependency with code installs without it, so both answers are offered.
     expect(screen.getByRole('button', { name: 'Install without running code' })).toBeInTheDocument();
@@ -369,7 +370,7 @@ describe('More games card', () => {
     render(<MoreGamesCard surface="settings" />);
 
     fireEvent.click(await screen.findByRole('button', { name: MORE_GAMES_COPY.installFromFile }));
-    expect(await screen.findByText('It needs permission to:')).toBeInTheDocument();
+    expect(await screen.findByRole('list', { name: 'Needs permission to' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Install' }));
 
     expect(await screen.findByText('Restart Agora to finish adding Skyrim Special Edition.')).toBeInTheDocument();
