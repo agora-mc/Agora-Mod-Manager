@@ -386,6 +386,30 @@
   translates, and every UI string would be rewritten into resource files. It gets its own spec section
   before any code.
 
+- [ ] **Faster CI for pull requests** (owner, 2026-12-21: not a priority now). A PR waits on the Windows
+  `rust-tests` job in `ci-enforcement.yml`: about 64 minutes on the 2026-12-13 `master` run (macOS 52,
+  Linux 28, every other job 5 or less). About 21 of the 64 are compiling; the rest is running tests.
+  Ideas, biggest win first:
+  - **Skip the Rust tests when no Rust changed.** The workflow triggers on `desktop/**`, so a
+    JavaScript-only PR (the Vite bump, #49) runs the whole three-OS Rust matrix. Filter per job, and treat
+    `desktop/src-tauri/**` as Rust. The release gate (`workflow_call` from `release.yml`) must still run
+    every job.
+  - **Make the account-store key derivation fast in test builds.** Every read and write of the account
+    store derives a key with 200,000 PBKDF2-SHA256 rounds (`PBKDF2_ITERATIONS`,
+    `crates/agora-core/src/auth.rs`), with no caching, in unoptimized test builds. The `msa::tests` in
+    `agora-game-minecraft` also take turns on `TEST_MSA_MUTEX`, so several run past 60 seconds each on every
+    OS, and that package's unit tests are the slowest test binary (12.5 minutes on Windows). Measured per
+    derivation: 1.06 s unoptimized; 0.60 s with only `sha2` optimized (the generic PBKDF2 loop is compiled
+    into the calling crate); 0.03 s with the call moved into a tiny crate built at `opt-level = 3` through
+    `[profile.dev.package.<crate>]`. Same rounds and same keys, so stored files still open. A new crate
+    needs whatever `scripts/check_architecture.py` expects of one.
+  - **Split the Windows job into parallel jobs** (core / game packages / CLI and desktop): roughly halves
+    the wait, at the cost of more runner minutes and some repeated compiling.
+  - **Smaller:** `CARGO_PROFILE_DEV_DEBUG=line-tables-only` in CI to cut compile and link time, and a
+    `concurrency` group with `cancel-in-progress` so a new push to a PR stops its stale run.
+  - **Unexplained:** on macOS, `agora-cli`'s `cli_integration` tests take about 12.5 minutes for 242 tests
+    (Linux 2.5). Check whether each CLI run in them pays the key derivation above.
+
 ---
 
 ## Quick Reference: Most Critical Next Steps
