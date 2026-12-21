@@ -361,10 +361,24 @@ class TestPinnedFileChanges(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         fetch_loader_manifests.load_quarantine(self.tmp / "absent.json")
+        # These tests change pinned files on purpose. Keep their "Loader quarantined"
+        # annotations and re-pin warnings out of the CI log, where they look real.
+        self.stdout = io.StringIO()
+        quiet = contextlib.ExitStack()
+        self.addCleanup(quiet.close)
+        quiet.enter_context(contextlib.redirect_stdout(self.stdout))
+        for module in (fetch_loader_manifests, refresh_loader_manifests):
+            quiet.enter_context(mock.patch.object(module.logger, "disabled", True))
 
     def tearDown(self):
         fetch_loader_manifests.load_quarantine(self.tmp / "absent.json")
         self._tmp.cleanup()
+
+    def _announced_quarantines(self):
+        """The keys a test's quarantines announced as CI warnings, in order."""
+        return re.findall(
+            r"^::warning title=Loader quarantined::(\S+): ", self.stdout.getvalue(), re.MULTILINE
+        )
 
     def _entry(self, version="1.0", sha="a", content="c1", **extra):
         entry = {
@@ -475,6 +489,7 @@ class TestPinnedFileChanges(unittest.TestCase):
         self.assertEqual(merged, [other])
         self.assertEqual(fetch_loader_manifests.get_new_quarantines(), ["forge/1.21/1.0"])
         self.assertEqual(fetch_loader_manifests.quarantined_keys(), {"forge/1.21/1.0"})
+        self.assertEqual(self._announced_quarantines(), ["forge/1.21/1.0"])
 
     def test_unfingerprinted_entry_is_quarantined(self):
         pinned = self._entry(content=None)
@@ -493,6 +508,7 @@ class TestPinnedFileChanges(unittest.TestCase):
         rerun = fetch_loader_manifests._merge_entries(merged, [upstream], loader="forge")
 
         self.assertEqual(rerun, [])
+        self.assertEqual(self._announced_quarantines(), ["forge/1.21/1.0"])
 
     def test_quarantine_survives_save_and_load(self):
         pinned = self._entry()
@@ -648,6 +664,7 @@ class TestPinnedFileChanges(unittest.TestCase):
 
         self.assertEqual(summary["repinned"], ["forge/1.21/1.0"])
         self.assertEqual(summary["quarantined"], ["forge/1.21/2.0"])
+        self.assertEqual(self._announced_quarantines(), ["forge/1.21/2.0"])
         written = json.loads((catalog / "loader_manifests.json").read_text())["loaders"]["forge"]
         self.assertEqual([e["loader_version"] for e in written], ["1.0", "3.0"])
         self.assertEqual(written[0]["sha256"],
