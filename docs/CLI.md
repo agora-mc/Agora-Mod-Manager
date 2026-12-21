@@ -8,7 +8,7 @@ The CLI can modify the same data used by the desktop application. Read the safet
 
 ## Build or install
 
-The desktop app includes the CLI: `agora.exe` in the install folder on Windows and beside `Agora Mod Manager.exe` in the portable ZIP, `Agora Mod Manager.app/Contents/MacOS/agora` on macOS, and `/usr/bin/agora` from the Linux packages. Settings → Services → AI assistant shows its exact path. It is not added to `PATH`, so call it by that path or add it yourself. The standalone `agora-cli-*` archives on the release page are for machines without the desktop app.
+The desktop app includes the CLI: `Agora Mod Manager.app/Contents/MacOS/agora` on macOS and `/usr/bin/agora` from the Linux packages. On Windows it is optional: tick **Also install the command-line tool** on the first page of the setup `.exe` (or pass `/CLI` to a silent install) and it is installed as `agora.exe` in the install folder, which is added to your user `PATH`, so `agora` works in any new terminal. Run the setup again and untick it to remove both. The MSI and the portable ZIP do not include it. Settings → Services → AI assistant shows its exact path. The standalone `agora-cli-*` archives on the release page are for machines without the desktop app, and for a portable copy: unzip `agora.exe` next to `Agora Mod Manager.exe` and keep its version matched to the app's.
 
 To build it from source, from the repository root:
 

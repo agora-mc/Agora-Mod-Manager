@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import { Sparkles } from 'lucide-react';
 import { SettingsSection } from './SettingsSection';
 import { bundledCliPath, type BundledCli } from '../../lib/tauri';
@@ -15,6 +16,15 @@ export function assistantMessage(cliPath: string): string {
 }
 
 /**
+ * The release page of this exact version: the CLI must match the app, or it
+ * cannot open data the app has already migrated. `/releases/latest` is often a
+ * catalog release, so it is never the link.
+ */
+export function releasePageFor(version: string | null): string {
+  return version ? `${agoraRepositoryUrl}/releases/tag/v${version}` : `${agoraRepositoryUrl}/releases`;
+}
+
+/**
  * Hands the bundled CLI to an AI assistant app. Shown to everyone, unlike the
  * MCP controls below it: this is the path the documentation recommends, and
  * it needs no configuration.
@@ -22,7 +32,11 @@ export function assistantMessage(cliPath: string): string {
 export function AiAssistantCard() {
   // undefined while loading; null when this build has no bundled CLI.
   const [cli, setCli] = useState<BundledCli | null | undefined>(undefined);
+  const [version, setVersion] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  // On Windows the tool is opt-in: the setup .exe offers it, the MSI and the
+  // portable ZIP leave it out (MASTER_SPEC §28.4).
+  const isWindows = typeof navigator !== 'undefined' && navigator.platform.includes('Win');
 
   useEffect(() => {
     let cancelled = false;
@@ -31,6 +45,15 @@ export function AiAssistantCard() {
       .catch(() => { if (!cancelled) setCli(null); });
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    if (cli !== null) return;
+    let cancelled = false;
+    getVersion()
+      .then((found) => { if (!cancelled && typeof found === 'string') setVersion(found); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [cli]);
 
   const copy = async (path: string) => {
     await navigator.clipboard.writeText(assistantMessage(path));
@@ -79,12 +102,24 @@ export function AiAssistantCard() {
         </div>
       )}
 
-      {cli === null && (
-        <p className="text-xs text-muted-foreground">
+      {cli === null && isWindows && (
+        <p className="text-xs text-muted-foreground" data-testid="ai-assistant-no-cli">
+          The command-line tool is not installed. To add it, run Agora&apos;s setup again and tick
+          {' '}&ldquo;Also install the command-line tool&rdquo;. For a portable copy, unzip{' '}
+          <code>agora.exe</code> from the <code>agora-cli</code> Windows archive on{' '}
+          <a href={releasePageFor(version)} target="_blank" rel="noopener noreferrer" className="underline">
+            this version&apos;s release page
+          </a>{' '}
+          next to <code>Agora Mod Manager.exe</code>.
+        </p>
+      )}
+
+      {cli === null && !isWindows && (
+        <p className="text-xs text-muted-foreground" data-testid="ai-assistant-no-cli">
           This build of Agora does not include the command-line tool. Download the{' '}
-          <code>agora-cli</code> archive for your system from the{' '}
-          <a href={`${agoraRepositoryUrl}/releases/latest`} target="_blank" rel="noopener noreferrer" className="underline">
-            latest release
+          <code>agora-cli</code> archive for your system from{' '}
+          <a href={releasePageFor(version)} target="_blank" rel="noopener noreferrer" className="underline">
+            this version&apos;s release page
           </a>
           , unzip it, and tell your assistant where it is.
         </p>

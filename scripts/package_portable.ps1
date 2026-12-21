@@ -1,8 +1,7 @@
+# The portable ZIP has no CLI: it is opt-in (MASTER_SPEC section 28.4), offered by the
+# setup .exe. A portable copy that wants it uses the agora-cli ZIP of the release.
 param(
     [Parameter(Mandatory = $true)][string]$Executable,
-    # The agora CLI from the same build. Mandatory so a release cannot quietly
-    # ship a portable copy without it.
-    [Parameter(Mandatory = $true)][string]$Cli,
     # The VFS DLLs and helpers staged by scripts/stage_vfs_files.py: agora_vfs.dll and its helper
     # beside the programs, and the 32-bit pair in x86\. Mandatory so a portable copy cannot be
     # built without the files that start games under the VFS.
@@ -15,7 +14,6 @@ if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') {
     throw "Invalid release version: $Version"
 }
 $binary = Get-Item -LiteralPath $Executable
-$cliBinary = Get-Item -LiteralPath $Cli
 $vfsRelative = @('agora_vfs.dll', 'agora-vfs-helper.exe', 'x86\agora_vfs.dll', 'x86\agora-vfs-helper.exe')
 $vfsFiles = @(foreach ($relative in $vfsRelative) {
     $path = Join-Path $VfsDirectory $relative
@@ -24,7 +22,7 @@ $vfsFiles = @(foreach ($relative in $vfsRelative) {
     }
     Get-Item -LiteralPath $path
 })
-foreach ($file in @($binary, $cliBinary) + $vfsFiles) {
+foreach ($file in @($binary) + $vfsFiles) {
     $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
     if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
         throw "The portable executable must have valid timestamped Authenticode signing. Status: $($signature.Status); timestamp present: $([bool]$signature.TimeStamperCertificate); file: $($file.FullName)"
@@ -36,8 +34,6 @@ $output = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $stage = Join-Path $output.FullName ($name + '-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item -LiteralPath $binary.FullName -Destination (Join-Path $stage 'Agora Mod Manager.exe')
-# Beside portable.txt, so the CLI resolves the same data folder as the app.
-Copy-Item -LiteralPath $cliBinary.FullName -Destination (Join-Path $stage 'agora.exe')
 # Where Agora looks for them: beside the executable, and the 32-bit pair in x86\.
 foreach ($relative in $vfsRelative) {
     $destination = Join-Path $stage $relative
@@ -57,11 +53,15 @@ Existing installed data is not automatically imported. Sign-ins are encrypted in
 data folder rather than the Windows credential store, so they travel with this copy.
 Anyone who can read the data folder can read them; keep the drive safe.
 
-agora.exe is Agora's command-line tool, for scripts and AI assistant apps. It uses
-the same data folder. Settings > Services > AI assistant has a message to copy.
+Agora's command-line tool, for local AI agents, scripts and other advanced uses,
+is not included. To use it with this copy, unzip agora.exe from the release's
+agora-cli-...-windows-x64.zip next to Agora Mod Manager.exe, so it uses the same
+data folder, and replace it with the matching one each time you update.
 
-To update, close Agora and replace Agora Mod Manager.exe, agora.exe, agora_vfs.dll,
-agora-vfs-helper.exe and the x86 folder from the new portable ZIP.
+To update, close Agora and replace Agora Mod Manager.exe, agora_vfs.dll,
+agora-vfs-helper.exe and the x86 folder from the new portable ZIP. An agora.exe
+left from an older copy must be replaced or deleted: an older tool cannot open
+the data once the new Agora has updated it.
 Keep portable.txt and your data folder. Do not run the MSI/EXE installer to update
 this portable copy. Back up your data before moving or updating the folder.
 '@ | Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Encoding ascii

@@ -5,7 +5,10 @@ Tauri's `bundle.externalBin` entry `binaries/agora` expects
 `desktop/src-tauri/binaries/agora-<target-triple>[.exe]` at bundle time and
 installs it beside the desktop executable as plain `agora[.exe]`. The entry
 lives in `tauri.bundle-cli.conf.json`, which only release builds merge in, so
-everyday builds do not need a CLI binary on disk.
+everyday builds do not need a CLI binary on disk. On Windows the CLI is
+opt-in, so the release merges `tauri.bundle-cli-windows.conf.json` instead:
+its NSIS hooks (`desktop/src-tauri/windows/cli-installer-hooks.nsh`) read the
+same staged file and copy it only when the person asks for it.
 
 Usage (after `cargo build --release -p agora-cli [--target <triple>]`):
     python scripts/stage_cli_sidecar.py [--target <triple>]

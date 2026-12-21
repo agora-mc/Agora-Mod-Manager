@@ -1966,6 +1966,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
           title: 'Ask for help',
           body: 'Agora comes with a command-line tool the assistant uses to work with your instances. Agora gives you a ready-made message that tells the assistant where that tool is and how to use it safely.',
           steps: [
+            'On Windows the tool is optional. If AI assistant says it is not installed, run Agora\'s setup again and tick "Also install the command-line tool".',
             'In Agora, open Settings, then Services, then AI assistant, and choose Copy message.',
             'Open your assistant app and paste the message, then finish it with your problem, such as "my Survival instance crashes on launch".',
             'The assistant asks to run commands. Reading commands, such as listing instances or reading a crash report, are safe to allow.',

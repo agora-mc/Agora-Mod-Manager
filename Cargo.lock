@@ -88,6 +88,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "trash",
+ "windows-sys 0.59.0",
+ "winreg",
  "zip",
 ]
 

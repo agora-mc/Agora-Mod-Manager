@@ -187,8 +187,11 @@ jobs:
 
       # The desktop app ships the CLI from this same build so the two are
       # always one version (MASTER_SPEC §28.4). Built, and on Windows signed,
-      # before Tauri bundles it beside the desktop executable through
-      # tauri.bundle-cli.conf.json.
+      # before Tauri bundles it: beside the desktop executable on macOS and
+      # Linux (tauri.bundle-cli.conf.json), and on Windows only in the setup
+      # .exe, which copies it when the person ticks the option
+      # (tauri.bundle-cli-windows.conf.json). The MSI and the portable ZIP do
+      # not carry it.
       - name: Check compiled catalog keys
         shell: bash
         env:
@@ -278,7 +281,7 @@ jobs:
             command-line builds. Verify downloads against `SHA256SUMS`.
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }} --config src-tauri/tauri.bundle-cli.conf.json ${{ runner.os == 'Windows' && format('--config "{0}"', env.AGORA_WINDOWS_SIGNING_CONFIG) || '' }}
+          args: ${{ matrix.args }} --config ${{ runner.os == 'Windows' && 'src-tauri/tauri.bundle-cli-windows.conf.json' || 'src-tauri/tauri.bundle-cli.conf.json' }} ${{ runner.os == 'Windows' && format('--config "{0}"', env.AGORA_WINDOWS_SIGNING_CONFIG) || '' }}
 
       # Tauri restores the unsigned main binary after creating signed installers.
       # Sign the standalone executable separately before the portable ZIP is made.
@@ -295,7 +298,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           ./scripts/test_package_portable.ps1
-          ./scripts/package_portable.ps1 -Executable target/release/agora-desktop.exe -Cli target/release/agora.exe -VfsDirectory desktop/src-tauri/vfs -Version $env:RELEASE_TAG -OutputDirectory "$env:RUNNER_TEMP/agora-portable"
+          ./scripts/package_portable.ps1 -Executable target/release/agora-desktop.exe -VfsDirectory desktop/src-tauri/vfs -Version $env:RELEASE_TAG -OutputDirectory "$env:RUNNER_TEMP/agora-portable"
           if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'Portable packaging failed' }
           $assets = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/agora-portable" -File
           gh release upload $env:RELEASE_TAG @($assets.FullName) --repo $env:GITHUB_REPOSITORY --clobber

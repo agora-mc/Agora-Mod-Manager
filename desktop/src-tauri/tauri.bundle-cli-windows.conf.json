@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/cli-installer-hooks.nsh"
+      }
+    }
+  }
+}

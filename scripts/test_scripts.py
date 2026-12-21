@@ -3003,6 +3003,61 @@ class TestStageCliSidecar(unittest.TestCase):
         )
 
 
+class TestWindowsCliInstallerHooks(unittest.TestCase):
+    """The opt-in Windows CLI (MASTER_SPEC §28.4): the release config, the NSIS hooks and the
+    staging script must agree, or the setup .exe fails to build or ships without the tool."""
+
+    REPO = Path(__file__).resolve().parent.parent
+    TAURI = REPO / "desktop" / "src-tauri"
+
+    def windows_config(self) -> dict:
+        return json.loads((self.TAURI / "tauri.bundle-cli-windows.conf.json").read_text(encoding="utf-8"))
+
+    def hooks(self) -> str:
+        nsis = self.windows_config()["bundle"]["windows"]["nsis"]
+        return (self.TAURI / nsis["installerHooks"]).read_text(encoding="ascii")
+
+    def define(self, name: str) -> str:
+        match = re.search(rf'^!define {name} "([^"]*)"$', self.hooks(), re.MULTILINE)
+        self.assertIsNotNone(match, f"{name} is not defined in the hooks")
+        return match.group(1)
+
+    def test_windows_installs_the_tool_only_through_the_hooks(self):
+        bundle = self.windows_config()["bundle"]
+        # externalBin would install it unconditionally, in the MSI too.
+        self.assertNotIn("externalBin", bundle)
+        self.assertIn("installerHooks", bundle["windows"]["nsis"])
+
+    def test_the_hooks_embed_the_file_the_staging_script_writes(self):
+        source = self.define("AGORA_CLI_SOURCE").replace("${__FILEDIR__}", "").replace("\\", "/")
+        hooks_dir = (self.TAURI / self.windows_config()["bundle"]["windows"]["nsis"]["installerHooks"]).parent
+        self.assertEqual(
+            (hooks_dir / source.lstrip("/")).resolve(),
+            stage_cli_sidecar.sidecar_path(stage_cli_sidecar.SIDECAR_DIR, "x86_64-pc-windows-msvc").resolve(),
+        )
+
+    def test_the_answer_is_kept_under_this_products_uninstall_key(self):
+        product = json.loads((self.TAURI / "tauri.conf.json").read_text(encoding="utf-8"))["productName"]
+        self.assertEqual(
+            self.define("AGORA_UNINSTKEY"),
+            f"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{product}",
+        )
+
+    def test_the_hooks_add_and_remove_the_path_entry_with_the_cli(self):
+        hooks = self.hooks()
+        self.assertIn("installer-path add \"$INSTDIR\"", hooks)
+        self.assertIn("installer-path remove \"$INSTDIR\"", hooks)
+
+    def test_the_release_uses_the_windows_config_on_windows(self):
+        workflow = (self.REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "runner.os == 'Windows' && 'src-tauri/tauri.bundle-cli-windows.conf.json' "
+            "|| 'src-tauri/tauri.bundle-cli.conf.json'",
+            workflow,
+        )
+        self.assertNotIn("-Cli target/release/agora.exe", workflow)
+
+
 def fake_pe(machine: int) -> bytes:
     """The smallest bytes pe_machine reads: MZ, the PE offset at 0x3C, the PE signature, the machine."""
     data = bytearray(0x88)

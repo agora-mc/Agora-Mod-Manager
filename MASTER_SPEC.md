@@ -5155,31 +5155,49 @@ program saves the same field (the last save wins).
 
 ### 28.4 Bundling
 
-The desktop installers and the portable copy ship the CLI from the same build,
-so the two are always the same version. Separately downloaded, an update to one
-leaves the other unable to open a database whose schema is newer than it
-supports.
+The desktop installers ship the CLI from the same build, so the two are always
+the same version. Separately downloaded, an update to one leaves the other
+unable to open a database whose schema is newer than it supports. On Windows it
+is opt-in, because most people never use it: only the setup `.exe` offers it,
+and the MSI and the portable ZIP leave it out.
 
-- **Mechanism.** Tauri `externalBin`, declared only in
+- **Mechanism.** On macOS and Linux, Tauri `externalBin`, declared only in
   `desktop/src-tauri/tauri.bundle-cli.conf.json`, which the release workflow
   merges with `--config`. Declaring it in `tauri.conf.json` would make every
-  `cargo build` of the desktop crate fail without a staged CLI binary.
-  `scripts/stage_cli_sidecar.py` copies the release build into place; on
-  Windows the CLI is Authenticode-signed first. The portable ZIP gets
-  `agora.exe` beside `portable.txt`, so it resolves the same data folder.
-- **Where it lands.** Beside the desktop executable on every platform:
-  `agora.exe` in the Windows install folder, `Contents/MacOS/agora`,
-  `/usr/bin/agora` from `.deb`/`.rpm`, and inside the AppImage mount (valid
-  only while the app runs).
-- **No PATH changes.** Settings → Services → AI assistant shows the CLI's full
-  path and copies a message naming it, so an assistant needs no PATH setup.
-  Editing PATH from the NSIS installer is easy to get wrong (length limits,
-  updates re-running hooks, uninstall cleanup), cannot be tested outside
-  Windows, and buys nothing for the assistant case. Revisit if people want
-  `agora` as a terminal command.
+  `cargo build` of the desktop crate fail without a staged CLI binary. On
+  Windows the release merges `tauri.bundle-cli-windows.conf.json` instead,
+  which has no `externalBin` (that would install it unconditionally, and in the
+  MSI too) and adds the NSIS hooks in
+  `desktop/src-tauri/windows/cli-installer-hooks.nsh`. They embed the same
+  staged binary. `scripts/stage_cli_sidecar.py` copies the release build into
+  place; on Windows the CLI is Authenticode-signed first.
+- **The Windows choice.** A checkbox on the setup's Welcome page, "Also install
+  the command-line tool (optional)", unticked unless this install already has
+  it. The answer is kept as `CommandLineTool` in the install's uninstall key,
+  so updates and passive or silent installs, which skip the page, keep it;
+  `/CLI` asks for the tool in a silent install. Unticked, any `agora.exe` in the
+  install folder is deleted: an earlier build always installed it, and a copy
+  left behind would be older than the app.
+- **Where it lands.** Beside the desktop executable: `agora.exe` in the Windows
+  install folder when chosen, `Contents/MacOS/agora`, `/usr/bin/agora` from
+  `.deb`/`.rpm`, and inside the AppImage mount (valid only while the app runs).
+  A portable copy can take `agora.exe` from the `agora-cli` Windows archive of
+  the same release, beside `portable.txt` so it resolves the same data folder.
+- **PATH on Windows.** Chosen, the install folder goes on the user's `PATH`, so
+  `agora` works in any new terminal; unticked or uninstalled, the entry is taken
+  out. The installer runs the hidden `agora installer-path add|remove <folder>`
+  rather than editing PATH in NSIS, whose strings stop at 1024 characters, so a
+  longer PATH read and written back would be cut short. The command reads the
+  whole value, keeps its registry type (`REG_EXPAND_SZ` stays expandable), adds
+  or removes only its own entry, refuses a value that is not text, and tells
+  running programs the environment changed. Its registry handling is tested on
+  the Windows CI runner against a scratch key. Settings → Services → AI
+  assistant still names the CLI by full path, so an assistant needs no PATH.
+  macOS and Linux need no change: `/usr/bin` is already on PATH, and the `.app`
+  is not meant to be.
 - **Verified in CI** for the macOS `.app` and the Linux `.deb` (the bundled
   binary runs and reports the release version). The Windows installer is
-  covered only by the manual smoke test in `docs/RELEASING.md`.
+  covered by the manual smoke test in `docs/RELEASING.md`.
 
 ### 28.5 Alternatives considered
 

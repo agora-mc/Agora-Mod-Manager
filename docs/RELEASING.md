@@ -283,9 +283,16 @@ Minimum test:
 10. Restart and verify settings and instances persist.
 11. Exercise update detection from the previous release.
 12. Open Settings → Services → AI assistant and confirm it shows the bundled CLI's path, then
-    run that path with `--version` and `skill`. On Windows check both the installed copy and
-    the portable ZIP's `agora.exe`; the workflow already checks the macOS app and the Linux
-    `.deb`, but not the Windows installer.
+    run that path with `--version` and `skill`. The workflow already checks the macOS app and
+    the Linux `.deb`, but not the Windows installer, where the CLI is opt-in:
+    - Run the setup `.exe`: the first page has an unticked **Also install the command-line
+      tool** box below the welcome text, with nothing overlapping. Tick it and install. A new
+      terminal runs `agora --version`, and the install details list the PATH change.
+    - Run the setup again: the box is ticked. Untick it and install. `agora.exe` is gone from
+      the install folder and from your user `PATH`, and AI assistant says how to add it.
+    - Tick it again, then uninstall: `agora.exe`, the install folder and the `PATH` entry are
+      gone.
+    - The portable ZIP has no `agora.exe`.
 
 The catalog public-key check is release-critical. A package that builds successfully but lacks the expected verification key can fail only after installation. Always test catalog synchronization in the packaged artifact.
 

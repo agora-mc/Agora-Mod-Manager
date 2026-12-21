@@ -28,6 +28,7 @@ mod cli_game_user_files;
 mod cli_games;
 mod cli_games_parity;
 mod cli_govniche;
+mod cli_installer_path;
 mod cli_instances;
 mod cli_loadout;
 mod cli_misc_parity;
@@ -151,6 +152,12 @@ pub(crate) enum Commands {
     /// Internal helper for a direct game's user-files session.
     #[command(hide = true)]
     WatchUserFiles { session: String },
+    /// Internal helper for the Windows installer's PATH entry.
+    #[command(hide = true)]
+    InstallerPath {
+        #[command(subcommand)]
+        action: cli_installer_path::InstallerPathCmd,
+    },
     /// List every local instance.
     ListInstances,
     /// Print resolved Agora data, database, cache, runtime, and instance paths.
@@ -496,6 +503,13 @@ fn main() {
                 }
                 return;
             }
+            // The installer runs this before Agora has a data folder; it must not make one.
+            if let Commands::InstallerPath { action } = &cli.command {
+                if !cli_installer_path::run(action) {
+                    std::process::exit(1);
+                }
+                return;
+            }
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(CLI_STACK_BYTES)
@@ -750,6 +764,7 @@ async fn run_command(
         // that core would repair or refuse.
         Commands::Doctor => unreachable!("doctor runs before core initialization"),
         Commands::WatchUserFiles { .. } => unreachable!("the watcher runs before the CLI runtime"),
+        Commands::InstallerPath { .. } => unreachable!("installer-path runs before the runtime"),
         Commands::Paths => cli_data::run_paths_command(paths, json)?,
         Commands::ListInstances => cli_instances::run_list_instances(ctx, output_fmt)?,
         Commands::GetInstance { id } => cli_instances::run_get_instance(&id, ctx, output_fmt)?,

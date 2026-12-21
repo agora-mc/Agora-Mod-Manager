@@ -272,7 +272,7 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "skin",
 ];
 
-const HIDDEN_COMMANDS: &[&str] = &["watch-user-files"];
+const HIDDEN_COMMANDS: &[&str] = &["watch-user-files", "installer-path"];
 
 const NESTED_COMMANDS: &[&[&str]] = &[
     &["instance", "create"],

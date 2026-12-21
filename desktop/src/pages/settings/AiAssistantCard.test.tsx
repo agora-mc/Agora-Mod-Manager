@@ -3,8 +3,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: () => invokeMock('plugin:app|version') }));
 
-import { AiAssistantCard, assistantMessage } from './AiAssistantCard';
+import { AiAssistantCard, assistantMessage, releasePageFor } from './AiAssistantCard';
 
 describe('AiAssistantCard', () => {
   beforeEach(() => {
@@ -31,14 +32,32 @@ describe('AiAssistantCard', () => {
     expect(await screen.findByText(/only works while Agora is open/)).toBeInTheDocument();
   });
 
-  it('points at the release download when this build has no CLI', async () => {
-    invokeMock.mockResolvedValue(null);
+  it("points at this version's release when this build has no CLI", async () => {
+    invokeMock.mockImplementation(async (command: string) => (command === 'plugin:app|version' ? '0.9.9' : null));
     render(<AiAssistantCard />);
-    expect(await screen.findByRole('link', { name: 'latest release' })).toHaveAttribute(
+    await waitFor(() => expect(screen.getByRole('link', { name: "this version's release page" })).toHaveAttribute(
       'href',
-      expect.stringMatching(/\/releases\/latest$/),
-    );
+      expect.stringMatching(/\/releases\/tag\/v0\.9\.9$/),
+    ));
     expect(screen.queryByRole('button', { name: 'Copy message' })).not.toBeInTheDocument();
+  });
+
+  it('on Windows, says the setup offers the tool', async () => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32');
+    try {
+      invokeMock.mockResolvedValue(null);
+      render(<AiAssistantCard />);
+      expect(await screen.findByTestId('ai-assistant-no-cli')).toHaveTextContent(
+        'run Agora\'s setup again and tick “Also install the command-line tool”',
+      );
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it('falls back to the release list when the version is unknown', () => {
+    expect(releasePageFor(null)).toMatch(/\/releases$/);
+    expect(releasePageFor('1.2.3')).toMatch(/\/releases\/tag\/v1\.2\.3$/);
   });
 });
 

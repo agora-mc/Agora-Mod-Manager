@@ -33,6 +33,13 @@ rand = { workspace = true }
 # takes it as a callback; the desktop app uses the same crate (already locked).
 trash = "3"
 
+# The Windows installer's PATH entry (`agora installer-path`): the user PATH is
+# read and written whole with its registry type, and running programs are told
+# it changed. Both are already in the lock through agora-core.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 agora-core = { path = "../agora-core", features = ["test-support"] }
 agora-game-minecraft = { path = "../agora-game-minecraft", features = ["test-support"] }
