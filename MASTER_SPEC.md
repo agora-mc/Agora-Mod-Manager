@@ -5175,9 +5175,11 @@ and the MSI and the portable ZIP leave it out.
   the command-line tool (optional)", unticked unless this install already has
   it. The answer is kept as `CommandLineTool` in the install's uninstall key,
   so updates and passive or silent installs, which skip the page, keep it;
-  `/CLI` asks for the tool in a silent install. Unticked, any `agora.exe` in the
-  install folder is deleted: an earlier build always installed it, and a copy
-  left behind would be older than the app.
+  `/CLI` asks for the tool in a silent install. Unticked after it was
+  installed, the copy is deleted. An `agora.exe` from a build before the choice
+  existed has no answer recorded and is left alone: there were no users to
+  clean up after, and an installer that deletes what it did not record
+  installing does more harm than good.
 - **Where it lands.** Beside the desktop executable: `agora.exe` in the Windows
   install folder when chosen, `Contents/MacOS/agora`, `/usr/bin/agora` from
   `.deb`/`.rpm`, and inside the AppImage mount (valid only while the app runs).

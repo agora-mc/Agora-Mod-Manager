@@ -3,9 +3,11 @@
 ; The tool is opt-in: a checkbox on the Welcome page, unticked unless this
 ; install already has it. Ticked, agora.exe is copied beside the app and
 ; `agora installer-path add` puts the install folder on the user's PATH.
-; Unticked, any copy is deleted and the PATH entry taken out. agora.exe edits
-; PATH itself because NSIS cannot do it safely: its strings stop at 1024
-; characters, so a longer PATH read and written back here would be cut short.
+; Unticked after it was installed, the copy is deleted and the PATH entry
+; taken out; a copy an older build left, with no answer recorded, is left
+; alone. agora.exe edits PATH itself because NSIS cannot do it safely: its
+; strings stop at 1024 characters, so a longer PATH read and written back here
+; would be cut short.
 ;
 ; Updates, passive and silent installs skip the Welcome page and keep what the
 ; install already had; `/CLI` on the command line asks for the tool.
@@ -119,16 +121,16 @@ FunctionEnd
     ${EndIf}
     WriteRegDWORD SHCTX "${UNINSTKEY}" "${AGORA_CLI_VALUE}" 1
   ${Else}
-    ; Take out an entry an earlier install made, with this build's tool, even
-    ; when there is no copy left to run.
-    InitPluginsDir
-    File "/oname=$PLUGINSDIR\agora.exe" "${AGORA_CLI_SOURCE}"
-    nsExec::ExecToLog '"$PLUGINSDIR\agora.exe" installer-path remove "$INSTDIR"'
-    Pop $R0
-    Delete "$PLUGINSDIR\agora.exe"
-    ; An earlier build always installed it. A copy left behind would be older
-    ; than the app, and could not open its data once the app updates it.
-    Delete "$INSTDIR\agora.exe"
+    ; Unticked after this tool was installed: take it and its PATH entry out.
+    ; A copy from a build before this choice existed has no answer recorded
+    ; and is left alone.
+    ReadRegDWORD $R0 SHCTX "${UNINSTKEY}" "${AGORA_CLI_VALUE}"
+    ${If} $R0 == 1
+    ${AndIf} ${FileExists} "$INSTDIR\agora.exe"
+      nsExec::ExecToLog '"$INSTDIR\agora.exe" installer-path remove "$INSTDIR"'
+      Pop $R0
+      Delete "$INSTDIR\agora.exe"
+    ${EndIf}
     WriteRegDWORD SHCTX "${UNINSTKEY}" "${AGORA_CLI_VALUE}" 0
   ${EndIf}
   Pop $R0
