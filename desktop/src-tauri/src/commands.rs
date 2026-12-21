@@ -142,7 +142,35 @@ pub async fn open_data_folder(app: tauri::AppHandle) -> Result<(), String> {
 /// This never returns: `restart` terminates the current process.
 #[tauri::command]
 pub async fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    // Tauri closes this window before it starts the new copy, so Windows no
+    // longer counts Agora as the program in front and leaves the new window
+    // behind whatever had focus. The new copy inherits this marker and asks for
+    // focus itself (`focus_after_restart`). Windows only: there `set_var` is a
+    // plain SetEnvironmentVariableW, safe while other threads run.
+    #[cfg(target_os = "windows")]
+    std::env::set_var(RESTARTED_ENV, "1");
     app.restart()
+}
+
+/// Set by `restart_app` for the copy of Agora it starts.
+#[cfg(target_os = "windows")]
+const RESTARTED_ENV: &str = "AGORA_RESTARTED";
+
+/// Bring the window of a copy started by `restart_app` to the front.
+///
+/// Only after a restart: a plain launch is already in front, and `set_focus`
+/// on Windows may press Alt to get past the foreground lock, which a program
+/// started in the background should never do to the app the user is in.
+#[cfg(target_os = "windows")]
+pub(crate) fn focus_after_restart(app: &tauri::AppHandle) {
+    if std::env::var_os(RESTARTED_ENV).is_none() {
+        return;
+    }
+    // Games and helpers started from this copy must not inherit it.
+    std::env::remove_var(RESTARTED_ENV);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_focus();
+    }
 }
 
 #[tauri::command]

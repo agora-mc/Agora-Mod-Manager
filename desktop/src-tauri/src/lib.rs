@@ -821,6 +821,8 @@ pub fn run() {
                         .build()?;
                 }
             }
+            #[cfg(target_os = "windows")]
+            commands::focus_after_restart(app.handle());
             if let Err(error) = crate::paths::migrate_legacy_data_dir(app.handle()) {
                 eprintln!("Failed to migrate legacy Agora data directory: {error}");
             }
