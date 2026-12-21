@@ -6,6 +6,8 @@ Agora is a decentralized, ad-free, open-source mod manager and discovery platfor
 
 If you aren't a contributor or developer, I recommend visiting Agora's website, https://agoramc.com/ or our Discord: https://discord.gg/56tpsa2sTZ.
 
+Let us know if you have any suggestions or want to help!
+
 ## AI disclaimer
 
 I have a degree in game development and computer science. Using my experience, I worked with AI heavily to build Agora, nonetheless, everything has been reviewed, designed, and ideated by me. 
