@@ -464,9 +464,9 @@ mod tests {
         ];
         let mut at = 0;
         for section in sections {
-            let found = report[at..].find(section).unwrap_or_else(|| {
-                panic!("{section} missing or out of order in: {report}")
-            });
+            let found = report[at..]
+                .find(section)
+                .unwrap_or_else(|| panic!("{section} missing or out of order in: {report}"));
             at += found + section.len();
         }
     }
@@ -488,7 +488,14 @@ mod tests {
             "the header must name the game: {report}"
         );
         assert!(report.contains("a mod launcher for The Elder Scrolls V: Skyrim Special Edition"));
-        for word in ["Minecraft", "minecraft", "Mojang", "Modrinth", "Java", "Microsoft"] {
+        for word in [
+            "Minecraft",
+            "minecraft",
+            "Mojang",
+            "Modrinth",
+            "Java",
+            "Microsoft",
+        ] {
             assert!(
                 !report.contains(word),
                 "a Skyrim report must not carry Minecraft-only vocabulary ({word}): {report}"

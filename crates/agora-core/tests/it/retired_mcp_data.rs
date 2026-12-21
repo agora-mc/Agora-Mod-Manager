@@ -144,7 +144,10 @@ fn a_pre_retirement_database_still_opens_and_every_remaining_setting_reads() {
     );
 
     // The stale settings rows are still on disk, untouched, and no longer declared.
-    assert_eq!(raw_setting(&conn, "ai_mcp_enabled").as_deref(), Some("true"));
+    assert_eq!(
+        raw_setting(&conn, "ai_mcp_enabled").as_deref(),
+        Some("true")
+    );
     assert_eq!(
         raw_setting(&conn, "mcp_bearer_token").as_deref(),
         Some("\"0123456789abcdef0123456789abcdef\"")
@@ -171,7 +174,10 @@ fn a_pre_retirement_database_still_opens_and_every_remaining_setting_reads() {
     // The old rows in the other tables survived the migrations too.
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM instances"), 2);
     assert_eq!(
-        count(&conn, "SELECT COUNT(*) FROM launch_history WHERE instance_id = 'mc-pack'"),
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM launch_history WHERE instance_id = 'mc-pack'"
+        ),
         1
     );
 }

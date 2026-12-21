@@ -2827,7 +2827,6 @@ fn launch_timings_are_written_to_stderr() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // Mod install dry-run — optional/conflict policy, no filesystem mutation
 // ---------------------------------------------------------------------------
