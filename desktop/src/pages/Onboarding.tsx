@@ -28,6 +28,7 @@ import { DeviceFlowPanel } from '../components/DeviceFlowPanel';
 import { MsaDeviceFlowPanel } from '../components/MsaDeviceFlowPanel';
 import { LauncherImportWizard } from '../components/LauncherImportWizard';
 import { queueTourStart } from '../features/tour/tourHandoff';
+import { MoreGamesCard } from '../features/games/support/MoreGames';
 import {
   APPEARANCE_PRESETS,
   useUiPreferences,
@@ -57,14 +58,15 @@ import { loadAmbienceMusicOn, saveAmbienceMusicOn } from '../features/ambience/a
  */
 const STEP_FOOTER = 'sticky bottom-0 z-10 -mx-6 sm:-mx-8 -mb-6 sm:-mb-8 mt-8 flex justify-between border-t border-border bg-[hsl(var(--card))] px-6 sm:px-8 py-4';
 
-type Step = 'welcome' | 'appearance' | 'services' | 'launch' | 'java' | 'github' | 'registry' | 'import';
+type Step = 'welcome' | 'appearance' | 'services' | 'launch' | 'java' | 'github' | 'registry' | 'games' | 'import';
 
 // `launch` precedes `java` because Java is only needed by one of the two modes:
 // direct launch runs Minecraft inside Agora and needs a managed JRE, while
 // delegated launch hands off to the official Mojang launcher, which brings its
 // own runtime. The mode has to be chosen before the wizard can know whether the
-// Java step applies at all.
-const STEP_ORDER: Step[] = ['welcome', 'appearance', 'services', 'launch', 'java', 'github', 'registry', 'import'];
+// Java step applies at all. `games` follows `registry` because the other games
+// Agora offers are official plugins listed in the catalog that step downloads.
+const STEP_ORDER: Step[] = ['welcome', 'appearance', 'services', 'launch', 'java', 'github', 'registry', 'games', 'import'];
 
 /** Steps that exist only on the direct-launch path. */
 const DIRECT_LAUNCH_ONLY_STEPS: Step[] = ['java'];
@@ -197,10 +199,13 @@ export function Onboarding({ onComplete }: OnboardingProps) {
               <GithubStep onContinue={() => setStep('registry')} onBack={() => setStep(beforeGithub)} />
             )}
             {step === 'registry' && (
-              <RegistryStep onFinish={() => setStep('import')} onBack={() => setStep('github')} hasAutoDownloaded={registryAutoDownloaded} />
+              <RegistryStep onFinish={() => setStep('games')} onBack={() => setStep('github')} hasAutoDownloaded={registryAutoDownloaded} />
+            )}
+            {step === 'games' && (
+              <GamesStep onContinue={() => setStep('import')} onBack={() => setStep('registry')} />
             )}
             {step === 'import' && (
-              <ImportStep onFinish={finish} onBack={() => setStep('registry')} />
+              <ImportStep onFinish={finish} onBack={() => setStep('games')} />
             )}
           </div>
         </div>
@@ -221,6 +226,7 @@ const STEP_LABELS: { id: Step; label: string }[] = [
   { id: 'java', label: 'Java' },
   { id: 'github', label: 'GitHub' },
   { id: 'registry', label: 'Catalog' },
+  { id: 'games', label: 'Games' },
   { id: 'import', label: 'Import' },
 ];
 
@@ -253,6 +259,41 @@ function Stepper({ current }: { current: Step }) {
           )}
         </div>
       ))}
+    </div>
+  );
+}
+
+/**
+ * Other games, offered once while Agora is being set up. Without this step a new
+ * player only met them on the Home card, which they could dismiss before noticing
+ * Agora is not Minecraft-only. Adding one asks for a restart; the wizard resumes
+ * here afterwards because the current step is saved.
+ */
+function GamesStep({ onContinue, onBack }: { onContinue: () => void; onBack: () => void }) {
+  return (
+    <div>
+      <Stepper current="games" />
+      <h2 className="text-2xl font-bold mb-2">Add Other Games</h2>
+      <p className="text-muted-foreground mb-6">
+        Minecraft is built in. Agora can manage mods for other games too, each added by an official
+        plugin. Add the games you play, or skip this and add them later from Home or Settings &gt; Game
+        support.
+      </p>
+      <MoreGamesCard surface="onboarding" />
+      <div className={STEP_FOOTER}>
+        <button
+          onClick={onBack}
+          className="rounded-lg px-4 py-2 text-sm font-medium text-muted-foreground hover:underline"
+        >
+          Back
+        </button>
+        <button
+          onClick={onContinue}
+          className="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+        >
+          Continue
+        </button>
+      </div>
     </div>
   );
 }

@@ -865,6 +865,10 @@ test.describe('Launcher Import — onboarding Bring Your Instances step', () => 
     await expect(registryContinue).toBeVisible();
     await registryContinue.click();
 
+    // Games step — other games come from official plugins in the catalog
+    await expect(page.getByRole('heading', { name: 'Add Other Games' })).toBeVisible({ timeout: 5000 });
+    await page.getByRole('button', { name: 'Continue', exact: true }).click();
+
     // Import step — Bring Your Instances
     await expect(page.getByRole('heading', { name: 'Bring Your Instances' })).toBeVisible({ timeout: 5000 });
     await expect(page.getByText('Agora can detect Prism Launcher, CurseForge, and Modrinth App instances')).toBeVisible();

@@ -22,6 +22,11 @@ import { listInstalledGames } from '../discovery/api';
  * and regardless of the emergency stop; this card never asks about either. The
  * consent prompt is the same one every other install path uses, and it asks the
  * per-plugin code question only when the package actually runs code.
+ *
+ * Three surfaces: Home (dismissible, quiet when there is nothing to offer),
+ * Settings (always shown, says what went wrong), and the onboarding Games step,
+ * which behaves like Settings under the step's own heading, without installing
+ * from a file.
  */
 
 /** The copy for the card, in one place so the wording can change without touching logic. */
@@ -84,7 +89,7 @@ function installFailure(error: unknown): string {
   return formatError(error);
 }
 
-export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
+export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' | 'onboarding' }) {
   const [load, setLoad] = useState<Load>({ status: 'loading' });
   const [dismissed, setDismissed] = useState(false);
   const [dismissedRead, setDismissedRead] = useState(false);
@@ -274,26 +279,34 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
     if (load.status === 'loaded' && load.plugins.length === 0 && added === null) return null;
   }
 
+  // The onboarding step has its own heading and introduction.
+  const ownHeading = surface !== 'onboarding';
+
   return (
     <section
       className="rounded-xl border border-border bg-card p-6"
-      aria-labelledby="more-games-title"
+      aria-labelledby={ownHeading ? 'more-games-title' : undefined}
+      aria-label={ownHeading ? undefined : MORE_GAMES_COPY.title}
       data-testid="more-games"
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Gamepad2 className="h-5 w-5 text-primary" aria-hidden="true" />
-          <h3 id="more-games-title" className="text-lg font-semibold">
-            {MORE_GAMES_COPY.title}
-          </h3>
-        </div>
-        {surface === 'home' ? (
-          <Button variant="ghost" size="sm" onClick={dismiss} aria-label={MORE_GAMES_COPY.dismiss}>
-            <X className="h-4 w-4" />
-          </Button>
-        ) : null}
-      </div>
-      <p className="mt-1 text-sm text-muted-foreground">{MORE_GAMES_COPY.description}</p>
+      {ownHeading ? (
+        <>
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Gamepad2 className="h-5 w-5 text-primary" aria-hidden="true" />
+              <h3 id="more-games-title" className="text-lg font-semibold">
+                {MORE_GAMES_COPY.title}
+              </h3>
+            </div>
+            {surface === 'home' ? (
+              <Button variant="ghost" size="sm" onClick={dismiss} aria-label={MORE_GAMES_COPY.dismiss}>
+                <X className="h-4 w-4" />
+              </Button>
+            ) : null}
+          </div>
+          <p className="mt-1 text-sm text-muted-foreground">{MORE_GAMES_COPY.description}</p>
+        </>
+      ) : null}
 
       {added ? (
         <div className="mt-3 space-y-2 rounded-lg border border-border bg-muted/30 p-3" role="status">
@@ -325,7 +338,7 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
         <p className="mt-3 text-xs text-muted-foreground">Loading…</p>
       ) : null}
 
-      {load.status === 'failed' && surface === 'settings' ? (
+      {load.status === 'failed' && surface !== 'home' ? (
         <div className="mt-3 flex items-center gap-3">
           <p role="alert" className="text-xs text-destructive">
             {MORE_GAMES_COPY.unavailable}
@@ -388,7 +401,7 @@ export function MoreGamesCard({ surface }: { surface: 'home' | 'settings' }) {
             onConfirm={(allowCode) => void confirmFileInstall(allowCode)}
           />
         </div>
-      ) : consent === null ? (
+      ) : consent === null && surface !== 'onboarding' ? (
         <div className="mt-3">
           <Button
             size="sm"

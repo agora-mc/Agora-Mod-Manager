@@ -195,6 +195,29 @@ describe('More games card', () => {
     expect(screen.queryByTestId('more-games')).toBeNull();
   });
 
+  it('sits under the onboarding step heading: no title, no dismiss, no file install', async () => {
+    render(<MoreGamesCard surface="onboarding" />);
+
+    expect(await screen.findByRole('button', { name: 'Install Skyrim Special Edition' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: MORE_GAMES_COPY.title })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: MORE_GAMES_COPY.title })).toBeNull();
+    expect(screen.queryByRole('button', { name: MORE_GAMES_COPY.dismiss })).toBeNull();
+    expect(screen.queryByRole('button', { name: MORE_GAMES_COPY.installFromFile })).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith('get_setting', { key: MORE_GAMES_DISMISSED_SETTING });
+  });
+
+  it('says why on the onboarding step when the list cannot be read', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'list_official_plugins') throw new Error('registry missing');
+      return null;
+    });
+
+    render(<MoreGamesCard surface="onboarding" />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(MORE_GAMES_COPY.unavailable);
+    expect(screen.getByRole('button', { name: MORE_GAMES_COPY.retry })).toBeInTheDocument();
+  });
+
   it('remembers a dismissal on Home', async () => {
     const first = render(<MoreGamesCard surface="home" />);
     expect(await screen.findByText('Skyrim Special Edition')).toBeInTheDocument();
