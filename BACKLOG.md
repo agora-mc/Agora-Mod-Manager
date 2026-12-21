@@ -816,11 +816,11 @@ Today's paths: copy crash info into any chat (ShareLogPanel), the CLI + `agora s
 apps that run commands (current, kept in step by `check_cli_coverage.py`), and MCP (behind, below).
 The in-app Copilot chat was removed on 2026-09-08 (it borrowed VS Code's Copilot login).
 
-- [ ] **MCP: `enable_mod` can never be granted.** Settings → MCP → Approval Settings writes a grant
+- [x] **MCP: `enable_mod` can never be granted.** Moot: MCP removed in 933a3ecb. Settings → MCP → Approval Settings writes a grant
   for `disable_mod` only, and `check_approval` matches the tool name, so an assistant allowed to
   disable a mod can never re-enable it, and the stdio server has no way to grant anything without
   the desktop. Accept: whatever the user allows covers both directions, with a test.
-- [ ] **MCP has fallen behind the CLI** (owner 2026-12-20: sidelined, CLI + skill is the AI path;
+- [x] **MCP has fallen behind the CLI** Removed both servers in 933a3ecb (2026-12-21); re-add only as a stdio passthrough to the CLI if users ask. (owner 2026-12-20: sidelined, CLI + skill is the AI path;
   proposed: remove both servers rather than keep a stale one, and re-add only as a stdio passthrough
   to the CLI if users ask). 10 tools, all
   Minecraft, in `agora-game-minecraft/src/mcp_dispatcher.rs`, versus about 280 CLI operations (other
@@ -831,10 +831,10 @@ The in-app Copilot chat was removed on 2026-09-08 (it borrowed VS Code's Copilot
   (desktop HTTP, CLI stdio) where the official Rust SDK `rmcp` now exists. Nothing gates its
   coverage, which is why it drifted. Proposed: one tool catalog over core services, shared by MCP
   and any in-app assistant, with a coverage gate like the CLI's.
-- [ ] **MCP docs disagree with the code**: `MASTER_SPEC.md` §10, §19.6 and §19.10–19.12 and the
+- [x] **MCP docs disagree with the code** §10 is now a retirement note (933a3ecb); ~40 historical mentions elsewhere in MASTER_SPEC were left as history.: `MASTER_SPEC.md` §10, §19.6 and §19.10–19.12 and the
   Phase 2 "MCP server" entry above (6 vs 10 tools, "`agora serve` is a stub", TF-IDF search where
   the code uses LIKE, a live approval modal where the code has per-instance pre-grants).
-- [ ] **The copy-for-AI crash report is Minecraft-only.** `exportCrashReport` (redacted log, the
+- [x] **The copy-for-AI crash report is Minecraft-only.** Every game's crash panel has it since 329fd54a. `exportCrashReport` (redacted log, the
   crash doctor's answer, ranked suspects, an "About Agora" briefing) is used only by
   `CrashInvestigator`; the other games' `CrashAnswerPanel` copies the raw log only. Accept: every
   game's crash panel can copy the same report, so any free chatbot gets the doctor's answer.
