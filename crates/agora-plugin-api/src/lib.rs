@@ -2,7 +2,7 @@
 //!
 //! This crate is the *only* thing a plugin author's tooling and the launcher
 //! agree on. It deliberately depends on nothing but `serde`, `semver` and
-//! `thiserror`: no `tauri`, no `clap`, no MCP protocol types, no `rusqlite`,
+//! `thiserror`: no `tauri`, no `clap`, no `rusqlite`,
 //! and no JavaScript engine. That keeps it usable from
 //!
 //! - `agora-core`, which owns plugin policy, storage and service dispatch,

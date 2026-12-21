@@ -1,8 +1,8 @@
 //! Community plugins: policy, storage and dispatch.
 //!
 //! Agora's extension system lives here, in core, for the same reason
-//! everything else does — all three frontends must get identical behaviour.
-//! The GUI, the CLI and (later) the MCP dispatcher all drive
+//! everything else does — both frontends must get identical behaviour.
+//! The GUI and the CLI both drive
 //! [`service::PluginService`]; none of them re-implements a single decision.
 //!
 //! # What lives where

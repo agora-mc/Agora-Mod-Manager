@@ -16,7 +16,6 @@ async function installOnboardingMock(page: Page) {
         if (command === 'get_setting') {
           if (args.key === 'onboarding_complete') return Promise.resolve(false);
           if (args.key === 'modrinth_enabled') return Promise.resolve(true);
-          if (args.key === 'ai_mcp_enabled') return Promise.resolve(false);
           return Promise.resolve(null);
         }
         if (command === 'set_setting') return Promise.resolve(null);
@@ -111,12 +110,11 @@ test('persisted service choices survive Back and Continue', async ({ page }) => 
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(page.getByRole('button', { name: 'Continue' })).toBeEnabled();
 
-  // On Services step: 4 switches (modrinth, technic, unverified, aiMcp)
+  // On Services step: 3 switches (modrinth, technic, unverified)
   const switches = page.getByRole('switch');
   await expect(switches.nth(0)).toHaveAttribute('aria-checked', 'true');
   await expect(switches.nth(1)).toHaveAttribute('aria-checked', 'false');
   await expect(switches.nth(2)).toHaveAttribute('aria-checked', 'false');
-  await expect(switches.nth(3)).toHaveAttribute('aria-checked', 'false');
 
   await switches.nth(1).click();
   // Turning Technic on asks for confirmation in an in-app dialog first.
@@ -138,7 +136,7 @@ test('persisted service choices survive Back and Continue', async ({ page }) => 
   await page.getByRole('button', { name: 'Get Started' }).click();
   // Appearance → Continue
   await page.getByRole('button', { name: 'Continue' }).click();
-  // aiMcp toggle should still be checked
+  // Technic toggle should still be checked
   await expect(page.getByRole('switch').nth(1)).toHaveAttribute('aria-checked', 'true');
 });
 
@@ -157,7 +155,6 @@ test('Java step checked invokes ensure_java_runtime with onboarding operationId'
         if (command === 'get_setting') {
           if (args.key === 'onboarding_complete') return Promise.resolve(false);
           if (args.key === 'modrinth_enabled') return Promise.resolve(true);
-          if (args.key === 'ai_mcp_enabled') return Promise.resolve(false);
           return Promise.resolve(null);
         }
         if (command === 'set_setting') return Promise.resolve(null);
@@ -220,7 +217,6 @@ test('Java step unchecked does not invoke ensure_java_runtime', async ({ page })
         if (command === 'get_setting') {
           if (args.key === 'onboarding_complete') return Promise.resolve(false);
           if (args.key === 'modrinth_enabled') return Promise.resolve(true);
-          if (args.key === 'ai_mcp_enabled') return Promise.resolve(false);
           return Promise.resolve(null);
         }
         if (command === 'set_setting') return Promise.resolve(null);
@@ -280,7 +276,6 @@ test('onboarding Java step cancel allows continue without Java', async ({ page }
         if (command === 'get_setting') {
           if (args.key === 'onboarding_complete') return Promise.resolve(false);
           if (args.key === 'modrinth_enabled') return Promise.resolve(true);
-          if (args.key === 'ai_mcp_enabled') return Promise.resolve(false);
           return Promise.resolve(null);
         }
         if (command === 'set_setting') return Promise.resolve(null);

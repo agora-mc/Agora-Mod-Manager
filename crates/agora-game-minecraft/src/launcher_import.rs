@@ -15,7 +15,7 @@
 //! ## Design constraints
 //! - No network access
 //! - No writes to disk
-//! - No dependencies on Tauri, clap, or MCP crates
+//! - No dependencies on Tauri or clap crates
 //! - Uses only serde, rusqlite, chrono, and std
 
 use serde::{Deserialize, Serialize};

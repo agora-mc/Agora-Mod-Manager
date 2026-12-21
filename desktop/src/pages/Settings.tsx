@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import {
   AlertTriangle,
-  Bot,
   Boxes,
   Coffee,
   Compass,
@@ -35,16 +34,13 @@ import {
   formatError,
   getAuthStatus,
   getGithubProfile,
-  getMcpSkillContent,
   credentialStorageStatus,
-  getMcpStatus,
   getSetting,
   githubLogin,
   githubLoginPoll,
   githubLogout,
   inspectJavaExecutable,
   isAuthExpired,
-  listInstances,
   listJavaRuntimes,
   msaBeginLogin,
   msaCompleteLogin,
@@ -53,12 +49,7 @@ import {
   msaLogout,
   pickOpenFile,
   removeUnusedJavaRuntimes,
-  setMcpApproval,
   setSetting,
-  startMcpServer,
-  stopMcpServer,
-  getMCPToken,
-  regenerateMCPToken,
   testLauncherPath,
   openDataFolder,
   restartApp,
@@ -76,7 +67,7 @@ import {
 import { WindowSizeEditor } from '../components/WindowSizeEditor';
 import { SkinSettings } from '../components/SkinSettings';
 import { PageHero } from '../components/PageHero';
-import type { CredentialStorageStatus, DeviceFlowResponse, GithubProfile, InstanceRow, JavaRuntimeProgressEvent, JavaRuntimeSummary, McpStatus, McpTokenData, MsaAccountStatus, MsaLoginPrompt } from '../lib/tauri';
+import type { CredentialStorageStatus, DeviceFlowResponse, GithubProfile, JavaRuntimeProgressEvent, JavaRuntimeSummary, MsaAccountStatus, MsaLoginPrompt } from '../lib/tauri';
 import { Privacy } from './Privacy';
 import { useAdvancedMode } from '../components/AdvancedModeContext';
 import { DeviceFlowPanel } from '../components/DeviceFlowPanel';
@@ -173,45 +164,6 @@ function storeSettingsTab(id: string) {
   }
 }
 
-// --- CopyButton helper ---
-
-function CopyButton({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      onClick={async () => {
-        await navigator.clipboard.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      }}
-      className="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-      disabled={copied}
-    >
-      {copied ? 'Copied!' : label}
-    </button>
-  );
-}
-
-/** Token display — hidden by default with a Show/Hide toggle. */
-function TokenDisplay({ token }: { token: string }) {
-  const [visible, setVisible] = useState(false);
-  return (
-    <div className="space-y-1">
-      {visible ? (
-        <pre className="text-xs bg-background rounded-lg p-2.5 overflow-x-auto select-all break-all border border-border">{token}</pre>
-      ) : (
-        <pre className="text-xs bg-background rounded-lg p-2.5 overflow-x-auto border border-border text-muted-foreground">••••••••••••••••</pre>
-      )}
-      <button
-        onClick={() => setVisible(!visible)}
-        className="text-xs text-primary hover:underline"
-      >
-        {visible ? 'Hide token' : 'Show token'}
-      </button>
-    </div>
-  );
-}
-
 export function Settings({
   onResetLayout,
   onNavigateTab,
@@ -276,7 +228,6 @@ export function Settings({
   const [technic, setTechnic] = useState(false);
   const [allowUnverifiedPacks, setAllowUnverifiedPacks] = useState(false);
   const [reducedSecurity, setReducedSecurity] = useState(false);
-  const [aiMcp, setAiMcp] = useState(false);
   const [launcherPath, setLauncherPath] = useState('');
   const [alwaysPreTouch, setAlwaysPreTouch] = useState(true);
   const [autoConfirmCleanInstalls, setAutoConfirmCleanInstalls] = useState(false);
@@ -289,20 +240,6 @@ export function Settings({
     void isPortableMode().then((portable) => setIsPortable(portable === true)).catch(() => { });
   }, []);
   const [dataFolderOpening, setDataFolderOpening] = useState(false);
-
-  // MCP server state
-  const [mcpStatus, setMcpStatus] = useState<McpStatus | null>(null);
-  const [mcpInstances, setMcpInstances] = useState<InstanceRow[]>([]);
-  const [instanceApprovals, setInstanceApprovals] = useState<Record<string, string>>({});
-
-  // Skill content state
-  const [skillContent, setSkillContent] = useState<string | null>(null);
-  const [skillLoading, setSkillLoading] = useState(false);
-
-  // MCP token state (for Bearer auth)
-  const [mcpToken, setMcpToken] = useState<McpTokenData | null>(null);
-  const [skillCopied, setSkillCopied] = useState(false);
-
 
   // GitHub governance auth state
   const [githubAuth, setGithubAuth] = useState(false);
@@ -349,25 +286,6 @@ export function Settings({
   const [launcherPathDetecting, setLauncherPathDetecting] = useState(false);
 
   const { advancedMode, toggleAdvanced } = useAdvancedMode();
-  const isWindows = typeof navigator !== 'undefined' && navigator.platform.includes('Win');
-
-  const fetchMcpStatus = async () => {
-    try {
-      const s = await getMcpStatus();
-      setMcpStatus(s);
-    } catch {
-      setMcpStatus({ running: false, url: null });
-    }
-  };
-
-  const fetchInstances = async () => {
-    try {
-      const instances = await listInstances();
-      setMcpInstances(instances);
-    } catch {
-      setMcpInstances([]);
-    }
-  };
 
   const [versionSortByDate, setVersionSortByDate] = useState(false);
   const [updateSweepIntervalHours, setUpdateSweepIntervalHours] = useState<number>(12);
@@ -377,7 +295,6 @@ export function Settings({
   useEffect(() => {
     if (ts.loading) return;
     setModrinth(ts.values.modrinthEnabled as boolean ?? false);
-    setAiMcp(ts.values.aiMcpEnabled as boolean ?? false);
     setLauncherPath(ts.values.launcherPath as string ?? '');
     setAlwaysPreTouch(ts.values.alwaysPreTouch as boolean ?? true);
     setAutoConfirmCleanInstalls(ts.values.autoConfirmCleanInstalls as boolean ?? false);
@@ -508,39 +425,6 @@ export function Settings({
     })();
     return () => { cancelled = true; };
   }, []);
-
-  // Load MCP status + instances when aiMcp is enabled
-  useEffect(() => {
-    if (!aiMcp) {
-      setMcpStatus(null);
-      setMcpInstances([]);
-      setInstanceApprovals({});
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      await fetchMcpStatus();
-      if (cancelled) return;
-      await fetchInstances();
-      // Load skill content for the "Connect your AI tool" panel
-      try {
-        const content = await getMcpSkillContent();
-        if (!cancelled) setSkillContent(content);
-      } catch {
-        // Skill content unavailable; panel will show gracefully
-      }
-      // Fetch MCP Bearer token
-      try {
-        const data = await getMCPToken();
-        if (!cancelled) setMcpToken(data);
-      } catch {
-        // token unavailable; panel degrades gracefully
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [aiMcp]);
 
   // Check GitHub governance auth status on mount
   useEffect(() => {
@@ -859,16 +743,6 @@ export function Settings({
     }
   };
 
-  const toggleAiMcp = async (value: boolean) => {
-    setAiMcp(value);
-    try {
-      await ts.update(SETTINGS.aiMcpEnabled, value);
-    } catch (e) {
-      setAiMcp(!value);
-      showToast(formatError(e), 'error');
-    }
-  };
-
   const saveLauncherPath = async () => {
     try {
       // launcher_path setting is stored as the path directly
@@ -1130,34 +1004,6 @@ export function Settings({
       setLauncherPathError(`Test failed: ${formatError(e)}`);
     } finally {
       setLauncherPathTesting(false);
-    }
-  };
-
-  // --- MCP helpers ---
-
-  const handleStartServer = async () => {
-    try {
-      const status = await startMcpServer();
-      setMcpStatus(status);
-    } catch (e) {
-      showToast(formatError(e), 'error');
-    }
-  };
-
-  const handleStopServer = async () => {
-    try {
-      await stopMcpServer();
-      await fetchMcpStatus();
-    } catch (e) {
-      showToast(formatError(e), 'error');
-    }
-  };
-
-  const handleApprovalChange = async (instanceId: string, _tool: string, state: string) => {
-    try {
-      await setMcpApproval(_tool, instanceId, state);
-    } catch (e) {
-      showToast(formatError(e), 'error');
     }
   };
 
@@ -2062,378 +1908,6 @@ export function Settings({
     </SettingsSection>
   );
 
-  const aiCard = (
-    <SettingsSection
-      icon={Bot}
-      card="ai-mcp"
-      title="AI & automation"
-      description="The local MCP server, for AI apps that cannot run commands."
-      contentClassName="space-y-4"
-    >
-      <div className="rounded-lg bg-muted p-3 space-y-2">
-        <h4 className="text-xs font-semibold">Using AI with Agora</h4>
-        <p className="text-xs text-muted-foreground">
-          Agora has no built-in chat assistant. Crash Doctor diagnoses crashes
-          locally, and its <strong>Copy crash report</strong> button produces a
-          redacted report you can paste into any AI assistant or share in the
-          Agora Discord.
-        </p>
-        <p className="text-xs text-muted-foreground">
-          <strong>MCP Server</strong> — Lets an AI app that cannot run commands
-          control Agora through a local connection. Assistant apps that can run
-          commands (Claude Code, Codex, OpenCode and the like) are easier to set
-          up with the card above. Price is set by the tool/provider, not Agora.
-        </p>
-      </div>
-
-      <div className="flex items-center justify-between gap-4 pt-2 border-t border-border">
-        <span className="text-sm">AI / MCP Server</span>
-        <Switch
-          aria-label="AI / MCP Server"
-          checked={aiMcp}
-          onCheckedChange={(checked) => toggleAiMcp(checked)}
-        />
-      </div>
-      <p className="text-xs text-muted-foreground">
-        Enable the local MCP server for external AI tools.
-      </p>
-      {ts.statuses['ai_mcp_enabled']?.status === 'error' && (
-        <p className="text-xs text-destructive">{ts.statuses['ai_mcp_enabled']?.error}</p>
-      )}
-
-
-      {aiMcp && (
-        <div className="pt-2 border-t border-border space-y-3">
-          {/* MCP Status */}
-          <div className="rounded-lg bg-muted px-3 py-2.5 space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className={`inline-block h-2.5 w-2.5 rounded-full ${mcpStatus?.running ? 'bg-green-500' : 'bg-gray-400'}`} />
-                <span className="text-sm">
-                  {mcpStatus?.running ? (
-                    <>
-                      Server running on{' '}
-                      <code className="text-xs bg-muted px-1.5 py-0.5 rounded-sm">
-                        http://127.0.0.1:39741/sse
-                      </code>
-                    </>
-                  ) : (
-                    'Server stopped'
-                  )}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => fetchMcpStatus()}
-                  className="rounded-md border border-input px-2.5 py-1 text-xs font-medium hover:bg-accent"
-                >
-                  Refresh
-                </button>
-                {mcpStatus?.running ? (
-                  <button
-                    onClick={handleStopServer}
-                    className="rounded-md bg-destructive px-2.5 py-1 text-xs font-medium text-destructive-foreground hover:bg-destructive/90"
-                  >
-                    Stop Server
-                  </button>
-                ) : (
-                  <button
-                    onClick={handleStartServer}
-                    className="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90"
-                  >
-                    Start Server
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Approval Settings */}
-          <div className="rounded-lg bg-muted px-3 py-2.5 space-y-2">
-            <h4 className="text-sm font-semibold">Approval Settings (per instance)</h4>
-            <p className="text-xs text-muted-foreground">
-              Tool: disable_mod — controls whether external AI tools can disable mods without prompting.
-            </p>
-
-            {mcpInstances.length === 0 ? (
-              <p className="text-xs text-muted-foreground">No instances found.</p>
-            ) : (
-              <div className="space-y-1.5">
-                {mcpInstances.map((inst) => {
-                  const current = instanceApprovals[inst.instance_id] || 'always_deny';
-                  return (
-                    <div key={inst.instance_id} className="flex items-center justify-between gap-2">
-                      <span className="text-xs truncate flex-1" title={inst.name || inst.instance_id}>
-                        {inst.name || inst.instance_id}
-                      </span>
-                      <select
-                        value={current}
-                        onChange={(e) => {
-                          setInstanceApprovals((prev) => ({ ...prev, [inst.instance_id]: e.target.value }));
-                          handleApprovalChange(inst.instance_id, 'disable_mod', e.target.value);
-                        }}
-                        className="rounded-md border border-input bg-background px-2 py-1 text-xs"
-                      >
-                        <option value="always_deny">Deny (default)</option>
-                        <option value="always_allow">Always Allow</option>
-                      </select>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Bearer Token */}
-          <div className="rounded-lg bg-muted px-3 py-2.5 space-y-2">
-            <h4 className="text-sm font-semibold">Bearer Token</h4>
-            <p className="text-xs text-muted-foreground">
-              All MCP connections require this token in the <code className="bg-muted px-1 py-0.5 rounded-sm">Authorization: Bearer &lt;token&gt;</code> header. Query-string tokens are not accepted.
-            </p>
-            {mcpToken?.token ? (
-              <>
-                <TokenDisplay token={mcpToken.token} />
-                <div className="flex flex-wrap gap-1.5">
-                  <CopyButton text={mcpToken.token} label="Copy token" />
-                  <CopyButton text={mcpToken.config_snippet} label="Copy MCP config" />
-                  <button
-                    onClick={async () => {
-                      if (!await confirm({
-                        title: 'Regenerate token?',
-                        body: 'This invalidates the current token. All AI clients must be updated.',
-                        confirmLabel: 'Regenerate',
-                        tone: 'danger',
-                      })) return;
-                      try {
-                        const data = await regenerateMCPToken();
-                        setMcpToken(data);
-                        showToast('Token regenerated successfully.', 'success');
-                      } catch (e) {
-                        showToast(formatError(e), 'error');
-                      }
-                    }}
-                    className="rounded-md border border-input px-2.5 py-1 text-xs font-medium hover:bg-accent"
-                  >
-                    Regenerate token
-                  </button>
-                </div>
-                <p className="text-xs text-amber-600 dark:text-amber-400">
-                  Regenerating invalidates the previous token — all AI clients must be updated with the new one.
-                </p>
-              </>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                Start the MCP server to generate a token.
-              </p>
-            )}
-            {advancedMode && (
-              <p className="text-xs text-muted-foreground">
-                Token path: <code className="bg-muted px-1 py-0.5 rounded-sm">{'<app_data>/mcp_token'}</code>
-              </p>
-            )}
-          </div>
-
-          {/* Connect your AI tool */}
-          <details className="rounded-lg bg-muted px-3 py-2.5 space-y-3">
-            <summary className="text-sm font-semibold cursor-pointer select-none">Connect your AI tool</summary>
-            <p className="text-xs text-muted-foreground">
-              If you're unsure, try asking the agent itself to help configure it.
-            </p>
-            {/* Section 1: Opencode */}
-            <div className="space-y-1.5 pt-2 border-t border-border">
-              <h5 className="text-xs font-semibold">Opencode</h5>
-              <ol className="list-decimal list-inside text-xs text-muted-foreground space-y-0.5">
-                <li>
-                  Add the config below to{' '}
-                  <code className="bg-muted px-1 py-0.5 rounded-sm">
-                    .opencode/opencode.json
-                  </code>
-                  {' '}or{' '}
-                  <code className="bg-muted px-1 py-0.5 rounded-sm">
-                    ~/.config/opencode/opencode.json (C:Users\[User]\.config\opencode)
-                  </code>
-                  .
-                </li>
-                <li>Copy the skill (button below) to <code className="bg-muted px-1 py-0.5 rounded-sm">.opencode/skills/agora-mcp/SKILL.md</code>.</li>
-                <li>Restart Opencode.</li>
-              </ol>
-              <div className="relative">
-                <pre className="text-xs bg-muted rounded-lg p-3 overflow-x-auto text-muted-foreground">{"{\n  \"mcp\": {\n    \"agora-mc\": {\n      \"type\": \"remote\",\n      \"url\": \"http://127.0.0.1:39741/sse\",\n      \"enabled\": true\n    }\n  }\n}"}</pre>
-                <div className="absolute top-2 right-2">
-                  <CopyButton
-                    text={`{\n  "mcp": {\n    "agora-mc": {\n      "type": "remote",\n      "url": "http://127.0.0.1:39741/sse",\n      "enabled": true\n    }\n  }\n}`}
-                    label="Copy"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Section 2: Claude Desktop */}
-            <div className="space-y-1.5 pt-2 border-t border-border">
-              <h5 className="text-xs font-semibold">Claude Desktop</h5>
-              <ol className="list-decimal list-inside text-xs text-muted-foreground space-y-0.5">
-                <li>
-                  Add the config below to{' '}
-                  <code className="bg-muted px-1 py-0.5 rounded-sm">
-                    {isWindows
-                      ? '%APPDATA%\\Claude\\claude_desktop_config.json'
-                      : '~/Library/Application Support/Claude/claude_desktop_config.json'}
-                  </code>
-                  .
-                </li>
-                <li>Restart Claude Desktop.</li>
-              </ol>
-              <div className="relative">
-                <pre className="text-xs bg-muted rounded-lg p-3 overflow-x-auto text-muted-foreground">{"{\n  \"mcpServers\": {\n    \"agora\": {\n      \"url\": \"http://127.0.0.1:39741/sse\",\n      \"transport\": \"sse\"\n    }\n  }\n}"}</pre>
-                <div className="absolute top-2 right-2">
-                  <CopyButton
-                    text={`{\n  "mcpServers": {\n    "agora": {\n      "url": "http://127.0.0.1:39741/sse",\n      "transport": "sse"\n    }\n  }\n}`}
-                    label="Copy"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Section 3: Codex */}
-            <div className="space-y-1.5 pt-2 border-t border-border">
-              <h5 className="text-xs font-semibold">Codex</h5>
-              <ol className="list-decimal list-inside text-xs text-muted-foreground space-y-0.5">
-                <li>
-                  Set <code className="bg-muted px-1 py-0.5 rounded-sm">AGORA_MCP_TOKEN</code> to the Bearer token shown above.
-                </li>
-                <li>
-                  Add the config below to <code className="bg-muted px-1 py-0.5 rounded-sm">~/.codex/config.toml</code>, then restart Codex.
-                </li>
-              </ol>
-              <div className="relative">
-                <pre className="text-xs bg-muted rounded-lg p-3 overflow-x-auto text-muted-foreground">{"[mcp_servers.agora]\nurl = \"http://127.0.0.1:39741/mcp\"\nbearer_token_env_var = \"AGORA_MCP_TOKEN\""}</pre>
-                <div className="absolute top-2 right-2">
-                  <CopyButton
-                    text={`[mcp_servers.agora]\nurl = "http://127.0.0.1:39741/mcp"\nbearer_token_env_var = "AGORA_MCP_TOKEN"`}
-                    label="Copy"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Section 4: GitHub Copilot */}
-            <div className="space-y-1.5 pt-2 border-t border-border">
-              <h5 className="text-xs font-semibold">GitHub Copilot (VS Code)</h5>
-              <ol className="list-decimal list-inside text-xs text-muted-foreground space-y-0.5">
-                <li>
-                  Add the config below to <code className="bg-muted px-1 py-0.5 rounded-sm">.vscode/mcp.json</code>.
-                </li>
-                <li>
-                  When Copilot prompts for the token, enter the Bearer token shown above, then start the server from the MCP controls.
-                </li>
-              </ol>
-              <div className="relative">
-                <pre className="text-xs bg-muted rounded-lg p-3 overflow-x-auto text-muted-foreground">{"{\n  \"inputs\": [\n    {\n      \"type\": \"promptString\",\n      \"id\": \"agora-mcp-token\",\n      \"description\": \"Agora MCP Bearer token\",\n      \"password\": true\n    }\n  ],\n  \"servers\": {\n    \"agora\": {\n      \"type\": \"http\",\n      \"url\": \"http://127.0.0.1:39741/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer ${input:agora-mcp-token}\"\n      }\n    }\n  }\n}"}</pre>
-                <div className="absolute top-2 right-2">
-                  <CopyButton
-                    text={`{
-                      "inputs": [
-                        {
-                          "type": "promptString",
-                          "id": "agora-mcp-token",
-                          "description": "Agora MCP Bearer token",
-                          "password": true
-                        }
-                      ],
-                      "servers": {
-                        "agora": {
-                          "type": "http",
-                          "url": "http://127.0.0.1:39741/mcp",
-                          "headers": {
-                            "Authorization": "Bearer \${input:agora-mcp-token}"
-                          }
-                        }
-                      }
-                    }`}
-                    label="Copy"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Section 5: Kilo Code */}
-            <div className="space-y-1.5 pt-2 border-t border-border">
-              <h5 className="text-xs font-semibold">Kilo Code (VS Code extension)</h5>
-              <ol className="list-decimal list-inside text-xs text-muted-foreground space-y-0.5">
-                <li>Add the config below to <code className="bg-muted px-1 py-0.5 rounded-sm">.kilo/kilo.json</code> (project root or <code className="bg-muted px-1 py-0.5 rounded-sm">~/.config/kilo/kilo.json</code>).</li>
-                <li>Copy the skill (button below) to <code className="bg-muted px-1 py-0.5 rounded-sm">.kilo/skills/agora-mcp/SKILL.md</code>.</li>
-                <li>Restart VS Code.</li>
-              </ol>
-              <div className="relative">
-                <pre className="text-xs bg-muted rounded-lg p-3 overflow-x-auto text-muted-foreground">{"{\n  \"mcp\": {\n    \"agora-mc\": {\n      \"type\": \"remote\",\n      \"url\": \"http://127.0.0.1:39741/sse\",\n      \"enabled\": true\n    }\n  }\n}"}</pre>
-                <div className="absolute top-2 right-2">
-                  <CopyButton
-                    text={`{\n  "mcp": {\n    "agora-mc": {\n      "type": "remote",\n      "url": "http://127.0.0.1:39741/sse",\n      "enabled": true\n    }\n  }\n}`}
-                    label="Copy"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Section 6: Other MCP clients */}
-            <div className="space-y-1 pt-2 border-t border-border">
-              <h5 className="text-xs font-semibold">Other MCP clients</h5>
-              <div className="text-xs text-muted-foreground space-y-0.5">
-                <p>Server URL: <code className="bg-muted px-1 py-0.5 rounded-sm">http://127.0.0.1:39741/sse</code></p>
-                <p>Transport: <code className="bg-muted px-1 py-0.5 rounded-sm">SSE (Server-Sent Events)</code></p>
-                <p>Authentication: Bearer token (see above)</p>
-                <p>If you get stuck, your AI agent might be able to help you troubleshoot/customize the MCP integration.</p>
-              </div>
-            </div>
-
-            {/* Section 7: Skill content */}
-            <div className="space-y-1.5 pt-2 border-t border-border">
-              <h5 className="text-xs font-semibold">Skill content</h5>
-              <p className="text-xs text-muted-foreground">
-                The skill teaches your AI agent what the 10 Agora tools do and when to use them. Place it in your agent's skills directory.
-              </p>
-              <div className="flex gap-2">
-                <button
-                  onClick={async () => {
-                    if (!skillContent) return;
-                    await navigator.clipboard.writeText(skillContent);
-                    setSkillCopied(true);
-                    setTimeout(() => setSkillCopied(false), 2000);
-                  }}
-                  disabled={!skillContent || skillLoading}
-                  className="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-                >
-                  {skillCopied ? 'Copied!' : 'Copy Skill to Clipboard'}
-                </button>
-                <button
-                  onClick={async () => {
-                    if (!skillContent) return;
-                    setSkillLoading(true);
-                    try {
-                      const blob = new Blob([skillContent], { type: 'text/markdown' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = 'SKILL.md';
-                      a.click();
-                      URL.revokeObjectURL(url);
-                    } finally {
-                      setSkillLoading(false);
-                    }
-                  }}
-                  disabled={!skillContent || skillLoading}
-                  className="rounded-md border border-input px-2.5 py-1 text-xs font-medium hover:bg-accent disabled:opacity-50"
-                >
-                  {skillLoading ? 'Downloading…' : 'Download SKILL.md'}
-                </button>
-              </div>
-            </div>
-          </details>
-        </div>
-      )}
-    </SettingsSection>
-  );
-
   /** Sections that read persisted settings show a placeholder until they load. */
   const gate = (node: ReactNode) => (loading
     ? <div className="rounded-xl border border-border bg-card p-4 text-sm text-muted-foreground">Loading settings...</div>
@@ -2636,13 +2110,8 @@ export function Settings({
         {
           id: 'ai',
           label: 'AI assistant',
-          cards: ['ai-assistant', 'ai-mcp'],
-          content: (
-            <>
-              {card('ai-assistant', <AiAssistantCard />)}
-              {card('ai-mcp', gate(aiCard))}
-            </>
-          ),
+          cards: ['ai-assistant'],
+          content: card('ai-assistant', <AiAssistantCard />),
         },
         { id: 'plugins', label: 'Plugins', cards: ['plugins'], content: <PluginManager /> },
       ],

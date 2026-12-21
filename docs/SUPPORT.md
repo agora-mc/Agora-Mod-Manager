@@ -74,7 +74,7 @@ Agora doesn't generate a support archive. Build a small folder by hand and revie
 
 To share a single log as a link instead, `agora log share <INSTANCE> --preview` prints exactly what would be uploaded to mclo.gs. Drop `--preview` to upload it.
 
-Never include the whole data root, `local_state.db`, `mcp_token`, credential-store exports, saves, server lists, private configuration, or unrelated instances. `agora paths` prints local paths, so remove anything that identifies you before sharing it.
+Never include the whole data root, `local_state.db`, credential-store exports, saves, server lists, private configuration, or unrelated instances. `agora paths` prints local paths, so remove anything that identifies you before sharing it.
 
 ## Personal-data review
 

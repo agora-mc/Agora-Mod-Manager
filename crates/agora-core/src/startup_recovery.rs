@@ -3,9 +3,9 @@
 //! Several features keep a crash journal on disk so an operation cut off by a crash, power loss or
 //! kill can be finished or undone the next time Agora starts. This module is the single entry
 //! point that runs every one of those recoveries, in a fixed order, and reports what it did:
-//! every adapter (CLI, desktop, MCP listener) calls [`run_at_startup`] exactly once at startup and
+//! every adapter (CLI, desktop) calls [`run_at_startup`] exactly once at startup and
 //! then reports the returned lines its own way — the CLI prints them, the desktop shows them with
-//! its other startup notices, the MCP listener logs them to stderr.
+//! its other startup notices.
 //!
 //! # What runs here, and in what order
 //!

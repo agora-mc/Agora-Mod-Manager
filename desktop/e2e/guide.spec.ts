@@ -78,15 +78,15 @@ test('switches experience levels and searches all guide content', async ({ page 
   await page.getByRole('button', { name: /^Advanced guide Deeper/ }).click();
   await expect(page.getByText(/Every choice you made during setup can be changed later/)).toBeVisible();
 
-  await page.getByLabel('Search the guide').fill('port 39741');
+  await page.getByLabel('Search the guide').fill('trust boundary');
   await expect(page.getByText('1 topic found')).toBeVisible();
-  await page.getByRole('button', { name: 'MCP & automation' }).click();
+  await page.getByRole('button', { name: 'AI assistant', exact: true }).click();
 
-  await expect(page.getByRole('heading', { name: 'MCP and external AI tools' })).toBeVisible();
-  await expect(page.getByText(/Connection details for setting up an app by hand/)).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Get help from an AI assistant' })).toBeVisible();
+  await expect(page.getByText(/Where the trust boundary is/)).toBeVisible();
 
   await page.getByRole('button', { name: /^Basic guide Clear/ }).click();
-  await expect(page.getByText(/MCP is an advanced and optional bridge/)).toBeVisible();
+  await expect(page.getByText(/command-line tool to look at your instances/)).toBeVisible();
 });
 
 test('tracks completed pages and restores the selected guide page', async ({ page }) => {

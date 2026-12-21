@@ -20,8 +20,8 @@ test('one failed setting does not cascade and settings page renders', async ({ p
       invoke(command: string, args: Record<string, unknown> = {}) {
         if (command === 'get_setting') {
           const key = args.key as string;
-          // ai_mcp_enabled fails to load — simulate backend error.
-          if (key === 'ai_mcp_enabled') {
+          // technic_enabled fails to load — simulate backend error.
+          if (key === 'technic_enabled') {
             return Promise.reject(new Error('Backend unavailable'));
           }
           // All other settings succeed.
@@ -49,7 +49,7 @@ test('one failed setting does not cascade and settings page renders', async ({ p
   await page.goto('/');
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
 
-  // Every section is still reachable even though ai_mcp_enabled failed to
+  // Every section is still reachable even though technic_enabled failed to
   // load. Sensible defaults are used for the failed setting.
   const sections = page.getByRole('navigation', { name: 'Settings sections' });
   await expect(sections.getByRole('tab', { name: 'Appearance' })).toBeVisible();

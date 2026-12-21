@@ -91,7 +91,6 @@ export function Onboarding({ onComplete }: OnboardingProps) {
     modrinth: false,
     technic: false,
     allowUnverifiedPacks: false,
-    aiMcp: false,
   });
   const [servicesLoading, setServicesLoading] = useState(true);
   const [directLaunch, setDirectLaunch] = useState(false);
@@ -106,10 +105,9 @@ export function Onboarding({ onComplete }: OnboardingProps) {
       getSetting('modrinth_enabled'),
       getSetting('technic_enabled'),
       getSetting('allow_unverified_packs'),
-      getSetting('ai_mcp_enabled'),
       getSetting('launch_mode'),
       getSetting('onboarding_step'),
-    ]).then(([modrinth, technic, allowUnverifiedPacks, aiMcp, launchMode, savedStep]) => {
+    ]).then(([modrinth, technic, allowUnverifiedPacks, launchMode, savedStep]) => {
       if (cancelled) return;
       setServices({
         modrinth: modrinth.status === 'fulfilled' ? parseBooleanSetting(modrinth.value) : false,
@@ -117,7 +115,6 @@ export function Onboarding({ onComplete }: OnboardingProps) {
         allowUnverifiedPacks: allowUnverifiedPacks.status === 'fulfilled'
           ? parseBooleanSetting(allowUnverifiedPacks.value)
           : false,
-        aiMcp: aiMcp.status === 'fulfilled' ? parseBooleanSetting(aiMcp.value) : false,
       });
       const direct = launchMode.status === 'fulfilled' && launchMode.value === 'direct';
       setDirectLaunch(direct);
@@ -588,14 +585,12 @@ function ServicesStep({
     modrinth: boolean;
     technic: boolean;
     allowUnverifiedPacks: boolean;
-    aiMcp: boolean;
   };
   loading: boolean;
   onChange: (value: {
     modrinth: boolean;
     technic: boolean;
     allowUnverifiedPacks: boolean;
-    aiMcp: boolean;
   }) => void;
   onContinue: () => void;
   onBack: () => void;
@@ -611,7 +606,6 @@ function ServicesStep({
       await setSetting('modrinth_enabled', values.modrinth);
       await setSetting('technic_enabled', values.technic);
       await setSetting('allow_unverified_packs', values.allowUnverifiedPacks);
-      await setSetting('ai_mcp_enabled', values.aiMcp);
       onContinue();
     } catch (e) {
       setError(formatError(e));
@@ -627,8 +621,7 @@ function ServicesStep({
     key:
       | 'modrinth_enabled'
       | 'technic_enabled'
-      | 'allow_unverified_packs'
-      | 'ai_mcp_enabled',
+      | 'allow_unverified_packs',
     value: boolean,
   ) => {
     void setSetting(key, value).catch(() => {});
@@ -725,15 +718,6 @@ function ServicesStep({
             </div>
           )}
         </div>
-        <ServiceToggle
-          title="AI / MCP Server"
-          description="Enable the local MCP server for external AI tools to interact with Agora."
-          checked={values.aiMcp}
-          onChange={(aiMcp) => {
-            onChange({ ...values, aiMcp });
-            handleToggle('ai_mcp_enabled', aiMcp);
-          }}
-        />
       </div>
 
       {error && <p className="mt-4 text-xs text-destructive">{error}</p>}

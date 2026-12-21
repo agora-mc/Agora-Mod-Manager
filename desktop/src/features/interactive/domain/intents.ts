@@ -34,7 +34,6 @@ export const GUIDE_TOPIC_IDS = [
   'privacy-offline',
   'governance',
   'crash-report-sharing',
-  'mcp-automation',
 ] as const;
 
 export type GuideTopicId = (typeof GUIDE_TOPIC_IDS)[number];

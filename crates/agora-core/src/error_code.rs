@@ -34,7 +34,7 @@ pub enum ErrorArea {
     /// Who vouched for the bytes and where they came from: the registry, the
     /// catalog, hashes, trust, governance.
     RegistryAndTrust,
-    /// Plugins, content providers and the MCP server.
+    /// Plugins and content providers.
     Plugins,
     /// What a game package knows: versions, loaders, Java, assets, launching.
     Games,
@@ -589,13 +589,6 @@ error_codes! {
     CrashInstanceView = "ERR_CRASH_INSTANCE_VIEW", Plugins, 1;
     CrashSuspectNotItem = "ERR_CRASH_SUSPECT_NOT_ITEM", Plugins, 1;
     CrashSuspectNoFile = "ERR_CRASH_SUSPECT_NO_FILE", Plugins, 1;
-    McpDenied = "ERR_MCP_DENIED", Plugins, 81;
-    McpGrantInvalidIdentifier = "ERR_MCP_GRANT_INVALID_IDENTIFIER", Plugins, 1;
-    McpGrantInvalidState = "ERR_MCP_GRANT_INVALID_STATE", Plugins, 1;
-    McpInternal = "ERR_MCP_INTERNAL", Plugins, 1;
-    McpStartFailed = "ERR_MCP_START_FAILED", Plugins, 1;
-    McpTooManyRequests = "ERR_MCP_TOO_MANY_REQUESTS", Plugins, 80;
-    McpUnauthorized = "ERR_MCP_UNAUTHORIZED", Plugins, 82;
     OfficialPluginCatalog = "ERR_OFFICIAL_PLUGIN_CATALOG", Plugins, 1;
     OfficialPluginCurrent = "ERR_OFFICIAL_PLUGIN_CURRENT", Plugins, 1;
     OfficialPluginDependency = "ERR_OFFICIAL_PLUGIN_DEPENDENCY", Plugins, 1;

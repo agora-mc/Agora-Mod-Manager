@@ -52,7 +52,6 @@ export const SETTINGS_CARD_AUDIENCE = {
   // Services and Privacy
   'content-sources': 'all-games',
   'ai-assistant': 'all-games',
-  'ai-mcp': 'all-games',
   plugins: 'all-games',
   privacy: 'all-games',
 

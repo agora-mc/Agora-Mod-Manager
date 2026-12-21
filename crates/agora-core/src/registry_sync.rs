@@ -2,7 +2,7 @@
 //! `registry.bundle` from GitHub Releases.
 //!
 //! This module is pure (no Tauri types) so it can be consumed by the Tauri
-//! GUI, the standalone `agora` CLI, and the in-process MCP listener.
+//! GUI and the standalone `agora` CLI.
 
 use crate::ctx::Ctx;
 use crate::db;

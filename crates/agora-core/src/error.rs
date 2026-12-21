@@ -160,12 +160,6 @@ pub enum LauncherError {
     UnresolvedPlaceholder,
     /// ERR_DEPENDENCY_MISSING — A mod requires a dependency.
     DependencyMissing,
-    /// ERR_MCP_TOO_MANY_REQUESTS — AI client sent too many requests.
-    McpTooManyRequests,
-    /// ERR_MCP_DENIED — AI tool request denied based on approval preferences.
-    McpDenied,
-    /// ERR_MCP_UNAUTHORIZED — AI client connection rejected.
-    McpUnauthorized,
     /// ERR_NETWORK_MOJANG_METADATA_DISABLED — Mojang metadata fetches are disabled in Privacy settings.
     NetworkMojangMetadataDisabled,
     /// ERR_NETWORK_MOJANG_CONTENT_DISABLED — Mojang content downloads are disabled in Privacy settings.
@@ -286,9 +280,6 @@ impl LauncherError {
             LauncherError::LoaderProfileNotFound => ErrorCode::LoaderProfileNotFound,
             LauncherError::LocalStateFailed => ErrorCode::LocalStateFailed,
             LauncherError::MavenDescriptor => ErrorCode::MavenDescriptor,
-            LauncherError::McpDenied => ErrorCode::McpDenied,
-            LauncherError::McpTooManyRequests => ErrorCode::McpTooManyRequests,
-            LauncherError::McpUnauthorized => ErrorCode::McpUnauthorized,
             LauncherError::MigrationConflict { .. } => ErrorCode::MigrationConflict,
             LauncherError::MigrationFailed { .. } => ErrorCode::MigrationFailed,
             LauncherError::ModrinthDisabled => ErrorCode::ModrinthDisabled,
@@ -534,24 +525,6 @@ impl std::fmt::Display for LauncherError {
             }
             LauncherError::DependencyMissing => {
                 write!(f, "A mod requires a dependency. Try installing it?")
-            }
-            LauncherError::McpTooManyRequests => {
-                write!(
-                    f,
-                    "AI client sent too many requests. Approve or deny pending requests first."
-                )
-            }
-            LauncherError::McpDenied => {
-                write!(
-                    f,
-                    "AI tool request denied based on your saved approval preferences."
-                )
-            }
-            LauncherError::McpUnauthorized => {
-                write!(
-                    f,
-                    "AI client connection rejected: invalid or missing token."
-                )
             }
             LauncherError::NetworkMojangMetadataDisabled => {
                 write!(
@@ -1130,12 +1103,6 @@ mod tests {
                 LauncherError::DependencyMissing,
                 "ERR_DEPENDENCY_MISSING",
             ),
-            LauncherError::McpTooManyRequests => (
-                LauncherError::McpTooManyRequests,
-                "ERR_MCP_TOO_MANY_REQUESTS",
-            ),
-            LauncherError::McpDenied => (LauncherError::McpDenied, "ERR_MCP_DENIED"),
-            LauncherError::McpUnauthorized => (LauncherError::McpUnauthorized, "ERR_MCP_UNAUTHORIZED"),
             LauncherError::NetworkMojangMetadataDisabled => (
                 LauncherError::NetworkMojangMetadataDisabled,
                 "ERR_NETWORK_MOJANG_METADATA_DISABLED",

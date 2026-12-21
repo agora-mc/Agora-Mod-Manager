@@ -4,7 +4,7 @@
 # rules live in `docs/architecture/layer-ownership.md`.
 #
 # Members:
-#   - crates/agora-core : shared library, all business logic, no tauri/clap/MCP types
+#   - crates/agora-core : shared library, all business logic, no tauri/clap types
 #   - crates/agora-plugin-api  : the public plugin contract (no engine, no transport)
 #   - crates/agora-plugin-host : QuickJS implementation of the plugin script host
 #   - desktop           : the Tauri GUI binary (`agora-desktop`), thin facades over agora-core

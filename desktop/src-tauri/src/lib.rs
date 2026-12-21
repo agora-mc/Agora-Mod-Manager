@@ -27,7 +27,6 @@ pub mod mojang;
 pub mod pack_merge;
 pub mod providers;
 pub use agora_game_minecraft::override_sanitizer;
-pub mod mcp;
 pub mod parity;
 pub mod paths;
 pub mod plugins;
@@ -331,7 +330,6 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(LauncherState::default())
-        .manage(mcp::McpServerManager::default())
         .manage(plugins::ManagedPlugins::default())
         .manage(downloads::DownloadsWatcher::default())
         .manage(games::catalog::ManualDownloads::default())
@@ -635,14 +633,7 @@ pub fn run() {
             dependency_ops::get_removal_plan,
             dependency_ops::get_install_plan,
             dependency_ops::enable_mod_with_auto_deps,
-            mcp::start_mcp_server,
-            mcp::stop_mcp_server,
-            mcp::get_mcp_status,
-            mcp::get_mcp_token,
-            mcp::regenerate_mcp_token,
-            mcp::get_mcp_skill_content,
             commands::bundled_cli_path,
-            mcp::set_mcp_approval,
             auth::msa_begin_login,
             auth::msa_open_verification_url,
             auth::msa_complete_login,
@@ -837,7 +828,7 @@ pub fn run() {
                         }
                         show_startup_notices(&report);
                         // One startup recovery pass over every crash journal, the same one the
-                        // CLI and the MCP listener run (MASTER_SPEC §32.11). A journal that
+                        // CLI runs (MASTER_SPEC §32.11). A journal that
                         // belongs to a live operation in another process is left alone and
                         // reported, never recovered underneath it.
                         let recovery_report = agora_core::startup_recovery::run_at_startup(&ctx);
@@ -950,43 +941,11 @@ pub fn run() {
                         }
                     });
                 }
-                // Start MCP server if enabled.
-                if let Some(core_state) = handle.try_state::<ManagedCoreContext>() {
-                    match core_state.lock() {
-                        Ok(ctx) => {
-                            let svc = agora_core::settings::SettingsService::new(ctx.clone());
-                            match svc.get_bool("ai_mcp_enabled") {
-                                Ok(true) => {
-                                    let mcp_app = handle.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        let manager =
-                                            mcp_app.state::<crate::mcp::McpServerManager>();
-                                        if let Err(e) = manager.start(mcp_app.clone()).await {
-                                            eprintln!("Failed to start MCP server: {e}",);
-                                        }
-                                    });
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    eprintln!("Failed to read MCP setting: {e}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Core context lock failed for MCP startup: {e}");
-                        }
-                    }
-                } else {
-                    eprintln!("Core context not available, skipping MCP auto-start");
-                }
             });
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if let Some(manager) = window.try_state::<crate::mcp::McpServerManager>() {
-                    manager.request_shutdown();
-                }
                 // Closing the main window must also close a pending Microsoft
                 // sign-in webview; otherwise the app stays alive with an
                 // orphaned login window and a relaunch starts a second process.

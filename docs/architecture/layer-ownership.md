@@ -1,6 +1,6 @@
 # Layer Ownership & Dependency Boundaries
 
-> **Reference for which code belongs where.** All three frontends (Tauri GUI, CLI, MCP dispatcher) call the same `agora-core` library for business logic. No frontend contains business logic that is not available to the others.
+> **Reference for which code belongs where.** Both frontends (Tauri GUI, CLI) call the same `agora-core` library for business logic. No frontend contains business logic that is not available to the other.
 
 ---
 
@@ -32,7 +32,6 @@ equivalent.
 | Network policy / security policy | `agora-core` | Host allowlists, redirect validation, hash verification, rate limiting |
 | Java runtime operations | `agora-game-minecraft` | Managed runtime catalog, download, extraction, validation, promotion |
 | Loader operations | `agora-game-minecraft` | Loader manifest resolution, installer execution, profile adoption |
-| MCP dispatcher | `agora-game-minecraft` | Tool routing, argument deserialization, approval policy, system context generation. Adapter provides only transport framing |
 | Locks / operation state | `agora-core` | Per-instance mutex, catalog read-writer lock, operation state machine |
 | Startup crash recovery | `agora-core` (`startup_recovery::run_at_startup`) | The one pass over every crash journal (tool swaps, user-files sessions, Recently deleted, game packages via the registry hook). Every adapter calls it once at startup and only reports the result its own way; journals whose lock another live process holds are left alone and reported, never recovered underneath it |
 | One recovery decision | `agora-core` (`recovery`) | `decide` is the only way a journal becomes permission to act: it takes the journal's lock with no wait, reads and validates the envelope under it, checks the recorded writer's liveness, verifies what each owned path proves, and hands out a capability scoped to those paths. The capability re-checks each path's marker and OS identity (volume + file id, device + inode) immediately before it acts, so a folder swapped after the decision is refused, and its `restore` moves what it replaces to a named sibling instead of deleting it. A handler that acts on a journal without a capability is a bug; the plugin install is the first journal on it, the rest move over one at a time (MASTER_SPEC §32.11). The same questions are answered read-only through `decide_readonly` and `recovery_report`, which is how `agora doctor` explains an unresolved journal without taking its lock, writing anything or getting anything to act with |
@@ -61,13 +60,12 @@ reach. Every arm names its required capability next to its implementation, and c
 service the GUI and CLI call. A plugin cannot reach a code path the user could not reach
 themselves.
 
-### Adapter Layer — Tauri / CLI / MCP transport
+### Adapter Layer — Tauri / CLI
 
 | Adapter | Owns | Must NOT own |
 |---|---|---|
-| Desktop Rust (`desktop/src-tauri/`) | Tauri command registration, IPC event emission, DTO mapping, OS integration (file dialog, system tray, window), platform-specific launcher discovery behind core trait, **supplying the `ScriptHost` implementation** | Loader installation, launch command construction, process classification, MCP tool behavior, dependency resolution, any SQL queries, **any plugin policy** |
+| Desktop Rust (`desktop/src-tauri/`) | Tauri command registration, IPC event emission, DTO mapping, OS integration (file dialog, system tray, window), platform-specific launcher discovery behind core trait, **supplying the `ScriptHost` implementation** | Loader installation, launch command construction, process classification, dependency resolution, any SQL queries, **any plugin policy** |
 | CLI (`crates/agora/`) | Clap argument parsing, stdout/stderr formatting, `Ctrl+C` handling, progress reporter for terminal | Building its own install/launch plans, executing transactions directly, duplicating core domain logic |
-| MCP transport (stdio/HTTP) | JSON-RPC framing and parsing, transport-level authorization, forwarding to core dispatcher | Any duplicate business logic, tool-specific validation beyond what the core dispatcher requires |
 
 If a platform-specific primitive is needed (e.g., Windows registry lookup, macOS `CFBundle` detection):
 1. Define a **trait in `agora-core`** with the required abstraction.
@@ -84,8 +82,7 @@ This ensures the core owns the **interface and policy** while the adapter provid
 | Navigation | React | Tab routing, page transitions, history |
 | Transient user-facing state | React | Form inputs, selected items, open dialogs |
 | User decisions | React | `onConfirm`/`onCancel` callbacks only — never executes business operations |
-| IPC calls to backend | React | `invoke()` calls Tauri commands — no direct SQL, filesystem, or MCP HTTP |
-| MCP HTTP from browser | **FORBIDDEN** | React must NOT call `localhost:39741` directly. All MCP operations go through the core dispatcher via Tauri IPC |
+| IPC calls to backend | React | `invoke()` calls Tauri commands — no direct SQL or filesystem |
 | Rendering plugin views | React | A plugin returns a `ViewModel` — data, never markup — and React draws it with Agora's own components. There is deliberately no HTML string to hand to `dangerouslySetInnerHTML` |
 | Plugin themes | React | Applies the semantic tokens a theme declares. A theme names a token, never arbitrary CSS |
 | Asking whether a path is there | `agora-game-api` (`probe`) | `Present(kind)` / `Absent` / `CantTell`, never `exists()`. Only "not found" is absent; a link is reported as a link, and a probe result is never permission to write — mutations resolve their destination and keep its identity (MASTER_SPEC §32.13) |
@@ -110,10 +107,9 @@ agora-plugin-api  ←  agora-plugin-host
 agora-core        ←  agora-cli (crates/agora/)
 agora-core        ←  agora-desktop (desktop/src-tauri/)
 agora-plugin-host ←  agora-desktop (supplies the ScriptHost)
-agora-core        ←  MCP dispatcher (future agora serve or desktop adapter)
 ```
 
-- `agora-core` MUST NOT depend on `tauri`, `clap`, or any MCP-protocol crate.
+- `agora-core` MUST NOT depend on `tauri` or `clap`.
 - `agora-core` MUST NOT depend on `desktop/src-tauri/` or `crates/agora/`.
 - `agora-core` MUST NOT depend on `agora-plugin-host` outside `[dev-dependencies]`. Core owns
   plugin policy and reaches the engine only through `dyn ScriptHost`; the dev-dependency exists
@@ -215,12 +211,12 @@ pub fn inject_loader(instance_dir: &Path, loader: &str) -> ... {
 }
 ```
 
-### ❌ Forbidden — React calls MCP HTTP or bypasses core operations
+### ❌ Forbidden — React bypasses core operations
 
 ```ts
 // BAD: SomeReactComponent.ts
-const response = await fetch("http://127.0.0.1:39741/tools/call", { ... });
-// Must use invoke() to Tauri backend, which delegates to core dispatcher
+// Direct SQL, filesystem access, or a network call to a local service
+// Must use invoke() to a Tauri command, which delegates to core
 ```
 
 ## Data Flow Patterns
@@ -255,42 +251,6 @@ User clicks Play / CLI `launch`
               →  core tracks PID, verifies identity, classifies exit
               →  adapter receives RunningInstance handle
 ```
-
-### MCP tool call
-
-```
-MCP client (e.g., Claude Desktop)
-              →  MCP transport (stdio/HTTP)
-              →  framing/parsing in adapter
-              →  core::mcp_dispatcher::handle_call(tool, args, approval)
-              →  response formatted by transport layer
-```
-
-## MCP Server Architecture
-
-```
-┌──────────┐    JSON-RPC     ┌─────────────────────┐
-│  MCP     │ ──────────────► │  Transport Adapter   │
-│  Client  │ ◄────────────── │  (stdio / HTTP)      │
-└──────────┘                 │  Framing + Auth      │
-                             └──────────┬──────────┘
-                                        │ call
-                             ┌──────────▼──────────┐
-                             │  Core MCP Dispatcher │
-                             │  (agora-core)         │
-                             │  - tool routing       │
-                             │  - arg deser          │
-                             │  - approval policy    │
-                             │  - sys context gen    │
-                             │  - delegates to       │
-                             │    LaunchService,     │
-                             │    InstallService,    │
-                             │    health, registry,  │
-                             │    crash engine       │
-                             └──────────────────────┘
-```
-
-The transport adapter owns only framing (JSON-RPC parse/serialize) and transport-level authorization. The core dispatcher owns all tool behavior, approval policy, and system context generation. This prevents duplicate business logic when adding new transports (e.g., `agora serve` stdio mode later).
 
 ## Interactive feature boundary (`desktop/src/features/interactive/`)
 

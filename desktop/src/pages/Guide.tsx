@@ -71,7 +71,6 @@ const TOPIC_DESTINATIONS: Record<string, TopicDestination> = {
   governance: { label: 'Open Governance', tab: 'governance' },
   'crash-report-sharing': { label: 'Open My Instances', tab: 'instances' },
   'ai-assistant': { label: 'Open My Instances', tab: 'instances' },
-  'mcp-automation': { label: 'Configure MCP', tab: 'settings' },
 };
 
 const CATEGORY_ICONS: Record<GuideTopic['category'], ComponentType<{ className?: string }>> = {

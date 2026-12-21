@@ -101,7 +101,7 @@ pub async fn create_snapshot(
     let sanitized = paths::sanitize_id(&instance_id);
     let ctx = crate::core_context(&app)?;
     // Locking, launch exclusion, and retention all live in the core service,
-    // so the CLI and MCP adapters get exactly the same guarantees.
+    // so the CLI adapter gets exactly the same guarantees.
     let scheduler = ctx.task_scheduler.clone();
     scheduler
         .run_blocking(

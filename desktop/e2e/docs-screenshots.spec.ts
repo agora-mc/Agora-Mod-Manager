@@ -54,7 +54,6 @@ test('docs screenshot: onboarding welcome', async ({ page }) => {
         if (command === 'get_setting') {
           if (args.key === 'onboarding_complete') return Promise.resolve(false);
           if (args.key === 'modrinth_enabled') return Promise.resolve(true);
-          if (args.key === 'ai_mcp_enabled') return Promise.resolve(false);
           return Promise.resolve(null);
         }
         if (command === 'set_setting') return Promise.resolve(null);
@@ -862,7 +861,6 @@ test('docs screenshot: privacy lockdown', async ({ page }) => {
           const key = args.key as string;
           if (key === 'onboarding_complete') return Promise.resolve(true);
           if (key === 'modrinth_enabled') return Promise.resolve(true);
-          if (key === 'ai_mcp_enabled') return Promise.resolve(false);
           if (key === 'mojang_launcher_path') return Promise.resolve('');
           if (key === 'java_path') return Promise.resolve(null);
           if (key === 'java_runtime_mode') return Promise.resolve('automatic');
@@ -890,7 +888,6 @@ test('docs screenshot: privacy lockdown', async ({ page }) => {
         if (command === 'credential_storage_status') return Promise.resolve({ microsoft: 'keyring', github: 'keyring' });
         if (command === 'get_auth_status') return Promise.resolve(null);
         if (command === 'get_github_profile') return Promise.resolve(null);
-        if (command === 'get_mcp_status') return Promise.resolve(null);
         if (command === 'list_instances') return Promise.resolve([]);
         if (command === 'list_snapshots') return Promise.resolve([]);
         if (command === 'check_all_instance_health') return Promise.resolve([]);

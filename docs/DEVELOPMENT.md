@@ -24,7 +24,7 @@ This page covers local builds and validation. Player instructions belong in the 
 | `docs/` | User, developer, release, and operator reference |
 | `BACKLOG.md` | Phase-by-phase task tracker |
 
-Keep reusable behavior in `agora-core`, and game-specific behavior in that game's package. Desktop, CLI, and MCP hosts should adapt the same services rather than implement parallel business rules.
+Keep reusable behavior in `agora-core`, and game-specific behavior in that game's package. Desktop and CLI hosts should adapt the same services rather than implement parallel business rules.
 
 ## Prerequisites
 

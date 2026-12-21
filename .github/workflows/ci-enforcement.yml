@@ -197,7 +197,7 @@ jobs:
       - name: Check desktop Rust integration
         if: matrix.os == 'windows-latest'
         run: cargo check -p agora-desktop
-      - name: Desktop Rust lib tests (includes MCP HTTP transport tests)
+      - name: Desktop Rust lib tests
         if: matrix.os == 'windows-latest'
         run: cargo test -p agora-desktop --lib
 

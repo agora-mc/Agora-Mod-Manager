@@ -249,7 +249,6 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "loader",
     "settings",
     "skill",
-    "mcp",
     "crash",
     "migrate-data",
     "pack",
@@ -351,7 +350,6 @@ const NESTED_COMMANDS: &[&[&str]] = &[
     &["settings", "list"],
     &["settings", "get"],
     &["settings", "set"],
-    &["mcp", "serve"],
     &["crash", "list"],
     &["crash", "inspect"],
     &["crash", "investigate"],
@@ -661,7 +659,6 @@ fn critical_command_flags_remain_in_help() {
             &["plugin", "official", "update"][..],
             &["--yes", "--file"][..],
         ),
-        (&["mcp", "serve"][..], &["--stdio"][..]),
     ] {
         let mut args = command.to_vec();
         args.push("--help");
@@ -696,7 +693,6 @@ fn documentation_examples_use_public_command_names() {
         "--allow-replace",
         "--skip-health-scan",
         "--file",
-        "--stdio",
         "--take-pack",
         "--take-pack-files",
         "--allow-broken",
@@ -2831,104 +2827,6 @@ fn launch_timings_are_written_to_stderr() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// MCP serve --stdio (JSON-RPC 2.0 over stdio)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn mcp_serve_stdio_jsonrpc_requests() {
-    let (_tmp, data_dir) = temp_data_dir();
-
-    let mut cmd = Command::new(AGORA_BIN);
-    cmd.arg("--data-dir").arg(&data_dir);
-    cmd.arg("mcp").arg("serve").arg("--stdio");
-    cmd.stdin(std::process::Stdio::piped());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .expect("failed to spawn agora mcp serve --stdio");
-
-    let mut child_stdin = child.stdin.take().expect("missing stdin");
-    let mut child_stdout = child.stdout.take().expect("missing stdout");
-    let mut child_stderr = child.stderr.take().expect("missing stderr");
-
-    // Newline-delimited JSON-RPC 2.0 requests: two with id, one notification (no id)
-    let input = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-"#;
-
-    child_stdin
-        .write_all(input.as_bytes())
-        .expect("write to child stdin");
-    drop(child_stdin); // close stdin → signals EOF to the child
-
-    // Read all output (responses are small; pipe buffer is large enough)
-    let mut stdout_buf = String::new();
-    child_stdout
-        .read_to_string(&mut stdout_buf)
-        .expect("read child stdout");
-
-    let mut stderr_buf = String::new();
-    child_stderr
-        .read_to_string(&mut stderr_buf)
-        .expect("read child stderr");
-
-    let status = child.wait().expect("wait for child");
-    assert!(
-        status.success(),
-        "mcp serve must exit cleanly on EOF, stderr:\n{stderr_buf}"
-    );
-
-    // Exactly two response lines (notification produces no response)
-    let lines: Vec<&str> = stdout_buf.lines().collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "expected 2 JSON-RPC response lines, got {}:\n{:?}",
-        lines.len(),
-        lines,
-    );
-
-    // Line 1 — initialize
-    let r1: serde_json::Value = serde_json::from_str(lines[0])
-        .unwrap_or_else(|e| panic!("invalid JSON on response 1: {e}\n{}", lines[0]));
-    assert_eq!(r1["jsonrpc"], "2.0");
-    assert_eq!(r1["id"], 1);
-    assert!(r1.get("result").is_some(), "initialize must have 'result'");
-    assert!(
-        r1.get("error").is_none(),
-        "initialize must not have 'error'"
-    );
-    assert_eq!(r1["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(r1["result"]["serverInfo"]["name"], "agora");
-
-    // Line 2 — tools/list
-    let r2: serde_json::Value = serde_json::from_str(lines[1])
-        .unwrap_or_else(|e| panic!("invalid JSON on response 2: {e}\n{}", lines[1]));
-    assert_eq!(r2["jsonrpc"], "2.0");
-    assert_eq!(r2["id"], 2);
-    assert!(r2.get("result").is_some(), "tools/list must have 'result'");
-    assert!(
-        r2.get("error").is_none(),
-        "tools/list must not have 'error'"
-    );
-    let tools = r2["result"]["tools"]
-        .as_array()
-        .expect("tools/list result.tools must be an array");
-    assert!(
-        !tools.is_empty(),
-        "tools/list should return at least one tool"
-    );
-
-    // Stderr must NOT carry JSON-RPC response framing (responses are stdout-only)
-    assert!(
-        !stderr_buf.contains(r#""jsonrpc":"#),
-        "stderr must not contain JSON-RPC responses:\n{stderr_buf}",
-    );
-}
 
 // ---------------------------------------------------------------------------
 // Mod install dry-run — optional/conflict policy, no filesystem mutation

@@ -432,7 +432,6 @@ fn seed_default_settings(conn: &Connection) -> anyhow::Result<()> {
     // during onboarding before any of them can be used or auto-started.
     for key in [
         "modrinth_enabled",
-        "ai_mcp_enabled",
         "install_auto_confirm_clean",
         "install_always_auto_confirm",
         // A plugin's outbound network access is opt-in. (The old `plugins_enabled`
@@ -4629,7 +4628,6 @@ mod tests {
         let (conn, _path) = test_db();
         for key in [
             "modrinth_enabled",
-            "ai_mcp_enabled",
             "install_auto_confirm_clean",
             "install_always_auto_confirm",
         ] {

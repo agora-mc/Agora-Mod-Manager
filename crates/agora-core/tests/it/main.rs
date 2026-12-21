@@ -93,6 +93,7 @@ mod plugin_game_packages;
 mod plugin_platform;
 mod plugin_platform_e2e;
 mod recovery_report;
+mod retired_mcp_data;
 mod retired_scope;
 mod review_argon_crash;
 mod review_fable_foundations_locks;

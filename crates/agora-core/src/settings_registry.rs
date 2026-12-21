@@ -163,7 +163,6 @@ const REGISTRY: &[SettingDef] = &[
     network_setting!("allow_unverified_packs", false),
     network_setting!("technic_enabled", false),
     network_setting!("modrinth_enabled", false),
-    network_setting!("ai_mcp_enabled", false),
     SettingDef {
         key: "plugins_emergency_stop",
         kind: SettingKind::Bool {
@@ -232,7 +231,6 @@ const REGISTRY: &[SettingDef] = &[
     string_setting("default_instance_template"),
     string_setting("java_path"),
     string_setting("last_home_visit"),
-    string_setting("mcp_bearer_token"),
     string_setting("mod_downloads_watch_folder"),
     string_setting("mojang_launcher_path"),
     string_setting("plugin_theme"),
@@ -288,6 +286,12 @@ pub fn lookup(key: &str) -> Option<&'static SettingDef> {
 /// Whether the key is declared. The CLI refuses to write an undeclared key.
 pub fn is_registered(key: &str) -> bool {
     lookup(key).is_some()
+}
+
+/// Every declared key, patterns included. Lets a test read each setting the
+/// way the app does, so a stale row can never make a read fail silently.
+pub fn declared_keys() -> impl Iterator<Item = &'static str> {
+    REGISTRY.iter().map(|definition| definition.key)
 }
 
 fn invalid_error(key: &str, expected: &str, got: &Value) -> LauncherError {

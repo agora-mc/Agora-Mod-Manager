@@ -47,7 +47,6 @@ pub mod lockfile;
 pub mod lockfile_service;
 pub mod log_share;
 pub mod maintenance;
-pub mod mcp_dispatcher;
 pub mod memory_recommendation;
 pub mod metadata_source;
 pub mod migration_report;

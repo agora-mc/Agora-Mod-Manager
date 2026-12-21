@@ -182,7 +182,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "trash",
- "urlencoding",
  "windows-sys 0.59.0",
  "zip",
 ]

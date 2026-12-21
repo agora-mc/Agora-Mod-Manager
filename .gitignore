@@ -19,9 +19,8 @@ __pycache__
 .env.*
 !.env.example
 
-# Local agent/MCP configs — carry per-developer endpoints and bearer tokens.
+# Local agent configs — carry per-developer endpoints.
 .kilo/kilo.json
-.mcp.json
 playwright-report/
 test-results/
 local_state.db

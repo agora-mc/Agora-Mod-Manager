@@ -20,7 +20,7 @@ This file is the one instruction file for every coding agent, Claude Code includ
   anything Agora has not authorized or verified itself — rather than by blocking. Only refuse
   something outright when its risk/reward is genuinely poor, and ask the user before deciding that.
 - **Business logic lives in `agora-core`, game-specific logic in that game's package**
-  (`agora-game-minecraft`, `agora-game-creation`). The desktop app, CLI and MCP server are thin adapters over the same
+  (`agora-game-minecraft`, `agora-game-creation`). The desktop app and CLI are thin adapters over the same
   core services and packages.
 - **Smallest change that does the job.** No drive-by refactoring.
 - **Large architectural changes get their own section in `MASTER_SPEC.md`**, not another
@@ -54,7 +54,7 @@ python scripts/check_architecture.py && python scripts/check_docs.py && python s
 - `agora-core` is game-agnostic and never references a game package. Minecraft lives in
   `agora-game-minecraft`, whose use of core may only shrink (`scripts/game_package_core_budget.json`);
   every other game package depends on `agora-game-api` only.
-- `agora-core` does not depend on `tauri`, `clap` or MCP protocol types. A platform primitive is a
+- `agora-core` does not depend on `tauri` or `clap`. A platform primitive is a
   trait in core, implemented in the adapter.
 - `desktop/src/features/interactive/` has a stricter import boundary; see
   [layer-ownership](docs/architecture/layer-ownership.md#interactive-feature-boundary-desktopsrcfeaturesinteractive).

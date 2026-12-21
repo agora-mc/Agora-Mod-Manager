@@ -1,7 +1,7 @@
 //! Core-owned primitives for progress events, core events,
 //! cancellation, and event sinks.
 //!
-//! No Tauri/CLI/MCP formatting happens here. Adapters implement the sink
+//! No Tauri/CLI formatting happens here. Adapters implement the sink
 //! traits to forward events to their respective transport.
 //!
 //! # Authority

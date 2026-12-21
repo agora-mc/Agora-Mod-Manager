@@ -15,12 +15,12 @@
 > Pivots that most change how §0–§18 read:
 > - **Direct launch and Microsoft sign-in** are first-class alongside delegation to the official
 >   launcher (§22.1).
-> - **Business logic lives in `crates/agora-core`**, shared by the desktop app, the CLI and the
->   MCP server (§19.1, `docs/architecture/layer-ownership.md`).
+> - **Business logic lives in `crates/agora-core`**, shared by the desktop app and the CLI
+>   (§19.1, `docs/architecture/layer-ownership.md`).
 > - **Modrinth is merged into Browse**, and every source outside the curated catalog now sits
 >   behind one content-provider interface (§21.2).
 > - **Crash telemetry (§12) was removed**; the text is kept for history.
-> - **The MCP server** requires a persistent Bearer token when enabled (§10, §19.6).
+> - **The MCP server (§10) was retired 2026-12-20**; AI assistants use the CLI + `agora skill`.
 
 ---
 
@@ -38,7 +38,7 @@
 | 7 | Modpack Architecture | Three-tier packs, override sanitization, OAuth token security |
 | 8 | The Execution Engine | Mojang launcher wrapper, modloader injection, JVM args |
 | 9 | Crash Diagnostics | Pre-launch interceptor, regex triage, GitHub issue search |
-| 10 | Local AI / MCP Server | Tool definitions, approval state, system context injection |
+| 10 | Local AI / MCP Server | Retired 2026-12-20; AI assistants use the CLI + `agora skill` |
 | 11 | Dev Mode | Curator tool with sandboxed builds |
 | 12 | Anonymous Crash Telemetry | Opt-in crash matrix |
 | 13 | Web Directory | Static Next.js site |
@@ -84,7 +84,7 @@ If CurseForge were a beer, this would be Agora.
 | Client-Side Database | SQLite (via `tauri-plugin-sql`): `registry.db` (read-only global state) + `local_state.db` (read-write user/instance state) |
 | Data Compiler | Python (GitHub Actions, free runners) |
 | Game Execution | Official Mojang Launcher (wrapper/delegation) |
-| AI Integration | Local MCP Server (user-provided API keys or local Ollama) |
+| AI Integration | The CLI + `agora skill` (the local MCP server was retired 2026-12-20) |
 | Data Hosting | GitHub Release Assets (for `registry.bundle`; `registry.db` and `registry.db.sig` remain for the web export) |
 
 ---
@@ -1664,100 +1664,12 @@ Before either the regex engine or AI runs, Rust checks if the crash is already a
 
 ## 10. LOCAL AI / MCP SERVER
 
-The Tauri app exposes a local JSON-RPC MCP (Model Context Protocol) server on `localhost`. This is **entirely opt-in.** Users connect their own AI tools (Claude Desktop, Cursor, etc.) or local models (Ollama). No API key is stored by the platform.
-
-### 10.0 MCP Security (Authentication & Authorization)
-
-Without authentication, any local process could connect to the MCP server and execute privileged operations (disable all mods, read crash logs, manipulate installations). This is a **critical** attack surface.
-
-**Mandatory Security Controls:**
-
-1. **Localhost Binding Only:** The MCP server binds to `127.0.0.1` on an OS-assigned ephemeral port. The port is displayed in Settings → MCP Server. The user copies the full URL with token into their AI client.
-
-2. **Per-Session Authentication Token:** When the Tauri app starts the MCP server, it generates a cryptographically random 256-bit token. This token is displayed to the user once in the Settings panel (e.g., `mcp://localhost:PORT?token=...`). The user manually copies this token into their AI client's MCP configuration. Any connection without the correct token is immediately rejected.
-
-3. **User Approval Flow (Capability Permissions):** Destructive operations require explicit user approval. Each request is tracked in an internal `approval_state` enum in the Rust backend:
-   - `pending` — Waiting for user decision
-   - `approved_once` — Approved for this specific call only; deleted immediately after execution
-   - `approved_always` — User selected "Always Allow"; persisted to `local_state.db` in the `mcp_approval_grants` table
-   - `denied` — User denied the request; may be persisted if the user selects "Don't ask again for this tool/instance"
-
-   When an AI client calls a destructive tool like `disable_mod` or `enable_mod`, the Rust backend first checks `mcp_approval_grants`:
-   - If a matching `approved_always` grant exists for `(tool_name, instance_id)` or `(tool_name, "*")`, the call proceeds without UI interruption.
-   - If a matching `denied` grant exists, the call is rejected with `ERR_MCP_DENIED`.
-   - Otherwise, the Tauri app displays a native OS notification/modal:
-     ```
-     [AI Tool Name] requests to: disable_mod("sodium.jar")
-     Instance: my-survival-pack
-     
-     [Allow Once]  [Always Allow]  [Deny]  [Deny & Don't Ask Again]
-     ```
-
-   Read-only tools (`read_latest_crash`, `list_instance_mods`, `read_mod_manifest`, `search_knowledge_base`) are auto-approved without a prompt since they expose no destructive capability.
-
-4. **Persistent Approval Grants:** `approved_always` and remembered `denied` grants are stored in `local_state.db.mcp_approval_grants`. This table survives app restarts, preventing the user from being pestered by the same request every time they launch a mod. Each grant can be scoped to:
-   - A specific `(tool_name, instance_id)` pair, or
-   - A global `(tool_name, "*")` allowing the tool across all instances.
-
-   Users can review and revoke all grants in Settings → Integrations → MCP Server → "Clear Tool Approvals." Grants do not have a forced expiration, but the user can set one via the approval dialog (e.g., "Allow for 7 days").
-
-5. **Pending Approvals Queue:** Destructive tool calls (`disable_mod`, `enable_mod`) awaiting user response are placed in a queue. The Tauri UI displays a single "Pending MCP Approvals" panel showing all queued requests with Batch Approve/Deny options. If the queue exceeds 10 pending requests, the MCP server returns `JSON-RPC error -32002: Too many pending approvals. Please approve or deny existing requests first.` to the AI client.
-
-### 10.1 MCP Tool Definitions
-
-| Tool Name | Signature | Behavior |
-|---|---|---|
-| `read_latest_crash` | `(instance_id: string)` | Returns the last 200 lines of the newest crash report or `latest.log` for the given instance |
-| `list_instance_mods` | `(instance_id: string)` | Reads `instances/<id>/instance_manifest.json` and returns a JSON array of all installed mods with their `filename`, `registry_id` (null if raw/untracked), `source`, `version`, and `sha256`. Curated mods include extra metadata from `registry.db` (curator notes, categories). Raw/untracked mods show basic file info only. |
-| `read_mod_manifest` | `(mod_id: string)` | Fetches the community data for a specific mod from the local SQLite DB: curator notes, known dependencies, categories |
-| `disable_mod` | `(instance_id: string, mod_filename: string)` | Rust physically renames `mod.jar` → `mod.jar.disabled`. Provides immediate mechanical relief without deleting the file. Reversible. |
-| `enable_mod` | `(instance_id: string, mod_filename: string)` | Reverses a `disable_mod` call |
-| `search_knowledge_base` | `(query: string)` | Executes a parameterized `LIKE %query%` search against the `curator_note` column in the SQLite DB. The query string is bound as a parameter — never concatenated into the SQL string. Returns the top 3-5 matching items with their curator notes. Powers "vibe-based" semantic mod discovery. |
-
-### 10.2 System Context Injection
-
-When an AI connects to the MCP server, the launcher automatically injects a `system_context.md` file into the AI's context as a hidden system prompt. This turns any generic LLM into a Minecraft modding specialist:
-
-```markdown
-You are a Minecraft Modding Triage Expert connected to a curated mod launcher.
-
-CRASH ANALYSIS RULES:
-- Always locate and read the `Caused by:` block first. This is the root cause.
-- If a Mixin injection failure appears, identify the target class and cross-reference which other mods inject into the same class. Mixin conflicts are the most common crash cause in heavily modded instances.
-- Fabric loader errors appear near the top of the log. Forge/NeoForge errors often appear near the bottom.
-- If you see `OutOfMemoryError`, the first recommendation is always increasing heap allocation (`-Xmx`), not disabling mods.
-
-TOOL USAGE RULES:
-- Always use `list_instance_mods` to see the full environment before diagnosing.
-- If you identify an offending mod, use `disable_mod` to provide immediate relief. Never ask the user to manually navigate their file system.
-- If you need more context about a mod's known behavior or conflicts, use `read_mod_manifest`.
-- If you want to find a mod based on a user's natural language description (e.g., "something that makes caves feel eerie"), use `search_knowledge_base`.
-
-PROHIBITED ACTIONS:
-- Never recommend deleting the `.minecraft` folder.
-- Never recommend a full reinstall as a first step.
-- Never guess mod IDs from memory; always verify against `list_instance_mods`.
-```
-
-### 10.3 Token Efficiency Architecture
-
-**Do not** dump the entire `crash_signatures` database into the AI's context. Doing so causes context dilution, inflated token costs, and reduced accuracy.
-
-The efficient approach:
-1. The community Regex Engine (Layer 1) runs first. If it matches, AI is never invoked.
-2. If no regex match: AI receives **only** three things:
-   - The raw crash log filtered to the last 200 lines.
-   - The mod list environment from `list_instance_mods`.
-   - The 1-page system context prompt (injected by the server automatically).
-3. If the AI determines it needs community knowledge, it **calls the tool** `search_knowledge_base(keywords)`. The server returns only the 2-3 most relevant knowledge base entries, not the entire database.
-
-This keeps per-triage token consumption minimal while maintaining expert-level diagnostic accuracy.
-
-### 10.4 Semantic "Vibe" Discovery
-
-`search_knowledge_base` enables natural language mod discovery. A user can ask their connected AI: *"Find me a mod that makes the world feel incredibly lonely and eerie while keeping performance high."*
-
-The AI calls `search_knowledge_base("lonely eerie atmosphere performance")`. The Rust server searches the `curator_note` field using TF-IDF scoring and returns matching mods that a standard keyword tag search would completely miss (since no tag is literally called "eerie"). The AI synthesizes the results into a personalized recommendation.
+> **Retired 2026-12-20.** The local MCP server -- the desktop app's authenticated HTTP
+> listener and the CLI's `agora mcp serve --stdio` transport, ten Minecraft-only tools -- was
+> removed by owner decision (BACKLOG.md, "AI paths review (2026-12-20)"): it had fallen behind
+> the CLI, nothing gated its coverage, and maintaining two hand-rolled servers was a tax. AI
+> assistants use the CLI plus `agora skill` instead. The heading is kept so section numbers do
+> not shift; the historical design lives in git history.
 
 ---
 
@@ -2377,20 +2289,10 @@ From the deleted dependency-aware-mod-ops-plan.md: manifests may declare mod_dep
 
 ### 19.6 MCP Server -- Implemented Tool Set & Roadmap
 
-Per the E2 user decision (combine spec section 10.1 with the implemented v1 set), the MCP server exposes this ten-tool **superset** from `desktop/src-tauri/src/mcp.rs` and `agora-core`'s dispatcher:
-
-1. list_instances -- list all instance IDs + metadata.
-2. list_instance_mods(instance_id) -- read instance_manifest.json, return mod jar info + java packages.
-3. disable_mod(instance_id, filename) -- destructive; requires per-instance approval grant (ERR_MCP_DENIED if not granted).
-4. search_crash_signatures(crash_text) -- local regex triage against crash_signatures table.
-5. suggest_mod_incompatibility(instance_id, crash_text) -- runs the section 19.4 dynamic scoring algorithm.
-6. get_system_context -- markdown overview returnable to AI clients.
-7. read_latest_crash(instance_id) -- return the bounded tail of the newest crash report.
-8. read_mod_manifest(mod_id) -- fetch curator data from local SQLite.
-9. enable_mod(instance_id, filename) -- destructive reverse of `disable_mod`; requires approval.
-10. search_knowledge_base(query) -- local curated-catalog search.
-
-The server binds only to `127.0.0.1` and requires a persistent Bearer token for every request. The token is generated when MCP is enabled, displayed and regenerable in Settings, and accepted through the Authorization header or SSE query parameter. Requests also retain the per-instance destructive-tool approval boundary and rate limiting.
+> **Retired 2026-12-20** (owner decision, BACKLOG.md "AI paths review"): the ten-tool server
+> listed here was removed -- desktop HTTP listener, CLI stdio transport and
+> `agora-game-minecraft`'s dispatcher -- because it had fallen behind the CLI and nothing
+> gated its coverage. AI assistants use the CLI plus `agora skill` (section 10).
 
 ### 19.9 Deferred / Removed Features
 
@@ -2405,7 +2307,7 @@ ehypeSanitize (with a tightened schema that strips <script>/<iframe>/<input>/<vi
 The standalone agora CLI binary (Phase 9 of v1 refactor) implements: instances list/details, mods install/remove, health <instance>, 
 egistry status/sync, snapshots list/create/restore, import <path> (mrpack/zip/directory), launch <instance> (MSA check + health gate + direct Java spawn), auth login/status/logout.
 
-Not yet implemented: agora serve (MCP server mode -- returns stub), the --yes health-confirm skip flag (currently always gates on health). The CLI mod-download path enforces a host allowlist + redirect policy (MOD_ALLOWED_HOSTS in crates/agora/src/main.rs) parallel to the desktop MOD_DOWNLOAD_ALLOWLIST.
+Not yet implemented: the --yes health-confirm skip flag (currently always gates on health). The CLI mod-download path enforces a host allowlist + redirect policy (MOD_ALLOWED_HOSTS in crates/agora/src/main.rs) parallel to the desktop MOD_DOWNLOAD_ALLOWLIST.
 
 ### 19.11 Implementation Phase Status
 
@@ -2415,11 +2317,11 @@ Cross-referenced against section 17 phase definitions:
 |---|---|---|
 | 0 (Repo & Data plumbing) | Done | registry/, loader-manifests/, crash-signatures/, .github/workflows/. |
 | 1 (Compiler) | Done | All of section 3 incl. trust filtering, velocity breaker, Raid Shield, NLP scrubbing, audit log (post-E8 expansion), Modrinth hydration, Ed25519 signing, GitHub Release Asset deploy. |
-| 2 (Tauri skeleton + instance engine) | Done (with v1 crate migration in progress) | agora-core holds most logic; desktop still has thick mod_install/instances/crash_investigator/mcp modules pending migration. |
+| 2 (Tauri skeleton + instance engine) | Done (with v1 crate migration in progress) | agora-core holds most logic; desktop still has thick mod_install/instances/crash_investigator modules pending migration. |
 | 3 (Browse, discovery, search) | Done | Browse + Modrinth federated into single page; For-You algorithm; debounce + removed per-item log spam during 2026-07-05 audit. |
 | 4 (Crash diagnostics) | Done | Pre-launch interceptor, regex triage, GitHub issue search, preview-before-submit, manual log viewer, section 19.4 dynamic investigator wired (A5). |
 | 5 (Governance & Triage) | Done | Curator Shield and in-app voting. The Triage Center tab and Flag Review were built, then removed (§5.5, §5.6). |
-| 6 (MCP Server) | Done | All 6 currently-implemented tools functional; per-session auth deferred (B2 approval pending user re-decision). |
+| 6 (MCP Server) | Retired 2026-12-20 | Built, then removed by owner decision; AI assistants use the CLI + `agora skill` (section 10). |
 | 7 (Dev Mode sandboxed builds) | Not started | Spec section 11. |
 | 8 (Web directory) | Done | Static Next.js, registry.db fetched at CI build via scripts/fetch_registry_db.py (since deleted; the web build compiles the catalog itself), react-markdown with tightened sanitize schema, CSP header in 
 ext.config.js. |
@@ -2427,11 +2329,7 @@ ext.config.js. |
 
 ### 19.12 Future Cleanup Backlog (low-priority)
 
-- Migrate crash_investigator.rs, mod_install.rs, instances.rs, mojang.rs, mcp.rs, version_cache.rs from desktop to agora-core (finish v1 refactor Phase 1).
-- Implement the 4 missing MCP tools (
-ead_latest_crash, 
-ead_mod_manifest, enable_mod, search_knowledge_base) per E2 superset.
-- Add the MCP Bearer token (section 10.0 number 2) per user re-decision.
+- Migrate crash_investigator.rs, mod_install.rs, instances.rs, mojang.rs, version_cache.rs from desktop to agora-core (finish v1 refactor Phase 1).
 - Delete the unused crates/agora-core/src/catalog/ trait + ModrinthSource impl (zero callers) -- was speculative design from a prior planning iteration.
 - ~~Delete the unused `ctx.rs` Ctx struct~~ (superseded: `CoreContext`/`Ctx` is now the central context; see 32.9).
 

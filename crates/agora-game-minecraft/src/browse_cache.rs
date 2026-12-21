@@ -618,7 +618,7 @@ pub async fn get_page(cache: &SharedBrowseCache, page: usize) -> BrowsePage {
     }
 }
 
-/// Get all cached items (for CLI/MCP use).
+/// Get all cached items (for CLI use).
 pub async fn get_all(cache: &SharedBrowseCache) -> Vec<BrowseItem> {
     let c = cache.read().await;
     c.items.clone()

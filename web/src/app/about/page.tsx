@@ -40,7 +40,7 @@ const PILLARS = [
   },
   {
     title: 'AI support',
-    body: 'We offer Agora CLI on its own or bundled in the desktop app so that AI agents can easily run Agora and help you build packs or diagnose issues. Agora also offers an MCP server if needed.',
+    body: 'We offer Agora CLI on its own or bundled in the desktop app so that AI agents can easily run Agora and help you build packs or diagnose issues.',
   },
   {
     title: 'Debug tools',

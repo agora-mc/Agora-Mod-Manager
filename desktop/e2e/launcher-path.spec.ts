@@ -32,7 +32,6 @@ function setupTauriMocks(page: import('@playwright/test').Page, overrides: Recor
         if (command === 'get_setting') {
           const key = args.key as string;
           if (key === 'modrinth_enabled') return Promise.resolve(true);
-          if (key === 'ai_mcp_enabled') return Promise.resolve(false);
           if (key === 'mojang_launcher_path') return Promise.resolve('');
           if (key === 'always_pre_touch') return Promise.resolve(true);
           if (key === 'launch_mode') return Promise.resolve('delegation');
@@ -177,7 +176,6 @@ test.describe('Inline setting errors (B3)', () => {
           if (command === 'get_setting') {
             const key = args.key as string;
             if (key === 'modrinth_enabled') return Promise.resolve(true);
-            if (key === 'ai_mcp_enabled') return Promise.resolve(false);
             if (key === 'mojang_launcher_path') return Promise.resolve('');
             if (key === 'always_pre_touch') return Promise.resolve(true);
             if (key === 'launch_mode') return Promise.resolve('delegation');
@@ -231,7 +229,7 @@ test.describe('Inline setting errors (B3)', () => {
         invoke(command: string, args: Record<string, unknown> = {}) {
           if (command === 'get_setting') {
             const key = args.key as string;
-            if (key === 'ai_mcp_enabled') {
+            if (key === 'technic_enabled') {
               return Promise.reject(new Error('Backend unavailable'));
             }
             if (key === 'modrinth_enabled') return Promise.resolve(true);
@@ -262,7 +260,7 @@ test.describe('Inline setting errors (B3)', () => {
     // The error banner should appear
     await expect(page.getByText('Some settings failed to load')).toBeVisible();
     // The specific error code should be shown
-    await expect(page.getByText('ai_mcp_enabled')).toBeVisible();
+    await expect(page.getByText('technic_enabled')).toBeVisible();
 
     // But the page should still render fully
     await expect(page.getByRole('heading', { name: 'Launch Mode' })).toBeVisible();

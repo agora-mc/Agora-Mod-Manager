@@ -2335,32 +2335,9 @@ export const getInstallPlan = (instanceId: string, itemId: string, jarPath: stri
 export const enableModWithAutoDeps = (instanceId: string, filename: string) =>
   invoke<string[]>('enable_mod_with_auto_deps', { instanceId, filename });
 
-// --- MCP Server Lifecycle ---
-
-export interface McpStatus {
-  running: boolean;
-  url: string | null;
-}
-
-export const startMcpServer = () => invoke<McpStatus>('start_mcp_server');
-export const stopMcpServer = () => invoke<void>('stop_mcp_server');
-export const getMcpStatus = () => invoke<McpStatus>('get_mcp_status');
-export const getMcpSkillContent = () => invoke<string>('get_mcp_skill_content');
 /** The CLI installed beside this app, or null when this build does not bundle one. */
 export interface BundledCli { path: string; temporary: boolean }
 export const bundledCliPath = () => invoke<BundledCli | null>('bundled_cli_path');
-export const setMcpApproval = (toolName: string, instanceId: string, state: string) =>
-  invoke<void>('set_mcp_approval', { toolName, instanceId, state });
-
-// --- MCP Token Management ---
-
-export interface McpTokenData {
-  token: string;
-  config_snippet: string;
-}
-
-export const getMCPToken = () => invoke<McpTokenData>('get_mcp_token');
-export const regenerateMCPToken = () => invoke<McpTokenData>('regenerate_mcp_token');
 
 // --- Crash report export ---
 

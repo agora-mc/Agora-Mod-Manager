@@ -30,7 +30,7 @@ covering what you touched before opening a pull request:
 python scripts/check_architecture.py && python scripts/check_docs.py && python scripts/check_package_docs.py && python scripts/check_tauri_bindings.py --check
 ```
 
-Business logic belongs in `agora-core`; the desktop, CLI, and MCP hosts are adapters
+Business logic belongs in `agora-core`; the desktop and CLI hosts are adapters
 over it. [docs/architecture/layer-ownership.md](./docs/architecture/layer-ownership.md)
 says which layer owns a given behavior.
 

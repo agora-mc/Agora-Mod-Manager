@@ -1,6 +1,6 @@
 //! The plugin system, as the rest of Agora sees it.
 //!
-//! Every adapter — the Tauri commands, the CLI, later the MCP dispatcher —
+//! Every adapter — the Tauri commands, the CLI —
 //! talks to this and nothing below it. That is what keeps plugin *policy*
 //! (what may run, what it may do, what happens when it misbehaves) in one
 //! place instead of duplicated three times with three different opinions.

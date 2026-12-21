@@ -433,7 +433,6 @@ async function installBrowseContextMock(page: Page) {
             const key = args.key as string;
             if (key === 'onboarding_complete') return Promise.resolve(true);
             if (key === 'modrinth_enabled') return Promise.resolve(true);
-            if (key === 'ai_mcp_enabled') return Promise.resolve(false);
             return Promise.resolve(null);
           }
 

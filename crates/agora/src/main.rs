@@ -266,11 +266,6 @@ pub(crate) enum Commands {
     },
     /// Print the guide an AI agent should read before using this CLI.
     Skill,
-    /// Run Agora's MCP server over standard input/output.
-    Mcp {
-        #[command(subcommand)]
-        action: cli_loadout::McpCmd,
-    },
     /// List, inspect, or investigate crash evidence.
     Crash {
         #[command(subcommand)]
@@ -448,9 +443,8 @@ pub(crate) fn print_table(columns: &[&str], rows: &[Vec<String>]) {
 ///  70   dependency / placeholder
 ///  71   a decision is needed (migration conflict, user decision)
 ///  72   migration failed
-///  80   MCP rate-limit
-///  81   MCP denied
-///  82   MCP unauthorized
+///  80–82 retired 2026-12-20 (the MCP server's rate-limit, denial and
+///       unauthorized codes); never reuse them
 ///  90–94  network policy / privacy
 /// 100+  process errors
 ///
@@ -696,8 +690,8 @@ async fn async_main(cli: Cli) {
     }
     let _script_runtime = cli_plugins::script_runtime_if_needed(&ctx);
     // One startup recovery pass over every crash journal (tool swaps, user-files sessions, Recently
-    // deleted, the game packages' own journals), run once here so the CLI, the desktop and the MCP
-    // listener all recover the same things (MASTER_SPEC §32.11). A journal that belongs to a live
+    // deleted, the game packages' own journals), run once here so the CLI and the desktop
+    // recover the same things (MASTER_SPEC §32.11). A journal that belongs to a live
     // operation in another process is left alone and reported, never recovered underneath it; a
     // case that needs a hand is reported, not raised.
     let recovery_report = if matches!(
@@ -853,7 +847,6 @@ async fn run_command(
             .await?
         }
         Commands::Skill => print!("{AGENT_SKILL}"),
-        Commands::Mcp { action } => Box::pin(cli_loadout::run_mcp_command(action, ctx)).await?,
         Commands::Runtime { action } => {
             Box::pin(cli_instances::run_runtime_command(action, ctx, output_fmt)).await?
         }
@@ -1216,9 +1209,6 @@ mod tests {
                 70,
             ),
             ("DependencyMissing", LauncherError::DependencyMissing, 70),
-            ("McpTooManyRequests", LauncherError::McpTooManyRequests, 80),
-            ("McpDenied", LauncherError::McpDenied, 81),
-            ("McpUnauthorized", LauncherError::McpUnauthorized, 82),
             (
                 "NetworkMojangMetadataDisabled",
                 LauncherError::NetworkMojangMetadataDisabled,
@@ -1369,9 +1359,6 @@ mod tests {
             "ERR_JAVA_RUNTIME_CATALOG_MISSING" => 62,
             "ERR_UNRESOLVED_PLACEHOLDER" => 70,
             "ERR_DEPENDENCY_MISSING" => 70,
-            "ERR_MCP_TOO_MANY_REQUESTS" => 80,
-            "ERR_MCP_DENIED" => 81,
-            "ERR_MCP_UNAUTHORIZED" => 82,
             "ERR_NETWORK_MOJANG_METADATA_DISABLED" => 90,
             "ERR_NETWORK_MOJANG_CONTENT_DISABLED" => 91,
             "ERR_NETWORK_LOADER_DISABLED" => 92,
@@ -1409,15 +1396,17 @@ mod tests {
             );
         }
 
-        // The old table classified 51 codes, plus three declared since. If the registry stops
-        // declaring one of them the loop above cannot notice, so the count is pinned too.
+        // The old table classified 54 codes; the three MCP codes (exit 80–82) were
+        // retired with the MCP server on 2026-12-20 and must never be reused, leaving
+        // 51. If the registry stops declaring one of them the loop above cannot
+        // notice, so the count is pinned too.
         let classified = agora_core::error_code::ALL
             .iter()
             .filter(|code| pre_registry_exit_table(code.as_str()) != 1)
             .count();
         assert_eq!(
-            classified, 54,
-            "the table classifies 54 codes; the registry declares {classified} of them"
+            classified, 51,
+            "the table classifies 51 codes; the registry declares {classified} of them"
         );
 
         // A string no declaration holds is still unclassified, not a new code.

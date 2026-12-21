@@ -645,15 +645,6 @@
     "get_lkg_marker": {
       "cli": "snapshots list"
     },
-    "get_mcp_skill_content": {
-      "cli": "skill"
-    },
-    "get_mcp_status": {
-      "gui": "desktop MCP HTTP server (the CLI serves MCP over stdio)"
-    },
-    "get_mcp_token": {
-      "gui": "desktop MCP HTTP server token"
-    },
     "get_migration_report": {
       "cli": "migrate-data"
     },
@@ -1056,9 +1047,6 @@
     "record_bisect_outcome": {
       "cli": "bisect good"
     },
-    "regenerate_mcp_token": {
-      "gui": "desktop MCP HTTP server token"
-    },
     "registry_audit_log": {
       "cli": "registry audit-log"
     },
@@ -1206,9 +1194,6 @@
     "set_item_vote": {
       "gap": "catalog voting"
     },
-    "set_mcp_approval": {
-      "gui": "desktop MCP HTTP server approval"
-    },
     "set_mod_group": {
       "gui": "library grouping in the desktop"
     },
@@ -1245,17 +1230,11 @@
     "start_bisect": {
       "cli": "bisect start"
     },
-    "start_mcp_server": {
-      "gui": "desktop MCP HTTP server (the CLI serves MCP over stdio)"
-    },
     "start_plugins": {
       "cli": "plugin resume"
     },
     "step_back_bisect": {
       "cli": "bisect back"
-    },
-    "stop_mcp_server": {
-      "gui": "desktop MCP HTTP server"
     },
     "sync_instance_datapacks": {
       "cli": "mod sync-datapacks"

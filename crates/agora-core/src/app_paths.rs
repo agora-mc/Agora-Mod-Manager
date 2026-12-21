@@ -1,7 +1,7 @@
 //! Core-owned path model for the Agora app data directory.
 //!
 //! `AppPaths` is constructed once from a single app-data root and provides
-//! typed helpers for every subpath. No adapter (CLI, desktop, MCP) may
+//! typed helpers for every subpath. No adapter (CLI, desktop) may
 //! reconstruct app-data subpaths on its own — they must use this struct.
 //!
 //! All methods that accept user-controlled identifiers return

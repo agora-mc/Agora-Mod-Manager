@@ -1,10 +1,9 @@
-//! Agora launcher core — shared business logic consumed by the Tauri GUI,
-//! the standalone `agora` CLI, and the in-process MCP listener.
+//! Agora launcher core — shared business logic consumed by the Tauri GUI
+//! and the standalone `agora` CLI.
 //!
-//! Constraint (plan C2/C3): this crate MUST NOT depend on `tauri`, `clap`,
-//! or any MCP-protocol crate. Every operation takes a `&Ctx` (introduced
-//! later). For now this crate only hosts the pure data/error modules moved
-//! out of the desktop crate in Phase 1A.
+//! Constraint (plan C2/C3): this crate MUST NOT depend on `tauri` or `clap`.
+//! Every operation takes a `&Ctx`. For now this crate only hosts the pure
+//! data/error modules moved out of the desktop crate in Phase 1A.
 #![warn(clippy::large_futures)]
 
 pub mod app_paths;

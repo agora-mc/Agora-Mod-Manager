@@ -2,7 +2,7 @@
 //! paginated list.
 //!
 //! This used to live in the desktop adapter as a Modrinth branch and a
-//! Technic branch. It belongs in core — the CLI and MCP deserve the same
+//! Technic branch. It belongs in core — the CLI deserves the same
 //! list — and it no longer names a source: each provider is asked the same
 //! question, and its answer is paged by its own cursor.
 

@@ -25,9 +25,8 @@ export function releasePageFor(version: string | null): string {
 }
 
 /**
- * Hands the bundled CLI to an AI assistant app. Shown to everyone, unlike the
- * MCP controls below it: this is the path the documentation recommends, and
- * it needs no configuration.
+ * Hands the bundled CLI to an AI assistant app. Shown to everyone: this is
+ * the path the documentation recommends, and it needs no configuration.
  */
 export function AiAssistantCard() {
   // undefined while loading; null when this build has no bundled CLI.

@@ -295,7 +295,6 @@ fn touches_instances(command: &Commands) -> bool {
             | Commands::World { .. }
             | Commands::Server { .. }
             | Commands::Log { .. }
-            | Commands::Mcp { .. }
             | Commands::Pack { .. }
             | Commands::Technic { .. }
             | Commands::Export { .. }

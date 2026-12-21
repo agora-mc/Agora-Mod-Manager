@@ -1,12 +1,11 @@
 //! Core context — the dependency bag for every `agora-core` operation.
 //!
 //! `Ctx` (aliased from `CoreContext`) is constructed once per host (Tauri GUI,
-//! CLI, MCP listener) and provides all shared resources: paths, HTTP clients,
+//! CLI) and provides all shared resources: paths, HTTP clients,
 //! clock, lock manager, and event/progress sinks. No adapter may reconstruct
 //! app-data subpaths or create unconfigured HTTP clients on its own.
 //!
-//! Constraint: this struct MUST NOT carry any `tauri::`, `clap::`, or
-//! MCP-protocol type.
+//! Constraint: this struct MUST NOT carry any `tauri::` or `clap::` type.
 
 use crate::app_paths::AppPaths;
 use crate::error::{LauncherError, LauncherResult};

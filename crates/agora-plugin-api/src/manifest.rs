@@ -307,9 +307,10 @@ impl NetworkDeclaration {
 /// `*` (any public host) and `*.example.com` are accepted; the latter means
 /// the same as `example.com`, which already covers its subdomains. Loopback
 /// names and IP literals stay refused even with reduced security: a plugin
-/// reaching `127.0.0.1` reaches the user's own machine — including Agora's
-/// own MCP server — and an IP literal sidesteps the DNS check that keeps
-/// private networks out of reach. Neither has a use worth that risk.
+/// reaching `127.0.0.1` reaches the user's own machine — including any local
+/// service Agora or something else runs — and an IP literal sidesteps the DNS
+/// check that keeps private networks out of reach. Neither has a use worth
+/// that risk.
 fn validate_declared_host(host: &str) -> PluginResult<()> {
     if host == NetworkDeclaration::ANY_HOST {
         return Ok(());

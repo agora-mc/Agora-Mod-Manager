@@ -1986,11 +1986,10 @@ export const GUIDE_TOPICS: GuideTopic[] = [
       ],
     },
     advanced: {
-      summary: 'How the assistant learns to use Agora, what it can reach on your computer, and when the MCP route suits you better. The approval prompts in your assistant app are what keep you in control.',
+      summary: 'How the assistant learns to use Agora and what it can reach on your computer. The approval prompts in your assistant app are what keep you in control.',
       outcomes: [
         'Understand what Agora skill gives an agent.',
         'Know where the trust boundary really is.',
-        'Know when MCP is the better choice.',
       ],
       sections: [
         {
@@ -2009,79 +2008,6 @@ export const GUIDE_TOPICS: GuideTopic[] = [
             tone: 'tip',
             title: 'Undo is cheap',
             text: 'Ask the agent to take a snapshot before each change. Agora automatically stores snapshots of mods and configurations, though not worlds require manual snapshots. Thanks to snapshots, you can restore a change at any time.',
-          },
-        },
-        {
-          title: 'When to use MCP instead',
-          body: 'MCP suits AI apps that cannot run commands but can connect to a local tool server. There, Agora\'s MCP approval queue is the only way in, so it does protect you. It takes more setup: a token, a config file, and the Agora app running. See the MCP and external AI tools guide.',
-        },
-      ],
-    },
-  },
-  {
-    id: 'mcp-automation',
-    title: 'MCP and external AI tools (Advanced)',
-    shortTitle: 'MCP & automation',
-    category: 'Connect',
-    description: 'Connect an external local AI client and control what it may do to instances.',
-    keywords: ['mcp', 'external ai', 'automation', 'localhost', 'bearer token', 'tools'],
-    basic: {
-      summary: 'MCP is an advanced and optional bridge that lets a compatible AI tool inspect Agora and request supported actions. It is not recommended for most users: copying a crash report from Crash Doctor is simpler for occasional help, and an assistant app that can run commands is easier to set up and more capable(see Get help from an AI assistant).',
-      outcomes: [
-        'Decide whether MCP is appropriate for your workflow.',
-        'Start and stop the local server.',
-        'Understand the security impact before connecting a client.',
-      ],
-      sections: [
-        {
-          title: 'Copy and paste, CLI, or MCP?',
-          body: 'For an occasional question, copying a crash report from Crash Doctor is simplest. Otherwise we recommend using the CLI with a coding agent for direct access. MCP suits advanced users that would rather not have an agent run on your machine. MCP works well if you want AI to look at your instances and crash reports, and ask to turn mods on or off, without giving it direct filesystem access.',
-        },
-        {
-          title: 'Connect an AI app',
-          body: 'Turn on Advanced mode, then AI / MCP Server, in Settings. Agora gives you a ready-made configuration to paste into your AI app, including a private access token.',
-          steps: [
-            'Start the MCP server when you want to use it.',
-            'Copy the configuration for Kilo Code, Opencode, Claude Desktop, or another app that supports MCP.',
-            'Keep the access token private, like a password.',
-            'Check the app can list your instances before letting it change anything.',
-            'Stop the server when you are done.',
-          ],
-        },
-        {
-          title: 'Approve changes carefully',
-          body: 'AI can make mistakes. Check which instance it wants to change and what it wants to do. We recommend locking instances you care about and taking a snapshot before allowing changes.',
-          callout: {
-            tone: 'warning',
-            title: 'Keep the token private',
-            text: 'The server only accepts connections from your own computer, but other programs running there could still reach it. If the token might have leaked, make a new one in Settings.',
-          },
-        },
-      ],
-    },
-    advanced: {
-      summary: 'Connection details for setting up an app by hand, what each tool lets the AI do, and what to check when it will not connect.',
-      outcomes: [
-        'Set up a connection by hand and replace the token.',
-        'Decide which tools need your approval.',
-        'Fix connection problems without opening Agora up to other computers.',
-      ],
-      sections: [
-        {
-          title: 'Secure the connection',
-          body: 'Use http://127.0.0.1:39741/sse for SSE or http://127.0.0.1:39741/mcp for streamable HTTP. Never expose either endpoint through port forwarding or a public reverse proxy. Send the token only in the Authorization header. Regeneration invalidates the previous token and requires updating every client.',
-        },
-        {
-          title: 'Scope tool approvals',
-          body: 'The ten tools are list_instances, list_instance_mods, read_mod_manifest, get_system_context, search_crash_signatures, search_knowledge_base, disable_mod, enable_mod, read_latest_crash, and suggest_mod_incompatibility. Use per-instance approval settings for modifying tools. Read-only inspection is lower risk but can still expose instance names, file metadata, or crash context to the connected AI provider.',
-        },
-        {
-          title: 'Troubleshoot methodically',
-          body: 'Check that the server status is running, the URL uses 127.0.0.1 and port 39741, the client transport matches the URL (streamable HTTP for /mcp, SSE for /sse), the token is current, and local security software is not blocking the process. Do not disable system security or bind the server broadly to solve a client configuration error.',
-          callout: {
-            tone: 'note',
-            title: 'Preserve Agora\'s safety rails',
-            text: 'We suggest using MCP tools that route modifications through Agora\'s existing dependency, snapshot, and health workflows rather than direct filesystem commands.',
           },
         },
       ],
