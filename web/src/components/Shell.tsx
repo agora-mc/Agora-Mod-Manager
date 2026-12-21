@@ -1,6 +1,7 @@
 import Image from 'next/image';
 import Link from 'next/link';
-import { GITHUB_REPO_URL, GITHUB_RELEASES_URL, SPONSORS_URL } from '@/lib/site';
+import { DISCORD_URL, GITHUB_REPO_URL, GITHUB_RELEASES_URL, SPONSORS_URL } from '@/lib/site';
+import { DiscordIcon } from './DiscordIcon';
 import { NavLinks, type NavItem } from './NavLinks';
 import { CatalogNav } from './CatalogNav';
 import { CATALOG_HOME, CATALOG_PATHS } from '@/lib/contentTypes';
@@ -51,7 +52,18 @@ export function Shell({ children }: { children: React.ReactNode }) {
             </Link>
             <div className="flex flex-col gap-3 md:flex-row md:items-center md:gap-6">
               <NavLinks items={navItems} />
-              <FontScaleControl />
+              <div className="flex items-center gap-4 md:gap-6">
+                <a
+                  href={DISCORD_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ui-text inline-flex items-center gap-1.5 rounded-lg border border-[#5865F2]/50 bg-[#5865F2]/15 px-2.5 py-1.5 text-sm font-semibold text-[#c9cdfb] transition hover:border-[#5865F2] hover:bg-[#5865F2] hover:text-white"
+                >
+                  <DiscordIcon className="h-4 w-4" />
+                  Discord
+                </a>
+                <FontScaleControl />
+              </div>
             </div>
           </div>
           <CatalogNav />
@@ -90,6 +102,15 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   rel="noopener noreferrer"
                 >
                   GitHub
+                </a>
+                <a
+                  href={DISCORD_URL}
+                  className="inline-flex items-center gap-1.5 transition hover:text-gold-bright"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <DiscordIcon className="h-3.5 w-3.5" />
+                  Discord
                 </a>
                 <a
                   href={GITHUB_RELEASES_URL}
