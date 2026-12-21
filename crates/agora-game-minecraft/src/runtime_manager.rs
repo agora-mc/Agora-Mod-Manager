@@ -1888,6 +1888,11 @@ mod tests {
     }
 
     /// Create a minimal ZIP archive containing a topdir/bin/java + LICENSE.
+    ///
+    /// The bytes must not depend on the clock: fixtures build this archive
+    /// once to seed the cache and again to fill in the catalog's hash, and
+    /// zip's default entry time (now, to two seconds) made the two differ
+    /// whenever a tick fell between them, failing Windows CI at random.
     fn create_test_zip(java_rel_path: &str) -> Vec<u8> {
         use std::io::{Cursor, Seek, Write};
         let buf = Cursor::new(Vec::new());
@@ -1895,7 +1900,8 @@ mod tests {
 
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
-            .unix_permissions(0o755);
+            .unix_permissions(0o755)
+            .last_modified_time(zip::DateTime::default());
 
         let rel_path = Path::new(java_rel_path);
         let topdir = rel_path
@@ -3056,6 +3062,20 @@ mod tests {
         let receipt = RuntimeReceipt::read_from(&receipt_path).unwrap();
         assert_eq!(receipt.major, 25);
         assert_eq!(receipt.archive_sha256, entry.sha256);
+    }
+
+    #[test]
+    fn the_zip_fixture_does_not_depend_on_the_clock() {
+        let data = create_test_zip(test_java_rel());
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+        for i in 0..archive.len() {
+            let file = archive.by_index(i).unwrap();
+            assert_eq!(
+                file.last_modified(),
+                Some(zip::DateTime::default()),
+                "entry {i} carries a wall-clock time"
+            );
+        }
     }
 
     #[test]
