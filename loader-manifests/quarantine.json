@@ -7,7 +7,7 @@
       "loader": "forge",
       "detected_on": "2026-10-19",
       "reason": "upstream file changed and its contents could not be shown unchanged",
-      "approved": false,
+      "approved": true,
       "entry": {
         "mc_version": "1.21.11",
         "loader_version": "61.1.7",
