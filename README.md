@@ -4,7 +4,7 @@
 
 Agora is a decentralized, ad-free, open-source mod manager and discovery platform for games. Minecraft is included as the default, other games come as plugins; Skyrim Special Edition is the first, shipped as an official plugin you install from the "More games" card on Home or in Settings > Game support. Agora uses community-curated manifests compiled into a signed catalog to provide a community managed, curated list of mods from any source. The catalog is mostly Minecraft today. 
 
-If you aren't a contributor or developer, I recommend visiting Agora's website, https://agoramc.com/.
+If you aren't a contributor or developer, I recommend visiting Agora's website, https://agoramc.com/ or our discord: https://discord.gg/56tpsa2sTZ.
 
 ## AI disclaimer
 
