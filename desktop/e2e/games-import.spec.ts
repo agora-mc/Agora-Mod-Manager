@@ -597,11 +597,10 @@ test.describe('Import dialog', () => {
 });
 
 test.describe('Browse curated items', () => {
-  test('previews an entry, then installs it and says how its hash was checked', async ({ page }) => {
+  test('installs an entry and says how its hash was checked', async ({ page }) => {
     await boot(
       page,
       [
-        { command: 'games_catalog_install', match: { dryRun: true }, reply: { state: 'dry_run', ...catalogPlan } },
         {
           command: 'games_catalog_install',
           match: { dryRun: false },
@@ -622,8 +621,8 @@ test.describe('Browse curated items', () => {
     const row = page.getByTestId('catalog-entry');
     await expect(row).toContainText('SKSE64');
 
-    await row.getByRole('button', { name: 'Preview' }).click();
-    await expect(page.getByTestId('catalog-preview')).toContainText('Nothing has been downloaded');
+    // Preview left the card (what Install will do is on the mod's page: games-browse.spec.ts).
+    await expect(row.getByRole('button', { name: 'Preview' })).toHaveCount(0);
 
     await row.getByRole('button', { name: 'Install', exact: true }).click();
     await expect(page.getByTestId('catalog-placed')).toContainText('Installed SKSE64 into Data.');

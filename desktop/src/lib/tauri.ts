@@ -4318,6 +4318,8 @@ export interface UnderReviewItem {
   content_type: string;
   icon_url: string | null;
   net_score: number;
+  /** The game it is for, or null for a Minecraft item (Minecraft's own catalog). */
+  game: string | null;
 }
 
 /** One catalog audit log entry: a compile run or a governance event. */

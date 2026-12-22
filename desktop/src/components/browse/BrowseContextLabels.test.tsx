@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { BrowseStats } from './BrowseContextLabels';
+import { BrowseStats, BrowseVotes } from './BrowseContextLabels';
 import type { BrowseItem } from './types';
 
 function curated(overrides: Partial<BrowseItem> = {}): BrowseItem {
@@ -27,30 +27,32 @@ function curated(overrides: Partial<BrowseItem> = {}): BrowseItem {
   };
 }
 
-describe('BrowseStats score line on a card', () => {
-  it('shows the numbers as plain, read-only text', () => {
-    const { container } = render(<BrowseStats item={curated()} />);
+// The owner's decision (2026-12): the card's "7 up · 2 down" text became a small vote box with
+// real arrows, the same as the mod page's. These replace the tests of the read-only text.
+describe('a curated card\'s vote box', () => {
+  it('shows arrows with the counts in one box, and no "up · down" text', () => {
+    const { container } = render(<><BrowseStats item={curated()} /><BrowseVotes item={curated()} /></>);
 
-    expect(screen.getByText('7 up')).toBeInTheDocument();
-    expect(screen.getByText('2 down')).toBeInTheDocument();
-    // The net score is kept out of the card face (jargon) and into the tooltip.
-    expect(screen.queryByText(/Score/)).toBeNull();
-    expect(container.querySelector('.browse-stats')).toHaveAttribute('title', expect.stringContaining('Net score 5'));
-    // The vote arrows were the things that looked clickable.
-    expect(container.querySelectorAll('svg')).toHaveLength(0);
-    expect(screen.queryByRole('button')).toBeNull();
-    expect(screen.queryByRole('link')).toBeNull();
+    const box = screen.getByRole('group', { name: "Votes for Xaero's Minimap" });
+    expect(screen.getByRole('button', { name: "Upvote Xaero's Minimap. 7 upvotes." })).toHaveTextContent('7');
+    expect(screen.getByRole('button', { name: "Downvote Xaero's Minimap. 2 downvotes." })).toHaveTextContent('2');
+    expect(box).toHaveAttribute('title', expect.stringContaining('Net score 5'));
+    expect(box.querySelectorAll('svg')).toHaveLength(2);
+    expect(screen.queryByText(/ up$/)).toBeNull();
+    // The stats line steps aside for it.
+    expect(container.querySelector('.browse-stats')).toBeNull();
   });
 
   it('falls back to zero when a vote count is missing', () => {
-    render(<BrowseStats item={curated({ upvotes: null, downvotes: null, netScore: 0 })} />);
-    expect(screen.getByText('0 up')).toBeInTheDocument();
-    expect(screen.queryByText(/Score/)).toBeNull();
+    render(<BrowseVotes item={curated({ upvotes: null, downvotes: null, netScore: 0 })} />);
+    expect(screen.getByRole('button', { name: "Upvote Xaero's Minimap. 0 upvotes." })).toBeInTheDocument();
   });
 
-  it('keeps the download and follower line for other sources, written short', () => {
-    render(<BrowseStats item={curated({ source: 'modrinth', netScore: null, downloads: 1200, follows: 30 })} />);
+  it('keeps the download and follower line for other sources, written short, with no vote box', () => {
+    const item = curated({ source: 'modrinth', netScore: null, downloads: 1200, follows: 30 });
+    render(<><BrowseStats item={item} /><BrowseVotes item={item} /></>);
     // A raw 1,200 pushed the rest of the card out of the row; the card face is for reading.
     expect(screen.getByText('1.2K downloads · 30 followers')).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: /Votes for/ })).toBeNull();
   });
 });

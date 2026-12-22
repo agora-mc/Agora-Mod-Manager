@@ -4013,8 +4013,13 @@ What changes, all additive so existing manifests keep compiling unchanged:
   not list stays `direct` rather than being guessed as Steam, because a GOG build and a Steam build
   of one game carry different binaries.
 
-Governance (known conflicts, quarantine, crash signatures) gains a game scope. A catalog for a game
-is created when that game's support is, not before.
+Governance reaches every entry, whichever game it is for: the same pipeline, the same counted scores
+and status, and the same `governance_summary` row, so an entry of another game carries its votes, its
+`under_review` status and the issue its votes are cast on. Its categories stay on the entry
+(`game_catalog_items.categories_json`, base categories first, then community ones) and never enter
+the shared `categories` tables, which are what Minecraft's Browse lists. Known conflicts and crash
+signatures gain a game scope when a game's support is added, not before; a catalog for a game is
+created when that game's support is.
 
 ### 26.9 Tools and Generated Output
 

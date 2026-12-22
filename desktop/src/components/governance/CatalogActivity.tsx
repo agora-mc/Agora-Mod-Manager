@@ -27,7 +27,12 @@ function when(timestamp: string): string {
  * signed catalog on this device (the CLI's `agora registry under-review`, `resolutions` and
  * `audit-log`). Nothing here reaches the network.
  */
-export function CatalogActivity() {
+interface CatalogActivityProps {
+  /** Game ids to their short names, to say which game an item under review is for. */
+  gameNames?: Record<string, string>;
+}
+
+export function CatalogActivity({ gameNames = {} }: CatalogActivityProps = {}) {
   const [tab, setTab] = useState<Tab>('review');
   const [review, setReview] = useState<UnderReviewItem[] | null>(null);
   const [resolutions, setResolutions] = useState<AuditLogEntry[] | null>(null);
@@ -94,7 +99,12 @@ export function CatalogActivity() {
               <ul className="divide-y divide-border text-sm">
                 {review.map((item) => (
                   <li key={item.id} className="flex items-center justify-between gap-3 py-2">
-                    <span className="min-w-0 truncate">{item.name} <span className="text-muted-foreground">({item.content_type})</span></span>
+                    <span className="min-w-0 truncate">
+                      {item.name}{' '}
+                      <span className="text-muted-foreground">
+                        ({item.game ? `${gameNames[item.game] ?? item.game} ${item.content_type}` : item.content_type})
+                      </span>
+                    </span>
                     <span className="shrink-0 tabular-nums text-muted-foreground">score {item.net_score}</span>
                   </li>
                 ))}

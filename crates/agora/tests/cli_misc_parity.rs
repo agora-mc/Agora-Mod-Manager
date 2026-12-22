@@ -22,12 +22,21 @@ impl Drop for TempRoot {
 
 fn temp_root() -> TempRoot {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "agora-cli-parity-{}-{}",
-        std::process::id(),
-        NEXT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&path).expect("create temp data root");
+    // Claim a folder no one has: nextest runs each test in its own process with the counter at 0,
+    // and Windows reuses process ids, so a folder an earlier test failed to delete can carry the
+    // same name. Reusing it handed one test another's leftover instance.
+    let path = loop {
+        let candidate = std::env::temp_dir().join(format!(
+            "agora-cli-parity-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create temp data root: {e}"),
+        }
+    };
     TempRoot(path)
 }
 

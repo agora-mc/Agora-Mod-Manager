@@ -9,6 +9,8 @@
   "source_identifier": "tiltedphoques/TiltedEvolution",
   "page_url": "https://github.com/tiltedphoques/TiltedEvolution/releases",
   "description": "Multiplayer for Skyrim Special Edition, started from its own launcher.",
+  "base_categories": ["multiplayer", "gameplay"],
+  "community_categories": ["co-op", "skse-plugin"],
   "game_compatibility": [
     {
       "stores": ["steam", "gog"],

@@ -207,12 +207,21 @@ impl Drop for TempDir {
 
 fn tempdir() -> TempDir {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "agora-cli-integration-{}-{}",
-        std::process::id(),
-        NEXT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&path).expect("failed to create temp dir");
+    // Claim a folder no one has: nextest runs each test in its own process with the counter at 0,
+    // and Windows reuses process ids, so a folder an earlier test failed to delete can carry the
+    // same name. Reusing it handed one test another's leftover instance.
+    let path = loop {
+        let candidate = std::env::temp_dir().join(format!(
+            "agora-cli-integration-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("failed to create temp dir: {e}"),
+        }
+    };
     TempDir { path }
 }
 
@@ -8116,6 +8125,18 @@ fn registry_review_queries_read_the_seeded_registry() {
         .filter_map(|item| item["id"].as_str())
         .collect();
     assert_eq!(ids, vec!["flagged-mod"]);
+    // The table says which game each item is for, now that other games' entries can be listed.
+    let table = run_seeded(&data_dir, &["registry", "under-review"]);
+    assert!(table.status.success());
+    let table = String::from_utf8_lossy(&table.stdout);
+    let header = table.lines().next().unwrap_or_default();
+    assert!(header.contains("Game"), "{table}");
+    assert!(
+        table
+            .lines()
+            .any(|line| line.contains("flagged-mod") && line.contains("minecraft")),
+        "{table}"
+    );
 
     let reviews = json_of(&run_seeded(
         &data_dir,

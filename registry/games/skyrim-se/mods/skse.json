@@ -10,6 +10,8 @@
   "provides_framework": "skse",
   "page_url": "https://www.nexusmods.com/skyrimspecialedition/mods/30379",
   "description": "The Skyrim Script Extender, which most script mods need. Pick the build for your game version.",
+  "base_categories": ["framework", "library"],
+  "community_categories": ["required-by-many", "essentials", "script-extender"],
   "game_compatibility": [
     {
       "stores": ["steam", "gog"],

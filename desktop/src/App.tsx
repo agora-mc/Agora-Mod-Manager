@@ -220,6 +220,8 @@ function destToTab(dest: Destination): Tab {
   if (dest.type === 'instance-detail') return 'instances';
   if (dest.type === 'game-tab') return sidebarTabForGameTab(dest.tab);
   if (dest.type === 'game-instance') return 'instances';
+  // A game's mod page belongs to that game's Browse, as Minecraft's belongs to Browse.
+  if (dest.type === 'game-mod') return sidebarTabForGameTab('browse');
   // A plugin page is not one of the built-in tabs, so none of them is
   // highlighted while it is open; the sidebar marks the plugin entry instead.
   return 'home'; // mod-detail doesn't change the tab
@@ -249,7 +251,7 @@ function isAppWideDestination(dest: Destination): boolean {
  * Minecraft's.
  */
 function destinationGame(dest: Destination): string | null {
-  if (dest.type === 'game-tab' || dest.type === 'game-instance') return dest.gameId;
+  if (dest.type === 'game-tab' || dest.type === 'game-instance' || dest.type === 'game-mod') return dest.gameId;
   if (isAppWideDestination(dest)) return null;
   return MINECRAFT_GAME_ID;
 }
@@ -284,7 +286,7 @@ function NotFoundView({ canGoBack, onGoHome, onGoBack }: { canGoBack: boolean; o
 }
 
 /** The three known destination types used for validation. */
-const KNOWN_DEST_TYPES = new Set(['tab', 'mod-detail', 'instance-detail', 'plugin-page', 'game-tab', 'game-instance']);
+const KNOWN_DEST_TYPES = new Set(['tab', 'mod-detail', 'instance-detail', 'plugin-page', 'game-tab', 'game-instance', 'game-mod']);
 
 interface PendingControlifyLaunch {
   instanceId: string;
@@ -315,6 +317,7 @@ function AppContent() {
     navigateToPluginPage,
     navigateToGameTab,
     navigateToGameInstance,
+    navigateToGameMod,
     replaceWithGameTab,
     goBack,
   } = useDestination();
@@ -1146,14 +1149,22 @@ function AppContent() {
                 onGoHome={() => navigateToTab('home')}
                 onGoBack={goBack}
               />
-            ) : destination.type === 'game-tab' ? (
+            ) : destination.type === 'game-tab' || destination.type === 'game-mod' ? (
+              // One element for a game's Browse and its mod pages, so Browse stays mounted (hidden)
+              // behind a mod page and keeps its search, filters and selection, as Minecraft's does.
               <GameTabPage
                 gameId={destination.gameId}
-                tab={destination.tab}
+                tab={destination.type === 'game-mod' ? 'browse' : destination.tab}
+                entryId={destination.type === 'game-mod' ? destination.entryId : undefined}
                 gameNames={gameNames}
                 onOpenInstance={(instanceId) => navigateToGameInstance(destination.gameId, instanceId)}
                 onOpenTab={(tab) => navigateToGameTab(destination.gameId, tab)}
                 onOpenGuide={() => navigateToTab('guide')}
+                onOpenEntry={(entryId) => navigateToGameMod(destination.gameId, entryId)}
+                onCloseEntry={() => {
+                  if (canGoBack) goBack();
+                  else navigateToGameTab(destination.gameId, 'browse');
+                }}
               />
             ) : destination.type === 'game-instance' ? (
               <GameInstancePage
@@ -1239,7 +1250,7 @@ function AppContent() {
                     onRefreshHealth={healthMonitor.refresh}
                   />
                 )}
-                {effectiveTab === 'governance' && <Governance />}
+                {effectiveTab === 'governance' && <Governance gameNames={gameNames} />}
                 {effectiveTab === 'guide' && (
                   <Guide
                     key={guideTopic ?? 'default'}

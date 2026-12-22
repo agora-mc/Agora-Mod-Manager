@@ -30,11 +30,33 @@ export interface CatalogEntry {
   name: string;
   author: string | null;
   description: string | null;
-  /** `github_release` or `direct_hash`. */
+  /** `github_release`, `direct_hash` or `manual_link`. */
   downloadStrategy: string;
   status: string;
   pageUrl: string | null;
   compatibility: CatalogCompatibility[];
+  /** `mod` today; the manifest's `content_type`. */
+  contentType: string;
+  /** Published vote counts from the signed registry build (0 when the registry predates them). */
+  upvotes: number;
+  downvotes: number;
+  netScore: number;
+  /** Curator-protected: takes no votes. */
+  isImmune: boolean;
+  /** The GitHub issue votes are cast on, or null when the entry has none yet. */
+  voteIssueNumber: number | null;
+  /** The curator's note, shown on the mod page. */
+  curatorNote: string | null;
+  /** Base (curator-vetted) categories first, then community ones; ids are slugs like `ui-tweaks`. */
+  categories: CatalogCategory[];
+  /** When the entry was added to the catalog (ISO date), if known. */
+  dateAdded: string | null;
+}
+
+export interface CatalogCategory {
+  id: string;
+  /** A community (unvetted) category rather than a curator's base one. */
+  community: boolean;
 }
 
 export interface InstanceChoice {
@@ -193,7 +215,35 @@ export async function listCatalogEntries(gameId: string): Promise<CatalogListing
   ) {
     throw new Error('games_catalog_list did not return a catalog.');
   }
-  return reply as unknown as CatalogListing;
+  const listing = reply as unknown as CatalogListing;
+  return { ...listing, entries: listing.entries.map(withEntryDefaults) };
+}
+
+/**
+ * An entry with the vote, category and date fields filled in when the reply left them out (a
+ * desktop build from before they existed): no votes, no categories, no date. Never a reason to
+ * reject the whole catalog.
+ */
+function withEntryDefaults(entry: CatalogEntry): CatalogEntry {
+  const raw = entry as Partial<CatalogEntry> & Pick<CatalogEntry, 'id' | 'name' | 'compatibility'>;
+  const upvotes = typeof raw.upvotes === 'number' ? raw.upvotes : 0;
+  const downvotes = typeof raw.downvotes === 'number' ? raw.downvotes : 0;
+  return {
+    ...entry,
+    contentType: typeof raw.contentType === 'string' ? raw.contentType : 'mod',
+    upvotes,
+    downvotes,
+    netScore: typeof raw.netScore === 'number' ? raw.netScore : upvotes - downvotes,
+    isImmune: raw.isImmune === true,
+    voteIssueNumber: typeof raw.voteIssueNumber === 'number' ? raw.voteIssueNumber : null,
+    curatorNote: typeof raw.curatorNote === 'string' ? raw.curatorNote : null,
+    categories: Array.isArray(raw.categories)
+      ? raw.categories.filter((category): category is CatalogCategory =>
+        isRecord(category) && typeof category.id === 'string')
+        .map((category) => ({ id: category.id, community: category.community === true }))
+      : [],
+    dateAdded: typeof raw.dateAdded === 'string' ? raw.dateAdded : null,
+  };
 }
 
 /** Plan (`dryRun`) or install one entry into an instance. */

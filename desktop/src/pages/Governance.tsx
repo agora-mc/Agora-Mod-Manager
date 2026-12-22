@@ -51,7 +51,7 @@ const VOTE_STEPS_GITHUB = [
   'Only direct reactions on the vote issue count. Reviews and comments never affect the score.',
 ];
 
-export function Governance() {
+export function Governance({ gameNames = {} }: { gameNames?: Record<string, string> } = {}) {
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -71,7 +71,7 @@ export function Governance() {
         }
       />
 
-      <CatalogActivity />
+      <CatalogActivity gameNames={gameNames} />
 
       {/* Why vote */}
       <section className="rounded-xl border border-border bg-card p-6">

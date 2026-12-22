@@ -9,6 +9,8 @@
   "source_identifier": "hakasapl/PGPatcher",
   "page_url": "https://github.com/hakasapl/PGPatcher/releases",
   "description": "Patches meshes and textures for parallax, complex materials and PBR.",
+  "base_categories": ["graphics", "tools"],
+  "community_categories": ["parallax", "patcher"],
   "game_compatibility": [
     {
       "stores": ["steam", "gog"],

@@ -1,4 +1,5 @@
 import { formatCompactNumber } from '@/features/library/format';
+import { VoteBox } from '../governance/VoteBox';
 import type { BrowseItem, BrowseItemContext } from './types';
 
 export function CuratedBadge() {
@@ -36,21 +37,34 @@ export function BrowseContextLabels({ context }: { context: BrowseItemContext | 
   );
 }
 
+/** Whether a card shows the vote box (a curated item with published scores) rather than source stats. */
+export function hasVoteBox(item: BrowseItem): boolean {
+  return item.source === 'curated' && item.netScore !== null;
+}
+
+/**
+ * A curated item's vote box: the same arrows and rules as its page, pressable from the card. The
+ * card does not know whether the item has a vote thread, so the first press looks it up on this
+ * device before asking GitHub for the vote.
+ */
+export function BrowseVotes({ item }: { item: BrowseItem }) {
+  if (!hasVoteBox(item)) return null;
+  return (
+    <VoteBox
+      subject={{
+        itemId: item.id,
+        name: item.name,
+        upvotes: item.upvotes ?? 0,
+        downvotes: item.downvotes ?? 0,
+        immune: item.registryItem?.is_immune ?? false,
+      }}
+    />
+  );
+}
+
+/** Popularity from the item's source (downloads, followers). A curated item shows its vote box instead. */
 export function BrowseStats({ item }: { item: BrowseItem }) {
-  if (item.source === 'curated' && item.netScore !== null) {
-    // Read-only. The vote arrows are on the mod's page, so the numbers here are
-    // plain text: no arrow glyphs that look like buttons. The net score (ups
-    // minus downs) lives in the tooltip rather than the card face.
-    return (
-      <p
-        className="browse-stats"
-        title={`Net score ${item.netScore}: upvotes minus downvotes. Votes are cast on the mod's page.`}
-        aria-label={`${item.upvotes ?? 0} upvotes, ${item.downvotes ?? 0} downvotes, net score ${item.netScore}`}
-      >
-        <span>{item.upvotes ?? 0} up</span> · <span>{item.downvotes ?? 0} down</span>
-      </p>
-    );
-  }
+  if (hasVoteBox(item)) return null;
 
   const values: string[] = [];
   if (item.downloads !== null) {

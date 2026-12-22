@@ -925,7 +925,8 @@ export const GUIDE_TOPICS: GuideTopic[] = [
           title: 'Add mods',
           body: 'Mods go into your library first and then into an instance, so the same mod can be used by several instances.',
           steps: [
-            'On Library, Curated items lists mods Agora has checked for this game. Choose the instance under Install into, then Preview or Install. The list can be empty for a game until the catalog has entries for it.',
+            'Browse lists the mods the Agora team has checked for this game. Choose the instance under Install into, then Install. Sort, the category chips and Only mods that fit narrow the list, and clicking cards selects several to install together. The list can be empty for a game until the catalog has entries for it.',
+            'View Details (or a mod\'s name) opens its page, which says what Install will do for your instance: where the file comes from, the checks Agora makes on it, and which frameworks it needs that the instance has or lacks.',
             'For your own downloads, use Add an archive… (zip, 7z or RAR) or Add a folder… under Your stored mods.',
             'Open an instance, go to its Content tab, choose an item under Add from your library, and press Add to instance.',
             'If an archive has an installer (a FOMOD), Agora asks the installer\'s questions first and adds what you chose.',
@@ -1541,7 +1542,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
         },
         {
           title: 'Vote on a project',
-          body: 'You vote from the project\'s page in Agora, using a free GitHub account.',
+          body: 'You vote from the project\'s page in Agora, or from the vote box on its Browse card, using a free GitHub account.',
           steps: [
             'If you have not already, sign in with GitHub in Settings, under Accounts.',
             'Open a curated project and find the Community section.',
@@ -1562,7 +1563,7 @@ export const GUIDE_TOPICS: GuideTopic[] = [
           title: 'If you cannot vote on a project',
           body: 'There is usually a simple reason:',
           bullets: [
-            'The arrows are grayed out: you are not signed in to GitHub yet.',
+            'The arrows are grayed out: you are not signed in to GitHub yet. On a Browse card the arrows stay pressable and say so when you press one.',
             '"Voting opens once this entry has a catalog vote thread": this project is curated, but voting has not been set up for it yet.',
             '"Immunity Shield Active": curators have taken this project out of voting. The banner explains why when a reason was given.',
             'No Agora score at all: the project is not in the curated catalog, so you see numbers from where it came from instead, such as Modrinth downloads.',

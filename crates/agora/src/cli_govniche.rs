@@ -215,12 +215,14 @@ pub fn registry_under_review(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
                 vec![
                     item.id.clone(),
                     item.name.clone(),
+                    // Minecraft's own catalog has no game id.
+                    item.game.clone().unwrap_or_else(|| "minecraft".to_string()),
                     item.content_type.clone(),
                     item.net_score.to_string(),
                 ]
             })
             .collect();
-        print_table(&["ID", "Name", "Type", "Net score"], &rows);
+        print_table(&["ID", "Name", "Game", "Type", "Net score"], &rows);
     }
     Ok(())
 }

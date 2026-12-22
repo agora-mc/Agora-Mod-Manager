@@ -729,7 +729,7 @@ These commands only read, except `registry vote`, which changes only your own vo
 
 | Command | Purpose |
 | --- | --- |
-| `agora registry under-review` | List registry items under review, lowest score first |
+| `agora registry under-review` | List registry items under review, lowest score first, with the game each is for |
 | `agora registry reviews <ITEM>` | Show the curator reviews recorded for one item |
 | `agora registry audit-log [--limit N]` | Show recent audit log entries, newest first (1-1000, default 200) |
 | `agora registry resolutions [--limit N]` | Show recent triage resolutions (1-1000, default 50) |

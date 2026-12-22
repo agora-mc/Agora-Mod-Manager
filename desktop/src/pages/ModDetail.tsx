@@ -4,7 +4,8 @@ import { installTechnicPack } from '../components/technic/installTechnicPack';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize from 'rehype-sanitize';
 import { defaultSchema, type Schema } from 'hast-util-sanitize';
-import { ArrowDown, ArrowUp } from 'lucide-react';
+import { VoteArrows } from '../components/governance/VoteBox';
+import { useItemVote } from '../components/governance/useItemVote';
 import { HideOnErrorImage } from '../components/HideOnErrorImage';
 import { GalleryGrid } from '../components/GalleryGrid';
 import { peekParkedBrowseFilter, pickDefaultPackRelease } from './browseSession';
@@ -20,8 +21,6 @@ import {
   getGovernanceConfig,
   checkInstanceHealth,
   getInstanceDetail,
-  getGithubProfile,
-  getItemVote,
   getRegistryItem,
   openExternalUrl,
   technicPackDetail,
@@ -38,7 +37,6 @@ import {
   listPackVersions,
   planCuratedPack,
   listRawModrinthVersions,
-  setItemVote,
   createInstance,
   fetchModrinthProject,
   type CreateInstanceRequest,
@@ -47,8 +45,6 @@ import {
   type GovernanceConfig,
   type InstalledMod,
   type InstanceDetail,
-  type ItemVote,
-  type ItemVoteState,
   type InstanceRow,
   type ModReview,
   type ModrinthProjectFull,
@@ -206,32 +202,6 @@ const SANITIZE_SCHEMA: Schema = {
 
 type CuratorNotesRegistryItem = RegistryItem & { curator_notes?: string | null };
 
-const VOTE_EXPLAINER_KEY = 'agora-vote-explainer-acknowledged';
-
-/**
- * A held key sends repeated keydown events, and each one presses the focused
- * vote button again. Only the first press of a hold counts.
- */
-function ignoreKeyRepeat(event: { repeat: boolean; preventDefault(): void }) {
-  if (event.repeat) event.preventDefault();
-}
-
-function voteExplainerAcknowledged(): boolean {
-  try {
-    return window.localStorage.getItem(VOTE_EXPLAINER_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function acknowledgeVoteExplainer() {
-  try {
-    window.localStorage.setItem(VOTE_EXPLAINER_KEY, '1');
-  } catch {
-    // Storage unavailable: the explainer simply shows again next time.
-  }
-}
-
 /**
  * Whether a manifest entry's file is absent from mods/, by the same check the
  * Health Check reports (`missing_files`), so Browse and Health agree.
@@ -302,13 +272,19 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
   // Governance summary state
   const [governanceSummary, setGovernanceSummary] = useState<GovernanceSummary | null>(null);
   const [governanceConfig, setGovernanceConfig] = useState<GovernanceConfig | null>(null);
-  const [itemVoteState, setItemVoteState] = useState<ItemVoteState | null>(null);
-  const [votePending, setVotePending] = useState(false);
-  // State lags a render behind, so a second press can arrive before votePending
-  // is true. This ref is set at once and covers the confirm step too.
-  const voteInFlight = useRef(false);
   const [voteLoadError, setVoteLoadError] = useState<string | null>(null);
   const governanceLoadedForRef = useRef<string | null>(null);
+  // The arrows in the Community area: the rules every vote box shares (`useItemVote`), and the
+  // session's vote cache, so a Browse card and this page show the same vote.
+  const voteControls = useItemVote({
+    itemId: item?.id ?? itemId,
+    name: item?.name ?? '',
+    upvotes: item?.upvotes ?? 0,
+    downvotes: item?.downvotes ?? 0,
+    immune: item?.is_immune ?? false,
+    voteIssueNumber: governanceSummary?.vote_issue_number ?? null,
+  });
+  const { load: loadVote, vote: itemVoteState, pending: votePending } = voteControls;
 
   // Tab state
   const [activeTab, setActiveTab] = useState<'description' | 'gallery' | 'versions' | 'agora'>('description');
@@ -396,7 +372,6 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
           setCuratedAnnotation(null);
           setGovernanceSummary(null);
           setGovernanceConfig(null);
-          setItemVoteState(null);
           setVoteLoadError(null);
           setAuthed(null);
         }
@@ -633,12 +608,9 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
         setGovernanceSummary(summary);
         setGovernanceConfig(cfg);
         if (auth && summary?.vote_issue_number && !item.is_immune) {
-          try {
-            const voteState = await getItemVote(item.id);
-            if (!cancelled) setItemVoteState(voteState);
-          } catch (voteError) {
-            if (!cancelled) setVoteLoadError(formatError(voteError));
-          }
+          // Read into the session's vote cache, which this page's arrows and the Browse cards share.
+          const loadError = await loadVote();
+          if (!cancelled) setVoteLoadError(loadError);
         }
       } catch {
         // Non-fatal
@@ -1260,72 +1232,6 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
         selectedVersion.version_id,
         installContentType(item.content_type, selectedVersion.loaders),
       );
-    }
-  };
-
-  const castVote = async (direction: ItemVote) => {
-    if (!item || item.id !== itemId || !itemVoteState || votePending) return;
-    const previous = itemVoteState;
-    const desired = !previous.conflicted && previous.vote === direction ? null : direction;
-    // The first vote ever explains that it is public; removing a vote does not need it.
-    if (desired !== null && !voteExplainerAcknowledged()) {
-      setVotePending(true);
-      let login: string | null = null;
-      try {
-        login = (await getGithubProfile())?.login ?? null;
-      } catch {
-        login = null;
-      }
-      const proceed = await confirm({
-        title: 'Votes are public',
-        body: (
-          <>
-            Your vote is a public GitHub reaction, posted as{' '}
-            <strong>{login ? `@${login}` : 'your GitHub account'}</strong>. Anyone can see it on GitHub.
-            You will not be asked again.
-          </>
-        ),
-        confirmLabel: 'Vote publicly',
-        cancelLabel: 'Cancel',
-      });
-      if (!proceed) {
-        setVotePending(false);
-        return;
-      }
-      acknowledgeVoteExplainer();
-      setVotePending(false);
-    }
-    setVotePending(true);
-    try {
-      const next = await setItemVote(item.id, desired);
-      setItemVoteState(next);
-      setVoteLoadError(null);
-      showToast(
-        desired
-          ? `${desired === 'upvote' ? 'Upvote' : 'Downvote'} recorded. Scores update after the next catalog build.`
-          : 'Vote removed. Scores update after the next catalog build.',
-      );
-    } catch (voteError) {
-      try {
-        setItemVoteState(await getItemVote(item.id));
-      } catch {
-        setItemVoteState(previous);
-      }
-      showToast(formatError(voteError), 'error');
-    } finally {
-      setVotePending(false);
-    }
-  };
-
-  // The arrows use aria-disabled while a vote is in flight, not disabled: a
-  // disabled button drops keyboard focus to the body.
-  const handleVote = async (direction: ItemVote) => {
-    if (voteInFlight.current) return;
-    voteInFlight.current = true;
-    try {
-      await castVote(direction);
-    } finally {
-      voteInFlight.current = false;
     }
   };
 
@@ -1987,43 +1893,21 @@ export function ModDetail({ itemId, initialInstanceId, requestedContentType, onB
             {isRegistryBacked && !item.is_immune && governanceSummary?.vote_issue_number ? (
               <div className="mt-5 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
-                  <div className="inline-flex items-center gap-3">
-                  <button
-                    type="button"
-                    aria-label={`Upvote ${item.name}. ${item.upvotes} upvotes.`}
-                    aria-pressed={!itemVoteState?.conflicted && itemVoteState?.vote === 'upvote'}
-                    aria-disabled={votePending}
+                  <VoteArrows
+                    subject={{
+                      itemId: item.id,
+                      name: item.name,
+                      upvotes: item.upvotes,
+                      downvotes: item.downvotes,
+                      immune: item.is_immune,
+                      voteIssueNumber: governanceSummary.vote_issue_number,
+                    }}
+                    controls={voteControls}
+                    size="full"
                     disabled={authed !== true || !itemVoteState}
-                    onClick={() => handleVote('upvote')}
-                    onKeyDown={ignoreKeyRepeat}
-                    data-tour="mod-detail-upvote"
-                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-wait aria-disabled:opacity-60 ${
-                      !itemVoteState?.conflicted && itemVoteState?.vote === 'upvote'
-                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'border-border text-muted-foreground hover:border-emerald-500 hover:text-emerald-700 dark:hover:text-emerald-300'
-                    }`}
-                  >
-                    <ArrowUp aria-hidden size={15} />
-                    <span>{item.upvotes}</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Downvote ${item.name}. ${item.downvotes} downvotes.`}
-                    aria-pressed={!itemVoteState?.conflicted && itemVoteState?.vote === 'downvote'}
-                    aria-disabled={votePending}
-                    disabled={authed !== true || !itemVoteState}
-                    onClick={() => handleVote('downvote')}
-                    onKeyDown={ignoreKeyRepeat}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-wait aria-disabled:opacity-60 ${
-                      !itemVoteState?.conflicted && itemVoteState?.vote === 'downvote'
-                        ? 'border-rose-500 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                        : 'border-border text-muted-foreground hover:border-rose-500 hover:text-rose-700 dark:hover:text-rose-300'
-                    }`}
-                  >
-                    <ArrowDown aria-hidden size={15} />
-                    <span>{item.downvotes}</span>
-                  </button>
-                  </div>
+                    // The tour points at the up arrow (`data-tour` on the button).
+                    upTourId={'mod-detail-upvote'}
+                  />
                   <span className="text-muted-foreground">
                     Net score {item.net_score} · {trendPhrase}
                   </span>

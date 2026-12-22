@@ -37,6 +37,15 @@ const entry = {
       downloadHint: 'Main file: All in one (1.6.x)',
     },
   ],
+  contentType: 'mod',
+  upvotes: 0,
+  downvotes: 0,
+  netScore: 0,
+  isImmune: false,
+  voteIssueNumber: null,
+  curatorNote: null,
+  categories: [],
+  dateAdded: null,
 };
 
 const FILE = 'D:/Downloads/Address Library-32444-1.6.1170-1700000000.zip';

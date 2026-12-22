@@ -840,6 +840,11 @@ def run_governance_pipeline(
     # Second pass: vote/anomaly processing only for mapped (non-immune) items
     for item_id, issue_number in item_issue_map.items():
         if item_id not in all_registry_ids:
+            logger.warning(
+                "vote_issues.json maps '%s' to issue #%s, but no catalog item "
+                "has that id; votes and under_review skipped.",
+                item_id, issue_number,
+            )
             continue
         if item_id in immune_ids:
             continue

@@ -1553,7 +1553,9 @@ test('Browse opens on the most recently launched instance, and "No instance cont
   await expect(page.getByText('fabric ✕')).toHaveCount(0);
 });
 
-test('the card score line is plain text, not vote buttons', async ({ page }) => {
+// The owner's decision (2026-12): the card's "7 up · 2 down" text became a small vote box with real
+// arrows, the same rules as the mod page's. This replaces the test of the read-only text.
+test('the card score is a vote box with arrows, and a press does not select the card', async ({ page }) => {
   await installBrowseMock(page);
   const initial = await openBrowse(page);
   await resolveCall(page, initial, {
@@ -1563,11 +1565,19 @@ test('the card score line is plain text, not vote buttons', async ({ page }) => 
     hasMore: false,
   });
 
-  // A list card renders the stats twice (inline and in its side column).
-  const stats = page.locator('.browse-stats', { hasText: '7 up' }).first();
-  await expect(stats).toHaveText('7 up · 2 down');
-  await expect(stats).toHaveAttribute('title', /Net score 5/);
-  await expect(stats.locator('button, a, svg')).toHaveCount(0);
+  // Once per card: the list card no longer renders its score in two places.
+  const box = page.getByRole('group', { name: 'Votes for Scored Mod' });
+  await expect(box).toHaveCount(1);
+  await expect(box).toHaveAttribute('title', /Net score 5/);
+  const up = box.getByRole('button', { name: 'Upvote Scored Mod. 7 upvotes.' });
+  await expect(up).toContainText('7');
+  await expect(box.getByRole('button', { name: 'Downvote Scored Mod. 2 downvotes.' })).toContainText('2');
+  await expect(page.getByText('7 up')).toHaveCount(0);
+
+  // Signed out (the mock answers no sign-in): the press says how to vote, and the card stays unselected.
+  await up.click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Sign in with GitHub in Settings to vote.' })).toBeVisible();
+  await expect(page.locator('.browse-card--selected')).toHaveCount(0);
 });
 
 /** A catalog pack card. `packRole` is the manifest's Kit marker, when it has one. */

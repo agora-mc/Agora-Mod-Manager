@@ -25,6 +25,8 @@ export const GAME_INSTANCE_PAGE_IDS: readonly GameInstancePage[] = ['overview', 
  * - `instance-detail` — editing a specific instance.
  * - `game-tab` — one of a non-Minecraft game's own pages (Home, Browse, Instances, Library).
  * - `game-instance` — an instance page of a non-Minecraft game.
+ * - `game-mod` — one catalog entry's page of a non-Minecraft game (its `mod-detail`), opened from
+ *   that game's Browse.
  * - `plugin-page` — a page contributed by a community plugin, identified by its
  *   namespaced contribution id (`publisher.plugin/local`). Namespaced rather
  *   than a bare id so a saved destination always says which plugin owned it,
@@ -38,7 +40,8 @@ export type Destination =
   | { type: 'plugin-page'; contributionId: string }
   // A game's own page (Home, Browse, Instances, Library) and an instance page of that game.
   | { type: 'game-tab'; gameId: string; tab: GameTabId }
-  | { type: 'game-instance'; gameId: string; instanceId: string; page: GameInstancePage };
+  | { type: 'game-instance'; gameId: string; instanceId: string; page: GameInstancePage }
+  | { type: 'game-mod'; gameId: string; entryId: string };
 
 export interface UseDestinationReturn {
   destination: Destination;
@@ -52,6 +55,7 @@ export interface UseDestinationReturn {
   navigateToPluginPage: (contributionId: string) => void;
   navigateToGameTab: (gameId: string, tab: GameTabId) => void;
   navigateToGameInstance: (gameId: string, instanceId: string, page?: GameInstancePage) => void;
+  navigateToGameMod: (gameId: string, entryId: string) => void;
   /**
    * Show a game tab in place of the current page, adding no history entry. Used to land on the
    * remembered game at startup: it is where the app starts, so Back must not lead to Home.
@@ -77,6 +81,9 @@ function isValidDestination(d: unknown): d is Destination {
   if (dest.type === 'game-tab') {
     return typeof dest.gameId === 'string'
       && GAME_TAB_IDS.includes(dest.tab as GameTabId);
+  }
+  if (dest.type === 'game-mod') {
+    return typeof dest.gameId === 'string' && typeof dest.entryId === 'string';
   }
   if (dest.type === 'game-instance') {
     return typeof dest.gameId === 'string'
@@ -233,6 +240,11 @@ export function useDestination(): UseDestinationReturn {
     [push],
   );
 
+  const navigateToGameMod = useCallback(
+    (gameId: string, entryId: string) => push({ type: 'game-mod', gameId, entryId }),
+    [push],
+  );
+
   return {
     destination,
     canGoBack,
@@ -245,6 +257,7 @@ export function useDestination(): UseDestinationReturn {
     navigateToPluginPage,
     navigateToGameTab,
     navigateToGameInstance,
+    navigateToGameMod,
     replaceWithGameTab,
   };
 }
