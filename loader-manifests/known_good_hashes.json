@@ -1393,7 +1393,8 @@
       "forge-26.4-67.0.7-installer.jar": "sha256:e109888357f2e3f3884ed88f65ac1bcf69cf94de867ce44afb65cc79307c2f31",
       "forge-26.4-67.0.8-installer.jar": "sha256:587152abb812e3e79e5afcfc5cf427ffeec39f60a338ef5b3588327a977eccbb",
       "forge-26.4.1-68.0.0-installer.jar": "sha256:629b346a4636465dd9943797461d402d79a8409daf0719618bc63577813f9b0e",
-      "forge-26.4.1-68.0.1-installer.jar": "sha256:b0bffe01b099c4282b01bc5b9d9b6783056d6cda1db5d428c7b71b594616ecee"
+      "forge-26.4.1-68.0.1-installer.jar": "sha256:b0bffe01b099c4282b01bc5b9d9b6783056d6cda1db5d428c7b71b594616ecee",
+      "forge-26.4.1-68.0.2-installer.jar": "sha256:9a789a9b950ba20b86dfd74e2d3e064206cd5be2f91bf801db9e7bbe411f7712"
     }
   },
   "_source": "Generated from loader_manifests.json by scripts/fetch_loader_manifests.py. Do not edit manually."
