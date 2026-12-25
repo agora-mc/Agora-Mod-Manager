@@ -247,6 +247,13 @@ impl TryFrom<&str> for StrictRelPath {
     }
 }
 
+impl std::str::FromStr for StrictRelPath {
+    type Err = RelPathError;
+    fn from_str(value: &str) -> Result<Self, RelPathError> {
+        Self::new(value)
+    }
+}
+
 impl fmt::Display for StrictRelPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -276,6 +283,13 @@ impl TryFrom<String> for RelPath {
 impl TryFrom<&str> for RelPath {
     type Error = RelPathError;
     fn try_from(value: &str) -> Result<Self, RelPathError> {
+        Self::new(value)
+    }
+}
+
+impl std::str::FromStr for RelPath {
+    type Err = RelPathError;
+    fn from_str(value: &str) -> Result<Self, RelPathError> {
         Self::new(value)
     }
 }

@@ -159,42 +159,6 @@ pub struct FileLayer {
     pub sha256: String,
 }
 
-#[cfg(test)]
-mod identity_tests {
-    use super::*;
-
-    #[test]
-    fn v1_baselines_accept_unqualified_project_ids_and_write_qualified_ids() {
-        let legacy = r#"{"path":"mods/example.jar","sha256":"hash","size":1,"project":"example","version_id":"1"}"#;
-        let mut baseline: BaselineFile = serde_json::from_str(legacy).unwrap();
-        assert_eq!(baseline.provider, None);
-        assert_eq!(serde_json::to_string(&baseline).unwrap(), legacy);
-        baseline.provider = Some("example-provider".into());
-        let bytes = serde_json::to_vec(&baseline).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<BaselineFile>(&bytes).unwrap(),
-            baseline
-        );
-    }
-
-    #[test]
-    fn player_record_keys_keep_provider_ids_and_hashes_distinct() {
-        let registry = ContentIdentity::Project("example".into());
-        let external = ContentIdentity::ProviderProject {
-            provider: "example-provider".into(),
-            project: "example".into(),
-        };
-        let hash = ContentIdentity::Sha256("example".into());
-        assert_eq!(registry.record_key(), "example");
-        assert_ne!(external.record_key(), registry.record_key());
-        assert_ne!(external.record_key(), hash.record_key());
-        assert_eq!(
-            serde_json::from_str::<ContentIdentity>(&external.record_key()).unwrap(),
-            external
-        );
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerSource {
@@ -648,4 +612,40 @@ pub fn materialize_legacy_baseline(
         materialize_for_snapshot(guard, instance_dir, &conn, instance_id)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn v1_baselines_accept_unqualified_project_ids_and_write_qualified_ids() {
+        let legacy = r#"{"path":"mods/example.jar","sha256":"hash","size":1,"project":"example","version_id":"1"}"#;
+        let mut baseline: BaselineFile = serde_json::from_str(legacy).unwrap();
+        assert_eq!(baseline.provider, None);
+        assert_eq!(serde_json::to_string(&baseline).unwrap(), legacy);
+        baseline.provider = Some("example-provider".into());
+        let bytes = serde_json::to_vec(&baseline).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<BaselineFile>(&bytes).unwrap(),
+            baseline
+        );
+    }
+
+    #[test]
+    fn player_record_keys_keep_provider_ids_and_hashes_distinct() {
+        let registry = ContentIdentity::Project("example".into());
+        let external = ContentIdentity::ProviderProject {
+            provider: "example-provider".into(),
+            project: "example".into(),
+        };
+        let hash = ContentIdentity::Sha256("example".into());
+        assert_eq!(registry.record_key(), "example");
+        assert_ne!(external.record_key(), registry.record_key());
+        assert_ne!(external.record_key(), hash.record_key());
+        assert_eq!(
+            serde_json::from_str::<ContentIdentity>(&external.record_key()).unwrap(),
+            external
+        );
+    }
 }

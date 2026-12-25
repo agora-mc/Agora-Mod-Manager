@@ -1044,7 +1044,7 @@ pub(crate) fn block_on_hook<T>(future: impl std::future::Future<Output = T>) -> 
     }
     let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let mut context = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(value) => return value,
