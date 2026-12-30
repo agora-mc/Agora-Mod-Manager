@@ -62,6 +62,18 @@
       "last_failed": "2026-10-20T06:26:07Z",
       "status": "retired"
     },
+    "forge/1.11.2/1.11.2-13.20.1.2530": {
+      "strikes": 1,
+      "first_failed": "2026-12-30T08:19:44Z",
+      "last_failed": "2026-12-30T08:19:44Z",
+      "status": "failing"
+    },
+    "forge/1.11/1.11-13.19.1.2190": {
+      "strikes": 1,
+      "first_failed": "2026-12-30T08:19:32Z",
+      "last_failed": "2026-12-30T08:19:32Z",
+      "status": "failing"
+    },
     "forge/1.2.3/1.2.3-1.4.0.55": {
       "strikes": 3,
       "first_failed": "2026-10-19T21:08:49Z",
@@ -649,6 +661,24 @@
       "first_failed": "2026-10-19T21:07:49Z",
       "last_failed": "2026-10-20T06:25:12Z",
       "status": "retired"
+    },
+    "forge/1.9/1.9-12.16.1.1899": {
+      "strikes": 1,
+      "first_failed": "2026-12-30T08:20:31Z",
+      "last_failed": "2026-12-30T08:20:31Z",
+      "status": "failing"
+    },
+    "forge/1.9/1.9-12.16.1.1904": {
+      "strikes": 1,
+      "first_failed": "2026-12-30T08:20:24Z",
+      "last_failed": "2026-12-30T08:20:24Z",
+      "status": "failing"
+    },
+    "forge/1.9/1.9-12.16.1.1938-1.9.0": {
+      "strikes": 1,
+      "first_failed": "2026-12-30T08:20:16Z",
+      "last_failed": "2026-12-30T08:20:16Z",
+      "status": "failing"
     },
     "quilt/26.4.1/0.30.2": {
       "strikes": 1,

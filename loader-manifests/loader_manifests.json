@@ -53368,6 +53368,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "1.21.1",
+        "loader_version": "52.1.24",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.1-52.1.24/forge-1.21.1-52.1.24-installer.jar",
+        "sha256": "ba8c148bfec57347e03f797fd1c3ef26402f0dff9ae5f290ec8800ba84e88a5f",
+        "file_name": "forge-1.21.1-52.1.24-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "ee013d19d6faaed6259d03ad99c149395ba05d6be87f3fd8f7ec5186b186f0c0",
+        "content_sha256": "7effe6320e68ba9369e1ca888b6fac6905287f2fc92c2c885641904586eed5a5",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "52.1.24",
+          "javafml": "52",
+          "lowcodefml": "52"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "1.21.3",
         "loader_version": "53.1.2",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.3-53.1.2/forge-1.21.3-53.1.2-installer.jar",
@@ -55271,6 +55288,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "1.21.11",
+        "loader_version": "61.2.7",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.11-61.2.7/forge-1.21.11-61.2.7-installer.jar",
+        "sha256": "60bc2814cf14a843308c4dc2dc241650e992017d2baa915a2c3456bd43b86a8f",
+        "file_name": "forge-1.21.11-61.2.7-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "32377ebaa63f4e80fe4c8f271c06c23d1dc8d520e64b663612b1b22ba0df8b09",
+        "content_sha256": "53eca4178763c5a32486d1118c768b7e826a1817a1e291ca0d32fbbed862fbc2",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "61.2.7",
+          "javafml": "61",
+          "lowcodefml": "61"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "26.1",
         "loader_version": "62.0.0",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.1-62.0.0/forge-26.1-62.0.0-installer.jar",
@@ -55849,6 +55883,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "26.1.2",
+        "loader_version": "64.1.9",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.1.2-64.1.9/forge-26.1.2-64.1.9-installer.jar",
+        "sha256": "95a4e89f366d0386eae89e77740c0ceadd513efbf2683911ab162760c6b8e12d",
+        "file_name": "forge-26.1.2-64.1.9-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "417e1f3ff34dc567d97d585b8dd3adcb44f687cef5aa19f9920ac3ee9af2b49e",
+        "content_sha256": "1c3aaabd10abd080b6fde68168bcf487e80209a427a84e873aa9634d22b325c8",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "64.1.9",
+          "javafml": "64",
+          "lowcodefml": "64"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "26.2",
         "loader_version": "65.0.0",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.2-65.0.0/forge-26.2-65.0.0-installer.jar",
@@ -56282,6 +56333,23 @@
         "installer_spec": 1,
         "provided_versions": {
           "forge": "65.1.10",
+          "javafml": "65",
+          "lowcodefml": "65"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "26.2",
+        "loader_version": "65.1.11",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.2-65.1.11/forge-26.2-65.1.11-installer.jar",
+        "sha256": "aba471f71f8d1885875700562b1253b981460498508e101c2008e824d4bec200",
+        "file_name": "forge-26.2-65.1.11-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "c506c17559b5acceb84faa18ef87eabfe0b8f50af0ab6745f663d70c68fb4d64",
+        "content_sha256": "fd17bcd17c0501452ca36af356eb657a29212aad16072f466d2eed9722bdbc82",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "65.1.11",
           "javafml": "65",
           "lowcodefml": "65"
         },
@@ -56752,6 +56820,23 @@
         "release_channel": "stable"
       },
       {
+        "mc_version": "26.3",
+        "loader_version": "66.1.14",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.3-66.1.14/forge-26.3-66.1.14-installer.jar",
+        "sha256": "2d2c466978e6d40497cc6237d6aeeb34e59f94bc42ebba51fc896878c6e94fc1",
+        "file_name": "forge-26.3-66.1.14-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "83e3ae96c28608b5e2f81001ddd423f3606ec0fbae34e570f34b5efbaaec102e",
+        "content_sha256": "e5ca6b09aea84f29f6bad8dcf3e199c74bcf049865724fce2d77a0a0bab07563",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "66.1.14",
+          "javafml": "66",
+          "lowcodefml": "66"
+        },
+        "release_channel": "stable"
+      },
+      {
         "mc_version": "26.4",
         "loader_version": "67.0.0",
         "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4-67.0.0/forge-26.4-67.0.0-installer.jar",
@@ -56950,6 +57035,23 @@
         "installer_spec": 1,
         "provided_versions": {
           "forge": "68.0.2",
+          "javafml": "68",
+          "lowcodefml": "68"
+        },
+        "release_channel": "stable"
+      },
+      {
+        "mc_version": "26.4.1",
+        "loader_version": "68.0.4",
+        "source_url": "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4.1-68.0.4/forge-26.4.1-68.0.4-installer.jar",
+        "sha256": "814b02ea41a87fb87fd415c1e3016499e005d1d77d0d3282ff71694fd337b5f2",
+        "file_name": "forge-26.4.1-68.0.4-installer.jar",
+        "file_type": "installer_jar",
+        "version_json_sha256": "1a034162707aae21359cb19a978d2fd0e8dd0006ebc9ac4c6b8d1ab289e3661d",
+        "content_sha256": "f2782e57b97078fb2d6be81fa0a75aa07d7c9887e1f629fc515eb79a63f17a6d",
+        "installer_spec": 1,
+        "provided_versions": {
+          "forge": "68.0.4",
           "javafml": "68",
           "lowcodefml": "68"
         },
