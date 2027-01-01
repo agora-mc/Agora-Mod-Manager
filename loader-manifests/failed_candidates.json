@@ -206,6 +206,12 @@
       "last_failed": "2026-10-20T06:26:01Z",
       "status": "retired"
     },
+    "forge/1.20.6/1.20.6-50.2.7": {
+      "strikes": 1,
+      "first_failed": "2027-01-01T08:49:01Z",
+      "last_failed": "2027-01-01T08:49:01Z",
+      "status": "failing"
+    },
     "forge/1.3.2/1.3.2-4.2.5.307": {
       "strikes": 3,
       "first_failed": "2026-10-19T21:08:42Z",
